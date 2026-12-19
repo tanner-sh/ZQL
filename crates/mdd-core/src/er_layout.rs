@@ -188,12 +188,11 @@ pub fn order_within_layers(
                 let mut sum = 0.0;
                 let mut cnt = 0usize;
                 for e in edges {
-                    if norm(&e.from) == name {
-                        if let Some(&pos) = order.get(&norm(&e.to)) {
+                    if norm(&e.from) == name
+                        && let Some(&pos) = order.get(&norm(&e.to)) {
                             sum += pos as f64;
                             cnt += 1;
                         }
-                    }
                 }
                 let bary = if cnt > 0 {
                     sum / (cnt as f64)

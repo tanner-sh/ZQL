@@ -1,0 +1,1054 @@
+use crate::runtime::{ensure_production_confirmation, run_on_tokio, update_weak};
+use gpui_kit::{
+    AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, Render, Styled as _, Subscription, Window,
+    assets::IconName,
+    component::{
+        Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        input::{Input, InputState},
+        scroll::ScrollableElement as _,
+        tab::{Tab, TabBar},
+    },
+    div, px,
+};
+use mdd_core::{CellValue, DbType, SchemaObjectKind, SqlResult, StatusKind, WorkspaceStatus};
+use mdd_engine::{
+    EngineHub, RoutineInvokeRequest, RoutineInvokeResponse, RoutineParamInput, RoutineParamMode,
+};
+use mdd_ui_shell::{
+    AppState, DocumentTab, DocumentTabId, FONT_LG, FONT_MD, FONT_SM, FONT_XS, MODAL_WIDE_WIDTH,
+    ThemeTokens, pill_badge,
+};
+use std::sync::Arc;
+use uuid::Uuid;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedRoutineParam {
+    pub name: String,
+    pub mode: RoutineParamMode,
+    pub type_hint: String,
+}
+
+/// Best-effort extraction of `IN` / `OUT` / `INOUT` parameter declarations from a routine DDL header.
+pub fn extract_routine_params(ddl: &str) -> Vec<ParsedRoutineParam> {
+    let Some(open) = ddl.find('(') else {
+        return Vec::new();
+    };
+    let rest = &ddl[open + 1..];
+    let mut depth = 1usize;
+    let mut close_pos = None;
+    for (idx, ch) in rest.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close_pos = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(end) = close_pos else {
+        return Vec::new();
+    };
+    let inside = rest[..end].trim();
+    if inside.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for raw_part in split_top_level_commas(inside) {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = part.split_whitespace().collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        let upper0 = tokens[0].to_ascii_uppercase();
+        let (mode, name, type_tokens) = if matches!(upper0.as_str(), "IN" | "OUT" | "INOUT") {
+            let m = match upper0.as_str() {
+                "OUT" => RoutineParamMode::Out,
+                "INOUT" => RoutineParamMode::InOut,
+                _ => RoutineParamMode::In,
+            };
+            let name = tokens.get(1).copied().unwrap_or("param").to_string();
+            let ty = tokens.get(2..).unwrap_or(&[]).join(" ");
+            (m, name, ty)
+        } else if tokens.len() >= 2
+            && matches!(
+                tokens[1].to_ascii_uppercase().as_str(),
+                "IN" | "OUT" | "INOUT"
+            )
+        {
+            // Oracle style: `p_id IN NUMBER` or `p_out IN OUT VARCHAR2`
+            let upper1 = tokens[1].to_ascii_uppercase();
+            let (m, ty_start) = if upper1 == "IN"
+                && tokens
+                    .get(2)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("OUT"))
+            {
+                (RoutineParamMode::InOut, 3)
+            } else if upper1 == "OUT" {
+                (RoutineParamMode::Out, 2)
+            } else if upper1 == "INOUT" {
+                (RoutineParamMode::InOut, 2)
+            } else {
+                (RoutineParamMode::In, 2)
+            };
+            let name = tokens[0].to_string();
+            let ty = tokens.get(ty_start..).unwrap_or(&[]).join(" ");
+            (m, name, ty)
+        } else {
+            let name = tokens[0].to_string();
+            let ty = tokens.get(1..).unwrap_or(&[]).join(" ");
+            (RoutineParamMode::In, name, ty)
+        };
+
+        out.push(ParsedRoutineParam {
+            name: name.trim_matches(|c| matches!(c, '`' | '"' | '[' | ']')).to_string(),
+            mode,
+            type_hint: type_tokens,
+        });
+    }
+    out
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&s[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+/// Build an invocation SQL script for dispatching a long-running routine to Command Window.
+pub fn build_background_call_sql(
+    db_type: DbType,
+    kind: SchemaObjectKind,
+    schema: Option<&str>,
+    name: &str,
+    params: &[RoutineParamInput],
+) -> String {
+    let target = match schema.filter(|s| !s.is_empty()) {
+        Some(sc) => format!("{sc}.{name}"),
+        None => name.to_string(),
+    };
+    let args = params
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            if p.mode == RoutineParamMode::Out {
+                if db_type.is_mysql_compatible() {
+                    let clean: String = p
+                        .name
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    let var = if clean.is_empty() {
+                        format!("out_{idx}")
+                    } else {
+                        clean
+                    };
+                    return format!("@_mdd_out_{var}");
+                }
+                return "NULL".to_string();
+            }
+            match &p.value {
+                CellValue::Null => "NULL".to_string(),
+                CellValue::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
+                CellValue::Int(n) => n.to_string(),
+                CellValue::Float(n) => n.to_string(),
+                CellValue::String(s) => format!("'{}'", s.replace('\'', "''")),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    match kind {
+        SchemaObjectKind::Function => {
+            if db_type.is_oracle_family() {
+                format!("SELECT {target}({args}) AS return_value FROM DUAL;")
+            } else {
+                format!("SELECT {target}({args}) AS return_value;")
+            }
+        }
+        _ => match db_type {
+            DbType::SqlServer => format!("EXEC {target} {args};"),
+            _ => format!("CALL {target}({args});"),
+        },
+    }
+}
+
+struct ParamRowState {
+    id: usize,
+    name_input: Entity<InputState>,
+    mode: RoutineParamMode,
+    type_hint: String,
+    value_input: Entity<InputState>,
+    is_null: bool,
+}
+
+/// Modal for invoking stored procedures and functions with `IN`/`OUT`/`INOUT` parameters,
+/// explicit `NULL` toggles, foreground execution with cancellation, background dispatch to
+/// Command Window, return value, multiple result sets, and `SQLWarning`/`DBMS_OUTPUT` output.
+pub struct RoutineInvokeModal {
+    engine: Arc<EngineHub>,
+    app_state: Entity<AppState>,
+    connection_id: i64,
+    schema_name: Option<String>,
+    kind: SchemaObjectKind,
+    routine_name: String,
+    open: bool,
+
+    params: Vec<ParamRowState>,
+    next_id: usize,
+    active_execution_id: Option<String>,
+    running: bool,
+    error: Option<String>,
+    response: Option<RoutineInvokeResponse>,
+    active_result_tab: usize,
+    _app_state_sub: Option<Subscription>,
+}
+
+impl RoutineInvokeModal {
+    pub fn new(
+        engine: Arc<EngineHub>,
+        app_state: Entity<AppState>,
+        connection_id: i64,
+    ) -> Self {
+        Self {
+            engine,
+            app_state,
+            connection_id,
+            schema_name: None,
+            kind: SchemaObjectKind::Procedure,
+            routine_name: String::new(),
+            open: false,
+            params: Vec::new(),
+            next_id: 1,
+            active_execution_id: None,
+            running: false,
+            error: None,
+            response: None,
+            active_result_tab: 0,
+            _app_state_sub: None,
+        }
+    }
+
+    pub(crate) fn ensure_app_state_observed(&mut self, cx: &mut Context<Self>) {
+        if self._app_state_sub.is_none() {
+            self._app_state_sub = Some(cx.observe(&self.app_state, |_, _, cx| cx.notify()));
+        }
+    }
+
+    pub fn open_for(
+        &mut self,
+        schema_name: Option<String>,
+        kind: SchemaObjectKind,
+        routine_name: String,
+        source_ddl: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_app_state_observed(cx);
+        self.schema_name = schema_name;
+        self.kind = kind;
+        self.routine_name = routine_name;
+        self.open = true;
+        self.running = false;
+        self.active_execution_id = None;
+        self.error = None;
+        self.response = None;
+        self.active_result_tab = 0;
+        self.params.clear();
+
+        for parsed in extract_routine_params(source_ddl) {
+            let id = self.alloc_id();
+            let name_input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("参数名")
+                    .default_value(parsed.name)
+            });
+            let value_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入参数值..."));
+            self.params.push(ParamRowState {
+                id,
+                name_input,
+                mode: parsed.mode,
+                type_hint: parsed.type_hint,
+                value_input,
+                is_null: false,
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.open = false;
+        cx.notify();
+    }
+
+    fn alloc_id(&mut self) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn add_param(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.alloc_id();
+        let idx = self.params.len() + 1;
+        let name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("参数名")
+                .default_value(format!("p_{idx}"))
+        });
+        let value_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入参数值..."));
+        self.params.push(ParamRowState {
+            id,
+            name_input,
+            mode: RoutineParamMode::In,
+            type_hint: String::new(),
+            value_input,
+            is_null: false,
+        });
+        cx.notify();
+    }
+
+    fn collect_params(&self, cx: &gpui_kit::App) -> Vec<RoutineParamInput> {
+        self.params
+            .iter()
+            .map(|p| {
+                let name = p.name_input.read(cx).value().trim().to_string();
+                let value = if p.is_null || p.mode == RoutineParamMode::Out {
+                    CellValue::Null
+                } else {
+                    CellValue::String(p.value_input.read(cx).value().to_string())
+                };
+                RoutineParamInput {
+                    name,
+                    mode: p.mode,
+                    value,
+                }
+            })
+            .collect()
+    }
+
+    fn invoke_foreground(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        let exec_id = Uuid::new_v4().to_string();
+        let params = self.collect_params(cx);
+        self.running = true;
+        self.active_execution_id = Some(exec_id.clone());
+        self.error = None;
+        self.response = None;
+        self.active_result_tab = 0;
+        cx.notify();
+
+        let profile = self
+            .app_state
+            .read(cx)
+            .connection_by_id(self.connection_id)
+            .cloned();
+        let engine = self.engine.clone();
+        let app_state = self.app_state.clone();
+        let conn_id = self.connection_id;
+        let kind = self.kind;
+        let schema = self.schema_name.clone();
+        let name = self.routine_name.clone();
+        let weak = cx.entity().downgrade();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let prod_confirm = match ensure_production_confirmation(
+                app_state,
+                profile,
+                format!("调用{} ({name})", kind.label()),
+                None,
+                cx,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(_) => {
+                    update_weak(&weak, cx, |this, _, cx| {
+                        this.running = false;
+                        this.active_execution_id = None;
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            let res = run_on_tokio(async move {
+                engine
+                    .routines
+                    .invoke(&RoutineInvokeRequest {
+                        connection_id: conn_id,
+                        kind,
+                        schema_name: schema,
+                        name,
+                        params,
+                        execution_id: Some(exec_id),
+                        timeout_secs: Some(60),
+                        production_confirmation: prod_confirm,
+                        actor: Some("desktop".into()),
+                    })
+                    .await
+            })
+            .await;
+
+            update_weak(&weak, cx, |this, _, cx| {
+                this.running = false;
+                this.active_execution_id = None;
+                match res {
+                    Ok(resp) => {
+                        this.app_state.update(cx, |s, cx| {
+                            s.set_status(
+                                WorkspaceStatus {
+                                    kind: StatusKind::Success,
+                                    text: format!(
+                                        "{}调用完成（{} ms）",
+                                        this.routine_name, resp.elapsed_ms
+                                    ),
+                                    detail: None,
+                                },
+                                cx,
+                            );
+                        });
+                        this.response = Some(resp);
+                    }
+                    Err(err) => {
+                        this.error = Some(err.message);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_foreground(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(exec_id) = self.active_execution_id.clone() else {
+            return;
+        };
+        let engine = self.engine.clone();
+        cx.spawn_in(window, async move |_, _| {
+            run_on_tokio(async move {
+                let _ = engine.executions.cancel(&exec_id).await;
+            })
+            .await;
+        })
+        .detach();
+    }
+
+    /// Dispatch a routine invocation to a Command Window tab for background execution.
+    fn invoke_background(&mut self, cx: &mut Context<Self>) {
+        let db_type = self
+            .app_state
+            .read(cx)
+            .connection_by_id(self.connection_id)
+            .map(|c| c.db_type)
+            .unwrap_or(DbType::Sqlite);
+        let params = self.collect_params(cx);
+        let call_sql = build_background_call_sql(
+            db_type,
+            self.kind,
+            self.schema_name.as_deref(),
+            &self.routine_name,
+            &params,
+        );
+        let tab = DocumentTab {
+            id: DocumentTabId::CommandWindow(format!("cmd-routine-{}", Uuid::new_v4().simple())),
+            title: format!("命令窗口: {}", self.routine_name),
+            connection_id: self.connection_id,
+            execution_schema: self.schema_name.clone(),
+            dirty: false,
+            initial_sql: Some(call_sql),
+        };
+        self.app_state.update(cx, |s, cx| {
+            s.open_or_activate_tab(tab, cx);
+            s.set_status(
+                WorkspaceStatus {
+                    kind: StatusKind::Info,
+                    text: format!("已派发 {} 至后台命令窗口执行", self.routine_name),
+                    detail: None,
+                },
+                cx,
+            );
+        });
+        self.open = false;
+        cx.notify();
+    }
+
+    fn render_result_set(rs: &SqlResult, tokens: &ThemeTokens) -> impl IntoElement {
+        let header = div()
+            .px(px(8.0))
+            .py(px(5.0))
+            .bg(ThemeTokens::color(tokens.surface_subtle))
+            .border_b_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .text_size(px(FONT_XS))
+            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+            .text_color(ThemeTokens::color(tokens.text_secondary))
+            .children(
+                rs.columns
+                    .iter()
+                    .map(|c| div().w(px(130.0)).truncate().child(c.label.clone())),
+            );
+
+        let body_rows = rs.rows.iter().take(200).enumerate().map(|(i, row)| {
+            div()
+                .px(px(8.0))
+                .py(px(5.0))
+                .bg(ThemeTokens::color(if i % 2 == 1 {
+                    tokens.surface_subtle
+                } else {
+                    tokens.surface
+                }))
+                .border_b_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .text_size(px(FONT_XS))
+                .children(row.iter().map(|v| {
+                    div()
+                        .w(px(130.0))
+                        .truncate()
+                        .text_color(ThemeTokens::color(if v.is_null() {
+                            tokens.text_secondary
+                        } else {
+                            tokens.text
+                        }))
+                        .child(if v.is_null() {
+                            "NULL".to_string()
+                        } else {
+                            v.as_display_string()
+                        })
+                }))
+        });
+
+        div()
+            .w_full()
+            .rounded(ThemeTokens::radius_sm())
+            .border_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(
+                div()
+                    .id("routine-rs-scroll")
+                    .max_h(px(180.0))
+                    .overflow_scrollbar()
+                    .child(div().flex().flex_col().children(body_rows)),
+            )
+    }
+}
+
+impl Render for RoutineInvokeModal {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.open {
+            return div().into_any_element();
+        }
+        let tokens = self.app_state.read(cx).tokens();
+
+        let param_rows = self.params.iter().map(|p| {
+            let pid = p.id;
+            let mode = p.mode;
+            let is_null = p.is_null;
+            let is_out_only = mode == RoutineParamMode::Out;
+            let mode_label = match mode {
+                RoutineParamMode::In => "IN",
+                RoutineParamMode::Out => "OUT",
+                RoutineParamMode::InOut => "INOUT",
+            };
+            div()
+                .w_full()
+                .py(px(4.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(div().w(px(130.0)).child(Input::new(&p.name_input).xsmall()))
+                .child(
+                    Button::new(("ri-mode", pid))
+                        .xsmall()
+                        .secondary()
+                        .label(mode_label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(row) = this.params.iter_mut().find(|r| r.id == pid) {
+                                row.mode = match row.mode {
+                                    RoutineParamMode::In => RoutineParamMode::InOut,
+                                    RoutineParamMode::InOut => RoutineParamMode::Out,
+                                    RoutineParamMode::Out => RoutineParamMode::In,
+                                };
+                                cx.notify();
+                            }
+                        })),
+                )
+                .when(!p.type_hint.is_empty(), |d| {
+                    d.child(pill_badge(
+                        p.type_hint.clone(),
+                        tokens.text_secondary,
+                        tokens.surface_subtle,
+                    ))
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .child(Input::new(&p.value_input).xsmall().disabled(is_null || is_out_only)),
+                )
+                .child(
+                    Button::new(("ri-null", pid))
+                        .xsmall()
+                        .label("NULL")
+                        .disabled(is_out_only)
+                        .when(is_null, |b| b.warning())
+                        .when(!is_null, |b| b.ghost())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(row) = this.params.iter_mut().find(|r| r.id == pid) {
+                                row.is_null = !row.is_null;
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    Button::new(("ri-del", pid))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Trash)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.params.retain(|r| r.id != pid);
+                            cx.notify();
+                        })),
+                )
+        });
+
+        let response_section = self.response.as_ref().map(|resp| {
+            let console_text = resp.output_lines.join("\n");
+            let rs_count = resp.result_sets.len();
+            let active_rs = resp.result_sets.get(self.active_result_tab);
+
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(pill_badge(
+                            format!("执行耗时 {} ms", resp.elapsed_ms),
+                            tokens.success,
+                            tokens.surface_subtle,
+                        ))
+                        .when_some(resp.return_value.clone(), |d, rv| {
+                            d.child(pill_badge(
+                                format!(
+                                    "返回值：{}",
+                                    if rv.is_null() {
+                                        "NULL".to_string()
+                                    } else {
+                                        rv.as_display_string()
+                                    }
+                                ),
+                                tokens.primary,
+                                tokens.primary_soft,
+                            ))
+                        }),
+                )
+                .when(!resp.out_params.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .p(px(8.0))
+                            .rounded(ThemeTokens::radius_sm())
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .children(resp.out_params.iter().map(|(k, v)| {
+                                pill_badge(
+                                    format!("{k} = {v}"),
+                                    tokens.text,
+                                    tokens.surface,
+                                )
+                            })),
+                    )
+                })
+                .when(rs_count > 0, |d| {
+                    let tab_bar = TabBar::new("routine-rs-tabs")
+                        .underline()
+                        .selected_index(self.active_result_tab)
+                        .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                            this.active_result_tab = *ix;
+                            cx.notify();
+                        }))
+                        .children((0..rs_count).map(|i| Tab::new().label(format!("结果集 {}", i + 1))));
+
+                    let mut box_el = div().flex().flex_col().gap(px(6.0));
+                    if rs_count > 1 {
+                        box_el = box_el.child(tab_bar);
+                    }
+                    if let Some(rs) = active_rs {
+                        box_el = box_el.child(Self::render_result_set(rs, &tokens));
+                    }
+                    d.child(box_el)
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_XS))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .child(format!(
+                                            "控制台输出 / SQLWarning / DBMS_OUTPUT ({})",
+                                            resp.output_lines.len()
+                                        )),
+                                )
+                                .when(!console_text.is_empty(), |d| {
+                                    let txt = console_text.clone();
+                                    d.child(
+                                        Button::new("ri-copy-out")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Copy)
+                                            .label("复制输出")
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    txt.clone(),
+                                                ));
+                                            }),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("ri-console-scroll")
+                                .max_h(px(120.0))
+                                .p(px(8.0))
+                                .rounded(ThemeTokens::radius_sm())
+                                .bg(ThemeTokens::color(tokens.surface_subtle))
+                                .border_1()
+                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .overflow_y_scrollbar()
+                                .text_size(px(FONT_XS))
+                                .text_color(ThemeTokens::color(tokens.text))
+                                .child(if console_text.is_empty() {
+                                    "（无警告或 DBMS_OUTPUT 输出）".to_string()
+                                } else {
+                                    console_text
+                                }),
+                        ),
+                )
+        });
+
+        div()
+            .id("routine-invoke-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(ThemeTokens::color_alpha(0x000000, 0.45))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if !this.running {
+                        this.close(cx);
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .id("routine-invoke-card")
+                    .w(px(MODAL_WIDE_WIDTH))
+                    .max_h(px(680.0))
+                    .rounded(ThemeTokens::radius_lg())
+                    .bg(ThemeTokens::color(tokens.surface_raised))
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.border))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px(px(18.0))
+                            .py(px(12.0))
+                            .border_b_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        Icon::new(IconName::Play)
+                                            .size(px(16.0))
+                                            .text_color(ThemeTokens::color(tokens.primary)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_LG))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child(format!(
+                                                "调用{} — {}",
+                                                self.kind.label(),
+                                                self.routine_name
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                Button::new("ri-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(ComponentIconName::Close)
+                                    .disabled(self.running)
+                                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("ri-body-scroll")
+                            .flex_1()
+                            .overflow_y_scrollbar()
+                            .p(px(16.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(14.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_MD))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(ThemeTokens::color(tokens.text))
+                                                    .child(format!(
+                                                        "参数列表 ({}) — 支持 IN / OUT / INOUT 与 NULL 开关",
+                                                        self.params.len()
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("ri-add-param")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Plus)
+                                                    .label("添加参数")
+                                                    .disabled(self.running)
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.add_param(window, cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .child(div().flex().flex_col().children(param_rows))
+                                    .when_some(self.error.clone(), |d, err| {
+                                        d.child(
+                                            div()
+                                                .p(px(8.0))
+                                                .rounded(ThemeTokens::radius_sm())
+                                                .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
+                                                .text_size(px(FONT_SM))
+                                                .text_color(ThemeTokens::color(tokens.danger))
+                                                .child(err),
+                                        )
+                                    })
+                                    .when_some(response_section, |d, sec| d.child(sec)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(18.0))
+                            .py(px(12.0))
+                            .border_t_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                Button::new("ri-bg-invoke")
+                                    .secondary()
+                                    .small()
+                                    .icon(IconName::Terminal)
+                                    .label("后台调用（派发至命令窗口）")
+                                    .disabled(self.running)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.invoke_background(cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .when(self.running, |d| {
+                                        d.child(
+                                            Button::new("ri-cancel-exec")
+                                                .danger()
+                                                .small()
+                                                .icon(IconName::Square)
+                                                .label("取消执行")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cancel_foreground(window, cx);
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("ri-close-btn")
+                                            .ghost()
+                                            .small()
+                                            .label("关闭")
+                                            .disabled(self.running)
+                                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                                    )
+                                    .child(
+                                        Button::new("ri-fg-invoke")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::Play)
+                                            .label("前台立即调用")
+                                            .loading(self.running)
+                                            .disabled(self.running)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.invoke_foreground(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+trait RoutineWhenExt: Sized {
+    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
+        if cond { f(self) } else { self }
+    }
+    fn when_some<T>(self, opt: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
+        match opt {
+            Some(v) => f(self, v),
+            None => self,
+        }
+    }
+}
+
+impl RoutineWhenExt for gpui_kit::Div {}
+impl RoutineWhenExt for Button {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_mysql_pg_and_oracle_routine_parameters() {
+        let mysql = "CREATE PROCEDURE calc_total(IN p_user INT, INOUT p_sum DECIMAL(10,2), OUT p_msg VARCHAR(64)) BEGIN END";
+        let params = extract_routine_params(mysql);
+        assert_eq!(params.len(), 3);
+        assert_eq!(params[0].name, "p_user");
+        assert_eq!(params[0].mode, RoutineParamMode::In);
+        assert_eq!(params[1].mode, RoutineParamMode::InOut);
+        assert_eq!(params[2].mode, RoutineParamMode::Out);
+
+        let oracle = "CREATE OR REPLACE PROCEDURE proc_demo(v_id IN NUMBER, v_res IN OUT VARCHAR2) AS BEGIN NULL; END;";
+        let op = extract_routine_params(oracle);
+        assert_eq!(op.len(), 2);
+        assert_eq!(op[0].name, "v_id");
+        assert_eq!(op[0].mode, RoutineParamMode::In);
+        assert_eq!(op[1].name, "v_res");
+        assert_eq!(op[1].mode, RoutineParamMode::InOut);
+    }
+
+    #[test]
+    fn builds_dialect_aware_background_call_sql() {
+        let sql = build_background_call_sql(
+            DbType::Oracle,
+            SchemaObjectKind::Function,
+            Some("HR"),
+            "calc_bonus",
+            &[RoutineParamInput {
+                name: "emp_id".into(),
+                mode: RoutineParamMode::In,
+                value: CellValue::Int(101),
+            }],
+        );
+        assert_eq!(sql, "SELECT HR.calc_bonus(101) AS return_value FROM DUAL;");
+
+        // Procedures with OUT parameters preserve positional placeholders
+        let mysql_call = build_background_call_sql(
+            DbType::MySql,
+            SchemaObjectKind::Procedure,
+            None,
+            "sp_summary",
+            &[
+                RoutineParamInput {
+                    name: "p_id".into(),
+                    mode: RoutineParamMode::In,
+                    value: CellValue::Int(7),
+                },
+                RoutineParamInput {
+                    name: "p_total".into(),
+                    mode: RoutineParamMode::Out,
+                    value: CellValue::Null,
+                },
+            ],
+        );
+        assert_eq!(mysql_call, "CALL sp_summary(7, @_mdd_out_p_total);");
+
+        let pg_call = build_background_call_sql(
+            DbType::PostgreSql,
+            SchemaObjectKind::Procedure,
+            Some("public"),
+            "sp_summary",
+            &[
+                RoutineParamInput {
+                    name: "p_id".into(),
+                    mode: RoutineParamMode::In,
+                    value: CellValue::Int(7),
+                },
+                RoutineParamInput {
+                    name: "p_total".into(),
+                    mode: RoutineParamMode::Out,
+                    value: CellValue::Null,
+                },
+            ],
+        );
+        assert_eq!(pg_call, "CALL public.sp_summary(7, NULL);");
+    }
+}

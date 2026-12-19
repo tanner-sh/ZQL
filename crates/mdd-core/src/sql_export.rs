@@ -62,11 +62,10 @@ pub fn format_csv(columns: &[ResultColumn], rows: &[Vec<CellValue>], with_bom: b
             if i > 0 {
                 line.push(',');
             }
-            if let Some(cell) = row.get(i) {
-                if !cell.is_null() {
+            if let Some(cell) = row.get(i)
+                && !cell.is_null() {
                     push_csv_cell(&mut line, &cell.as_display_string());
                 }
-            }
         }
         line.push_str("\r\n");
         out.extend_from_slice(line.as_bytes());

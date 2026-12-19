@@ -232,8 +232,8 @@ fn infer_between(owner: &JoinTable, referrer: &JoinTable, existing_owns: bool) -
     // Rule 1: Same-name non-generic single-column PK
     if let Some(ok) = owner_key {
         let ok_lower = ok.to_lowercase();
-        if !GENERIC_KEYS.contains(&ok_lower.as_str()) {
-            if let Some(ref_col) = find_col(referrer, ok) {
+        if !GENERIC_KEYS.contains(&ok_lower.as_str())
+            && let Some(ref_col) = find_col(referrer, ok) {
                 let owner_col = find_col(owner, ok);
                 let both_keys = ref_keys.len() == 1 && ref_keys.contains(&ok_lower);
                 if compatible_types(
@@ -249,7 +249,6 @@ fn infer_between(owner: &JoinTable, referrer: &JoinTable, existing_owns: bool) -
                     );
                 }
             }
-        }
     }
 
     // Rule 2: `xxx_id` / `xxxId` -> `xxx` table PK
@@ -297,11 +296,10 @@ fn infer_between(owner: &JoinTable, referrer: &JoinTable, existing_owns: bool) -
 /// `customer_id` / `customerId` / `CUSTOMER_ID` -> `Some("customer")`.
 pub fn id_suffix_stem(column_name: &str) -> Option<String> {
     let lower = column_name.to_ascii_lowercase();
-    if let Some(prefix) = lower.strip_suffix("_id") {
-        if !prefix.is_empty() {
+    if let Some(prefix) = lower.strip_suffix("_id")
+        && !prefix.is_empty() {
             return Some(prefix.to_string());
         }
-    }
     if column_name.ends_with("Id") && column_name.len() > 2 {
         let prefix = &column_name[..column_name.len() - 2];
         let mut chars = prefix.chars();
@@ -400,7 +398,7 @@ mod tests {
         };
 
         // Without knowledge: id-suffix infers u.id = o.user_id, does NOT infer generic u.id = o.id
-        let inferred = infer_join_conditions(&orders, &[users.clone()], None);
+        let inferred = infer_join_conditions(&orders, std::slice::from_ref(&users), None);
         assert_eq!(inferred.len(), 1);
         assert_eq!(inferred[0].reason, JoinReason::IdSuffix);
         assert_eq!(join_condition_text(&inferred[0], |s| s.to_string()), "u.id = o.user_id");
@@ -416,7 +414,7 @@ mod tests {
             mined: vec![],
             rejected_keys: HashSet::from([canonical_relation_key("t_users", "id", "orders", "user_id")]),
         };
-        let ranked = infer_join_conditions(&orders, &[users.clone()], Some(&knowledge));
+        let ranked = infer_join_conditions(&orders, std::slice::from_ref(&users), Some(&knowledge));
         assert_eq!(ranked.len(), 1);
         assert_eq!(ranked[0].reason, JoinReason::Confirmed);
 

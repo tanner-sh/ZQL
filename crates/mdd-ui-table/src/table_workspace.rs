@@ -1,0 +1,2307 @@
+use crate::{
+    editable_table::{
+        ConflictModalState, EditableTableEvent, EditableTableView, SMALL_IMPORT_STAGE_LIMIT_BYTES,
+        parse_small_csv_for_staging, parse_small_json_for_staging,
+        render_conflict_resolution_modal,
+    },
+    query_builder::TableQueryBuilderDrawer,
+    runtime::{ensure_production_confirmation, run_on_tokio, update_weak},
+};
+use gpui_kit::{
+    AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    assets::IconName,
+    component::{
+        Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        input::{Editor, EditorState, Input, InputState},
+        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+        scroll::ScrollableElement as _,
+    },
+    div, px,
+};
+use mdd_core::{
+    CellValue, DbType, ErrorCode, ExportFormat, FilterOperator, ImportConflictMode, StatusKind,
+    TableFilterRule, TableQuery, WorkspaceStatus,
+};
+use mdd_engine::{
+    DataPreviewResponse, EngineHub, ImportFormat, ImportRequest, TableDataRequest,
+    TableExportRequest,
+};
+use mdd_ui_shell::{
+    AppState, DocumentTab, DocumentTabId, ErrorBanner, FONT_LG, FONT_MD, FONT_SM, FONT_XS,
+    MODAL_FORM_WIDTH, PanelLoading, ThemeTokens, WorkbenchEvent, pill_badge,
+    shortcuts::SaveActiveTab,
+};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+
+pub const PAGE_SIZE_OPTIONS: &[usize] = &[50, 100, 200, 500];
+
+pub const ALL_EXPORT_FORMATS: &[(ExportFormat, &str)] = &[
+    (ExportFormat::Csv, "CSV (.csv)"),
+    (ExportFormat::Json, "JSON (.json)"),
+    (ExportFormat::Sql, "SQL INSERT (.sql)"),
+    (ExportFormat::Xml, "XML (.xml)"),
+    (ExportFormat::Markdown, "Markdown (.md)"),
+    (ExportFormat::Xlsx, "Excel (.xlsx)"),
+];
+
+pub const ALL_IMPORT_FORMATS: &[(ImportFormat, &str)] = &[
+    (ImportFormat::Csv, "CSV"),
+    (ImportFormat::Xlsx, "Excel (.xlsx)"),
+    (ImportFormat::Json, "JSON"),
+    (ImportFormat::Sql, "SQL 脚本"),
+];
+
+type PendingQueryMap = HashMap<(i64, String, String), TableQuery>;
+
+/// Pending FK navigation queries keyed by `(connection_id, schema, table_lowercase)` so opening
+/// a `DocumentTabId::TableData` tab from FK navigation automatically applies the target filter.
+static PENDING_FK_QUERIES: OnceLock<Mutex<PendingQueryMap>> = OnceLock::new();
+
+pub fn stash_pending_table_query(
+    connection_id: i64,
+    schema: Option<&str>,
+    table: &str,
+    query: TableQuery,
+) {
+    let map = PENDING_FK_QUERIES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(
+            (
+                connection_id,
+                schema.unwrap_or("").to_lowercase(),
+                table.to_lowercase(),
+            ),
+            query,
+        );
+    }
+}
+
+pub fn take_pending_table_query(
+    connection_id: i64,
+    schema: Option<&str>,
+    table: &str,
+) -> Option<TableQuery> {
+    let map = PENDING_FK_QUERIES.get_or_init(|| Mutex::new(HashMap::new()));
+    map.lock().ok().and_then(|mut guard| {
+        guard.remove(&(
+            connection_id,
+            schema.unwrap_or("").to_lowercase(),
+            table.to_lowercase(),
+        ))
+    })
+}
+
+struct ConflictCandidate {
+    row_idx: usize,
+    row_locator: String,
+    columns: Vec<String>,
+    original: HashMap<String, CellValue>,
+    mine: HashMap<String, CellValue>,
+}
+
+/// Returns true when the live DB row was deleted or any column value differs from `original`.
+pub fn is_row_conflicting(
+    original: &HashMap<String, CellValue>,
+    latest: Option<&HashMap<String, CellValue>>,
+) -> bool {
+    let Some(latest_map) = latest else {
+        return true;
+    };
+    original.iter().any(|(col, orig_val)| {
+        let latest_val = latest_map.get(col).unwrap_or(&CellValue::Null);
+        orig_val != latest_val
+    })
+}
+
+struct CommitPreviewModalState {
+    preview: DataPreviewResponse,
+    editor: Entity<EditorState>,
+    committing: bool,
+    error: Option<String>,
+}
+
+struct ExportModalState {
+    format: ExportFormat,
+    csv_bom: bool,
+    max_rows_input: Entity<InputState>,
+    output_path_input: Entity<InputState>,
+    exporting: bool,
+    status_message: Option<String>,
+    error: Option<String>,
+}
+
+enum ImportSource {
+    FilePath(String),
+    Inline(Vec<u8>),
+}
+
+async fn load_import_source(source: ImportSource) -> mdd_core::MddResult<Vec<u8>> {
+    match source {
+        ImportSource::Inline(bytes) => Ok(bytes),
+        ImportSource::FilePath(path) => tokio::fs::read(&path)
+            .await
+            .map_err(|e| mdd_core::MddError::bad_request(format!("读取文件失败（{path}）：{e}"))),
+    }
+}
+
+struct ImportModalState {
+    format: ImportFormat,
+    conflict_mode: ImportConflictMode,
+    stage_small_locally: bool,
+    file_path_input: Entity<InputState>,
+    inline_text_editor: Entity<EditorState>,
+    preview_statements: Vec<String>,
+    importing: bool,
+    status_message: Option<String>,
+    error: Option<String>,
+}
+
+/// Full Table Data Workspace: cursor pagination, on-demand `COUNT(*)`, uneditable protection,
+/// virtualized `EditableTableView`, `TableQueryBuilderDrawer`, `Cmd/Ctrl+S` SQL preview & commit,
+/// optimistic conflict resolution modal, 6-format export modal, and staged/streamed import modal.
+pub struct TableWorkspaceView {
+    engine: Arc<EngineHub>,
+    app_state: Entity<AppState>,
+    connection_id: i64,
+    schema_name: Option<String>,
+    table_name: String,
+    focus_handle: FocusHandle,
+
+    editable_table: Entity<EditableTableView>,
+    query_builder: Entity<TableQueryBuilderDrawer>,
+
+    page_size: usize,
+    page_index: usize,
+    current_cursor: Option<String>,
+    prev_cursor: Option<String>,
+    next_cursor: Option<String>,
+    has_more: bool,
+    elapsed_ms: u64,
+    query: TableQuery,
+
+    loading: bool,
+    load_error: Option<String>,
+
+    counting_rows: bool,
+    exact_row_count: Option<i64>,
+    row_count_error: Option<String>,
+
+    commit_modal: Option<CommitPreviewModalState>,
+    conflict_modal: Option<ConflictModalState>,
+    export_modal: Option<ExportModalState>,
+    import_modal: Option<ImportModalState>,
+
+    _subs: Vec<Subscription>,
+}
+
+impl TableWorkspaceView {
+    pub fn new(
+        engine: Arc<EngineHub>,
+        app_state: Entity<AppState>,
+        connection_id: i64,
+        schema_name: Option<String>,
+        table_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let initial_query =
+            take_pending_table_query(connection_id, schema_name.as_deref(), &table_name)
+                .unwrap_or_default();
+        Self::new_with_query(
+            engine,
+            app_state,
+            connection_id,
+            schema_name,
+            table_name,
+            initial_query,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_query(
+        engine: Arc<EngineHub>,
+        app_state: Entity<AppState>,
+        connection_id: i64,
+        schema_name: Option<String>,
+        table_name: String,
+        initial_query: TableQuery,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        let editable_table = cx.new(|cx| EditableTableView::new(app_state.clone(), window, cx));
+        let query_builder = cx.new(|cx| {
+            let mut drawer = TableQueryBuilderDrawer::new(app_state.clone());
+            drawer.ensure_app_state_observed(cx);
+            drawer
+        });
+
+        let weak_self = cx.entity().downgrade();
+        let weak_for_close = weak_self.clone();
+        query_builder.update(cx, |drawer, _| {
+            drawer.set_callbacks(
+                Arc::new(move |new_query, window, cx| {
+                    let _ = weak_self.update(cx, |this, cx| {
+                        this.apply_query(new_query, window, cx);
+                    });
+                }),
+                Arc::new(move |_, cx| {
+                    let _ = weak_for_close.update(cx, |_, cx| cx.notify());
+                }),
+            );
+        });
+
+        let sub_table = cx.subscribe_in(
+            &editable_table,
+            window,
+            |this, _, ev: &EditableTableEvent, window, cx| match ev {
+                EditableTableEvent::StagedChanged => {
+                    this.sync_dirty_flag(cx);
+                    cx.notify();
+                }
+                EditableTableEvent::SortChanged(sorts) => {
+                    let mut q = this.query.clone();
+                    q.sorts = sorts.clone();
+                    this.apply_query(q, window, cx);
+                }
+                EditableTableEvent::FilterByValue { column, value } => {
+                    let mut q = this.query.clone();
+                    let rule = if value.is_null() {
+                        TableFilterRule {
+                            column: column.clone(),
+                            operator: FilterOperator::IsNull,
+                            value: None,
+                            second_value: None,
+                            values: Vec::new(),
+                        }
+                    } else {
+                        TableFilterRule {
+                            column: column.clone(),
+                            operator: FilterOperator::Eq,
+                            value: Some(value.as_display_string()),
+                            second_value: None,
+                            values: Vec::new(),
+                        }
+                    };
+                    q.filters.push(rule);
+                    this.apply_query(q, window, cx);
+                }
+                EditableTableEvent::NavigateForeignKey {
+                    schema,
+                    table,
+                    query,
+                } => {
+                    this.open_fk_target_tab(schema.clone(), table.clone(), query.clone(), cx);
+                }
+                EditableTableEvent::StatusNotice(msg) => {
+                    this.set_status(StatusKind::Success, msg.clone(), cx);
+                }
+            },
+        );
+
+        let sub_app = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::ActivateTab(id) = ev
+                    && *id == this.tab_id()
+                    && let Some(q) = take_pending_table_query(
+                        this.connection_id,
+                        this.schema_name.as_deref(),
+                        &this.table_name,
+                    )
+                {
+                    this.apply_query(q, window, cx);
+                }
+            },
+        );
+
+        let sub_app_state = cx.observe(&app_state, |_, _, cx| cx.notify());
+
+        let mut view = Self {
+            engine,
+            app_state,
+            connection_id,
+            schema_name,
+            table_name,
+            focus_handle,
+            editable_table,
+            query_builder,
+            page_size: 100,
+            page_index: 1,
+            current_cursor: None,
+            prev_cursor: None,
+            next_cursor: None,
+            has_more: false,
+            elapsed_ms: 0,
+            query: initial_query,
+            loading: false,
+            load_error: None,
+            counting_rows: false,
+            exact_row_count: None,
+            row_count_error: None,
+            commit_modal: None,
+            conflict_modal: None,
+            export_modal: None,
+            import_modal: None,
+            _subs: vec![sub_table, sub_app, sub_app_state],
+        };
+        view.load_page(None, 1, window, cx);
+        view
+    }
+
+    fn tab_id(&self) -> DocumentTabId {
+        DocumentTabId::TableData {
+            connection_id: self.connection_id,
+            schema: self.schema_name.clone(),
+            table: self.table_name.clone(),
+        }
+    }
+
+    fn sync_dirty_flag(&self, cx: &mut Context<Self>) {
+        let dirty = self
+            .editable_table
+            .read(cx)
+            .with_store(cx, |s| s.has_pending_changes());
+        let id = self.tab_id();
+        self.app_state.update(cx, |s, cx| s.set_tab_dirty(&id, dirty, cx));
+    }
+
+    fn set_status(&self, kind: StatusKind, text: impl Into<String>, cx: &mut Context<Self>) {
+        let msg = text.into();
+        self.app_state.update(cx, |s, cx| {
+            s.set_status(
+                WorkspaceStatus {
+                    kind,
+                    text: msg,
+                    detail: None,
+                },
+                cx,
+            );
+        });
+    }
+
+    fn db_type(&self, cx: &Context<Self>) -> DbType {
+        self.app_state
+            .read(cx)
+            .connection_by_id(self.connection_id)
+            .map(|c| c.db_type)
+            .unwrap_or(DbType::Sqlite)
+    }
+
+    fn apply_query(&mut self, query: TableQuery, window: &mut Window, cx: &mut Context<Self>) {
+        self.query = query;
+        self.exact_row_count = None;
+        self.row_count_error = None;
+        self.load_page(None, 1, window, cx);
+    }
+
+    pub fn load_page(
+        &mut self,
+        cursor: Option<String>,
+        page_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.loading = true;
+        self.load_error = None;
+        self.current_cursor = cursor.clone();
+        self.page_index = page_index;
+        cx.notify();
+
+        let engine = self.engine.clone();
+        let conn_id = self.connection_id;
+        let schema = self.schema_name.clone();
+        let table = self.table_name.clone();
+        let page_size = self.page_size;
+        let query = self.query.clone();
+        let db_type = self.db_type(cx);
+        let weak = cx.entity().downgrade();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let res = run_on_tokio(async move {
+                let page = engine
+                    .data_edit
+                    .browse_table(&TableDataRequest {
+                        connection_id: conn_id,
+                        schema_name: schema.clone(),
+                        table_name: table.clone(),
+                        page_size: Some(page_size),
+                        cursor,
+                        offset: None,
+                        query,
+                        actor: Some("desktop".into()),
+                    })
+                    .await?;
+                let fks = engine
+                    .metadata
+                    .object_detail(conn_id, schema.as_deref(), &table)
+                    .await
+                    .map(|d| d.foreign_keys)
+                    .unwrap_or_default();
+                Ok::<_, mdd_core::MddError>((page, fks))
+            })
+            .await;
+
+            update_weak(&weak, cx, |this, _, cx| {
+                this.loading = false;
+                match res {
+                    Ok((page, fks)) => {
+                        this.prev_cursor = page.prev_cursor.clone();
+                        this.next_cursor = page.next_cursor.clone();
+                        this.has_more = page.has_more;
+                        this.elapsed_ms = page.elapsed_ms;
+                        let row_len = page.rows.len();
+                        this.editable_table.update(cx, |et, cx| {
+                            et.load_page(db_type, page, fks, cx);
+                        });
+                        this.set_status(
+                            StatusKind::Success,
+                            format!(
+                                "已加载 {} 第 {} 页（{} 行，{} ms）",
+                                this.table_name, this.page_index, row_len, this.elapsed_ms
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        this.load_error = Some(err.message.clone());
+                        this.app_state.update(cx, |s, cx| {
+                            s.push_error(
+                                format!("表数据: {}", this.table_name),
+                                Some(format!("{:?}", err.code)),
+                                err.message,
+                                cx,
+                            );
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// On-demand `COUNT(*)` — NEVER auto-runs on page navigation; handles `RowCountTimeout`.
+    fn run_on_demand_count(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.counting_rows {
+            return;
+        }
+        self.counting_rows = true;
+        self.row_count_error = None;
+        cx.notify();
+
+        let engine = self.engine.clone();
+        let conn_id = self.connection_id;
+        let schema = self.schema_name.clone();
+        let table = self.table_name.clone();
+        let weak = cx.entity().downgrade();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let res = run_on_tokio(async move {
+                engine
+                    .data_edit
+                    .count_rows(conn_id, schema.as_deref(), &table, 15)
+                    .await
+            })
+            .await;
+
+            update_weak(&weak, cx, |this, _, cx| {
+                this.counting_rows = false;
+                match res {
+                    Ok(cnt) => {
+                        this.exact_row_count = Some(cnt);
+                        this.row_count_error = None;
+                        this.set_status(
+                            StatusKind::Info,
+                            format!("{} 总行数：{} 行", this.table_name, cnt),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        let msg = if err.code == ErrorCode::RowCountTimeout {
+                            "COUNT(*) 超时（大表保护）".to_string()
+                        } else {
+                            err.message
+                        };
+                        this.row_count_error = Some(msg.clone());
+                        this.set_status(StatusKind::Error, msg, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_query_builder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cols = self
+            .editable_table
+            .read(cx)
+            .with_store(cx, |s| s.columns.clone());
+        let query = self.query.clone();
+        self.query_builder.update(cx, |drawer, cx| {
+            drawer.open_with(&cols, &query, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn open_fk_target_tab(
+        &self,
+        schema: Option<String>,
+        table: String,
+        query: TableQuery,
+        cx: &mut Context<Self>,
+    ) {
+        let target_schema = schema.or_else(|| self.schema_name.clone());
+        stash_pending_table_query(self.connection_id, target_schema.as_deref(), &table, query);
+        let tab = DocumentTab {
+            id: DocumentTabId::TableData {
+                connection_id: self.connection_id,
+                schema: target_schema.clone(),
+                table: table.clone(),
+            },
+            title: table,
+            connection_id: self.connection_id,
+            execution_schema: target_schema,
+            dirty: false,
+            initial_sql: None,
+        };
+        self.app_state.update(cx, |s, cx| {
+            s.open_or_activate_tab(tab, cx);
+        });
+    }
+
+    fn open_object_detail_tab(&self, cx: &mut Context<Self>) {
+        let tab = DocumentTab {
+            id: DocumentTabId::ObjectDetail {
+                connection_id: self.connection_id,
+                schema: self.schema_name.clone(),
+                name: self.table_name.clone(),
+                object_type: "TABLE".into(),
+            },
+            title: format!("{}（结构）", self.table_name),
+            connection_id: self.connection_id,
+            execution_schema: self.schema_name.clone(),
+            dirty: false,
+            initial_sql: None,
+        };
+        self.app_state.update(cx, |s, cx| {
+            s.open_or_activate_tab(tab, cx);
+        });
+    }
+
+    /// Preview staged changes (`Cmd/Ctrl+S`) via `EngineHub::data_edit.preview_changes`.
+    pub fn open_commit_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (has_changes, editable, batch_res) = self.editable_table.read(cx).with_store(cx, |s| {
+            (
+                s.has_pending_changes(),
+                s.editable,
+                s.to_change_batch(self.connection_id, None),
+            )
+        });
+        if !editable || !has_changes {
+            return;
+        }
+        let batch = match batch_res {
+            Ok(b) => b,
+            Err(err) => {
+                self.set_status(StatusKind::Error, err.message, cx);
+                return;
+            }
+        };
+
+        let engine = self.engine.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res = run_on_tokio(async move { engine.data_edit.preview_changes(&batch).await }).await;
+            update_weak(&weak, cx, |this, window, cx| match res {
+                Ok(preview) => {
+                    let sql_text = preview.statements.join("\n");
+                    let editor = cx.new(|cx| {
+                        EditorState::new(window, cx)
+                            .language("sql")
+                            .line_number(true)
+                            .soft_wrap(true)
+                            .default_value(sql_text)
+                    });
+                    this.commit_modal = Some(CommitPreviewModalState {
+                        preview,
+                        editor,
+                        committing: false,
+                        error: None,
+                    });
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.set_status(StatusKind::Error, err.message, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Execute commit via `EngineHub::data_edit.commit_changes` with production confirmation
+    /// and automatic `DataEditConflict` -> `fetch_conflict_row` side-by-side modal.
+    fn execute_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ref mut modal) = self.commit_modal {
+            modal.committing = true;
+            modal.error = None;
+        }
+        cx.notify();
+
+        let profile = self
+            .app_state
+            .read(cx)
+            .connection_by_id(self.connection_id)
+            .cloned();
+        let batch_res = self
+            .editable_table
+            .read(cx)
+            .with_store(cx, |s| s.to_change_batch(self.connection_id, None));
+        let mut batch = match batch_res {
+            Ok(b) => b,
+            Err(err) => {
+                if let Some(ref mut m) = self.commit_modal {
+                    m.committing = false;
+                    m.error = Some(err.message);
+                }
+                cx.notify();
+                return;
+            }
+        };
+
+        let conflict_candidates: Vec<ConflictCandidate> =
+            self.editable_table.read(cx).with_store(cx, |s| {
+                let cols: Vec<String> = s.columns.iter().map(|c| c.name.clone()).collect();
+                s.mutated_existing_rows()
+                    .into_iter()
+                    .map(|(row_idx, loc)| {
+                        let mut orig = HashMap::new();
+                        let mut mine = HashMap::new();
+                        if let Some(r) = s.rows.get(row_idx) {
+                            for (i, c) in s.columns.iter().enumerate() {
+                                let ov = r.get(i).cloned().unwrap_or(CellValue::Null);
+                                orig.insert(c.name.clone(), ov);
+                                mine.insert(
+                                    c.name.clone(),
+                                    s.cell_value(s.inserts.len() + row_idx, i),
+                                );
+                            }
+                        }
+                        ConflictCandidate {
+                            row_idx,
+                            row_locator: loc,
+                            columns: cols.clone(),
+                            original: orig,
+                            mine,
+                        }
+                    })
+                    .collect()
+            });
+
+        let engine = self.engine.clone();
+        let app_state = self.app_state.clone();
+        let conn_id = self.connection_id;
+        let schema = self.schema_name.clone();
+        let table = self.table_name.clone();
+        let weak = cx.entity().downgrade();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let prod_confirm = match ensure_production_confirmation(
+                app_state,
+                profile,
+                format!("提交表数据修改 ({table})"),
+                Some(format!(
+                    "即将提交表 {table} 的数据变更（新增 {} / 更新 {} / 删除 {}）。",
+                    batch.inserts.len(),
+                    batch.updates.len(),
+                    batch.deletes.len()
+                )),
+                cx,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(_) => {
+                    update_weak(&weak, cx, |this, _, cx| {
+                        if let Some(ref mut m) = this.commit_modal {
+                            m.committing = false;
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            batch.production_confirmation = prod_confirm;
+
+            let engine_commit = engine.clone();
+            let commit_res =
+                run_on_tokio(async move { engine_commit.data_edit.commit_changes(&batch).await })
+                    .await;
+
+            match commit_res {
+                Ok(resp) => {
+                    update_weak(&weak, cx, |this, window, cx| {
+                        this.commit_modal = None;
+                        this.conflict_modal = None;
+                        this.set_status(
+                            StatusKind::Success,
+                            format!(
+                                "已提交：新增 {}，更新 {}，删除 {}（{} ms）",
+                                resp.inserted, resp.updated, resp.deleted, resp.elapsed_ms
+                            ),
+                            cx,
+                        );
+                        let cur = this.current_cursor.clone();
+                        let idx = this.page_index;
+                        this.load_page(cur, idx, window, cx);
+                    });
+                }
+                Err(err) if err.code == ErrorCode::DataEditConflict => {
+                    // Probe all mutated existing rows to find the actual conflicting row where
+                    // the live DB row was deleted or differs from our original snapshot.
+                    let probed = run_on_tokio(async move {
+                        let mut fallback: Option<(ConflictCandidate, Option<HashMap<String, CellValue>>)> =
+                            None;
+                        for cand in conflict_candidates {
+                            let latest = engine
+                                .data_edit
+                                .fetch_conflict_row(
+                                    conn_id,
+                                    schema.as_deref(),
+                                    &table,
+                                    &cand.row_locator,
+                                    "desktop",
+                                )
+                                .await
+                                .ok()
+                                .flatten();
+                            if is_row_conflicting(&cand.original, latest.as_ref()) {
+                                return Some((cand, latest));
+                            }
+                            if fallback.is_none() {
+                                fallback = Some((cand, latest));
+                            }
+                        }
+                        fallback
+                    })
+                    .await;
+                    update_weak(&weak, cx, |this, _, cx| {
+                        this.commit_modal = None;
+                        if let Some((cand, latest_row)) = probed {
+                            this.conflict_modal = Some(ConflictModalState {
+                                row_idx: cand.row_idx,
+                                row_locator: cand.row_locator,
+                                message: err.message,
+                                columns: cand.columns,
+                                original: cand.original,
+                                mine: cand.mine,
+                                latest: latest_row,
+                            });
+                        } else {
+                            this.load_error = Some(err.message);
+                        }
+                        cx.notify();
+                    });
+                }
+                Err(err) => {
+                    update_weak(&weak, cx, |this, _, cx| {
+                        if let Some(ref mut m) = this.commit_modal {
+                            m.committing = false;
+                            m.error = Some(err.message.clone());
+                        }
+                        this.app_state.update(cx, |s, cx| {
+                            s.push_error(
+                                format!("提交表数据: {}", this.table_name),
+                                Some(format!("{:?}", err.code)),
+                                err.message,
+                                cx,
+                            );
+                        });
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn resolve_conflict(&mut self, keep_mine: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(conflict) = self.conflict_modal.take() else {
+            return;
+        };
+        self.editable_table.update(cx, |et, cx| {
+            et.update_store(cx, |s| {
+                s.resolve_conflict(conflict.row_idx, conflict.latest.as_ref(), keep_mine);
+            });
+        });
+        if keep_mine {
+            self.set_status(
+                StatusKind::Info,
+                "已基于数据库最新行重放本地修改，正在重新打开提交预览...",
+                cx,
+            );
+            self.open_commit_preview(window, cx);
+        } else {
+            self.set_status(StatusKind::Info, "已采用数据库最新行数据并丢弃冲突编辑", cx);
+        }
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------------------
+    // Export Modal (6 formats)
+    // ------------------------------------------------------------------------
+
+    fn open_export_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let default_dir = std::env::var("HOME")
+            .map(|h| PathBuf::from(h).join("Downloads"))
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let default_path = default_dir.join(format!("{}.csv", self.table_name));
+        let max_rows_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("最大行数 (默认 10000)")
+                .default_value("10000")
+        });
+        let output_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("导出文件绝对路径...")
+                .default_value(default_path.display().to_string())
+        });
+        self.export_modal = Some(ExportModalState {
+            format: ExportFormat::Csv,
+            csv_bom: true,
+            max_rows_input,
+            output_path_input,
+            exporting: false,
+            status_message: None,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn run_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ref mut modal) = self.export_modal else {
+            return;
+        };
+        let format = modal.format;
+        let csv_bom = modal.csv_bom;
+        let max_rows = modal
+            .max_rows_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<usize>()
+            .ok();
+        let output_path = modal.output_path_input.read(cx).value().trim().to_string();
+        if output_path.is_empty() {
+            modal.error = Some("请填写导出文件保存路径。".into());
+            cx.notify();
+            return;
+        }
+        modal.exporting = true;
+        modal.error = None;
+        modal.status_message = None;
+        cx.notify();
+
+        let profile = self
+            .app_state
+            .read(cx)
+            .connection_by_id(self.connection_id)
+            .cloned();
+        let engine = self.engine.clone();
+        let app_state = self.app_state.clone();
+        let conn_id = self.connection_id;
+        let schema = self.schema_name.clone();
+        let table = self.table_name.clone();
+        let query = self.query.clone();
+        let weak = cx.entity().downgrade();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let prod_confirm = match ensure_production_confirmation(
+                app_state,
+                profile,
+                format!("导出表数据 ({table})"),
+                Some(format!("将按当前筛选与排序条件重新查询并导出 {table}。")),
+                cx,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(_) => {
+                    update_weak(&weak, cx, |this, _, cx| {
+                        if let Some(ref mut m) = this.export_modal {
+                            m.exporting = false;
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            let res = run_on_tokio(async move {
+                let artifact = engine
+                    .data_edit
+                    .export_table(&TableExportRequest {
+                        connection_id: conn_id,
+                        schema_name: schema,
+                        table_name: table,
+                        format,
+                        query,
+                        csv_bom,
+                        max_rows,
+                        production_confirmation: prod_confirm,
+                        actor: Some("desktop".into()),
+                    })
+                    .await?;
+                if let Some(parent) = PathBuf::from(&output_path).parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(&output_path, &artifact.bytes)
+                    .map_err(|e| mdd_core::MddError::internal(format!("写入导出文件失败：{e}")))?;
+                Ok::<_, mdd_core::MddError>((artifact.row_count, artifact.bytes.len(), output_path))
+            })
+            .await;
+
+            update_weak(&weak, cx, |this, _, cx| {
+                if let Some(ref mut m) = this.export_modal {
+                    m.exporting = false;
+                    match res {
+                        Ok((rows, bytes, path)) => {
+                            let msg = format!("导出成功：共 {rows} 行（{bytes} 字节）→ {path}");
+                            m.status_message = Some(msg.clone());
+                            this.set_status(StatusKind::Success, msg, cx);
+                        }
+                        Err(err) => {
+                            m.error = Some(err.message);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ------------------------------------------------------------------------
+    // Import Modal (CSV / XLSX / JSON / SQL; <=10MB staging vs DataImportService)
+    // ------------------------------------------------------------------------
+
+    fn open_import_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let file_path_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入本地 CSV / XLSX / JSON / SQL 文件路径（留空则使用下方文本）")
+        });
+        let inline_text_editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .line_number(true)
+                .soft_wrap(false)
+                .default_value("")
+        });
+        self.import_modal = Some(ImportModalState {
+            format: ImportFormat::Csv,
+            conflict_mode: ImportConflictMode::Insert,
+            stage_small_locally: true,
+            file_path_input,
+            inline_text_editor,
+            preview_statements: Vec::new(),
+            importing: false,
+            status_message: None,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn collect_import_source(
+        &self,
+        modal: &ImportModalState,
+        cx: &Context<Self>,
+    ) -> Result<ImportSource, String> {
+        let path = modal.file_path_input.read(cx).value().trim().to_string();
+        if !path.is_empty() {
+            Ok(ImportSource::FilePath(path))
+        } else {
+            let text = modal.inline_text_editor.read(cx).value().to_string();
+            if text.trim().is_empty() {
+                return Err("请指定待导入文件路径或在下方粘贴数据内容。".into());
+            }
+            Ok(ImportSource::Inline(text.into_bytes()))
+        }
+    }
+
+    fn preview_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ref modal) = self.import_modal else {
+            return;
+        };
+        let source = match self.collect_import_source(modal, cx) {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some(ref mut m) = self.import_modal {
+                    m.error = Some(e);
+                }
+                cx.notify();
+                return;
+            }
+        };
+        let format = modal.format;
+        let conflict_mode = modal.conflict_mode;
+        let engine = self.engine.clone();
+        let conn_id = self.connection_id;
+        let schema = self.schema_name.clone();
+        let table = self.table_name.clone();
+        let weak = cx.entity().downgrade();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let res = run_on_tokio(async move {
+                let payload = load_import_source(source).await?;
+                engine
+                    .import
+                    .generate_import_statements(&ImportRequest {
+                        connection_id: conn_id,
+                        schema_name: schema,
+                        table_name: table,
+                        format,
+                        conflict_mode,
+                        payload,
+                        production_confirmation: None,
+                        actor: Some("desktop".into()),
+                    })
+                    .await
+            })
+            .await;
+
+            update_weak(&weak, cx, |this, _, cx| {
+                if let Some(ref mut m) = this.import_modal {
+                    match res {
+                        Ok((stmts, rows)) => {
+                            m.error = None;
+                            m.preview_statements = stmts.into_iter().take(10).collect();
+                            m.status_message = Some(format!("预览成功：将导入约 {rows} 行（展示前 10 条 SQL）"));
+                        }
+                        Err(err) => m.error = Some(err.message),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ref modal) = self.import_modal else {
+            return;
+        };
+        let source = match self.collect_import_source(modal, cx) {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some(ref mut m) = self.import_modal {
+                    m.error = Some(e);
+                }
+                cx.notify();
+                return;
+            }
+        };
+        let format = modal.format;
+        let conflict_mode = modal.conflict_mode;
+        let stage_small = modal.stage_small_locally;
+        let table_editable = self.editable_table.read(cx).with_store(cx, |s| s.editable);
+
+        if let Some(ref mut m) = self.import_modal {
+            m.importing = true;
+            m.error = None;
+            m.status_message = None;
+        }
+        cx.notify();
+
+        let profile = self
+            .app_state
+            .read(cx)
+            .connection_by_id(self.connection_id)
+            .cloned();
+        let engine = self.engine.clone();
+        let app_state = self.app_state.clone();
+        let conn_id = self.connection_id;
+        let schema = self.schema_name.clone();
+        let table = self.table_name.clone();
+        let weak = cx.entity().downgrade();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let payload = match run_on_tokio(load_import_source(source)).await {
+                Ok(p) => p,
+                Err(err) => {
+                    update_weak(&weak, cx, |this, _, cx| {
+                        if let Some(ref mut m) = this.import_modal {
+                            m.importing = false;
+                            m.error = Some(err.message);
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            // Small (<=10MB) CSV or JSON can be staged directly into EditableTableView pending inserts!
+            if stage_small
+                && table_editable
+                && matches!(format, ImportFormat::Csv | ImportFormat::Json)
+                && payload.len() <= SMALL_IMPORT_STAGE_LIMIT_BYTES
+            {
+                let parsed = run_on_tokio(async move {
+                    match format {
+                        ImportFormat::Csv => parse_small_csv_for_staging(&payload),
+                        ImportFormat::Json => parse_small_json_for_staging(&payload),
+                        _ => unreachable!(),
+                    }
+                })
+                .await;
+                update_weak(&weak, cx, |this, _, cx| {
+                    match parsed {
+                        Ok(rows) => {
+                            let count = rows.len();
+                            this.editable_table.update(cx, |et, cx| {
+                                et.update_store(cx, |s| {
+                                    s.stage_import_rows(rows);
+                                });
+                            });
+                            this.import_modal = None;
+                            this.set_status(
+                                StatusKind::Success,
+                                format!("已暂存 {count} 条待新增行，请核对后按 Cmd/Ctrl+S 预览并提交"),
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            if let Some(ref mut m) = this.import_modal {
+                                m.importing = false;
+                                m.error = Some(err.message);
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+                return;
+            }
+
+            // Larger files (>10MB), XLSX, SQL, or direct streaming mode -> DataImportService
+            let prod_confirm = match ensure_production_confirmation(
+                app_state,
+                profile,
+                format!("导入数据到表 ({table})"),
+                Some(format!("冲突策略：{conflict_mode:?}，格式：{format:?}")),
+                cx,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(_) => {
+                    update_weak(&weak, cx, |this, _, cx| {
+                        if let Some(ref mut m) = this.import_modal {
+                            m.importing = false;
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            let res = run_on_tokio(async move {
+                engine
+                    .import
+                    .execute_import(&ImportRequest {
+                        connection_id: conn_id,
+                        schema_name: schema,
+                        table_name: table,
+                        format,
+                        conflict_mode,
+                        payload,
+                        production_confirmation: prod_confirm,
+                        actor: Some("desktop".into()),
+                    })
+                    .await
+            })
+            .await;
+
+            update_weak(&weak, cx, |this, window, cx| {
+                if let Some(ref mut m) = this.import_modal {
+                    m.importing = false;
+                    match res {
+                        Ok(result) => {
+                            let msg = format!(
+                                "流式导入完成：共导入 {} 行（执行 {} 条语句）",
+                                result.rows_imported, result.statements_executed
+                            );
+                            this.import_modal = None;
+                            this.set_status(StatusKind::Success, msg, cx);
+                            this.load_page(None, 1, window, cx);
+                        }
+                        Err(err) => {
+                            m.error = Some(err.message);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_commit_modal(
+        &self,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let modal = self.commit_modal.as_ref()?;
+        let counts = format!(
+            "新增 {} · 更新 {} · 删除 {}（共 {} 条 SQL）",
+            modal.preview.insert_count,
+            modal.preview.update_count,
+            modal.preview.delete_count,
+            modal.preview.statements.len()
+        );
+        let editor = modal.editor.clone();
+        let committing = modal.committing;
+        let err = modal.error.clone();
+
+        Some(
+            div()
+                .id("table-commit-preview-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(ThemeTokens::color_alpha(0x000000, 0.45))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        if this.commit_modal.as_ref().is_some_and(|m| !m.committing) {
+                            this.commit_modal = None;
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(
+                    div()
+                        .id("table-commit-preview-card")
+                        .w(px(MODAL_FORM_WIDTH))
+                        .h(px(480.0))
+                        .rounded(ThemeTokens::radius_lg())
+                        .bg(ThemeTokens::color(tokens.surface_raised))
+                        .border_1()
+                        .border_color(ThemeTokens::color(tokens.border))
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .px(px(16.0))
+                                .py(px(12.0))
+                                .border_b_1()
+                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            Icon::new(IconName::Save)
+                                                .size(px(16.0))
+                                                .text_color(ThemeTokens::color(tokens.primary)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_LG))
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(ThemeTokens::color(tokens.text))
+                                                .child("SQL 变更预览与提交"),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("commit-modal-close")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(ComponentIconName::Close)
+                                        .disabled(committing)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.commit_modal = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(16.0))
+                                .py(px(8.0))
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(counts),
+                        )
+                        .when_some(err, |d, msg| {
+                            d.child(
+                                div()
+                                    .mx(px(16.0))
+                                    .p(px(8.0))
+                                    .rounded(ThemeTokens::radius_sm())
+                                    .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.danger))
+                                    .child(msg),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .p(px(12.0))
+                                .child(Editor::new(&editor).h_full().bordered(true).readonly(true)),
+                        )
+                        .child(
+                            div()
+                                .px(px(16.0))
+                                .py(px(12.0))
+                                .border_t_1()
+                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(
+                                    Button::new("commit-cancel-btn")
+                                        .ghost()
+                                        .small()
+                                        .label("取消")
+                                        .disabled(committing)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.commit_modal = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("commit-exec-btn")
+                                        .primary()
+                                        .small()
+                                        .icon(IconName::Check)
+                                        .label("确认提交事务")
+                                        .loading(committing)
+                                        .disabled(committing)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.execute_commit(window, cx);
+                                        })),
+                                ),
+                        ),
+                ),
+        )
+    }
+
+    fn render_export_modal(
+        &self,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let modal = self.export_modal.as_ref()?;
+        let format = modal.format;
+        let csv_bom = modal.csv_bom;
+        let exporting = modal.exporting;
+        let status_msg = modal.status_message.clone();
+        let err = modal.error.clone();
+        let max_rows_inp = modal.max_rows_input.clone();
+        let path_inp = modal.output_path_input.clone();
+
+        Some(
+            div()
+                .id("table-export-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(ThemeTokens::color_alpha(0x000000, 0.45))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        if this.export_modal.as_ref().is_some_and(|m| !m.exporting) {
+                            this.export_modal = None;
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(
+                    div()
+                        .id("table-export-card")
+                        .w(px(MODAL_FORM_WIDTH))
+                        .rounded(ThemeTokens::radius_lg())
+                        .bg(ThemeTokens::color(tokens.surface_raised))
+                        .border_1()
+                        .border_color(ThemeTokens::color(tokens.border))
+                        .shadow_lg()
+                        .p(px(18.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            Icon::new(IconName::Download)
+                                                .size(px(16.0))
+                                                .text_color(ThemeTokens::color(tokens.primary)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_LG))
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(ThemeTokens::color(tokens.text))
+                                                .child(format!("导出表数据 — {}", self.table_name)),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("export-close")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(ComponentIconName::Close)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.export_modal = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_SM))
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .child("选择导出格式（支持全部 6 种格式）："),
+                                )
+                                .child(
+                                    div().flex().flex_wrap().gap(px(6.0)).children(
+                                        ALL_EXPORT_FORMATS.iter().enumerate().map(|(i, &(fmt, lbl))| {
+                                            let active = format == fmt;
+                                            Button::new(("exp-fmt", i))
+                                                .xsmall()
+                                                .label(lbl)
+                                                .when(active, |b| b.primary())
+                                                .when(!active, |b| b.ghost())
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    if let Some(ref mut m) = this.export_modal {
+                                                        m.format = fmt;
+                                                        let cur = m.output_path_input.read(cx).value().to_string();
+                                                        let pb = PathBuf::from(&cur);
+                                                        let updated = pb.with_extension(fmt.extension());
+                                                        m.output_path_input.update(cx, |inp, cx| {
+                                                            inp.set_value(updated.display().to_string(), window, cx);
+                                                        });
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                        }),
+                                    ),
+                                ),
+                        )
+                        .when(format == ExportFormat::Csv, |d| {
+                            d.child(
+                                Button::new("exp-csv-bom")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(if csv_bom {
+                                        IconName::CircleCheck
+                                    } else {
+                                        IconName::Square
+                                    })
+                                    .label("包含 UTF-8 BOM（兼容 Excel 中文）")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(ref mut m) = this.export_modal {
+                                            m.csv_bom = !m.csv_bom;
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_SM))
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .child("最大导出行数："),
+                                )
+                                .child(Input::new(&max_rows_inp).small()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_SM))
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .child("保存文件路径："),
+                                )
+                                .child(Input::new(&path_inp).small()),
+                        )
+                        .when_some(status_msg, |d, msg| {
+                            d.child(
+                                div()
+                                    .p(px(8.0))
+                                    .rounded(ThemeTokens::radius_sm())
+                                    .bg(ThemeTokens::color_alpha(tokens.success, 0.12))
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.success))
+                                    .child(msg),
+                            )
+                        })
+                        .when_some(err, |d, msg| {
+                            d.child(
+                                div()
+                                    .p(px(8.0))
+                                    .rounded(ThemeTokens::radius_sm())
+                                    .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.danger))
+                                    .child(msg),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(
+                                    Button::new("exp-cancel")
+                                        .ghost()
+                                        .small()
+                                        .label("关闭")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.export_modal = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("exp-go")
+                                        .primary()
+                                        .small()
+                                        .icon(IconName::Download)
+                                        .label("开始导出")
+                                        .loading(exporting)
+                                        .disabled(exporting)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.run_export(window, cx);
+                                        })),
+                                ),
+                        ),
+                ),
+        )
+    }
+
+    fn render_import_modal(
+        &self,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let modal = self.import_modal.as_ref()?;
+        let format = modal.format;
+        let conflict = modal.conflict_mode;
+        let stage_small = modal.stage_small_locally;
+        let importing = modal.importing;
+        let file_inp = modal.file_path_input.clone();
+        let text_ed = modal.inline_text_editor.clone();
+        let previews = modal.preview_statements.clone();
+        let status_msg = modal.status_message.clone();
+        let err = modal.error.clone();
+
+        Some(
+            div()
+                .id("table-import-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(ThemeTokens::color_alpha(0x000000, 0.45))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        if this.import_modal.as_ref().is_some_and(|m| !m.importing) {
+                            this.import_modal = None;
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(
+                    div()
+                        .id("table-import-card")
+                        .w(px(MODAL_FORM_WIDTH))
+                        .max_h(px(620.0))
+                        .rounded(ThemeTokens::radius_lg())
+                        .bg(ThemeTokens::color(tokens.surface_raised))
+                        .border_1()
+                        .border_color(ThemeTokens::color(tokens.border))
+                        .shadow_lg()
+                        .p(px(18.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            Icon::new(IconName::Upload)
+                                                .size(px(16.0))
+                                                .text_color(ThemeTokens::color(tokens.primary)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_LG))
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(ThemeTokens::color(tokens.text))
+                                                .child(format!("导入数据 — {}", self.table_name)),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("imp-close")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(ComponentIconName::Close)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.import_modal = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div().flex().items_center().gap(px(4.0)).children(
+                                        ALL_IMPORT_FORMATS.iter().enumerate().map(|(i, &(fmt, lbl))| {
+                                            let active = format == fmt;
+                                            Button::new(("imp-fmt", i))
+                                                .xsmall()
+                                                .label(lbl)
+                                                .when(active, |b| b.primary())
+                                                .when(!active, |b| b.ghost())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(ref mut m) = this.import_modal {
+                                                        m.format = fmt;
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    div().flex().items_center().gap(px(4.0)).children(
+                                        [
+                                            (ImportConflictMode::Insert, "INSERT"),
+                                            (ImportConflictMode::Skip, "SKIP"),
+                                            (ImportConflictMode::Upsert, "UPSERT"),
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, (cm, lbl))| {
+                                            let active = conflict == cm;
+                                            Button::new(("imp-cm", i))
+                                                .xsmall()
+                                                .label(lbl)
+                                                .when(active, |b| b.primary())
+                                                .when(!active, |b| b.ghost())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(ref mut m) = this.import_modal {
+                                                        m.conflict_mode = cm;
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                        }),
+                                    ),
+                                ),
+                        )
+                        .when(matches!(format, ImportFormat::Csv | ImportFormat::Json), |d| {
+                            d.child(
+                                Button::new("imp-stage-toggle")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(if stage_small {
+                                        IconName::CircleCheck
+                                    } else {
+                                        IconName::Square
+                                    })
+                                    .label("≤10MB 小文件先暂存为待新增行（逐行核对后再提交）；大于 10MB 或 XLSX 自动走流式导入")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(ref mut m) = this.import_modal {
+                                            m.stage_small_locally = !m.stage_small_locally;
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        })
+                        .child(Input::new(&file_inp).small())
+                        .child(
+                            div()
+                                .h(px(140.0))
+                                .child(Editor::new(&text_ed).h_full().bordered(true)),
+                        )
+                        .when(!previews.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .id("imp-sql-preview")
+                                    .max_h(px(110.0))
+                                    .p(px(8.0))
+                                    .rounded(ThemeTokens::radius_sm())
+                                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                                    .border_1()
+                                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                                    .overflow_y_scrollbar()
+                                    .child(
+                                        div().flex().flex_col().gap(px(4.0)).children(
+                                            previews.into_iter().map(|s| {
+                                                div()
+                                                    .text_size(px(FONT_XS))
+                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                    .child(s)
+                                            }),
+                                        ),
+                                    ),
+                            )
+                        })
+                        .when_some(status_msg, |d, msg| {
+                            d.child(
+                                div()
+                                    .p(px(8.0))
+                                    .rounded(ThemeTokens::radius_sm())
+                                    .bg(ThemeTokens::color_alpha(tokens.success, 0.12))
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.success))
+                                    .child(msg),
+                            )
+                        })
+                        .when_some(err, |d, msg| {
+                            d.child(
+                                div()
+                                    .p(px(8.0))
+                                    .rounded(ThemeTokens::radius_sm())
+                                    .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.danger))
+                                    .child(msg),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    Button::new("imp-preview-btn")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Eye)
+                                        .label("预览生成 SQL")
+                                        .disabled(importing)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.preview_import(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            Button::new("imp-cancel")
+                                                .ghost()
+                                                .small()
+                                                .label("取消")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.import_modal = None;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("imp-go")
+                                                .primary()
+                                                .small()
+                                                .icon(IconName::Upload)
+                                                .label("执行导入")
+                                                .loading(importing)
+                                                .disabled(importing)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.run_import(window, cx);
+                                                })),
+                                        ),
+                                ),
+                        ),
+                ),
+        )
+    }
+}
+
+impl Render for TableWorkspaceView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = self.app_state.read(cx).tokens();
+        let (
+            editable,
+            edit_disabled_reason,
+            (ins_cnt, upd_cnt, del_cnt),
+            can_undo,
+            can_redo,
+            row_count_loaded,
+        ) = self.editable_table.read(cx).with_store(cx, |s| {
+            (
+                s.editable,
+                s.edit_disabled_reason.clone(),
+                s.pending_counts(),
+                s.can_undo(),
+                s.can_redo(),
+                s.rows.len(),
+            )
+        });
+        let has_changes = ins_cnt + upd_cnt + del_cnt > 0;
+        let query_rules = self.query.rule_count();
+        let entity = cx.entity().clone();
+
+        // Top toolbar
+        let toolbar = div()
+            .w_full()
+            .px(px(12.0))
+            .py(px(7.0))
+            .bg(ThemeTokens::color(tokens.surface))
+            .border_b_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            // Left: table title + badges + edit actions
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_wrap()
+                    .child(
+                        Icon::new(IconName::Table2)
+                            .size(px(15.0))
+                            .text_color(ThemeTokens::color(tokens.primary)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(FONT_MD))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(ThemeTokens::color(tokens.text))
+                            .child(self.table_name.clone()),
+                    )
+                    .when(!editable && !self.loading, |d| {
+                        d.child(pill_badge(
+                            edit_disabled_reason
+                                .clone()
+                                .unwrap_or_else(|| "不可编辑（缺少主键或只读）".into()),
+                            tokens.warning,
+                            tokens.surface_subtle,
+                        ))
+                    })
+                    .child(
+                        Button::new("tw-add-row")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .label("新增行")
+                            .disabled(!editable)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.editable_table.update(cx, |et, cx| et.insert_blank_row(cx));
+                            })),
+                    )
+                    .child(
+                        Button::new("tw-undo")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Undo)
+                            .tooltip("撤销")
+                            .disabled(!can_undo)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.editable_table.update(cx, |et, cx| et.undo(cx));
+                            })),
+                    )
+                    .child(
+                        Button::new("tw-redo")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Redo)
+                            .tooltip("重做")
+                            .disabled(!can_redo)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.editable_table.update(cx, |et, cx| et.redo(cx));
+                            })),
+                    )
+                    .child(
+                        Button::new("tw-commit")
+                            .primary()
+                            .xsmall()
+                            .icon(IconName::Save)
+                            .label(if has_changes {
+                                format!("提交 (+{ins_cnt} ~{upd_cnt} -{del_cnt})")
+                            } else {
+                                "提交 (⌘S)".to_string()
+                            })
+                            .disabled(!editable || !has_changes)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_commit_preview(window, cx);
+                            })),
+                    )
+                    .when(has_changes, |d| {
+                        d.child(
+                            Button::new("tw-discard")
+                                .ghost()
+                                .xsmall()
+                                .label("放弃")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.editable_table.update(cx, |et, cx| et.discard_all(cx));
+                                })),
+                        )
+                    }),
+            )
+            // Right: query builder, export/import, structure, refresh
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        Button::new("tw-query-builder")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ListFilter)
+                            .label(if query_rules > 0 {
+                                format!("筛选与排序 ({query_rules})")
+                            } else {
+                                "筛选与排序".to_string()
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_query_builder(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("tw-export")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Download)
+                            .label("导出")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_export_modal(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("tw-import")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Upload)
+                            .label("导入")
+                            .disabled(!editable)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_import_modal(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("tw-structure")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Settings)
+                            .label("表结构")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_object_detail_tab(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("tw-refresh")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::RefreshCw)
+                            .tooltip("刷新当前页")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let cur = this.current_cursor.clone();
+                                let idx = this.page_index;
+                                this.load_page(cur, idx, window, cx);
+                            })),
+                    ),
+            );
+
+        // Pagination + on-demand COUNT(*) footer bar
+        let count_label: SharedString = if self.counting_rows {
+            "统计中...".into()
+        } else if let Some(cnt) = self.exact_row_count {
+            format!("总计 {cnt} 行（重算）").into()
+        } else {
+            "统计总行数 COUNT(*)".into()
+        };
+
+        let footer = div()
+            .w_full()
+            .px(px(12.0))
+            .py(px(6.0))
+            .bg(ThemeTokens::color(tokens.surface_subtle))
+            .border_t_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        Button::new("tw-first-page")
+                            .ghost()
+                            .xsmall()
+                            .label("回到首页")
+                            .disabled(self.page_index <= 1 || self.loading)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.load_page(None, 1, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("tw-prev-page")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ChevronLeft)
+                            .label("上一页")
+                            .disabled(self.prev_cursor.is_none() || self.loading)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(prev) = this.prev_cursor.clone() {
+                                    let idx = this.page_index.saturating_sub(1).max(1);
+                                    this.load_page(Some(prev), idx, window, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(FONT_XS))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(format!(
+                                "第 {} 页 · 本页 {} 行 ({} ms)",
+                                self.page_index, row_count_loaded, self.elapsed_ms
+                            )),
+                    )
+                    .child(
+                        Button::new("tw-next-page")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ChevronRight)
+                            .label("下一页")
+                            .disabled(!self.has_more || self.next_cursor.is_none() || self.loading)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(next) = this.next_cursor.clone() {
+                                    let idx = this.page_index + 1;
+                                    this.load_page(Some(next), idx, window, cx);
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .when_some(self.row_count_error.clone(), |d, err| {
+                        d.child(
+                            div()
+                                .text_size(px(FONT_XS))
+                                .text_color(ThemeTokens::color(tokens.warning))
+                                .child(err),
+                        )
+                    })
+                    .child(
+                        Button::new("tw-count-rows")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Hash)
+                            .label(count_label)
+                            .loading(self.counting_rows)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.run_on_demand_count(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("tw-page-size")
+                            .ghost()
+                            .xsmall()
+                            .label(format!("每页 {} 行", self.page_size))
+                            .dropdown_caret(true)
+                            .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                                for &sz in PAGE_SIZE_OPTIONS {
+                                    let e = entity.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(format!("每页 {sz} 行")).on_click(
+                                            move |_, window, cx| {
+                                                e.update(cx, |this, cx| {
+                                                    this.page_size = sz;
+                                                    this.load_page(None, 1, window, cx);
+                                                });
+                                            },
+                                        ),
+                                    );
+                                }
+                                menu
+                            }),
+                    ),
+            );
+
+        let body = if self.loading {
+            PanelLoading::render("正在加载表数据...", &tokens).into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .when_some(self.load_error.clone(), |d, err| {
+                    d.child(
+                        div().p(px(8.0)).child(ErrorBanner::render(
+                            "tw-retry-load",
+                            err,
+                            Some(cx.listener(|this, _, window, cx| {
+                                let cur = this.current_cursor.clone();
+                                let idx = this.page_index;
+                                this.load_page(cur, idx, window, cx);
+                            })),
+                            &tokens,
+                        )),
+                    )
+                })
+                .child(div().flex_1().min_h_0().child(self.editable_table.clone()))
+                .into_any_element()
+        };
+
+        let commit_modal = self.render_commit_modal(&tokens, cx);
+        let export_modal = self.render_export_modal(&tokens, cx);
+        let import_modal = self.render_import_modal(&tokens, cx);
+        let conflict_modal = self.conflict_modal.as_ref().map(|c| {
+            render_conflict_resolution_modal(
+                c,
+                &tokens,
+                cx.listener(|this, _, window, cx| this.resolve_conflict(true, window, cx)),
+                cx.listener(|this, _, window, cx| this.resolve_conflict(false, window, cx)),
+                cx.listener(|this, _, _, cx| {
+                    this.conflict_modal = None;
+                    cx.notify();
+                }),
+            )
+        });
+
+        div()
+            .id("table-workspace-root")
+            .relative()
+            .size_full()
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &SaveActiveTab, window, cx| {
+                this.open_commit_preview(window, cx);
+            }))
+            .flex()
+            .flex_col()
+            .bg(ThemeTokens::color(tokens.surface))
+            .child(toolbar)
+            .child(body)
+            .child(footer)
+            .child(self.query_builder.clone())
+            .when_some(commit_modal, |d, m| d.child(m))
+            .when_some(conflict_modal, |d, m| d.child(m))
+            .when_some(export_modal, |d, m| d.child(m))
+            .when_some(import_modal, |d, m| d.child(m))
+    }
+}
+
+trait UiWhenExt: Sized {
+    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
+        if cond { f(self) } else { self }
+    }
+    fn when_some<T>(self, opt: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
+        match opt {
+            Some(v) => f(self, v),
+            None => self,
+        }
+    }
+}
+
+impl UiWhenExt for gpui_kit::Div {}
+impl UiWhenExt for gpui_kit::Stateful<gpui_kit::Div> {}
+impl UiWhenExt for Button {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fk_pending_query_stash_and_take_roundtrip() {
+        let q = TableQuery {
+            filters: vec![TableFilterRule {
+                column: "id".into(),
+                operator: FilterOperator::Eq,
+                value: Some("7".into()),
+                second_value: None,
+                values: vec![],
+            }],
+            sorts: vec![],
+            filter_logic: mdd_core::FilterLogic::And,
+        };
+        stash_pending_table_query(5, Some("public"), "Users", q.clone());
+        let taken = take_pending_table_query(5, Some("PUBLIC"), "users").unwrap();
+        assert_eq!(taken, q);
+        assert!(take_pending_table_query(5, Some("public"), "users").is_none());
+    }
+
+    #[test]
+    fn page_sizes_and_export_formats_match_spec() {
+        assert_eq!(PAGE_SIZE_OPTIONS, &[50, 100, 200, 500]);
+        assert_eq!(ALL_EXPORT_FORMATS.len(), 6);
+        assert_eq!(ALL_IMPORT_FORMATS.len(), 4);
+    }
+
+    #[test]
+    fn multi_row_conflict_detector_identifies_changed_or_deleted_row() {
+        let mut orig = HashMap::new();
+        orig.insert("id".into(), CellValue::Int(1));
+        orig.insert("name".into(), CellValue::String("Alice".into()));
+
+        assert!(!is_row_conflicting(&orig, Some(&orig)));
+        assert!(is_row_conflicting(&orig, None));
+
+        let mut modified = orig.clone();
+        modified.insert("name".into(), CellValue::String("Bob".into()));
+        assert!(is_row_conflicting(&orig, Some(&modified)));
+    }
+}

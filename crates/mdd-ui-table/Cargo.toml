@@ -10,6 +10,12 @@ mdd-core.workspace = true
 mdd-engine.workspace = true
 mdd-ui-shell.workspace = true
 gpui-kit.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+csv.workspace = true
+uuid.workspace = true
+chrono.workspace = true
 
 [lints]
 workspace = true

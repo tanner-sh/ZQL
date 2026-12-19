@@ -1,0 +1,390 @@
+use crate::coordinator::{BackgroundTaskCoordinator, OperationKind};
+use crate::sql_file::{StreamingSqlFileReader, compute_file_checksum_and_charset};
+use chrono::{Duration, Utc};
+use mdd_core::{ErrorCode, ExecutionGuard, MddError, MddResult, StatementKind};
+use mdd_dialects::DialectRegistry;
+use mdd_engine::EngineHub;
+use mdd_store::{NewAuditEvent, RestoreJobRecord, RestoreUploadRecord, Store};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use uuid::Uuid;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RestorePreflightResponse {
+    pub valid: bool,
+    pub plan_token: String,
+    pub file_format: String,
+    pub source_db_type: Option<String>,
+    pub target_db_type: String,
+    pub statement_count: usize,
+    pub ddl_commits_implicitly: bool,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreStartRequest {
+    pub source_kind: String, // UPLOAD | BACKUP_HISTORY
+    pub source_id: i64,
+    pub source_name: String,
+    pub source_file_path: String,
+    pub target_connection_id: i64,
+    pub conflict_mode: String,
+    pub namespace_mapping: Option<String>,
+    pub production_confirmation: Option<String>,
+    pub actor: Option<String>,
+}
+
+pub struct RestoreService {
+    store: Arc<Store>,
+    engine: Arc<EngineHub>,
+    dialects: Arc<DialectRegistry>,
+    coordinator: Arc<BackgroundTaskCoordinator>,
+}
+
+impl RestoreService {
+    pub fn new(
+        store: Arc<Store>,
+        engine: Arc<EngineHub>,
+        dialects: Arc<DialectRegistry>,
+        coordinator: Arc<BackgroundTaskCoordinator>,
+    ) -> Self {
+        Self {
+            store,
+            engine,
+            dialects,
+            coordinator,
+        }
+    }
+
+    /// Register an uploaded restore file on disk with a 24-hour TTL and SHA-256 digest.
+    pub fn register_upload(
+        &self,
+        original_name: &str,
+        bytes: &[u8],
+        source_db_type: Option<&str>,
+        owner_user_id: Option<i64>,
+    ) -> MddResult<RestoreUploadRecord> {
+        let dir = self.store.home().backups_dir().join("restore-uploads");
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| MddError::internal(format!("创建恢复上传目录失败：{e}")))?;
+        let dest = dir.join(format!("{}_{}", Uuid::new_v4(), sanitize_name(original_name)));
+        std::fs::write(&dest, bytes)
+            .map_err(|e| MddError::internal(format!("保存恢复上传文件失败：{e}")))?;
+        let checksum = format!("{:x}", Sha256::digest(bytes));
+        let now = Utc::now();
+        let rec = RestoreUploadRecord {
+            id: 0,
+            original_name: original_name.to_string(),
+            file_path: dest.display().to_string(),
+            file_size: bytes.len() as i64,
+            checksum_sha256: checksum,
+            file_format: "SQL".into(),
+            source_db_type: source_db_type.map(Into::into),
+            owner_user_id,
+            created_at: now.to_rfc3339(),
+            expires_at: (now + Duration::hours(24)).to_rfc3339(),
+        };
+        self.store.insert_restore_upload(&rec)
+    }
+
+    /// Streaming preflight check: counts statements without loading multi-GB files into RAM,
+    /// and warns when target dialect commits DDL implicitly.
+    pub fn preflight(
+        &self,
+        source_file_path: &Path,
+        target_connection_id: i64,
+        source_db_type: Option<&str>,
+    ) -> MddResult<RestorePreflightResponse> {
+        let profile = self.store.get_connection(target_connection_id)?;
+        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let (mut reader, _) = StreamingSqlFileReader::open(source_file_path, profile.db_type, None)?;
+        let mut statement_count = 0usize;
+        while reader.next_statement()?.is_some() {
+            statement_count += 1;
+        }
+
+        let mut warnings = Vec::new();
+        let implicit_ddl = dialect.ddl_commits_implicitly();
+        if implicit_ddl {
+            warnings.push(format!(
+                "{} 的 DDL 语句会隐式提交事务：若恢复中途失败或取消，已执行的结构变更无法回滚。",
+                profile.db_type.label()
+            ));
+        }
+        if let Some(src) = source_db_type
+            && !src.eq_ignore_ascii_case(profile.db_type.code())
+        {
+            warnings.push(format!(
+                "源备份类型（{src}）与目标连接类型（{}）不同，建议跨库迁移使用「数据库转换」。",
+                profile.db_type.code()
+            ));
+        }
+
+        Ok(RestorePreflightResponse {
+            valid: statement_count > 0,
+            plan_token: Uuid::new_v4().to_string(),
+            file_format: "SQL".into(),
+            source_db_type: source_db_type.map(Into::into),
+            target_db_type: profile.db_type.code().into(),
+            statement_count,
+            ddl_commits_implicitly: implicit_ddl,
+            warnings,
+        })
+    }
+
+    /// Stream-execute a SQL restore job with safety gates, namespace mapping, transaction wrapping
+    /// (for transactional-DDL dialects), RAII coordinator guard, cancellation, and audit.
+    pub async fn execute_restore(&self, req: &RestoreStartRequest) -> MddResult<RestoreJobRecord> {
+        let profile = self.store.get_connection(req.target_connection_id)?;
+        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        ExecutionGuard::check_execution(
+            &profile,
+            StatementKind::Ddl,
+            req.production_confirmation.as_deref(),
+            &[],
+            true,
+        )?;
+
+        let path = Path::new(&req.source_file_path);
+        let file_size = std::fs::metadata(path)
+            .map_err(|e| MddError::bad_request(format!("无法访问恢复文件：{e}")))?
+            .len();
+        let (checksum, _) = compute_file_checksum_and_charset(path)?;
+        let ns_map = parse_namespace_mapping(req.namespace_mapping.as_deref());
+
+        let op_id = format!("restore:{}:{}", req.target_connection_id, Utc::now().timestamp_millis());
+        let op_guard = self
+            .coordinator
+            .register_guarded(
+                &op_id,
+                OperationKind::Restore,
+                Some(profile.id),
+                format!("恢复 {}", req.source_name),
+                file_size.max(1),
+            )
+            .await?;
+        let cancel = op_guard.cancel_token();
+
+        let actor = req.actor.as_deref().unwrap_or("desktop");
+        let _ = self.store.append_audit_log(&NewAuditEvent {
+            actor: actor.into(),
+            action: "RESTORE_START".into(),
+            connection_id: Some(profile.id),
+            target: Some(format!("connection:{} restore:{}", profile.id, req.source_name)),
+            detail: Some(format!("bytes={file_size}, namespace_mappings={}", ns_map.len())),
+            ..Default::default()
+        });
+
+        let started_at = Utc::now().to_rfc3339();
+        let (session, _tunnel) = self.engine.pools.open_dedicated(profile.id).await?;
+
+        // If mapping targets a single explicit destination schema, activate it when supported
+        if ns_map.len() == 1
+            && let Some(target_ns) = ns_map.values().next()
+        {
+            let _ = session.activate_namespace(target_ns).await;
+        }
+
+        // Wrap in a transaction when the target dialect supports transactional DDL
+        let use_tx = !dialect.ddl_commits_implicitly();
+        if use_tx {
+            session.begin_transaction().await?;
+        }
+
+        let (mut reader, _) = StreamingSqlFileReader::open(path, profile.db_type, None)?;
+        let mut done = 0usize;
+        let mut total_seen = 0usize;
+        let mut failure_msg: Option<String> = None;
+
+        while let Some(stmt) = reader.next_statement()? {
+            total_seen += 1;
+            if cancel.is_cancelled() {
+                failure_msg = Some("恢复任务已被取消。".into());
+                break;
+            }
+            let effective_sql = apply_namespace_mapping(&stmt.sql, &ns_map);
+            if let Err(err) = session
+                .execute_update(&effective_sql, &[], 300, cancel.clone())
+                .await
+            {
+                if req.conflict_mode.eq_ignore_ascii_case("SKIP") {
+                    done += 1;
+                    continue;
+                }
+                failure_msg = Some(format!(
+                    "第 {total_seen} 条语句（行 {}）失败：{}",
+                    stmt.start_line, err.message
+                ));
+                break;
+            }
+            done += 1;
+            op_guard
+                .update_progress(
+                    Some("EXECUTING"),
+                    stmt.processed_bytes.max(0) as u64,
+                    Some(file_size.max(1)),
+                )
+                .await;
+        }
+
+        if total_seen == 0 && failure_msg.is_none() {
+            if use_tx {
+                let _ = session.rollback_transaction().await;
+            }
+            return Err(MddError::bad_request("恢复文件中不包含可执行 SQL 语句。"));
+        }
+
+        if use_tx {
+            if cancel.is_cancelled() || failure_msg.is_some() {
+                let _ = session.rollback_transaction().await;
+            } else if let Err(err) = session.commit_transaction().await {
+                failure_msg = Some(format!("提交恢复事务失败：{}", err.message));
+            }
+        }
+
+        op_guard.finish();
+        self.engine.metadata.invalidate_connection(profile.id).await;
+
+        let status = if cancel.is_cancelled() {
+            "CANCELLED"
+        } else if failure_msg.is_some() {
+            "FAILED"
+        } else {
+            "SUCCESS"
+        };
+
+        let job = RestoreJobRecord {
+            id: 0,
+            source_kind: req.source_kind.clone(),
+            source_id: req.source_id,
+            source_name: req.source_name.clone(),
+            source_file_path: req.source_file_path.clone(),
+            source_checksum: Some(checksum),
+            file_format: "SQL".into(),
+            source_db_type: None,
+            target_connection_id: profile.id,
+            target_db_type: profile.db_type.code().into(),
+            conflict_mode: req.conflict_mode.clone(),
+            namespace_mapping: req.namespace_mapping.clone(),
+            status: status.into(),
+            phase: Some("FINISHED".into()),
+            progress_current: done as i64,
+            progress_total: total_seen as i64,
+            message: failure_msg.or_else(|| Some(format!("已成功执行 {done} 条语句"))),
+            cancel_requested: cancel.is_cancelled(),
+            actor: actor.into(),
+            started_at: Some(started_at),
+            finished_at: Some(Utc::now().to_rfc3339()),
+            created_at: Utc::now().to_rfc3339(),
+        };
+
+        let saved = self.store.insert_restore_job(&job)?;
+        if status == "SUCCESS" {
+            let _ = self.store.append_audit_log(&NewAuditEvent {
+                actor: actor.into(),
+                action: "RESTORE_SUCCESS".into(),
+                connection_id: Some(profile.id),
+                target: Some(format!("connection:{} restore:{}", profile.id, req.source_name)),
+                detail: Some(format!("statements={done}")),
+                ..Default::default()
+            });
+        } else if cancel.is_cancelled() {
+            return Err(MddError::new(409, ErrorCode::SqlCancelled, "恢复任务已取消。"));
+        }
+        Ok(saved)
+    }
+}
+
+/// Parse namespace mapping from either JSON object `{"src":"dst"}` or `src=dst,src2=dst2` syntax.
+pub(crate) fn parse_namespace_mapping(raw: Option<&str>) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return map;
+    };
+    if text.starts_with('{')
+        && let Ok(parsed) = serde_json::from_str::<BTreeMap<String, String>>(text)
+    {
+        for (k, v) in parsed {
+            let k = k.trim();
+            let v = v.trim();
+            if !k.is_empty() && !v.is_empty() {
+                map.insert(k.to_string(), v.to_string());
+            }
+        }
+        return map;
+    }
+    for pair in text.split([',', ';', '\n']) {
+        if let Some((src, dst)) = pair.split_once('=').or_else(|| pair.split_once("->")) {
+            let src = src.trim();
+            let dst = dst.trim();
+            if !src.is_empty() && !dst.is_empty() {
+                map.insert(src.to_string(), dst.to_string());
+            }
+        }
+    }
+    map
+}
+
+/// Rewrite schema/namespace qualifiers in a SQL statement according to `ns_map` without altering string literals.
+pub(crate) fn apply_namespace_mapping(sql: &str, ns_map: &BTreeMap<String, String>) -> String {
+    if ns_map.is_empty() {
+        return sql.to_string();
+    }
+    let mut out = sql.to_string();
+    for (src, dst) in ns_map {
+        if src == dst {
+            continue;
+        }
+        // Replace quoted and unquoted schema qualifiers `<schema>.`
+        out = out.replace(&format!("\"{src}\"."), &format!("\"{dst}\"."));
+        out = out.replace(&format!("`{src}`."), &format!("`{dst}`."));
+        out = out.replace(&format!("[{src}]."), &format!("[{dst}]."));
+        out = replace_unquoted_schema_prefix(&out, src, dst);
+    }
+    out
+}
+
+fn replace_unquoted_schema_prefix(sql: &str, src: &str, dst: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    while i < bytes.len() {
+        let ch = sql[i..].chars().next().unwrap();
+        if ch == '\'' {
+            in_single = !in_single;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_single
+            && sql[i..].len() > src.len()
+            && sql[i..i + src.len()].eq_ignore_ascii_case(src)
+            && bytes[i + src.len()] == b'.'
+        {
+            let prev_is_ident = i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'.');
+            if !prev_is_ident {
+                out.push_str(dst);
+                out.push('.');
+                i += src.len() + 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn sanitize_name(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' { c } else { '_' })
+        .take(64)
+        .collect()
+}

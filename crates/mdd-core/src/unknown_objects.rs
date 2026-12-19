@@ -84,11 +84,10 @@ pub fn find_unknown_objects(sql: &str, known: &KnownSchemaObjects) -> Vec<Unknow
         if r.schema_name.is_none() && folded == "dual" {
             continue;
         }
-        if let Some(ref s) = r.schema_name {
-            if fold(s) != active_schema {
+        if let Some(ref s) = r.schema_name
+            && fold(s) != active_schema {
                 continue;
             }
-        }
         if is_function_call(&tokens, part.end) {
             continue;
         }

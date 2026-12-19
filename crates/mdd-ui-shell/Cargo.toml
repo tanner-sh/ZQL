@@ -8,9 +8,11 @@ description = "GPUI workbench shell, theme tokens, explorer, document tabs, comm
 [dependencies]
 mdd-core.workspace = true
 mdd-store.workspace = true
-mdd-engine.workspace = true
-mdd-ops.workspace = true
 gpui-kit.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+serde.workspace = true
 
 [lints]
 workspace = true

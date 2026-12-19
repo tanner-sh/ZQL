@@ -378,13 +378,12 @@ fn parse_date_style_indices(xml: &str) -> MddResult<HashSet<usize>> {
                                 .and_then(|v| v.parse::<u32>().ok());
                         }
                     }
-                    if let Some(fid) = num_fmt_id {
-                        if is_builtin_date_num_fmt(fid)
-                            || custom_date_fmts.get(&fid).copied().unwrap_or(false)
+                    if let Some(fid) = num_fmt_id
+                        && (is_builtin_date_num_fmt(fid)
+                            || custom_date_fmts.get(&fid).copied().unwrap_or(false))
                         {
                             date_xf_indices.insert(xf_index);
                         }
-                    }
                     xf_index += 1;
                 }
                 _ => {}

@@ -101,11 +101,10 @@ fn is_numeric_type_name(type_name: &str) -> bool {
 }
 
 pub fn is_value_column(column: &ResultColumn, rows: &[Vec<CellValue>], col_idx: usize) -> bool {
-    if let Some(tn) = column.type_name.as_deref() {
-        if is_numeric_type_name(tn) {
+    if let Some(tn) = column.type_name.as_deref()
+        && is_numeric_type_name(tn) {
             return true;
         }
-    }
     let mut seen = 0usize;
     for row in rows.iter().take(SAMPLE_ROWS) {
         let Some(val) = row.get(col_idx) else {
@@ -114,11 +113,10 @@ pub fn is_value_column(column: &ResultColumn, rows: &[Vec<CellValue>], col_idx: 
         if matches!(val, CellValue::Null) {
             continue;
         }
-        if let CellValue::String(s) = val {
-            if s.trim().is_empty() {
+        if let CellValue::String(s) = val
+            && s.trim().is_empty() {
                 continue;
             }
-        }
         if to_chart_number(val).is_none() {
             return false;
         }
@@ -296,7 +294,7 @@ fn build_pie_model(
 ) -> ChartModel {
     let mut pairs: Vec<(String, f64)> = Vec::new();
     let mut skipped_negative = false;
-    for (cat, val) in categories.into_iter().zip(series.values.into_iter()) {
+    for (cat, val) in categories.into_iter().zip(series.values) {
         if let Some(v) = val {
             if v < 0.0 {
                 skipped_negative = true;

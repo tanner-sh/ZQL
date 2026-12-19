@@ -1,0 +1,1599 @@
+use crate::runtime::{request_confirmation, run_on_tokio, update_weak};
+use gpui_kit::{
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, Styled as _, Subscription, Window,
+    assets::IconName,
+    component::{
+        Disableable as _, Icon, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        input::{Editor, EditorState, Input, InputEvent, InputState},
+        scroll::ScrollableElement as _,
+        tab::{Tab, TabBar},
+    },
+    div, px,
+};
+use mdd_core::{
+    ConnectionProfile, ConnectionRequest, DbType, Environment, PASSWORD_MASK, SshAuthMode,
+    SshTunnelConfig, StatusKind, WorkspaceStatus,
+};
+use mdd_engine::TestConnectionRequest;
+use mdd_ops::AppServices;
+use mdd_store::EncryptedConfigArchive;
+use mdd_ui_shell::{
+    AppState, ConfirmationPrompt, FONT_MD, FONT_SM, FONT_XS, PanelEmpty, ThemeTokens,
+    db_type_badge, env_badge, pill_badge, readonly_badge,
+};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Build a dialect-appropriate JDBC connection URL from structured host/port/database fields.
+pub fn build_structured_jdbc_url(
+    db_type: DbType,
+    host: &str,
+    port: &str,
+    database: &str,
+) -> String {
+    let h = if host.trim().is_empty() { "localhost" } else { host.trim() };
+    let db = database.trim();
+    let p = port.trim();
+    match db_type {
+        DbType::Sqlite => {
+            if db.is_empty() {
+                "jdbc:sqlite:/tmp/demo.db".into()
+            } else {
+                format!("jdbc:sqlite:{db}")
+            }
+        }
+        DbType::H2 => {
+            let target = if db.is_empty() { "mem:testdb" } else { db };
+            format!("jdbc:h2:{target}")
+        }
+        DbType::MySql => format!(
+            "jdbc:mysql://{h}:{}/{}",
+            if p.is_empty() { "3306" } else { p },
+            if db.is_empty() { "demo" } else { db }
+        ),
+        DbType::MariaDb => format!(
+            "jdbc:mariadb://{h}:{}/{}",
+            if p.is_empty() { "3306" } else { p },
+            if db.is_empty() { "demo" } else { db }
+        ),
+        DbType::PostgreSql => format!(
+            "jdbc:postgresql://{h}:{}/{}",
+            if p.is_empty() { "5432" } else { p },
+            if db.is_empty() { "demo" } else { db }
+        ),
+        DbType::Oracle => format!(
+            "jdbc:oracle:thin:@//{h}:{}/{}",
+            if p.is_empty() { "1521" } else { p },
+            if db.is_empty() { "ORCLPDB1" } else { db }
+        ),
+        DbType::Dameng => format!(
+            "jdbc:dm://{h}:{}",
+            if p.is_empty() { "5236" } else { p }
+        ),
+        DbType::OceanBaseMySql | DbType::OceanBaseOracle => format!(
+            "jdbc:oceanbase://{h}:{}/{}",
+            if p.is_empty() { "2881" } else { p },
+            if db.is_empty() { "demo" } else { db }
+        ),
+        DbType::SqlServer => format!(
+            "jdbc:sqlserver://{h}:{};databaseName={}",
+            if p.is_empty() { "1433" } else { p },
+            if db.is_empty() { "demo" } else { db }
+        ),
+        DbType::ClickHouse => format!(
+            "jdbc:clickhouse://{h}:{}/{}",
+            if p.is_empty() { "8123" } else { p },
+            if db.is_empty() { "default" } else { db }
+        ),
+    }
+}
+
+/// Filter connections by search keyword, optional environment, and optional group/tag filter.
+pub fn filter_connections<'a>(
+    connections: &'a [ConnectionProfile],
+    keyword: &str,
+    env_filter: Option<Environment>,
+    group_filter: &str,
+) -> Vec<&'a ConnectionProfile> {
+    let kw = keyword.trim().to_lowercase();
+    let gf = group_filter.trim().to_lowercase();
+    connections
+        .iter()
+        .filter(|c| {
+            let env_ok = env_filter.map(|e| c.environment == e).unwrap_or(true);
+            let kw_ok = kw.is_empty()
+                || c.name.to_lowercase().contains(&kw)
+                || c.jdbc_url.to_lowercase().contains(&kw)
+                || c.tags.iter().any(|t| t.to_lowercase().contains(&kw))
+                || c.group_name
+                    .as_deref()
+                    .is_some_and(|g| g.to_lowercase().contains(&kw));
+            let group_ok = gf.is_empty()
+                || c.group_name
+                    .as_deref()
+                    .is_some_and(|g| g.to_lowercase().contains(&gf))
+                || c.tags.iter().any(|t| t.to_lowercase().contains(&gf));
+            env_ok && kw_ok && group_ok
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnPanelTab {
+    List,
+    Form,
+    Archive,
+}
+
+/// Connections CRUD + SSH Tunnel editor + Encrypted Config Archive Export/Import panel.
+pub struct ConnectionsPanelView {
+    services: Arc<AppServices>,
+    app_state: Entity<AppState>,
+    sub_tab: ConnPanelTab,
+
+    // List filters
+    search_input: Entity<InputState>,
+    group_filter_input: Entity<InputState>,
+    env_filter: Option<Environment>,
+
+    // Add / Edit connection form
+    editing_id: Option<i64>,
+    db_type: DbType,
+    environment: Environment,
+    readonly: bool,
+    name_input: Entity<InputState>,
+    host_input: Entity<InputState>,
+    port_input: Entity<InputState>,
+    db_name_input: Entity<InputState>,
+    jdbc_url_input: Entity<InputState>,
+    username_input: Entity<InputState>,
+    password_input: Entity<InputState>,
+    group_input: Entity<InputState>,
+    tags_input: Entity<InputState>,
+    default_schema_input: Entity<InputState>,
+    init_sql_editor: Entity<EditorState>,
+    desc_input: Entity<InputState>,
+
+    // SSH Tunnel fields
+    ssh_enabled: bool,
+    ssh_auth_mode: SshAuthMode,
+    ssh_skip_host_key: bool,
+    ssh_host_input: Entity<InputState>,
+    ssh_port_input: Entity<InputState>,
+    ssh_user_input: Entity<InputState>,
+    ssh_pass_input: Entity<InputState>,
+    ssh_key_editor: Entity<EditorState>,
+    ssh_passphrase_input: Entity<InputState>,
+    ssh_fingerprint_input: Entity<InputState>,
+
+    // Archive Export / Import fields
+    archive_selected_ids: HashSet<i64>,
+    archive_passphrase_input: Entity<InputState>,
+    archive_path_input: Entity<InputState>,
+    archive_overwrite: bool,
+
+    // Feedback
+    busy: bool,
+    status_msg: Option<(bool, String)>,
+    _subs: Vec<Subscription>,
+}
+
+impl ConnectionsPanelView {
+    pub fn new(
+        services: Arc<AppServices>,
+        app_state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("搜索连接名称 / URL / 标签...")
+                .clean_on_escape()
+        });
+        let group_filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("按分组或标签筛选...")
+                .clean_on_escape()
+        });
+        let sub1 = cx.subscribe_in(&search_input, window, |_, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let sub2 = cx.subscribe_in(&group_filter_input, window, |_, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let sub_app_state = cx.observe(&app_state, |_, _, cx| cx.notify());
+
+        let default_archive_path = std::env::var("HOME")
+            .map(|h| PathBuf::from(h).join("Downloads").join("mydatadev-connections.mdd.json"))
+            .unwrap_or_else(|_| PathBuf::from("/tmp/mydatadev-connections.mdd.json"));
+
+        Self {
+            services,
+            app_state,
+            sub_tab: ConnPanelTab::List,
+            search_input,
+            group_filter_input,
+            env_filter: None,
+            editing_id: None,
+            db_type: DbType::PostgreSql,
+            environment: Environment::Dev,
+            readonly: false,
+            name_input: cx.new(|cx| InputState::new(window, cx).placeholder("例如 prod-orders-pg")),
+            host_input: cx.new(|cx| InputState::new(window, cx).placeholder("主机地址").default_value("localhost")),
+            port_input: cx.new(|cx| InputState::new(window, cx).placeholder("端口").default_value("5432")),
+            db_name_input: cx.new(|cx| InputState::new(window, cx).placeholder("数据库/路径").default_value("demo")),
+            jdbc_url_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("JDBC URL...")
+                    .default_value(DbType::PostgreSql.default_url())
+            }),
+            username_input: cx.new(|cx| InputState::new(window, cx).placeholder("用户名")),
+            password_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("密码（编辑时留空或保留 ****** 不修改）")
+                    .masked(true)
+            }),
+            group_input: cx.new(|cx| InputState::new(window, cx).placeholder("分组名称（可选）")),
+            tags_input: cx.new(|cx| InputState::new(window, cx).placeholder("标签（英文逗号分隔）")),
+            default_schema_input: cx.new(|cx| InputState::new(window, cx).placeholder("默认 Schema（可选）")),
+            init_sql_editor: cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .language("sql")
+                    .line_number(false)
+                    .soft_wrap(true)
+                    .default_value("")
+            }),
+            desc_input: cx.new(|cx| InputState::new(window, cx).placeholder("连接备注说明")),
+            ssh_enabled: false,
+            ssh_auth_mode: SshAuthMode::Password,
+            ssh_skip_host_key: false,
+            ssh_host_input: cx.new(|cx| InputState::new(window, cx).placeholder("SSH 跳板机主机")),
+            ssh_port_input: cx.new(|cx| InputState::new(window, cx).placeholder("22").default_value("22")),
+            ssh_user_input: cx.new(|cx| InputState::new(window, cx).placeholder("SSH 用户名")),
+            ssh_pass_input: cx.new(|cx| InputState::new(window, cx).placeholder("SSH 密码").masked(true)),
+            ssh_key_editor: cx.new(|cx| EditorState::new(window, cx).soft_wrap(true).default_value("")),
+            ssh_passphrase_input: cx.new(|cx| InputState::new(window, cx).placeholder("私钥口令（可选）").masked(true)),
+            ssh_fingerprint_input: cx.new(|cx| InputState::new(window, cx).placeholder("主机 SHA256 指纹（可选）")),
+            archive_selected_ids: HashSet::new(),
+            archive_passphrase_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("归档加密口令（至少 12 位字符）")
+                    .masked(true)
+            }),
+            archive_path_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("归档文件路径 (.json)")
+                    .default_value(default_archive_path.display().to_string())
+            }),
+            archive_overwrite: false,
+            busy: false,
+            status_msg: None,
+            _subs: vec![sub1, sub2, sub_app_state],
+        }
+    }
+
+    fn refresh_connections_in_state(&self, cx: &mut Context<Self>) {
+        if let Ok(list) = self.services.engine.list_connections() {
+            self.app_state.update(cx, |s, cx| s.set_connections(list, cx));
+        }
+    }
+
+    fn start_new_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_id = None;
+        self.db_type = DbType::PostgreSql;
+        self.environment = Environment::Dev;
+        self.readonly = false;
+        self.ssh_enabled = false;
+        self.ssh_auth_mode = SshAuthMode::Password;
+        self.ssh_skip_host_key = false;
+        self.status_msg = None;
+
+        self.name_input.update(cx, |i, cx| i.set_value("", window, cx));
+        self.host_input.update(cx, |i, cx| i.set_value("localhost", window, cx));
+        self.port_input.update(cx, |i, cx| i.set_value("5432", window, cx));
+        self.db_name_input.update(cx, |i, cx| i.set_value("demo", window, cx));
+        self.jdbc_url_input
+            .update(cx, |i, cx| i.set_value(DbType::PostgreSql.default_url(), window, cx));
+        self.username_input.update(cx, |i, cx| i.set_value("", window, cx));
+        self.password_input.update(cx, |i, cx| i.set_value("", window, cx));
+        self.group_input.update(cx, |i, cx| i.set_value("", window, cx));
+        self.tags_input.update(cx, |i, cx| i.set_value("", window, cx));
+        self.default_schema_input.update(cx, |i, cx| i.set_value("", window, cx));
+        self.init_sql_editor.update(cx, |e, cx| e.set_value("", window, cx));
+        self.desc_input.update(cx, |i, cx| i.set_value("", window, cx));
+        self.ssh_host_input.update(cx, |i, cx| i.set_value("", window, cx));
+        self.ssh_port_input.update(cx, |i, cx| i.set_value("22", window, cx));
+        self.ssh_user_input.update(cx, |i, cx| i.set_value("", window, cx));
+        self.ssh_pass_input.update(cx, |i, cx| i.set_value("", window, cx));
+        self.ssh_key_editor.update(cx, |e, cx| e.set_value("", window, cx));
+        self.ssh_passphrase_input.update(cx, |i, cx| i.set_value("", window, cx));
+        self.ssh_fingerprint_input.update(cx, |i, cx| i.set_value("", window, cx));
+
+        self.sub_tab = ConnPanelTab::Form;
+        cx.notify();
+    }
+
+    fn load_into_form(
+        &mut self,
+        conn: &ConnectionProfile,
+        as_clone: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing_id = if as_clone { None } else { Some(conn.id) };
+        self.db_type = conn.db_type;
+        self.environment = conn.environment;
+        self.readonly = conn.readonly;
+        self.ssh_enabled = conn.ssh.enabled;
+        self.ssh_auth_mode = conn.ssh.auth_mode;
+        self.ssh_skip_host_key = conn.ssh.skip_host_key_check;
+        self.status_msg = None;
+
+        let name = if as_clone {
+            format!("{} (副本)", conn.name)
+        } else {
+            conn.name.clone()
+        };
+        self.name_input.update(cx, |i, cx| i.set_value(name, window, cx));
+        self.jdbc_url_input
+            .update(cx, |i, cx| i.set_value(conn.jdbc_url.clone(), window, cx));
+        self.username_input
+            .update(cx, |i, cx| i.set_value(conn.username.clone(), window, cx));
+        // Show PASSWORD_MASK on edit so untouched secrets are preserved
+        let pass_placeholder = if as_clone { "" } else { PASSWORD_MASK };
+        self.password_input
+            .update(cx, |i, cx| i.set_value(pass_placeholder, window, cx));
+        self.group_input.update(cx, |i, cx| {
+            i.set_value(conn.group_name.clone().unwrap_or_default(), window, cx);
+        });
+        self.tags_input
+            .update(cx, |i, cx| i.set_value(conn.tags.join(", "), window, cx));
+        self.default_schema_input.update(cx, |i, cx| {
+            i.set_value(conn.default_schema.clone().unwrap_or_default(), window, cx);
+        });
+        self.init_sql_editor.update(cx, |e, cx| {
+            e.set_value(conn.init_sql.clone().unwrap_or_default(), window, cx);
+        });
+        self.desc_input.update(cx, |i, cx| {
+            i.set_value(conn.description.clone().unwrap_or_default(), window, cx);
+        });
+        self.ssh_host_input
+            .update(cx, |i, cx| i.set_value(conn.ssh.host.clone(), window, cx));
+        self.ssh_port_input
+            .update(cx, |i, cx| i.set_value(conn.ssh.port.to_string(), window, cx));
+        self.ssh_user_input
+            .update(cx, |i, cx| i.set_value(conn.ssh.username.clone(), window, cx));
+        self.ssh_pass_input.update(cx, |i, cx| {
+            i.set_value(
+                if !as_clone && conn.ssh.has_password {
+                    PASSWORD_MASK
+                } else {
+                    ""
+                },
+                window,
+                cx,
+            );
+        });
+        self.ssh_key_editor.update(cx, |e, cx| {
+            e.set_value(
+                if !as_clone && conn.ssh.has_private_key {
+                    PASSWORD_MASK
+                } else {
+                    ""
+                },
+                window,
+                cx,
+            );
+        });
+        self.ssh_passphrase_input.update(cx, |i, cx| {
+            i.set_value(
+                if !as_clone && conn.ssh.has_passphrase {
+                    PASSWORD_MASK
+                } else {
+                    ""
+                },
+                window,
+                cx,
+            );
+        });
+        self.ssh_fingerprint_input.update(cx, |i, cx| {
+            i.set_value(conn.ssh.server_fingerprint.clone().unwrap_or_default(), window, cx);
+        });
+
+        self.sub_tab = ConnPanelTab::Form;
+        cx.notify();
+    }
+
+    fn apply_url_builder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let host = self.host_input.read(cx).value().to_string();
+        let port = self.port_input.read(cx).value().to_string();
+        let db = self.db_name_input.read(cx).value().to_string();
+        let url = build_structured_jdbc_url(self.db_type, &host, &port, &db);
+        self.jdbc_url_input
+            .update(cx, |i, cx| i.set_value(url, window, cx));
+        cx.notify();
+    }
+
+    fn build_connection_request(&self, cx: &Context<Self>) -> Result<ConnectionRequest, String> {
+        let name = self.name_input.read(cx).value().trim().to_string();
+        let jdbc_url = self.jdbc_url_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            return Err("连接名称不能为空。".into());
+        }
+        if jdbc_url.is_empty() {
+            return Err("连接 URL 不能为空。".into());
+        }
+        let opt = |e: &Entity<InputState>| {
+            let v = e.read(cx).value().trim().to_string();
+            if v.is_empty() { None } else { Some(v) }
+        };
+        let raw_pass = self.password_input.read(cx).value().to_string();
+        let password = if raw_pass.is_empty() || raw_pass == PASSWORD_MASK {
+            if self.editing_id.is_some() {
+                Some(PASSWORD_MASK.to_string())
+            } else {
+                None
+            }
+        } else {
+            Some(raw_pass)
+        };
+        let init_sql_raw = self.init_sql_editor.read(cx).value().trim().to_string();
+        let init_sql = if init_sql_raw.is_empty() {
+            None
+        } else {
+            Some(init_sql_raw)
+        };
+
+        let ssh = if self.ssh_enabled {
+            let ssh_pass = self.ssh_pass_input.read(cx).value().to_string();
+            let ssh_key = self.ssh_key_editor.read(cx).value().to_string();
+            let ssh_pp = self.ssh_passphrase_input.read(cx).value().to_string();
+            Some(SshTunnelConfig {
+                enabled: true,
+                host: self.ssh_host_input.read(cx).value().trim().to_string(),
+                port: self
+                    .ssh_port_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<u16>()
+                    .unwrap_or(22),
+                username: self.ssh_user_input.read(cx).value().trim().to_string(),
+                auth_mode: self.ssh_auth_mode,
+                password: if ssh_pass.is_empty() { None } else { Some(ssh_pass) },
+                private_key: if ssh_key.is_empty() { None } else { Some(ssh_key) },
+                passphrase: if ssh_pp.is_empty() { None } else { Some(ssh_pp) },
+                server_fingerprint: opt(&self.ssh_fingerprint_input),
+                skip_host_key_check: self.ssh_skip_host_key,
+            })
+        } else {
+            Some(SshTunnelConfig::default())
+        };
+
+        Ok(ConnectionRequest {
+            name,
+            db_type: self.db_type,
+            jdbc_url,
+            username: self.username_input.read(cx).value().trim().to_string(),
+            password,
+            environment: self.environment,
+            readonly: self.readonly,
+            group_name: opt(&self.group_input),
+            tags: opt(&self.tags_input),
+            default_schema: opt(&self.default_schema_input),
+            init_sql,
+            description: opt(&self.desc_input),
+            ssh,
+        })
+    }
+
+    fn save_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let req = match self.build_connection_request(cx) {
+            Ok(r) => r,
+            Err(e) => {
+                self.status_msg = Some((false, e));
+                cx.notify();
+                return;
+            }
+        };
+        self.busy = true;
+        self.status_msg = None;
+        cx.notify();
+
+        let services = self.services.clone();
+        let editing_id = self.editing_id;
+        let weak = cx.entity().downgrade();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let res = run_on_tokio(async move {
+                if let Some(id) = editing_id {
+                    services.engine.update_connection(id, &req, "desktop").await
+                } else {
+                    services.engine.create_connection(&req, "desktop")
+                }
+            })
+            .await;
+
+            update_weak(&weak, cx, |this, _, cx| {
+                this.busy = false;
+                match res {
+                    Ok(profile) => {
+                        this.refresh_connections_in_state(cx);
+                        this.status_msg = Some((true, format!("已保存连接「{}」", profile.name)));
+                        this.sub_tab = ConnPanelTab::List;
+                    }
+                    Err(err) => {
+                        this.status_msg = Some((false, err.message));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn test_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut req = match self.build_connection_request(cx) {
+            Ok(r) => r,
+            Err(e) => {
+                self.status_msg = Some((false, e));
+                cx.notify();
+                return;
+            }
+        };
+        let editing_id = self.editing_id;
+        self.busy = true;
+        self.status_msg = None;
+        cx.notify();
+
+        let services = self.services.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let resp = run_on_tokio(async move {
+                // Resolve untouched PASSWORD_MASK secrets from store when testing an edited connection
+                if let Some(id) = editing_id
+                    && let Ok(secrets) = services.store.get_connection_secrets(id)
+                {
+                    if req.password.as_deref() == Some(PASSWORD_MASK) {
+                        req.password = secrets.password;
+                    }
+                    if let Some(ref mut ssh) = req.ssh {
+                        if ssh.password.as_deref() == Some(PASSWORD_MASK) {
+                            ssh.password = secrets.ssh_password;
+                        }
+                        if ssh.private_key.as_deref() == Some(PASSWORD_MASK) {
+                            ssh.private_key = secrets.ssh_private_key;
+                        }
+                        if ssh.passphrase.as_deref() == Some(PASSWORD_MASK) {
+                            ssh.passphrase = secrets.ssh_passphrase;
+                        }
+                    }
+                }
+                services
+                    .engine
+                    .test_draft_connection(&TestConnectionRequest {
+                        db_type: req.db_type,
+                        jdbc_url: req.jdbc_url,
+                        username: req.username,
+                        password: req.password,
+                        ssh: req.ssh,
+                    })
+                    .await
+            })
+            .await;
+            update_weak(&weak, cx, |this, _, cx| {
+                this.busy = false;
+                this.status_msg = Some((
+                    resp.ok,
+                    format!("{} ({} ms)", resp.message, resp.elapsed_ms),
+                ));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn test_saved(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.busy = true;
+        self.status_msg = None;
+        cx.notify();
+        let services = self.services.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res =
+                run_on_tokio(async move { services.engine.test_saved_connection(id).await }).await;
+            update_weak(&weak, cx, |this, _, cx| {
+                this.busy = false;
+                match res {
+                    Ok(resp) => {
+                        this.status_msg = Some((
+                            resp.ok,
+                            format!("{} ({} ms)", resp.message, resp.elapsed_ms),
+                        ));
+                    }
+                    Err(err) => {
+                        this.status_msg = Some((false, err.message));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn delete_connection(
+        &mut self,
+        id: i64,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let services = self.services.clone();
+        let app_state = self.app_state.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let confirmed = request_confirmation(
+                app_state,
+                ConfirmationPrompt::DangerAction {
+                    title: format!("删除连接 — {name}"),
+                    description: format!("删除连接「{name}」将同时关闭其连接池。请输入连接名称确认："),
+                    confirm_text: name.clone(),
+                },
+                cx,
+            )
+            .await;
+            if confirmed.is_none() {
+                return;
+            }
+            let res = run_on_tokio(async move {
+                services.engine.delete_connection(id, true, "desktop").await
+            })
+            .await;
+            update_weak(&weak, cx, |this, _, cx| match res {
+                Ok(_) => {
+                    this.refresh_connections_in_state(cx);
+                    this.status_msg = Some((true, format!("已删除连接「{name}」")));
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.status_msg = Some((false, err.message));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn export_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pass = self.archive_passphrase_input.read(cx).value().to_string();
+        if pass.len() < 12 {
+            self.status_msg = Some((false, "归档加密口令长度至少需要 12 位字符。".into()));
+            cx.notify();
+            return;
+        }
+        let path = self.archive_path_input.read(cx).value().trim().to_string();
+        if path.is_empty() {
+            self.status_msg = Some((false, "请填写归档文件保存路径。".into()));
+            cx.notify();
+            return;
+        }
+        let ids: Option<Vec<i64>> = if self.archive_selected_ids.is_empty() {
+            None
+        } else {
+            Some(self.archive_selected_ids.iter().copied().collect())
+        };
+        self.busy = true;
+        self.status_msg = None;
+        cx.notify();
+
+        let services = self.services.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res = run_on_tokio(async move {
+                let archive = services.export_config_archive(&pass, ids.as_deref())?;
+                let json = serde_json::to_vec_pretty(&archive)
+                    .map_err(|e| mdd_core::MddError::internal(e.to_string()))?;
+                if let Some(parent) = PathBuf::from(&path).parent() {
+                    let _ = tokio::fs::create_dir_all(parent).await;
+                }
+                tokio::fs::write(&path, json)
+                    .await
+                    .map_err(|e| mdd_core::MddError::internal(format!("写入归档失败：{e}")))?;
+                Ok::<_, mdd_core::MddError>(path)
+            })
+            .await;
+
+            update_weak(&weak, cx, |this, _, cx| {
+                this.busy = false;
+                match res {
+                    Ok(p) => {
+                        this.status_msg =
+                            Some((true, format!("已导出加密配置归档（PBKDF2+AES-256-GCM）至 {p}")));
+                    }
+                    Err(err) => {
+                        this.status_msg = Some((false, err.message));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn import_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pass = self.archive_passphrase_input.read(cx).value().to_string();
+        let path = self.archive_path_input.read(cx).value().trim().to_string();
+        if pass.len() < 12 || path.is_empty() {
+            self.status_msg = Some((false, "请填写有效归档路径及至少 12 位解密口令。".into()));
+            cx.notify();
+            return;
+        }
+        let overwrite = self.archive_overwrite;
+        self.busy = true;
+        self.status_msg = None;
+        cx.notify();
+
+        let services = self.services.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res = run_on_tokio(async move {
+                let bytes = tokio::fs::read(&path)
+                    .await
+                    .map_err(|e| mdd_core::MddError::bad_request(format!("读取归档失败：{e}")))?;
+                let archive: EncryptedConfigArchive = serde_json::from_slice(&bytes)
+                    .map_err(|e| mdd_core::MddError::bad_request(format!("归档格式无效：{e}")))?;
+                services.import_config_archive(&archive, &pass, overwrite)
+            })
+            .await;
+
+            update_weak(&weak, cx, |this, _, cx| {
+                this.busy = false;
+                match res {
+                    Ok(summary) => {
+                        this.refresh_connections_in_state(cx);
+                        let msg = format!(
+                            "导入完成：新增 {}，更新 {}，跳过 {}",
+                            summary.imported, summary.updated, summary.skipped
+                        );
+                        this.status_msg = Some((true, msg.clone()));
+                        this.app_state.update(cx, |s, cx| {
+                            s.set_status(
+                                WorkspaceStatus {
+                                    kind: StatusKind::Success,
+                                    text: msg,
+                                    detail: None,
+                                },
+                                cx,
+                            );
+                        });
+                    }
+                    Err(err) => {
+                        this.status_msg = Some((false, err.message));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_list(
+        &self,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (connections, active_id, favs) = {
+            let st = self.app_state.read(cx);
+            (
+                st.connections.clone(),
+                st.active_connection_id,
+                st.favorite_connection_ids.clone(),
+            )
+        };
+        let kw = self.search_input.read(cx).value().to_string();
+        let gf = self.group_filter_input.read(cx).value().to_string();
+        let filtered: Vec<ConnectionProfile> =
+            filter_connections(&connections, &kw, self.env_filter, &gf)
+                .into_iter()
+                .cloned()
+                .collect();
+
+        let cards = filtered.into_iter().map(|conn| {
+            let cid = conn.id;
+            let is_active = active_id == Some(cid);
+            let is_fav = favs.contains(&cid);
+            let c_edit = conn.clone();
+            let c_clone = conn.clone();
+            let c_del_name = conn.name.clone();
+
+            div()
+                .p(px(12.0))
+                .rounded(ThemeTokens::radius_md())
+                .bg(ThemeTokens::color(if is_active {
+                    tokens.primary_soft
+                } else {
+                    tokens.surface_subtle
+                }))
+                .border_1()
+                .border_color(ThemeTokens::color(if is_active {
+                    tokens.primary
+                } else {
+                    tokens.border_subtle
+                }))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_wrap()
+                                .child(
+                                    Button::new(("conn-fav", cid as usize))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Star)
+                                        .when(is_fav, |b| b.warning())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.app_state.update(cx, |s, cx| {
+                                                s.toggle_favorite_connection(cid, cx);
+                                            });
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_MD))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(ThemeTokens::color(tokens.text))
+                                        .child(conn.name.clone()),
+                                )
+                                .child(db_type_badge(conn.db_type, tokens))
+                                .child(env_badge(conn.environment, tokens))
+                                .when(conn.readonly, |d| d.child(readonly_badge(tokens)))
+                                .when(conn.ssh.enabled, |d| {
+                                    d.child(pill_badge("SSH 隧道", tokens.primary, tokens.surface))
+                                })
+                                .when_some(conn.group_name.clone(), |d, g| {
+                                    d.child(pill_badge(g, tokens.text_secondary, tokens.surface))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(FONT_XS))
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .truncate()
+                                .child(format!("{}  ·  用户: {}", conn.jdbc_url, conn.username)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            Button::new(("conn-use", cid as usize))
+                                .ghost()
+                                .xsmall()
+                                .label(if is_active { "当前连接" } else { "切换" })
+                                .disabled(is_active)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.app_state
+                                        .update(cx, |s, cx| s.select_connection(cid, cx));
+                                })),
+                        )
+                        .child(
+                            Button::new(("conn-test", cid as usize))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Plug)
+                                .label("测试")
+                                .disabled(self.busy)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.test_saved(cid, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(("conn-edit", cid as usize))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Pencil)
+                                .label("编辑")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.load_into_form(&c_edit, false, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(("conn-clone", cid as usize))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Copy)
+                                .tooltip("克隆连接")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.load_into_form(&c_clone, true, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(("conn-del", cid as usize))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Trash)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.delete_connection(cid, c_del_name.clone(), window, cx);
+                                })),
+                        ),
+                )
+        });
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().w(px(210.0)).child(Input::new(&self.search_input).xsmall().cleanable(true)))
+                            .child(div().w(px(150.0)).child(Input::new(&self.group_filter_input).xsmall().cleanable(true)))
+                            .children(
+                                [
+                                    (None, "全部环境"),
+                                    (Some(Environment::Dev), "开发"),
+                                    (Some(Environment::Test), "测试"),
+                                    (Some(Environment::Prod), "生产"),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, (ef, lbl))| {
+                                    let active = self.env_filter == ef;
+                                    Button::new(("conn-ef", i))
+                                        .xsmall()
+                                        .label(lbl)
+                                        .when(active, |b| b.primary())
+                                        .when(!active, |b| b.ghost())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.env_filter = ef;
+                                            cx.notify();
+                                        }))
+                                }),
+                            ),
+                    )
+                    .child(
+                        Button::new("conn-new-btn")
+                            .primary()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .label("新建连接")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.start_new_connection(window, cx);
+                            })),
+                    ),
+            )
+            .child(if connections.is_empty() {
+                PanelEmpty::render(
+                    IconName::Database,
+                    "尚未配置数据库连接",
+                    Some("点击右上角「新建连接」添加你的第一个数据库连接。".into()),
+                    tokens,
+                )
+                .into_any_element()
+            } else {
+                div()
+                    .id("conn-list-scroll")
+                    .flex_1()
+                    .overflow_y_scrollbar()
+                    .child(div().flex().flex_col().gap(px(8.0)).children(cards))
+                    .into_any_element()
+            })
+    }
+
+    fn render_form(
+        &self,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let field = |label: &'static str, input: &Entity<InputState>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(FONT_XS))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(label),
+                )
+                .child(Input::new(input).small())
+        };
+
+        div()
+            .id("conn-form-scroll")
+            .size_full()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .pb(px(16.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(FONT_MD))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(ThemeTokens::color(tokens.text))
+                                    .child(if self.editing_id.is_some() {
+                                        "编辑数据库连接"
+                                    } else {
+                                        "新建数据库连接"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        Button::new("cf-test-draft")
+                                            .secondary()
+                                            .small()
+                                            .icon(IconName::Plug)
+                                            .label("测试连接")
+                                            .loading(self.busy)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.test_draft(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("cf-save")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::Save)
+                                            .label("保存连接")
+                                            .loading(self.busy)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.save_form(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    // 11 DB types selector
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_XS))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child("数据库类型（支持全部 11 种方言）："),
+                            )
+                            .child(div().flex().flex_wrap().gap(px(4.0)).children(
+                                DbType::ALL.iter().enumerate().map(|(i, &dt)| {
+                                    let active = self.db_type == dt;
+                                    Button::new(("cf-dbtype", i))
+                                        .xsmall()
+                                        .label(dt.label())
+                                        .when(active, |b| b.primary())
+                                        .when(!active, |b| b.ghost())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.db_type = dt;
+                                            this.jdbc_url_input.update(cx, |inp, cx| {
+                                                inp.set_value(dt.default_url(), window, cx);
+                                            });
+                                            cx.notify();
+                                        }))
+                                }),
+                            )),
+                    )
+                    .child(field("连接名称 *", &self.name_input))
+                    // Structured host/port/db builder -> raw URL
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(ThemeTokens::radius_md())
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(div().flex_1().child(field("主机 Host", &self.host_input)))
+                                    .child(div().w(px(100.0)).child(field("端口 Port", &self.port_input)))
+                                    .child(div().flex_1().child(field("数据库 / 文件路径", &self.db_name_input)))
+                                    .child(
+                                        Button::new("cf-build-url")
+                                            .secondary()
+                                            .small()
+                                            .label("生成 URL")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.apply_url_builder(window, cx);
+                                            })),
+                                    ),
+                            )
+                            .child(field("原始连接 URL (JDBC URI) *", &self.jdbc_url_input)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().flex_1().child(field("用户名", &self.username_input)))
+                            .child(div().flex_1().child(field("密码", &self.password_input))),
+                    )
+                    // Environment & Readonly
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div().flex().items_center().gap(px(4.0)).children(
+                                    [
+                                        (Environment::Dev, "开发 (dev)"),
+                                        (Environment::Test, "测试 (test)"),
+                                        (Environment::Prod, "生产 (prod)"),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, (env, lbl))| {
+                                        let active = self.environment == env;
+                                        Button::new(("cf-env", i))
+                                            .xsmall()
+                                            .label(lbl)
+                                            .when(active && env == Environment::Prod, |b| b.danger())
+                                            .when(active && env != Environment::Prod, |b| b.primary())
+                                            .when(!active, |b| b.ghost())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.environment = env;
+                                                cx.notify();
+                                            }))
+                                    }),
+                                ),
+                            )
+                            .child(
+                                Button::new("cf-ro-toggle")
+                                    .xsmall()
+                                    .icon(if self.readonly { IconName::Lock } else { IconName::Square })
+                                    .label(if self.readonly { "只读连接（已启用）" } else { "允许写入" })
+                                    .when(self.readonly, |b| b.warning())
+                                    .when(!self.readonly, |b| b.ghost())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.readonly = !this.readonly;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().flex_1().child(field("分组", &self.group_input)))
+                            .child(div().flex_1().child(field("标签", &self.tags_input)))
+                            .child(div().flex_1().child(field("默认 Schema", &self.default_schema_input))),
+                    )
+                    .child(field("备注描述", &self.desc_input))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_XS))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child("初始化 SQL (initSql — 新建物理连接时自动执行)"),
+                            )
+                            .child(div().h(px(72.0)).child(Editor::new(&self.init_sql_editor).h_full().bordered(true))),
+                    )
+                    // SSH Tunnel section
+                    .child(
+                        div()
+                            .p(px(12.0))
+                            .rounded(ThemeTokens::radius_md())
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child("SSH 隧道配置"),
+                                    )
+                                    .child(
+                                        Button::new("cf-ssh-toggle")
+                                            .xsmall()
+                                            .label(if self.ssh_enabled { "已启用 SSH 隧道" } else { "启用 SSH 隧道" })
+                                            .when(self.ssh_enabled, |b| b.primary())
+                                            .when(!self.ssh_enabled, |b| b.ghost())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.ssh_enabled = !this.ssh_enabled;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .when(self.ssh_enabled, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(div().flex_1().child(field("SSH 主机", &self.ssh_host_input)))
+                                        .child(div().w(px(90.0)).child(field("SSH 端口", &self.ssh_port_input)))
+                                        .child(div().flex_1().child(field("SSH 用户名", &self.ssh_user_input))),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            Button::new("cf-ssh-auth-pwd")
+                                                .xsmall()
+                                                .label("密码认证")
+                                                .when(self.ssh_auth_mode == SshAuthMode::Password, |b| b.primary())
+                                                .when(self.ssh_auth_mode != SshAuthMode::Password, |b| b.ghost())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.ssh_auth_mode = SshAuthMode::Password;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("cf-ssh-auth-key")
+                                                .xsmall()
+                                                .label("私钥认证")
+                                                .when(self.ssh_auth_mode == SshAuthMode::PrivateKey, |b| b.primary())
+                                                .when(self.ssh_auth_mode != SshAuthMode::PrivateKey, |b| b.ghost())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.ssh_auth_mode = SshAuthMode::PrivateKey;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("cf-ssh-skip-host")
+                                                .xsmall()
+                                                .label("跳过主机指纹校验")
+                                                .when(self.ssh_skip_host_key, |b| b.warning())
+                                                .when(!self.ssh_skip_host_key, |b| b.ghost())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.ssh_skip_host_key = !this.ssh_skip_host_key;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .when(self.ssh_auth_mode == SshAuthMode::Password, |d2| {
+                                    d2.child(field("SSH 密码", &self.ssh_pass_input))
+                                })
+                                .when(self.ssh_auth_mode == SshAuthMode::PrivateKey, |d2| {
+                                    d2.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_XS))
+                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                    .child("PEM / OpenSSH 私钥内容"),
+                                            )
+                                            .child(div().h(px(76.0)).child(Editor::new(&self.ssh_key_editor).h_full().bordered(true))),
+                                    )
+                                    .child(field("私钥口令 (Passphrase)", &self.ssh_passphrase_input))
+                                })
+                                .child(field("预期服务器指纹 (SHA256)", &self.ssh_fingerprint_input))
+                            }),
+                    ),
+            )
+    }
+
+    fn render_archive(
+        &self,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let connections = self.app_state.read(cx).connections.clone();
+        div()
+            .id("conn-archive-scroll")
+            .size_full()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .child(
+                        div()
+                            .p(px(12.0))
+                            .rounded(ThemeTokens::radius_md())
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child("使用 PBKDF2-HMAC-SHA256 (210,000 次迭代) + AES-256-GCM 加密导出/导入连接配置（含数据库密码与 SSH 凭证）。口令至少 12 位字符。"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_XS))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child("选择要导出的连接（留空则导出全部）："),
+                            )
+                            .child(div().flex().flex_wrap().gap(px(6.0)).children(
+                                connections.into_iter().map(|c| {
+                                    let cid = c.id;
+                                    let sel = self.archive_selected_ids.contains(&cid);
+                                    Button::new(("arch-sel", cid as usize))
+                                        .xsmall()
+                                        .label(c.name)
+                                        .when(sel, |b| b.primary())
+                                        .when(!sel, |b| b.ghost())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.archive_selected_ids.remove(&cid) {
+                                                this.archive_selected_ids.insert(cid);
+                                            }
+                                            cx.notify();
+                                        }))
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_XS))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child("加密 / 解密口令（至少 12 位）"),
+                            )
+                            .child(Input::new(&self.archive_passphrase_input).small()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_XS))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child("归档文件路径 (.json)"),
+                            )
+                            .child(Input::new(&self.archive_path_input).small()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                Button::new("arch-overwrite")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(if self.archive_overwrite {
+                                        IconName::CircleCheck
+                                    } else {
+                                        IconName::Square
+                                    })
+                                    .label("导入时覆盖同名连接")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.archive_overwrite = !this.archive_overwrite;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        Button::new("arch-export-btn")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::Download)
+                                            .label("导出加密归档")
+                                            .loading(self.busy)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.export_archive(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("arch-import-btn")
+                                            .secondary()
+                                            .small()
+                                            .icon(IconName::Upload)
+                                            .label("导入加密归档")
+                                            .loading(self.busy)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.import_archive(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+}
+
+impl Render for ConnectionsPanelView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = self.app_state.read(cx).tokens();
+        let tab_idx = match self.sub_tab {
+            ConnPanelTab::List => 0,
+            ConnPanelTab::Form => 1,
+            ConnPanelTab::Archive => 2,
+        };
+        let sub_tabs = TabBar::new("conn-sub-tabs")
+            .underline()
+            .selected_index(tab_idx)
+            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                this.sub_tab = match *ix {
+                    1 => ConnPanelTab::Form,
+                    2 => ConnPanelTab::Archive,
+                    _ => ConnPanelTab::List,
+                };
+                cx.notify();
+            }))
+            .child(Tab::new().label("连接列表"))
+            .child(Tab::new().label(if self.editing_id.is_some() {
+                "编辑连接"
+            } else {
+                "新建连接"
+            }))
+            .child(Tab::new().label("加密配置归档"));
+
+        let content = match self.sub_tab {
+            ConnPanelTab::List => self.render_list(&tokens, cx).into_any_element(),
+            ConnPanelTab::Form => self.render_form(&tokens, cx).into_any_element(),
+            ConnPanelTab::Archive => self.render_archive(&tokens, cx).into_any_element(),
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(sub_tabs)
+            .when_some(self.status_msg.clone(), |d, (ok, msg)| {
+                let color = if ok { tokens.success } else { tokens.danger };
+                d.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(ThemeTokens::radius_sm())
+                        .bg(ThemeTokens::color_alpha(color, 0.12))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            Icon::new(if ok {
+                                IconName::CircleCheck
+                            } else {
+                                IconName::CircleAlert
+                            })
+                            .size(px(14.0))
+                            .text_color(ThemeTokens::color(color)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(color))
+                                .child(msg),
+                        ),
+                )
+            })
+            .child(div().flex_1().min_h_0().child(content))
+    }
+}
+
+trait ConnWhenExt: Sized {
+    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
+        if cond { f(self) } else { self }
+    }
+    fn when_some<T>(self, opt: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
+        match opt {
+            Some(v) => f(self, v),
+            None => self,
+        }
+    }
+}
+
+impl ConnWhenExt for gpui_kit::Div {}
+impl ConnWhenExt for Button {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mdd_core::SshTunnelSummary;
+
+    #[test]
+    fn builds_structured_jdbc_urls_for_major_dialects() {
+        assert_eq!(
+            build_structured_jdbc_url(DbType::PostgreSql, "db.local", "5432", "app"),
+            "jdbc:postgresql://db.local:5432/app"
+        );
+        assert_eq!(
+            build_structured_jdbc_url(DbType::SqlServer, "ms.local", "1433", "sales"),
+            "jdbc:sqlserver://ms.local:1433;databaseName=sales"
+        );
+        assert_eq!(
+            build_structured_jdbc_url(DbType::Sqlite, "", "", "/tmp/my.db"),
+            "jdbc:sqlite:/tmp/my.db"
+        );
+    }
+
+    #[test]
+    fn filters_connections_by_keyword_env_and_group() {
+        let p = ConnectionProfile {
+            id: 1,
+            name: "prod-pg".into(),
+            db_type: DbType::PostgreSql,
+            jdbc_url: "jdbc:postgresql://10.0.0.1:5432/shop".into(),
+            username: "admin".into(),
+            environment: Environment::Prod,
+            readonly: false,
+            group_name: Some("核心业务".into()),
+            tags: vec!["orders".into()],
+            default_schema: None,
+            init_sql: None,
+            description: None,
+            ssh: SshTunnelSummary::default(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let list = vec![p];
+        assert_eq!(filter_connections(&list, "shop", Some(Environment::Prod), "核心").len(), 1);
+        assert_eq!(filter_connections(&list, "shop", Some(Environment::Dev), "").len(), 0);
+        assert_eq!(filter_connections(&list, "", None, "orders").len(), 1);
+    }
+}

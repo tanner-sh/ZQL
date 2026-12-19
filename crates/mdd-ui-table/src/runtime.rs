@@ -1,0 +1,86 @@
+use gpui_kit::{AsyncWindowContext, Entity, WeakEntity, Window};
+use mdd_core::{ConnectionProfile, Environment, MddError, MddResult};
+use mdd_ui_shell::{AppState, ConfirmationPrompt, ConfirmationResult};
+use std::future::Future;
+use std::sync::OnceLock;
+use tokio::runtime::{Handle, Runtime};
+
+static FALLBACK_RT: OnceLock<Runtime> = OnceLock::new();
+
+/// Obtain the active Tokio runtime handle, or fall back to a shared multi-threaded runtime.
+pub fn tokio_handle() -> Handle {
+    if let Ok(handle) = Handle::try_current() {
+        return handle;
+    }
+    FALLBACK_RT
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_name("mdd-ui-table-tokio")
+                .build()
+                .expect("failed to start mdd-ui-table tokio runtime")
+        })
+        .handle()
+        .clone()
+}
+
+/// Run an async `Send + 'static` future on Tokio and await its result safely from GPUI's executor.
+pub async fn run_on_tokio<F, T>(fut: F) -> T
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let handle = tokio_handle();
+    handle
+        .spawn(fut)
+        .await
+        .expect("background engine task panicked")
+}
+
+/// Prompt the user via `AppState::open_confirmation` and await their typed confirmation response.
+pub async fn request_confirmation(
+    app_state: Entity<AppState>,
+    prompt: ConfirmationPrompt,
+    cx: &mut AsyncWindowContext,
+) -> Option<ConfirmationResult> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app_state.update(cx, |state, cx| {
+        state.open_confirmation(prompt, tx, cx);
+    });
+    rx.await.ok().flatten()
+}
+
+/// If the target connection is `Environment::Prod`, request exact-name confirmation from the user.
+/// Returns `Ok(None)` for non-prod connections, `Ok(Some(name))` when confirmed, or `Err` if cancelled.
+pub async fn ensure_production_confirmation(
+    app_state: Entity<AppState>,
+    profile: Option<ConnectionProfile>,
+    action_label: impl Into<String>,
+    detail: Option<String>,
+    cx: &mut AsyncWindowContext,
+) -> MddResult<Option<String>> {
+    let Some(conn) = profile else {
+        return Ok(None);
+    };
+    if conn.environment != Environment::Prod {
+        return Ok(None);
+    }
+    let prompt = ConfirmationPrompt::Production {
+        connection_name: conn.name.clone(),
+        action_label: action_label.into(),
+        detail,
+    };
+    match request_confirmation(app_state, prompt, cx).await {
+        Some(res) => Ok(Some(res.typed_text)),
+        None => Err(MddError::bad_request("已取消生产环境操作。")),
+    }
+}
+
+/// Helper to safely update a weak entity from an async GPUI task.
+pub fn update_weak<T: 'static>(
+    weak: &WeakEntity<T>,
+    cx: &mut AsyncWindowContext,
+    f: impl FnOnce(&mut T, &mut Window, &mut gpui_kit::Context<T>),
+) {
+    let _ = weak.update_in(cx, f);
+}

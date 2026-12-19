@@ -1,6 +1,9 @@
-use mdd_core::enums::DbType;
+use mdd_cli::run_from_args;
 
-fn main() {
-    let _ = DbType::Sqlite;
-    println!("mdd CLI bootstrap");
+#[tokio::main]
+#[allow(deprecated)]
+async fn main() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let code = run_from_args(std::env::args_os()).await;
+    std::process::exit(code.as_i32());
 }

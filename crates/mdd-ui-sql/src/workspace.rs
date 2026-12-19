@@ -1,0 +1,1186 @@
+use crate::{
+    drawers::{SqlFileExecutionDrawer, SqlHistoryDrawer, SqlSnippetDrawer},
+    editor::SqlEditorView,
+    export_modal::SqlExportModal,
+    params_modal::SqlParameterModal,
+    result_grid::ResultGridView,
+};
+use gpui_kit::{
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, Styled as _, Subscription, Window,
+    assets::IconName,
+    component::{
+        Disableable as _, Sizable as _,
+        button::{Button, ButtonVariants as _},
+    },
+    div, px,
+};
+use mdd_core::{
+    CellValue, DbType, ErrorCode, ScriptEofAction, ScriptTransactionMode, StatusKind, TableQuery,
+    WorkspaceStatus,
+};
+use mdd_dialects::SqlParameters;
+use mdd_engine::{
+    EngineHub, SqlExecuteRequest, SqlPageRequest, SqlScriptRequest, SqlTransactionInfo,
+};
+use mdd_ui_shell::{
+    AppState, ConfirmationPrompt, DocumentTabId, FONT_XS, HeaderDockAction, HeaderDockState,
+    PaneResizer, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent,
+    shortcuts::{ExecuteSql, FormatSql},
+};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResultsPaneMode {
+    Normal,
+    Collapsed,
+    Maximized,
+}
+
+/// Complete SQL Workbench view bound to a `DocumentTabId::Sql`:
+/// combines `SqlEditorView`, `ResultGridView` (Grid / Chart / Explain / ScriptLog),
+/// manual transaction controls, `:param` modal, Production/Unscoped confirmation gates,
+/// 6-format Export modal, and History / Snippet / Large SQL File drawers.
+pub struct SqlWorkspaceView {
+    pub tab_id: DocumentTabId,
+    pub connection_id: i64,
+    pub execution_schema: Option<String>,
+    engine: Arc<EngineHub>,
+    app_state: Entity<AppState>,
+
+    pub editor: Entity<SqlEditorView>,
+    pub results: Entity<ResultGridView>,
+    pub param_modal: Entity<SqlParameterModal>,
+    pub export_modal: Entity<SqlExportModal>,
+    pub history_drawer: Entity<SqlHistoryDrawer>,
+    pub snippet_drawer: Entity<SqlSnippetDrawer>,
+    pub file_drawer: Entity<SqlFileExecutionDrawer>,
+
+    pub results_mode: ResultsPaneMode,
+    pub editor_height: f32,
+    pub running: bool,
+    pub active_exec_id: Option<String>,
+    pub started_at: Option<Instant>,
+    pub active_tx: Option<SqlTransactionInfo>,
+    pub last_executed_sql: String,
+    pub last_params: HashMap<String, CellValue>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SqlWorkspaceView {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        tab_id: DocumentTabId,
+        connection_id: i64,
+        execution_schema: Option<String>,
+        initial_sql: Option<String>,
+        engine: Arc<EngineHub>,
+        app_state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let editor = cx.new(|cx| {
+            SqlEditorView::new(
+                connection_id,
+                execution_schema.clone(),
+                engine.clone(),
+                app_state.clone(),
+                initial_sql,
+                window,
+                cx,
+            )
+        });
+        let results =
+            cx.new(|cx| ResultGridView::new(engine.clone(), app_state.clone(), window, cx));
+        let param_modal = cx.new(|cx| SqlParameterModal::new(app_state.clone(), cx));
+        let export_modal =
+            cx.new(|cx| SqlExportModal::new(engine.clone(), app_state.clone(), window, cx));
+        let history_drawer =
+            cx.new(|cx| SqlHistoryDrawer::new(engine.clone(), app_state.clone(), window, cx));
+        let snippet_drawer =
+            cx.new(|cx| SqlSnippetDrawer::new(engine.clone(), app_state.clone(), window, cx));
+        let file_drawer =
+            cx.new(|cx| SqlFileExecutionDrawer::new(engine.clone(), app_state.clone(), window, cx));
+
+        // Wire history/snippet load callbacks back into editor
+        let ed_for_hist = editor.clone();
+        history_drawer.update(cx, |d, _| {
+            d.on_load_sql = Some(Rc::new(move |sql, window, cx| {
+                ed_for_hist.update(cx, |ed, cx| ed.set_sql(sql, window, cx));
+            }));
+        });
+        let ed_for_snip = editor.clone();
+        snippet_drawer.update(cx, |d, _| {
+            d.on_insert_sql = Some(Rc::new(move |sql, window, cx| {
+                ed_for_snip.update(cx, |ed, cx| ed.insert_text(sql, window, cx));
+            }));
+        });
+
+        // Wire ResultGrid Retry / Page (with pushdown TableQuery) / Export callbacks
+        let this_weak = cx.weak_entity();
+        results.update(cx, |r, _| {
+            let w1 = this_weak.clone();
+            r.on_retry = Some(Arc::new(move |window, cx| {
+                let _ = w1.update(cx, |this, cx| this.trigger_execute(false, window, cx));
+            }));
+            let w2 = this_weak.clone();
+            r.on_page = Some(Arc::new(move |offset, query, _window, cx| {
+                let _ = w2.update(cx, |this, cx| this.load_page(offset, query, cx));
+            }));
+            let w3 = this_weak.clone();
+            r.on_export = Some(Arc::new(move |window, cx| {
+                let _ = w3.update(cx, |this, cx| this.open_export_modal(window, cx));
+            }));
+        });
+
+        let tid_for_sub = tab_id.clone();
+        let app_sub = cx.subscribe_in(&app_state, window, move |this, _, ev: &WorkbenchEvent, window, cx| {
+            match ev {
+                WorkbenchEvent::SelectTabSchema { tab_id, schema } if tab_id == &tid_for_sub => {
+                    if this.active_tx.is_some() {
+                        // Lock execution schema while a manual transaction is open
+                        let locked = this.execution_schema.clone();
+                        let tid = this.tab_id.clone();
+                        this.app_state.update(cx, |s, cx| {
+                            if let Some(tab) = s.tabs.iter_mut().find(|t| t.id == tid) {
+                                tab.execution_schema = locked;
+                            }
+                            s.set_status(
+                                WorkspaceStatus {
+                                    kind: StatusKind::Error,
+                                    text: "手动事务进行中，已锁定执行 Schema，请先提交或回滚事务"
+                                        .to_string(),
+                                    detail: None,
+                                },
+                                cx,
+                            );
+                        });
+                    } else {
+                        this.execution_schema = schema.clone();
+                        let sc = schema.clone();
+                        this.editor
+                            .update(cx, |ed, cx| ed.set_execution_schema(sc, cx));
+                    }
+                    cx.notify();
+                }
+                WorkbenchEvent::ActivateTab(id) if id == &tid_for_sub => {
+                    this.sync_header_dock(cx);
+                    this.editor
+                        .update(cx, |ed, cx| ed.recompute_intelligence(cx));
+                    cx.notify();
+                }
+                WorkbenchEvent::HeaderDockActionClicked(action_id)
+                    if this.app_state.read(cx).active_tab_id.as_ref() == Some(&this.tab_id) =>
+                {
+                    match action_id.as_str() {
+                        "sql.run" => this.trigger_execute(false, window, cx),
+                        "sql.script" => this.trigger_execute(true, window, cx),
+                        "sql.explain" => this.trigger_explain(cx),
+                        "sql.format" => this.format_sql(window, cx),
+                        "sql.cancel" => this.cancel_execution(cx),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        });
+
+        let app_obs = cx.observe(&app_state, |_, _, cx| cx.notify());
+
+        let view = Self {
+            tab_id,
+            connection_id,
+            execution_schema,
+            engine,
+            app_state,
+            editor,
+            results,
+            param_modal,
+            export_modal,
+            history_drawer,
+            snippet_drawer,
+            file_drawer,
+            results_mode: ResultsPaneMode::Normal,
+            editor_height: 260.0,
+            running: false,
+            active_exec_id: None,
+            started_at: None,
+            active_tx: None,
+            last_executed_sql: String::new(),
+            last_params: HashMap::new(),
+            _subscriptions: vec![app_sub, app_obs],
+        };
+        view.sync_header_dock(cx);
+        view
+    }
+
+    fn db_type(&self, cx: &gpui_kit::App) -> DbType {
+        self.app_state
+            .read(cx)
+            .connection_by_id(self.connection_id)
+            .map(|c| c.db_type)
+            .unwrap_or(DbType::Sqlite)
+    }
+
+    fn sync_header_dock(&self, cx: &mut Context<Self>) {
+        if self.app_state.read(cx).active_tab_id.as_ref() != Some(&self.tab_id) {
+            return;
+        }
+        let mut actions = vec![
+            HeaderDockAction {
+                id: "sql.run".into(),
+                label: "执行".into(),
+                shortcut: Some("⌘↵".into()),
+                primary: true,
+                danger: false,
+                disabled: self.running,
+            },
+            HeaderDockAction {
+                id: "sql.script".into(),
+                label: "执行脚本".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: self.running,
+            },
+            HeaderDockAction {
+                id: "sql.explain".into(),
+                label: "执行计划".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: self.running,
+            },
+            HeaderDockAction {
+                id: "sql.format".into(),
+                label: "格式化".into(),
+                shortcut: Some("⌘⇧F".into()),
+                primary: false,
+                danger: false,
+                disabled: false,
+            },
+        ];
+        if self.running {
+            actions.push(HeaderDockAction {
+                id: "sql.cancel".into(),
+                label: "取消".into(),
+                shortcut: None,
+                primary: false,
+                danger: true,
+                disabled: false,
+            });
+        }
+        let badge_text = self
+            .active_tx
+            .as_ref()
+            .map(|tx| format!("事务中 ({} 条)", tx.statement_count));
+
+        self.app_state.update(cx, |s, _| {
+            s.header_dock = HeaderDockState {
+                actions,
+                badge_text,
+            };
+        });
+    }
+
+    pub fn format_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let db_type = self.db_type(cx);
+        self.editor
+            .update(cx, |ed, cx| ed.format_sql(db_type, window, cx));
+    }
+
+    pub fn trigger_execute(&mut self, as_script: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        let sql = self.editor.read(cx).selected_or_all_sql(cx);
+        if sql.trim().is_empty() {
+            return;
+        }
+
+        // Check for `:param` placeholders first (single query mode)
+        if !as_script {
+            let param_names = SqlParameters::parse(&sql);
+            if !param_names.is_empty() {
+                let this_weak = cx.weak_entity();
+                let defaults: HashMap<String, String> = self
+                    .last_params
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.as_display_string()))
+                    .collect();
+                let sql_owned = sql.clone();
+                self.param_modal.update(cx, |modal, cx| {
+                    modal.open_for_params(
+                        &param_names,
+                        &defaults,
+                        move |params, _window, cx| {
+                            let _ = this_weak.update(cx, |this, cx| {
+                                this.last_params = params.clone();
+                                this.execute_with_confirmations(
+                                    sql_owned.clone(),
+                                    false,
+                                    Some(params),
+                                    None,
+                                    false,
+                                    cx,
+                                );
+                            });
+                        },
+                        window,
+                        cx,
+                    );
+                });
+                return;
+            }
+        }
+
+        self.execute_with_confirmations(sql, as_script, None, None, false, cx);
+    }
+
+    fn execute_with_confirmations(
+        &mut self,
+        sql: String,
+        as_script: bool,
+        params: Option<HashMap<String, CellValue>>,
+        prod_confirm: Option<String>,
+        unscoped_confirm: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let exec_id = format!("sql-{}", uuid::Uuid::new_v4().simple());
+        self.running = true;
+        self.active_exec_id = Some(exec_id.clone());
+        self.started_at = Some(Instant::now());
+        self.last_executed_sql = sql.clone();
+        self.results.update(cx, |r, cx| {
+            r.loading = true;
+            cx.notify();
+        });
+        self.sync_header_dock(cx);
+        cx.notify();
+
+        let engine = self.engine.clone();
+        let app_state = self.app_state.clone();
+        let conn_id = self.connection_id;
+        let schema = self.execution_schema.clone();
+        let delimiter = self.editor.read(cx).delimiter.clone();
+        let active_tx_id = self.active_tx.as_ref().map(|t| t.id.clone());
+        let conn_name = app_state
+            .read(cx)
+            .connection_by_id(conn_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| format!("conn#{conn_id}"));
+
+        cx.spawn(async move |this, cx| {
+            enum ExecOutcome {
+                Single(mdd_core::SqlResult),
+                Script(mdd_engine::SqlScriptResponse),
+                Tx(mdd_engine::SqlTransactionScriptResponse),
+                Err(mdd_core::MddError),
+            }
+
+            let sql_clone = sql.clone();
+            let params_clone = params.clone();
+            let schema_clone = schema.clone();
+            let prod_for_req = prod_confirm.clone();
+            let outcome = tokio::runtime::Handle::current()
+                .spawn(async move {
+                    if let Some(tx_id) = active_tx_id {
+                        match engine
+                            .sql
+                            .execute_in_transaction(&tx_id, &sql_clone, "desktop", unscoped_confirm)
+                            .await
+                        {
+                            Ok(resp) => ExecOutcome::Tx(resp),
+                            Err(e) => ExecOutcome::Err(e),
+                        }
+                    } else if as_script {
+                        let req = SqlScriptRequest {
+                            connection_id: conn_id,
+                            schema_name: schema_clone,
+                            script: sql_clone,
+                            delimiter,
+                            execution_id: Some(exec_id),
+                            max_rows: Some(500),
+                            timeout_secs: Some(60),
+                            transaction_mode: ScriptTransactionMode::Autocommit,
+                            end_of_file_action: ScriptEofAction::Rollback,
+                            production_confirmation: prod_for_req,
+                            unscoped_mutation_confirmed: unscoped_confirm,
+                            actor: Some("desktop".to_string()),
+                        };
+                        match engine.sql.execute_script(&req).await {
+                            Ok(resp) => ExecOutcome::Script(resp),
+                            Err(e) => ExecOutcome::Err(e),
+                        }
+                    } else {
+                        let req = SqlExecuteRequest {
+                            connection_id: conn_id,
+                            schema_name: schema_clone,
+                            sql: sql_clone,
+                            execution_id: Some(exec_id),
+                            max_rows: Some(500),
+                            timeout_secs: Some(60),
+                            params: params_clone,
+                            production_confirmation: prod_for_req,
+                            unscoped_mutation_confirmed: unscoped_confirm,
+                            actor: Some("desktop".to_string()),
+                        };
+                        match engine.sql.execute(&req, false).await {
+                            Ok(res) => ExecOutcome::Single(res),
+                            Err(e) => ExecOutcome::Err(e),
+                        }
+                    }
+                })
+                .await;
+
+            match outcome {
+                Ok(ExecOutcome::Single(res)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.running = false;
+                        this.active_exec_id = None;
+                        let rows = res.rows.len();
+                        let ms = res.elapsed_ms;
+                        this.results.update(cx, |r, cx| {
+                            r.set_single_result(conn_id, schema.clone(), res, cx);
+                        });
+                        app_state.update(cx, |s, cx| {
+                            s.set_status(
+                                WorkspaceStatus {
+                                    kind: StatusKind::Success,
+                                    text: format!("查询完成 · {rows} 行 · {ms} ms"),
+                                    detail: None,
+                                },
+                                cx,
+                            );
+                        });
+                        this.sync_header_dock(cx);
+                        cx.notify();
+                    });
+                }
+                Ok(ExecOutcome::Script(resp)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.running = false;
+                        this.active_exec_id = None;
+                        let count = resp.executed_count;
+                        let ms = resp.elapsed_ms;
+                        this.results.update(cx, |r, cx| {
+                            r.set_script_results(conn_id, schema.clone(), resp.results, cx);
+                        });
+                        if resp.metadata_changed {
+                            app_state.update(cx, |_, cx| {
+                                cx.emit(WorkbenchEvent::MetadataInvalidated {
+                                    connection_id: conn_id,
+                                    schema: schema.clone(),
+                                });
+                            });
+                        }
+                        app_state.update(cx, |s, cx| {
+                            s.set_status(
+                                WorkspaceStatus {
+                                    kind: StatusKind::Success,
+                                    text: format!("脚本执行完成 · {count} 条语句 · {ms} ms"),
+                                    detail: None,
+                                },
+                                cx,
+                            );
+                        });
+                        this.sync_header_dock(cx);
+                        cx.notify();
+                    });
+                }
+                Ok(ExecOutcome::Tx(resp)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.running = false;
+                        this.active_exec_id = None;
+                        this.active_tx = Some(resp.transaction);
+                        this.results.update(cx, |r, cx| {
+                            r.set_script_results(conn_id, schema.clone(), resp.results, cx);
+                        });
+                        this.sync_header_dock(cx);
+                        cx.notify();
+                    });
+                }
+                Ok(ExecOutcome::Err(err))
+                    if err.code == ErrorCode::ProductionConfirmationRequired
+                        || err.code == ErrorCode::UnscopedMutationConfirmationRequired =>
+                {
+                    let prompt = if err.code == ErrorCode::ProductionConfirmationRequired {
+                        ConfirmationPrompt::Production {
+                            connection_name: err
+                                .confirmation_text
+                                .clone()
+                                .unwrap_or_else(|| conn_name.clone()),
+                            action_label: "执行 SQL".to_string(),
+                            detail: Some(err.message.clone()),
+                        }
+                    } else {
+                        ConfirmationPrompt::UnscopedMutation {
+                            connection_name: conn_name.clone(),
+                            statements: if err.statements.is_empty() {
+                                vec![sql.clone()]
+                            } else {
+                                err.statements.clone()
+                            },
+                        }
+                    };
+
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let _ = this.update(cx, |this, cx| {
+                        this.running = false;
+                        this.active_exec_id = None;
+                        this.results.update(cx, |r, cx| {
+                            r.loading = false;
+                            cx.notify();
+                        });
+                        app_state.update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
+                        this.sync_header_dock(cx);
+                        cx.notify();
+                    });
+
+                    if let Ok(Some(confirmed)) = rx.await {
+                        let _ = this.update(cx, |this, cx| {
+                            let (next_prod, next_unscoped) =
+                                if err.code == ErrorCode::ProductionConfirmationRequired {
+                                    (Some(confirmed.typed_text), unscoped_confirm)
+                                } else {
+                                    // Preserve prior prod_confirm when confirming unscoped mutation
+                                    (prod_confirm, true)
+                                };
+                            this.execute_with_confirmations(
+                                sql,
+                                as_script,
+                                params,
+                                next_prod,
+                                next_unscoped,
+                                cx,
+                            );
+                        });
+                    }
+                }
+                Ok(ExecOutcome::Err(err)) => {
+                    let msg = format!("[{}] {}", err.code, err.message);
+                    let _ = this.update(cx, |this, cx| {
+                        this.running = false;
+                        this.active_exec_id = None;
+                        this.results.update(cx, |r, cx| r.set_error(msg.clone(), cx));
+                        app_state.update(cx, |s, cx| {
+                            s.push_error("SQL 工作区", Some(err.code.to_string()), err.message, cx);
+                        });
+                        this.sync_header_dock(cx);
+                        cx.notify();
+                    });
+                }
+                Err(e) => {
+                    let msg = format!("执行任务异常: {e}");
+                    let _ = this.update(cx, |this, cx| {
+                        this.running = false;
+                        this.active_exec_id = None;
+                        this.results.update(cx, |r, cx| r.set_error(msg, cx));
+                        this.sync_header_dock(cx);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn trigger_explain(&mut self, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        let sql = self.editor.read(cx).selected_or_all_sql(cx);
+        if sql.trim().is_empty() {
+            return;
+        }
+        self.run_explain(sql, None, cx);
+    }
+
+    fn run_explain(&mut self, sql: String, prod_confirm: Option<String>, cx: &mut Context<Self>) {
+        self.running = true;
+        self.results.update(cx, |r, cx| {
+            r.loading = true;
+            cx.notify();
+        });
+        self.sync_header_dock(cx);
+        let engine = self.engine.clone();
+        let app_state = self.app_state.clone();
+        let conn_id = self.connection_id;
+        let conn_name = app_state
+            .read(cx)
+            .connection_by_id(conn_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| format!("conn#{conn_id}"));
+        let req = SqlExecuteRequest {
+            connection_id: conn_id,
+            schema_name: self.execution_schema.clone(),
+            sql: sql.clone(),
+            production_confirmation: prod_confirm,
+            actor: Some("desktop".to_string()),
+            ..Default::default()
+        };
+        cx.spawn(async move |this, cx| {
+            let outcome = tokio::runtime::Handle::current()
+                .spawn(async move { engine.sql.explain(&req).await })
+                .await;
+            match outcome {
+                Ok(Ok(resp)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.running = false;
+                        this.results.update(cx, |r, cx| r.set_explain(resp, cx));
+                        this.sync_header_dock(cx);
+                        cx.notify();
+                    });
+                }
+                Ok(Err(e)) if e.code == ErrorCode::ProductionConfirmationRequired => {
+                    let prompt = ConfirmationPrompt::Production {
+                        connection_name: e
+                            .confirmation_text
+                            .clone()
+                            .unwrap_or_else(|| conn_name.clone()),
+                        action_label: "分析执行计划 (EXPLAIN)".to_string(),
+                        detail: Some(e.message.clone()),
+                    };
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let _ = this.update(cx, |this, cx| {
+                        this.running = false;
+                        this.results.update(cx, |r, cx| {
+                            r.loading = false;
+                            cx.notify();
+                        });
+                        app_state.update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
+                        this.sync_header_dock(cx);
+                        cx.notify();
+                    });
+                    if let Ok(Some(confirmed)) = rx.await {
+                        let _ = this.update(cx, |this, cx| {
+                            this.run_explain(sql, Some(confirmed.typed_text), cx);
+                        });
+                    }
+                }
+                Ok(Err(e)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.running = false;
+                        this.results.update(cx, |r, cx| {
+                            r.set_error(format!("[{}] {}", e.code, e.message), cx)
+                        });
+                        this.sync_header_dock(cx);
+                        cx.notify();
+                    });
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.running = false;
+                        this.results
+                            .update(cx, |r, cx| r.set_error(format!("EXPLAIN 失败: {e}"), cx));
+                        this.sync_header_dock(cx);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn load_page(&mut self, offset: usize, query: TableQuery, cx: &mut Context<Self>) {
+        if self.last_executed_sql.trim().is_empty() || self.running {
+            return;
+        }
+        self.load_page_with_confirm(offset, query, None, cx);
+    }
+
+    fn load_page_with_confirm(
+        &mut self,
+        offset: usize,
+        query: TableQuery,
+        prod_confirm: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.running = true;
+        self.results.update(cx, |r, cx| {
+            r.loading = true;
+            cx.notify();
+        });
+        self.sync_header_dock(cx);
+        let engine = self.engine.clone();
+        let app_state = self.app_state.clone();
+        let conn_id = self.connection_id;
+        let schema = self.execution_schema.clone();
+        let conn_name = app_state
+            .read(cx)
+            .connection_by_id(conn_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| format!("conn#{conn_id}"));
+        let req = SqlPageRequest {
+            connection_id: conn_id,
+            schema_name: schema.clone(),
+            sql: self.last_executed_sql.clone(),
+            offset,
+            page_size: 500,
+            query: query.clone(),
+            params: (!self.last_params.is_empty()).then(|| self.last_params.clone()),
+            execution_id: None,
+            production_confirmation: prod_confirm,
+            actor: Some("desktop".to_string()),
+        };
+        cx.spawn(async move |this, cx| {
+            let outcome = tokio::runtime::Handle::current()
+                .spawn(async move { engine.sql.query_page(&req).await })
+                .await;
+            match outcome {
+                Ok(Ok(res)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.running = false;
+                        this.results
+                            .update(cx, |r, cx| r.set_page_result(conn_id, schema, res, cx));
+                        this.sync_header_dock(cx);
+                        cx.notify();
+                    });
+                }
+                Ok(Err(e)) if e.code == ErrorCode::ProductionConfirmationRequired => {
+                    let prompt = ConfirmationPrompt::Production {
+                        connection_name: e
+                            .confirmation_text
+                            .clone()
+                            .unwrap_or_else(|| conn_name.clone()),
+                        action_label: "分页/筛选查询结果".to_string(),
+                        detail: Some(e.message.clone()),
+                    };
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let _ = this.update(cx, |this, cx| {
+                        this.running = false;
+                        this.results.update(cx, |r, cx| {
+                            r.loading = false;
+                            cx.notify();
+                        });
+                        app_state.update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
+                        this.sync_header_dock(cx);
+                        cx.notify();
+                    });
+                    if let Ok(Some(confirmed)) = rx.await {
+                        let _ = this.update(cx, |this, cx| {
+                            this.load_page_with_confirm(
+                                offset,
+                                query,
+                                Some(confirmed.typed_text),
+                                cx,
+                            );
+                        });
+                    }
+                }
+                Ok(Err(e)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.running = false;
+                        this.results.update(cx, |r, cx| {
+                            r.set_error(format!("[{}] {}", e.code, e.message), cx)
+                        });
+                        this.sync_header_dock(cx);
+                        cx.notify();
+                    });
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.running = false;
+                        this.results
+                            .update(cx, |r, cx| r.set_error(format!("分页失败: {e}"), cx));
+                        this.sync_header_dock(cx);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn cancel_execution(&mut self, cx: &mut Context<Self>) {
+        if let Some(eid) = self.active_exec_id.take() {
+            let engine = self.engine.clone();
+            tokio::runtime::Handle::current().spawn(async move {
+                let _ = engine.sql.cancel(&eid).await;
+            });
+        }
+        self.running = false;
+        self.results.update(cx, |r, cx| {
+            r.loading = false;
+            cx.notify();
+        });
+        self.sync_header_dock(cx);
+        cx.notify();
+    }
+
+    fn begin_tx(&mut self, cx: &mut Context<Self>) {
+        self.begin_tx_with_confirm(None, cx);
+    }
+
+    fn begin_tx_with_confirm(&mut self, prod_confirm: Option<String>, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        let app_state = self.app_state.clone();
+        let conn_id = self.connection_id;
+        let schema = self.execution_schema.clone();
+        let conn_name = app_state
+            .read(cx)
+            .connection_by_id(conn_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| format!("conn#{conn_id}"));
+        cx.spawn(async move |this, cx| {
+            let outcome = tokio::runtime::Handle::current()
+                .spawn(async move {
+                    engine
+                        .sql
+                        .begin_transaction(conn_id, schema, "desktop", prod_confirm.as_deref())
+                        .await
+                })
+                .await;
+            match outcome {
+                Ok(Ok(info)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.active_tx = Some(info);
+                        this.sync_header_dock(cx);
+                        cx.notify();
+                    });
+                }
+                Ok(Err(e)) if e.code == ErrorCode::ProductionConfirmationRequired => {
+                    let prompt = ConfirmationPrompt::Production {
+                        connection_name: e
+                            .confirmation_text
+                            .clone()
+                            .unwrap_or_else(|| conn_name.clone()),
+                        action_label: "开启手动事务".to_string(),
+                        detail: Some(e.message.clone()),
+                    };
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let _ = this.update(cx, |_, cx| {
+                        app_state.update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
+                    });
+                    if let Ok(Some(confirmed)) = rx.await {
+                        let _ = this.update(cx, |this, cx| {
+                            this.begin_tx_with_confirm(Some(confirmed.typed_text), cx);
+                        });
+                    }
+                }
+                Ok(Err(e)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.results.update(cx, |r, cx| {
+                            r.set_error(format!("[{}] {}", e.code, e.message), cx)
+                        });
+                        cx.notify();
+                    });
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.results
+                            .update(cx, |r, cx| r.set_error(format!("开启事务失败: {e}"), cx));
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn finish_tx(&mut self, commit: bool, cx: &mut Context<Self>) {
+        let Some(tx) = self.active_tx.clone() else {
+            return;
+        };
+        let engine = self.engine.clone();
+        let app_state = self.app_state.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = tokio::runtime::Handle::current()
+                .spawn(async move { engine.sql.finish_transaction(&tx.id, commit, "desktop").await })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(Ok(_)) => {
+                        this.active_tx = None;
+                        this.sync_header_dock(cx);
+                        app_state.update(cx, |s, cx| {
+                            s.set_status(
+                                WorkspaceStatus {
+                                    kind: StatusKind::Success,
+                                    text: if commit {
+                                        "手动事务已提交 (COMMIT)".to_string()
+                                    } else {
+                                        "手动事务已回滚 (ROLLBACK)".to_string()
+                                    },
+                                    detail: None,
+                                },
+                                cx,
+                            );
+                        });
+                    }
+                    Ok(Err(e)) => this
+                        .results
+                        .update(cx, |r, cx| r.set_error(format!("[{}] {}", e.code, e.message), cx)),
+                    Err(e) => this
+                        .results
+                        .update(cx, |r, cx| r.set_error(format!("结束事务失败: {e}"), cx)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_export_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(res) = self.results.read(cx).active_result().cloned() else {
+            return;
+        };
+        let sql = if self.last_executed_sql.is_empty() {
+            self.editor.read(cx).sql_text(cx)
+        } else {
+            self.last_executed_sql.clone()
+        };
+        let conn_id = self.connection_id;
+        let schema = self.execution_schema.clone();
+        self.export_modal.update(cx, |m, cx| {
+            m.open_for(conn_id, schema, sql, res, window, cx);
+        });
+    }
+}
+
+impl Render for SqlWorkspaceView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = self.app_state.read(cx).tokens();
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let is_wide = viewport_w >= WIDE_DOCK_BREAKPOINT;
+
+        let mut toolbar = div()
+            .w_full()
+            .px(px(10.0))
+            .py(px(5.0))
+            .bg(ThemeTokens::color(tokens.surface_subtle))
+            .border_b_1()
+            .border_color(ThemeTokens::color(tokens.border))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0));
+
+        // Left action cluster (inline primary actions shown when < 1200px, tx controls always accessible)
+        let mut left = div().flex().items_center().gap(px(6.0));
+        if !is_wide {
+            left = left
+                .child(
+                    Button::new("sql-tb-run")
+                        .primary()
+                        .xsmall()
+                        .icon(IconName::Play)
+                        .label("执行")
+                        .tooltip("执行当前 SQL (⌘↵)")
+                        .disabled(self.running)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.trigger_execute(false, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("sql-tb-script")
+                        .ghost()
+                        .xsmall()
+                        .label("执行脚本")
+                        .disabled(self.running)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.trigger_execute(true, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("sql-tb-explain")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Zap)
+                        .label("执行计划")
+                        .disabled(self.running)
+                        .on_click(cx.listener(|this, _, _, cx| this.trigger_explain(cx))),
+                )
+                .child(
+                    Button::new("sql-tb-format")
+                        .ghost()
+                        .xsmall()
+                        .label("格式化")
+                        .on_click(cx.listener(|this, _, window, cx| this.format_sql(window, cx))),
+                );
+            if self.running {
+                left = left.child(
+                    Button::new("sql-tb-cancel")
+                        .danger()
+                        .xsmall()
+                        .icon(IconName::Square)
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_execution(cx))),
+                );
+            }
+        }
+
+        // Manual transaction controls
+        if let Some(ref tx) = self.active_tx {
+            let lock_schema = tx
+                .schema_name
+                .as_deref()
+                .map(|s| format!(" · 锁定 {s}"))
+                .unwrap_or_default();
+            left = left
+                .child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(ThemeTokens::radius_sm())
+                        .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
+                        .text_size(px(FONT_XS))
+                        .text_color(ThemeTokens::color(tokens.warning))
+                        .child(format!("事务中 ({} 条{lock_schema})", tx.statement_count)),
+                )
+                .child(
+                    Button::new("sql-tx-commit")
+                        .primary()
+                        .xsmall()
+                        .label("提交")
+                        .on_click(cx.listener(|this, _, _, cx| this.finish_tx(true, cx))),
+                )
+                .child(
+                    Button::new("sql-tx-rollback")
+                        .danger()
+                        .xsmall()
+                        .label("回滚")
+                        .on_click(cx.listener(|this, _, _, cx| this.finish_tx(false, cx))),
+                );
+        } else {
+            left = left.child(
+                Button::new("sql-tx-begin")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Lock)
+                    .label("开启事务")
+                    .on_click(cx.listener(|this, _, _, cx| this.begin_tx(cx))),
+            );
+        }
+
+        // Right cluster: Drawers + Results layout mode
+        let right = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                Button::new("sql-open-history")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Clock)
+                    .label("历史")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let cid = Some(this.connection_id);
+                        this.history_drawer.update(cx, |d, cx| d.open(cid, cx));
+                    })),
+            )
+            .child(
+                Button::new("sql-open-snippets")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::BookOpen)
+                    .label("片段")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.snippet_drawer.update(cx, |d, cx| d.open(cx));
+                    })),
+            )
+            .child(
+                Button::new("sql-open-files")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::FileCode)
+                    .label("大文件")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let cid = this.connection_id;
+                        let sc = this.execution_schema.clone();
+                        this.file_drawer.update(cx, |d, cx| d.open(cid, sc, cx));
+                    })),
+            )
+            .child(
+                Button::new("sql-res-mode")
+                    .ghost()
+                    .xsmall()
+                    .icon(match self.results_mode {
+                        ResultsPaneMode::Maximized => IconName::Minimize2,
+                        _ => IconName::Maximize2,
+                    })
+                    .tooltip("切换结果区布局 (标准 / 折叠 / 最大化)")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.results_mode = match this.results_mode {
+                            ResultsPaneMode::Normal => ResultsPaneMode::Maximized,
+                            ResultsPaneMode::Maximized => ResultsPaneMode::Collapsed,
+                            ResultsPaneMode::Collapsed => ResultsPaneMode::Normal,
+                        };
+                        cx.notify();
+                    })),
+            );
+
+        toolbar = toolbar.child(left).child(right);
+
+        let split_body = match self.results_mode {
+            ResultsPaneMode::Collapsed => div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(self.editor.clone())
+                .into_any_element(),
+            ResultsPaneMode::Maximized => div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(self.results.clone())
+                .into_any_element(),
+            ResultsPaneMode::Normal => div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(self.editor_height))
+                        .w_full()
+                        .flex_shrink_0()
+                        .child(self.editor.clone()),
+                )
+                .child(PaneResizer::horizontal(
+                    "sql-split-resizer",
+                    &tokens,
+                    cx.listener(|this, _, _, cx| {
+                        // Quick step adjust on click; drag handled at workbench level if desired
+                        this.editor_height = if this.editor_height > 280.0 {
+                            220.0
+                        } else {
+                            320.0
+                        };
+                        cx.notify();
+                    }),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(self.results.clone()),
+                )
+                .into_any_element(),
+        };
+
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .on_action(cx.listener(|this, _: &ExecuteSql, window, cx| {
+                this.trigger_execute(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FormatSql, window, cx| {
+                this.format_sql(window, cx);
+            }))
+            .child(toolbar)
+            .child(split_body)
+            .child(self.param_modal.clone())
+            .child(self.export_modal.clone())
+            .child(self.history_drawer.clone())
+            .child(self.snippet_drawer.clone())
+            .child(self.file_drawer.clone())
+    }
+}

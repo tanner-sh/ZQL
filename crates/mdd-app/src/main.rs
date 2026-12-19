@@ -1,48 +1,131 @@
-use gpui_kit::{component::label::Label, *};
+#![allow(clippy::result_large_err)]
 
-struct BootstrapView;
+mod app;
+mod menus;
+mod runtime;
+mod workbench;
 
-impl Render for BootstrapView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(Label::new("MyDataDev GPUI Workspace"))
-    }
-}
+use runtime::DesktopRuntime;
 
 fn main() {
+    // Must be installed before any TLS connection (mysql_async / tokio-postgres-rustls / tiberius / suppaftp)
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let _ = (
-        std::any::type_name::<mdd_core::enums::DbType>(),
-        std::any::type_name::<mdd_store::mdd_core::enums::DbType>(),
-        std::any::type_name::<mdd_dialects::mdd_core::enums::DbType>(),
-        std::any::type_name::<mdd_engine::mdd_core::enums::DbType>(),
-        std::any::type_name::<mdd_ops::mdd_core::enums::DbType>(),
-        std::any::type_name::<mdd_server::mdd_core::enums::DbType>(),
-        std::any::type_name::<mdd_ui_shell::mdd_core::enums::DbType>(),
-        std::any::type_name::<mdd_ui_sql::mdd_core::enums::DbType>(),
-        std::any::type_name::<mdd_ui_table::mdd_core::enums::DbType>(),
-        std::any::type_name::<mdd_ui_mgmt::mdd_core::enums::DbType>(),
-    );
 
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(|cx: &mut App| {
-            gpui_kit::init(cx);
-            let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                cx,
-                |_window, cx| cx.new(|_| BootstrapView),
-            )
-            .detach_and_log_err(cx);
-            cx.activate(true);
-        });
+    let runtime = match DesktopRuntime::boot() {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("MyDataDev 启动失败 [{}]: {}", err.code, err.message);
+            std::process::exit(1);
+        }
+    };
+
+    app::run_desktop_app(runtime);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+    use mdd_core::ManagementSection;
+    use mdd_store::AppHome;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn cron_due_helper_evaluates_5_and_6_field_schedules_and_timezones() {
+        let start = Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap();
+        let now_due = Utc.with_ymd_and_hms(2026, 6, 1, 10, 5, 10).unwrap();
+        let now_before = Utc.with_ymd_and_hms(2026, 6, 1, 10, 4, 59).unwrap();
+
+        // 5-field cron: every 5 minutes
+        assert!(runtime::is_cron_due("*/5 * * * *", Some("UTC"), None, start, now_due));
+        assert!(!runtime::is_cron_due("*/5 * * * *", Some("UTC"), None, start, now_before));
+
+        // Already ran at 10:05:00 -> should not fire again at 10:05:10
+        let last = Utc.with_ymd_and_hms(2026, 6, 1, 10, 5, 0).unwrap().to_rfc3339();
+        assert!(!runtime::is_cron_due(
+            "*/5 * * * *",
+            Some("UTC"),
+            Some(&last),
+            start,
+            now_due
+        ));
+
+        // Timezone aware: 18:05 Asia/Shanghai == 10:05 UTC
+        assert!(runtime::is_cron_due(
+            "5 18 * * *",
+            Some("Asia/Shanghai"),
+            None,
+            start,
+            now_due
+        ));
+
+        // Invalid cron never fires
+        assert!(!runtime::is_cron_due("not-a-cron", None, None, start, now_due));
+    }
+
+    #[test]
+    fn instance_lock_is_scoped_per_home_and_cleans_up_on_drop() {
+        let dir = std::env::temp_dir().join(format!("mdd-app-lock-{}", uuid::Uuid::new_v4()));
+        let home = AppHome::new(&dir);
+        let lock = runtime::InstanceLock::acquire(&home).expect("acquire lock");
+        let lock_path = lock.path().to_path_buf();
+        assert!(lock_path.exists(), "lock file must exist while held");
+        drop(lock);
+        assert!(!lock_path.exists(), "lock file must be removed on drop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_management_section_handles_aliases() {
+        assert_eq!(
+            menus::parse_management_section("connections"),
+            Some(ManagementSection::Connections)
+        );
+        assert_eq!(
+            menus::parse_management_section("migration"),
+            Some(ManagementSection::DatabaseMigration)
+        );
+        assert_eq!(
+            menus::parse_management_section("schema-snapshots"),
+            Some(ManagementSection::SchemaSnapshots)
+        );
+        assert_eq!(
+            menus::parse_management_section("mcp"),
+            Some(ManagementSection::Mcp)
+        );
+        assert_eq!(menus::parse_management_section("unknown"), None);
+    }
+
+    #[test]
+    fn desktop_runtime_boots_writes_cli_endpoint_and_cleans_up_on_shutdown() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("mdd-app-boot-{}", uuid::Uuid::new_v4()));
+        // SAFETY: serialized by ENV_LOCK in unit test
+        unsafe {
+            std::env::set_var("MYDATADEV_DESKTOP_HOME", &dir);
+            std::env::set_var("MYDATADEV_MASTER_KEY", "mdd-app-unit-test-key");
+            std::env::set_var("MYDATADEV_PORT", "0");
+        }
+
+        let rt = DesktopRuntime::boot().expect("desktop runtime boot");
+        let ep_path = rt.home.cli_endpoint_path();
+        assert!(ep_path.exists(), "cli-endpoint.json must exist after boot");
+        assert!(rt.server_port > 0);
+        assert!(rt.home.db_path().exists(), "sqlite db must be initialized");
+
+        rt.shutdown();
+        assert!(
+            !ep_path.exists(),
+            "cli-endpoint.json must be removed after shutdown"
+        );
+        assert!(
+            !rt.home.runtime_dir().join("app.lock").exists(),
+            "app.lock must be removed after shutdown"
+        );
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

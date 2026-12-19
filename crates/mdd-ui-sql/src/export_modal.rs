@@ -1,0 +1,553 @@
+use gpui_kit::{
+    AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    assets::IconName,
+    component::{
+        Icon, IconName as ComponentIconName, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        input::{Input, InputState},
+    },
+    div, px,
+};
+use mdd_core::{
+    ErrorCode, ExportFormat, SqlResult, StatusKind, WorkspaceStatus,
+    sql_export::{ExportOptions, export_result},
+};
+use mdd_engine::{EngineHub, QueryExportRequest};
+use mdd_ui_shell::{
+    AppState, ConfirmationPrompt, FONT_LG, FONT_SM, FONT_XS, MODAL_FORM_WIDTH, ThemeTokens,
+};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SqlExportScope {
+    LoadedBatch,
+    FullQuery,
+}
+
+/// 6-format SQL Result Export modal (CSV + BOM, JSON, SQL INSERT, XML, Markdown, XLSX)
+/// supporting both current loaded batch and full re-query export.
+pub struct SqlExportModal {
+    engine: Arc<EngineHub>,
+    app_state: Entity<AppState>,
+    open: bool,
+    format: ExportFormat,
+    scope: SqlExportScope,
+    csv_bom: bool,
+    table_input: Entity<InputState>,
+    connection_id: i64,
+    schema_name: Option<String>,
+    sql: String,
+    loaded_result: Option<SqlResult>,
+    exporting: bool,
+    last_message: Option<String>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SqlExportModal {
+    pub fn new(
+        engine: Arc<EngineHub>,
+        app_state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let table_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("目标表名 (SQL INSERT 模式)")
+                .default_value("exported_table")
+        });
+        let obs = cx.observe(&app_state, |_, _, cx| cx.notify());
+        Self {
+            engine,
+            app_state,
+            open: false,
+            format: ExportFormat::Csv,
+            scope: SqlExportScope::LoadedBatch,
+            csv_bom: true,
+            table_input,
+            connection_id: 0,
+            schema_name: None,
+            sql: String::new(),
+            loaded_result: None,
+            exporting: false,
+            last_message: None,
+            _subscriptions: vec![obs],
+        }
+    }
+
+    pub fn open_for(
+        &mut self,
+        connection_id: i64,
+        schema_name: Option<String>,
+        sql: String,
+        result: SqlResult,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.connection_id = connection_id;
+        self.schema_name = schema_name;
+        self.sql = sql;
+        if let Some(ref tbl) = result.edit_table {
+            self.table_input
+                .update(cx, |i, cx| i.set_value(tbl.clone(), window, cx));
+        }
+        self.loaded_result = Some(result);
+        self.exporting = false;
+        self.last_message = None;
+        self.open = true;
+        cx.notify();
+    }
+
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.open = false;
+        cx.notify();
+    }
+
+    fn export_to_file(&mut self, cx: &mut Context<Self>) {
+        let format = self.format;
+        let csv_bom = self.csv_bom;
+        let table_name = {
+            let v = self.table_input.read(cx).value().trim().to_string();
+            if v.is_empty() {
+                "exported_table".to_string()
+            } else {
+                v
+            }
+        };
+        let exports_dir = self.engine.store.home().exports_dir();
+        let _ = std::fs::create_dir_all(&exports_dir);
+        let stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S");
+        let ext = format_ext(format);
+        let file_path = exports_dir.join(format!("sql_export_{stamp}.{ext}"));
+
+        match self.scope {
+            SqlExportScope::LoadedBatch => {
+                let Some(ref res) = self.loaded_result else {
+                    return;
+                };
+                let opts = ExportOptions {
+                    target_table: Some(table_name),
+                    csv_bom,
+                    sheet_name: Some("Results".to_string()),
+                };
+                match export_result(format, &res.columns, &res.rows, &opts) {
+                    Ok(bytes) => {
+                        if let Err(e) = std::fs::write(&file_path, &bytes) {
+                            self.last_message = Some(format!("写入文件失败: {e}"));
+                        } else {
+                            let msg = format!(
+                                "已导出 {} 行 ({} 字节) 到 {}",
+                                res.rows.len(),
+                                bytes.len(),
+                                file_path.display()
+                            );
+                            self.last_message = Some(msg.clone());
+                            self.app_state.update(cx, |s, cx| {
+                                s.set_status(
+                                    WorkspaceStatus {
+                                        kind: StatusKind::Success,
+                                        text: msg,
+                                        detail: None,
+                                    },
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        self.last_message = Some(format!("导出失败: {}", e.message));
+                    }
+                }
+                cx.notify();
+            }
+            SqlExportScope::FullQuery => {
+                self.export_full_query(format, csv_bom, table_name, file_path, None, cx);
+            }
+        }
+    }
+
+    fn export_full_query(
+        &mut self,
+        format: ExportFormat,
+        csv_bom: bool,
+        table_name: String,
+        file_path: PathBuf,
+        prod_confirm: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.exporting = true;
+        self.last_message = Some("正在执行完整查询导出...".to_string());
+        cx.notify();
+        let engine = self.engine.clone();
+        let app_state = self.app_state.clone();
+        let conn_id = self.connection_id;
+        let conn_name = app_state
+            .read(cx)
+            .connection_by_id(conn_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| format!("conn#{conn_id}"));
+        let req = QueryExportRequest {
+            connection_id: conn_id,
+            schema_name: self.schema_name.clone(),
+            sql: self.sql.clone(),
+            format,
+            csv_bom,
+            target_table: Some(table_name.clone()),
+            max_rows: Some(100_000),
+            production_confirmation: prod_confirm,
+            actor: Some("desktop".to_string()),
+        };
+        cx.spawn(async move |this, cx| {
+            let result = tokio::runtime::Handle::current()
+                .spawn(async move { engine.data_edit.export_query(&req).await })
+                .await;
+            match result {
+                Ok(Ok(artifact)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.exporting = false;
+                        if let Err(e) = std::fs::write(&file_path, &artifact.bytes) {
+                            this.last_message = Some(format!("写入文件失败: {e}"));
+                        } else {
+                            let msg = format!(
+                                "完整导出完成：{} 行 -> {}",
+                                artifact.row_count,
+                                file_path.display()
+                            );
+                            this.last_message = Some(msg.clone());
+                            app_state.update(cx, |s, cx| {
+                                s.set_status(
+                                    WorkspaceStatus {
+                                        kind: StatusKind::Success,
+                                        text: msg,
+                                        detail: None,
+                                    },
+                                    cx,
+                                );
+                            });
+                        }
+                        cx.notify();
+                    });
+                }
+                Ok(Err(e)) if e.code == ErrorCode::ProductionConfirmationRequired => {
+                    let prompt = ConfirmationPrompt::Production {
+                        connection_name: e
+                            .confirmation_text
+                            .clone()
+                            .unwrap_or_else(|| conn_name.clone()),
+                        action_label: "完整查询导出".to_string(),
+                        detail: Some(e.message.clone()),
+                    };
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let _ = this.update(cx, |this, cx| {
+                        this.exporting = false;
+                        this.last_message = Some("等待生产环境确认...".to_string());
+                        app_state.update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
+                        cx.notify();
+                    });
+                    if let Ok(Some(confirmed)) = rx.await {
+                        let _ = this.update(cx, |this, cx| {
+                            this.export_full_query(
+                                format,
+                                csv_bom,
+                                table_name,
+                                file_path,
+                                Some(confirmed.typed_text),
+                                cx,
+                            );
+                        });
+                    }
+                }
+                Ok(Err(e)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.exporting = false;
+                        this.last_message = Some(format!("[{}] 导出失败: {}", e.code, e.message));
+                        cx.notify();
+                    });
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.exporting = false;
+                        this.last_message = Some(format!("任务异常: {e}"));
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn copy_text_export(&mut self, cx: &mut Context<Self>) {
+        let Some(ref res) = self.loaded_result else {
+            return;
+        };
+        if self.format == ExportFormat::Xlsx {
+            self.last_message = Some("XLSX 为二进制格式，请使用「导出到文件」".to_string());
+            cx.notify();
+            return;
+        }
+        let table_name = self.table_input.read(cx).value().trim().to_string();
+        let opts = ExportOptions {
+            target_table: (!table_name.is_empty()).then_some(table_name),
+            csv_bom: false,
+            sheet_name: None,
+        };
+        match export_result(self.format, &res.columns, &res.rows, &opts) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes).to_string();
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.last_message = Some(format!("已复制 {} 行到剪贴板", res.rows.len()));
+            }
+            Err(e) => self.last_message = Some(format!("复制失败: {}", e.message)),
+        }
+        cx.notify();
+    }
+}
+
+impl Render for SqlExportModal {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.open {
+            return div().into_any_element();
+        }
+        let tokens = self.app_state.read(cx).tokens();
+        let formats = [
+            (ExportFormat::Csv, "CSV"),
+            (ExportFormat::Json, "JSON"),
+            (ExportFormat::Sql, "SQL INSERT"),
+            (ExportFormat::Xml, "XML"),
+            (ExportFormat::Markdown, "Markdown"),
+            (ExportFormat::Xlsx, "Excel (.xlsx)"),
+        ];
+
+        let format_pills = formats.into_iter().map(|(fmt, label)| {
+            let active = self.format == fmt;
+            div()
+                .id(SharedString::from(format!("exp-fmt-{label}")))
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(ThemeTokens::radius_sm())
+                .border_1()
+                .border_color(ThemeTokens::color(if active {
+                    tokens.primary
+                } else {
+                    tokens.border
+                }))
+                .bg(ThemeTokens::color(if active {
+                    tokens.primary_soft
+                } else {
+                    tokens.surface_subtle
+                }))
+                .text_size(px(FONT_SM))
+                .text_color(ThemeTokens::color(if active {
+                    tokens.primary
+                } else {
+                    tokens.text
+                }))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.format = fmt;
+                        cx.notify();
+                    }),
+                )
+                .child(label)
+        });
+
+        div()
+            .id("sql-export-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(ThemeTokens::color_alpha(0x000000, 0.45))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.close(cx)),
+            )
+            .child(
+                div()
+                    .id("sql-export-card")
+                    .w(px(MODAL_FORM_WIDTH.min(540.0)))
+                    .rounded(ThemeTokens::radius_lg())
+                    .bg(ThemeTokens::color(tokens.surface_raised))
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.border))
+                    .shadow_lg()
+                    .p(px(18.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        Icon::new(IconName::Download)
+                                            .size(px(16.0))
+                                            .text_color(ThemeTokens::color(tokens.primary)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_LG))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child("导出查询结果"),
+                                    ),
+                            )
+                            .child(
+                                Button::new("sql-export-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(ComponentIconName::Close)
+                                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_XS))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child("导出格式"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .children(format_pills),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .children([
+                                (SqlExportScope::LoadedBatch, "导出当前已加载批次"),
+                                (SqlExportScope::FullQuery, "重新执行完整查询导出"),
+                            ].into_iter().map(|(sc, lbl)| {
+                                let active = self.scope == sc;
+                                div()
+                                    .id(SharedString::from(format!("exp-scope-{lbl}")))
+                                    .flex_1()
+                                    .py(px(6.0))
+                                    .px(px(10.0))
+                                    .rounded(ThemeTokens::radius_sm())
+                                    .border_1()
+                                    .border_color(ThemeTokens::color(if active {
+                                        tokens.primary
+                                    } else {
+                                        tokens.border
+                                    }))
+                                    .bg(ThemeTokens::color(if active {
+                                        tokens.primary_soft
+                                    } else {
+                                        tokens.surface_subtle
+                                    }))
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(if active {
+                                        tokens.primary
+                                    } else {
+                                        tokens.text
+                                    }))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.scope = sc;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(lbl)
+                            })),
+                    )
+                    .children((self.format == ExportFormat::Csv).then(|| {
+                        Button::new("exp-csv-bom")
+                            .ghost()
+                            .xsmall()
+                            .label(if self.csv_bom {
+                                "包含 UTF-8 BOM (Excel 兼容) ✓"
+                            } else {
+                                "包含 UTF-8 BOM (Excel 兼容)"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.csv_bom = !this.csv_bom;
+                                cx.notify();
+                            }))
+                    }))
+                    .children((self.format == ExportFormat::Sql).then(|| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_XS))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child("目标表名"),
+                            )
+                            .child(Input::new(&self.table_input).small())
+                    }))
+                    .children(self.last_message.clone().map(|msg| {
+                        div()
+                            .p(px(8.0))
+                            .rounded(ThemeTokens::radius_sm())
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .text_size(px(FONT_XS))
+                            .text_color(ThemeTokens::color(tokens.text))
+                            .child(msg)
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                Button::new("exp-copy")
+                                    .ghost()
+                                    .icon(IconName::Copy)
+                                    .label("复制到剪贴板")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.copy_text_export(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("exp-file")
+                                    .primary()
+                                    .icon(IconName::Download)
+                                    .label("导出到文件")
+                                    .loading(self.exporting)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.export_to_file(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+fn format_ext(format: ExportFormat) -> &'static str {
+    match format {
+        ExportFormat::Csv => "csv",
+        ExportFormat::Json => "json",
+        ExportFormat::Sql => "sql",
+        ExportFormat::Xml => "xml",
+        ExportFormat::Markdown => "md",
+        ExportFormat::Xlsx => "xlsx",
+    }
+}

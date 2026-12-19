@@ -1,0 +1,335 @@
+pub mod clickhouse;
+pub mod mssql;
+pub mod mysql;
+pub mod postgres;
+pub mod sqlite;
+pub mod unsupported;
+
+use async_trait::async_trait;
+use mdd_core::{
+    CellValue, ColumnInfo, DbType, ForeignKeyInfo, IndexInfo, MddError, MddResult, ResultColumn,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseServerInfo {
+    pub db_type: DbType,
+    pub product_name: String,
+    pub product_version: String,
+    pub driver_name: String,
+    pub current_namespace: Option<String>,
+    pub current_user: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RawObjectSummary {
+    pub schema_name: Option<String>,
+    pub name: String,
+    pub object_type: String,
+    pub remarks: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RawQueryResult {
+    pub columns: Vec<ResultColumn>,
+    pub rows: Vec<Vec<CellValue>>,
+    pub affected_rows: i64,
+    pub has_more: bool,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConnectParams {
+    pub db_type: DbType,
+    pub jdbc_url: String,
+    pub username: String,
+    pub password: String,
+    pub default_schema: Option<String>,
+    pub init_sql: Option<String>,
+    pub connect_timeout_secs: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedEndpoint {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub database: String,
+    pub params: HashMap<String, String>,
+}
+
+/// Parse common JDBC / native database URLs and rewrite `host:port` for SSH tunneling.
+pub fn parse_endpoint(db_type: DbType, raw_url: &str) -> Option<ParsedEndpoint> {
+    let url = raw_url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    // Strip leading `jdbc:`
+    let stripped = url.strip_prefix("jdbc:").unwrap_or(url);
+
+    // SQL Server format: `sqlserver://host:port;databaseName=db;...`
+    if let Some(rest) = stripped.strip_prefix("sqlserver://") {
+        let mut parts = rest.split(';');
+        let host_port = parts.next().unwrap_or("localhost");
+        let (host, port) = split_host_port(host_port, 1433);
+        let mut params = HashMap::new();
+        let mut database = String::new();
+        for kv in parts {
+            if let Some((k, v)) = kv.split_once('=') {
+                let kl = k.trim().to_ascii_lowercase();
+                if kl == "databasename" || kl == "database" {
+                    database = v.trim().to_string();
+                } else {
+                    params.insert(k.trim().to_string(), v.trim().to_string());
+                }
+            }
+        }
+        return Some(ParsedEndpoint {
+            scheme: "sqlserver".into(),
+            host,
+            port,
+            database,
+            params,
+        });
+    }
+
+    // Oracle thin format: `oracle:thin:@//host:port/service` or `oracle:thin:@host:port:sid`
+    if let Some(rest) = stripped.strip_prefix("oracle:thin:@") {
+        let cleaned = rest.strip_prefix("//").unwrap_or(rest);
+        let (host_port, db) = if let Some((hp, svc)) = cleaned.split_once('/') {
+            (hp, svc.to_string())
+        } else {
+            let mut segs = cleaned.splitn(3, ':');
+            let h = segs.next().unwrap_or("localhost");
+            let p = segs.next().unwrap_or("1521");
+            let s = segs.next().unwrap_or("");
+            return Some(ParsedEndpoint {
+                scheme: "oracle".into(),
+                host: h.to_string(),
+                port: p.parse().unwrap_or(1521),
+                database: s.to_string(),
+                params: HashMap::new(),
+            });
+        };
+        let (host, port) = split_host_port(host_port, 1521);
+        return Some(ParsedEndpoint {
+            scheme: "oracle".into(),
+            host,
+            port,
+            database: db,
+            params: HashMap::new(),
+        });
+    }
+
+    // Generic `scheme://[user:pass@]host[:port][/db][?k=v&...]`
+    let (scheme, after_scheme) = stripped.split_once("://")?;
+    let default_port = match db_type {
+        DbType::PostgreSql => 5432,
+        DbType::MySql | DbType::MariaDb => 3306,
+        DbType::OceanBaseMySql | DbType::OceanBaseOracle => 2881,
+        DbType::SqlServer => 1433,
+        DbType::Oracle => 1521,
+        DbType::Dameng => 5236,
+        DbType::ClickHouse => 8123,
+        DbType::H2 => 5435,
+        DbType::Sqlite => 0,
+    };
+    let after_auth = after_scheme
+        .rsplit_once('@')
+        .map(|(_, r)| r)
+        .unwrap_or(after_scheme);
+    let (path_part, query_part) = after_auth
+        .split_once('?')
+        .map(|(p, q)| (p, Some(q)))
+        .unwrap_or((after_auth, None));
+    let (host_port, database) = path_part
+        .split_once('/')
+        .map(|(hp, db)| (hp, db.to_string()))
+        .unwrap_or((path_part, String::new()));
+    let (host, port) = split_host_port(host_port, default_port);
+
+    let mut params = HashMap::new();
+    if let Some(q) = query_part {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                params.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+
+    Some(ParsedEndpoint {
+        scheme: scheme.to_ascii_lowercase(),
+        host,
+        port,
+        database,
+        params,
+    })
+}
+
+/// Rewrite the `host:port` inside a JDBC/native URL to point at a local SSH tunnel port.
+pub fn rewrite_url_for_tunnel(db_type: DbType, raw_url: &str, local_port: u16) -> String {
+    let Some(ep) = parse_endpoint(db_type, raw_url) else {
+        return raw_url.to_string();
+    };
+    let needle_with_port = format!("{}:{}", ep.host, ep.port);
+    let replacement = format!("127.0.0.1:{local_port}");
+    if raw_url.contains(&needle_with_port) {
+        raw_url.replacen(&needle_with_port, &replacement, 1)
+    } else if !ep.host.is_empty() && raw_url.contains(&ep.host) {
+        raw_url.replacen(&ep.host, &replacement, 1)
+    } else {
+        raw_url.to_string()
+    }
+}
+
+fn split_host_port(hp: &str, default_port: u16) -> (String, u16) {
+    if let Some((h, p)) = hp.rsplit_once(':')
+        && let Ok(port) = p.parse::<u16>() {
+            return (h.trim_matches(['[', ']']).to_string(), port);
+        }
+    (hp.trim_matches(['[', ']']).to_string(), default_port)
+}
+
+/// Live database session trait implemented by every driver.
+#[async_trait]
+pub trait DbSession: Send + Sync {
+    async fn ping(&self) -> MddResult<()>;
+    async fn server_info(&self) -> MddResult<DatabaseServerInfo>;
+
+    async fn execute_query(
+        &self,
+        sql: &str,
+        params: &[CellValue],
+        max_rows: usize,
+        timeout_secs: u64,
+        cancel: CancellationToken,
+    ) -> MddResult<RawQueryResult>;
+
+    async fn execute_update(
+        &self,
+        sql: &str,
+        params: &[CellValue],
+        timeout_secs: u64,
+        cancel: CancellationToken,
+    ) -> MddResult<i64>;
+
+    async fn begin_transaction(&self) -> MddResult<()>;
+    async fn commit_transaction(&self) -> MddResult<()>;
+    async fn rollback_transaction(&self) -> MddResult<()>;
+
+    async fn current_namespace(&self) -> MddResult<Option<String>>;
+    async fn activate_namespace(&self, namespace: &str) -> MddResult<()>;
+
+    async fn list_namespaces(&self) -> MddResult<Vec<String>>;
+    async fn list_objects(
+        &self,
+        namespace: Option<&str>,
+    ) -> MddResult<Vec<RawObjectSummary>>;
+    async fn inspect_columns(
+        &self,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> MddResult<Vec<ColumnInfo>>;
+    async fn inspect_indexes(
+        &self,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> MddResult<Vec<IndexInfo>>;
+    async fn inspect_foreign_keys(
+        &self,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> MddResult<Vec<ForeignKeyInfo>>;
+    async fn inspect_ddl(
+        &self,
+        namespace: Option<&str>,
+        object_name: &str,
+    ) -> MddResult<Option<String>>;
+
+    /// Returns `true` if this session's wire protocol may be desynced (e.g., after cancel/timeout)
+    /// and must be dropped rather than returned to the idle pool.
+    fn is_broken(&self) -> bool {
+        false
+    }
+}
+
+/// Factory creating a live `DbSession` for the given `ConnectParams`.
+pub async fn open_session(params: &ConnectParams) -> MddResult<Arc<dyn DbSession>> {
+    let session: Arc<dyn DbSession> = match params.db_type {
+        DbType::Sqlite => Arc::new(sqlite::SqliteSession::connect(params).await?),
+        DbType::PostgreSql => Arc::new(postgres::PostgresSession::connect(params).await?),
+        DbType::MySql | DbType::MariaDb | DbType::OceanBaseMySql => {
+            Arc::new(mysql::MySqlSession::connect(params).await?)
+        }
+        DbType::SqlServer => Arc::new(mssql::MsSqlSession::connect(params).await?),
+        DbType::ClickHouse => Arc::new(clickhouse::ClickHouseSession::connect(params).await?),
+        DbType::H2 => {
+            let lower = params.jdbc_url.to_ascii_lowercase();
+            if lower.starts_with("jdbc:postgresql:")
+                || lower.starts_with("postgres://")
+                || lower.starts_with("postgresql://")
+            {
+                Arc::new(postgres::PostgresSession::connect(params).await?)
+            } else {
+                return Err(unsupported::h2_embedded_diagnostic(&params.jdbc_url));
+            }
+        }
+        DbType::Oracle | DbType::OceanBaseOracle | DbType::Dameng => {
+            return Err(unsupported::proprietary_driver_diagnostic(
+                params.db_type,
+                &params.jdbc_url,
+            ));
+        }
+    };
+
+    if let Some(init_sql) = params.init_sql.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        session
+            .execute_update(init_sql, &[], params.connect_timeout_secs, CancellationToken::new())
+            .await
+            .map_err(|e| {
+                MddError::new(
+                    e.status,
+                    mdd_core::ErrorCode::ConnectionOperationFailed,
+                    format!("初始化 SQL 执行失败：{}", e.message),
+                )
+            })?;
+    }
+
+    if let Some(ns) = params.default_schema.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = session.activate_namespace(ns).await;
+    }
+
+    Ok(session)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_rewrites_urls_for_ssh_tunnel() {
+        let ep = parse_endpoint(DbType::PostgreSql, "jdbc:postgresql://db.internal:5432/prod?sslmode=require").unwrap();
+        assert_eq!(ep.host, "db.internal");
+        assert_eq!(ep.port, 5432);
+        assert_eq!(ep.database, "prod");
+        assert_eq!(
+            rewrite_url_for_tunnel(DbType::PostgreSql, "jdbc:postgresql://db.internal:5432/prod", 40123),
+            "jdbc:postgresql://127.0.0.1:40123/prod"
+        );
+
+        let ms = parse_endpoint(DbType::SqlServer, "jdbc:sqlserver://mssql.local:1433;databaseName=erp").unwrap();
+        assert_eq!(ms.host, "mssql.local");
+        assert_eq!(ms.port, 1433);
+        assert_eq!(ms.database, "erp");
+
+        let ora = parse_endpoint(DbType::Oracle, "jdbc:oracle:thin:@//ora.local:1521/ORCLPDB1").unwrap();
+        assert_eq!(ora.host, "ora.local");
+        assert_eq!(ora.port, 1521);
+        assert_eq!(ora.database, "ORCLPDB1");
+    }
+}

@@ -1,0 +1,322 @@
+use crate::drivers::{
+    open_session, parse_endpoint, rewrite_url_for_tunnel, ConnectParams, DbSession,
+};
+use crate::ssh::{SshTunnelGuard, SshTunnelManager};
+use chrono::Utc;
+use mdd_core::{
+    ConnectionProfile, DbType, ErrorCode, MddError, MddResult, SshTunnelConfig,
+};
+use mdd_store::{ConnectionSecrets, Store};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
+
+pub const DEFAULT_MAX_POOLS: usize = 50;
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionPoolStats {
+    pub connection_id: i64,
+    pub connection_name: String,
+    pub db_type: DbType,
+    pub active: usize,
+    pub idle: usize,
+    pub total: usize,
+    pub waiting: usize,
+    pub max_pool_size: usize,
+    pub ssh_active: bool,
+    pub last_used_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionPoolOverview {
+    pub max_pools: usize,
+    pub active_pools: usize,
+    pub maximum_pool_size: usize,
+    pub pools: Vec<ConnectionPoolStats>,
+}
+
+struct PoolEntry {
+    connection_id: i64,
+    connection_name: String,
+    db_type: DbType,
+    connect_params: ConnectParams,
+    _ssh_tunnel: Option<SshTunnelGuard>,
+    ssh_active: bool,
+    max_size: usize,
+    semaphore: Arc<Semaphore>,
+    idle: Arc<Mutex<VecDeque<Arc<dyn DbSession>>>>,
+    active_count: Arc<AtomicUsize>,
+    waiting_count: Arc<AtomicUsize>,
+    last_used_epoch_ms: Arc<AtomicU64>,
+}
+
+/// Borrowed session that automatically returns to the pool's idle queue when dropped.
+pub struct PooledSession {
+    session: Option<Arc<dyn DbSession>>,
+    idle: Arc<Mutex<VecDeque<Arc<dyn DbSession>>>>,
+    active_count: Arc<AtomicUsize>,
+    last_used_epoch_ms: Arc<AtomicU64>,
+    _permit: OwnedSemaphorePermit,
+    discard: bool,
+}
+
+impl PooledSession {
+    pub fn session(&self) -> &Arc<dyn DbSession> {
+        self.session.as_ref().expect("session present until drop")
+    }
+
+    /// Mark session broken so it is dropped instead of returned to the idle pool.
+    pub fn mark_broken(&mut self) {
+        self.discard = true;
+    }
+}
+
+impl Drop for PooledSession {
+    fn drop(&mut self) {
+        self.active_count.fetch_sub(1, Ordering::Relaxed);
+        self.last_used_epoch_ms
+            .store(Utc::now().timestamp_millis() as u64, Ordering::Relaxed);
+        if !self.discard
+            && let Some(sess) = self.session.take()
+                && !sess.is_broken() {
+                    let idle = self.idle.clone();
+                    if let Ok(mut guard) = idle.try_lock() {
+                        guard.push_back(sess);
+                    } else {
+                        tokio::spawn(async move {
+                            idle.lock().await.push_back(sess);
+                        });
+                    }
+                }
+    }
+}
+
+/// Connection pool cache & lifecycle registry (enforces `max_pools` = 50, configurable `maximum_pool_size`,
+/// SSH tunnel binding, init_sql, and eviction on connection config mutation).
+pub struct PoolRegistry {
+    store: Arc<Store>,
+    max_pools: usize,
+    pools: RwLock<HashMap<i64, Arc<PoolEntry>>>,
+}
+
+impl PoolRegistry {
+    pub fn new(store: Arc<Store>) -> Self {
+        Self {
+            store,
+            max_pools: DEFAULT_MAX_POOLS,
+            pools: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn max_pool_size(&self) -> usize {
+        self.store
+            .get_remote_pool_settings()
+            .map(|s| s.maximum_pool_size.clamp(1, 100) as usize)
+            .unwrap_or(10)
+    }
+
+    /// Borrow a pooled database session for `connection_id`.
+    pub async fn borrow(&self, connection_id: i64) -> MddResult<PooledSession> {
+        let entry = self.get_or_create_entry(connection_id).await?;
+        entry.waiting_count.fetch_add(1, Ordering::Relaxed);
+        let permit_res = tokio::time::timeout(
+            std::time::Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
+            entry.semaphore.clone().acquire_owned(),
+        )
+        .await;
+        entry.waiting_count.fetch_sub(1, Ordering::Relaxed);
+
+        let permit = match permit_res {
+            Ok(Ok(p)) => p,
+            _ => {
+                return Err(MddError::new(
+                    503,
+                    ErrorCode::RemotePoolExhausted,
+                    format!(
+                        "连接「{}」的连接池已满（上限 {}），请稍后重试或调大连接池上限。",
+                        entry.connection_name, entry.max_size
+                    ),
+                ));
+            }
+        };
+
+        let existing = {
+            let mut guard = entry.idle.lock().await;
+            let mut healthy = None;
+            while let Some(candidate) = guard.pop_front() {
+                if !candidate.is_broken() {
+                    healthy = Some(candidate);
+                    break;
+                }
+            }
+            healthy
+        };
+        let session = match existing {
+            Some(s) => s,
+            None => open_session(&entry.connect_params).await?,
+        };
+
+        entry.active_count.fetch_add(1, Ordering::Relaxed);
+        entry
+            .last_used_epoch_ms
+            .store(Utc::now().timestamp_millis() as u64, Ordering::Relaxed);
+
+        Ok(PooledSession {
+            session: Some(session),
+            idle: entry.idle.clone(),
+            active_count: entry.active_count.clone(),
+            last_used_epoch_ms: entry.last_used_epoch_ms.clone(),
+            _permit: permit,
+            discard: false,
+        })
+    }
+
+    /// Open a dedicated unpooled session (used by manual transactions so TX state never leaks into the pool).
+    pub async fn open_dedicated(&self, connection_id: i64) -> MddResult<(Arc<dyn DbSession>, Option<SshTunnelGuard>)> {
+        let profile = self.store.get_connection(connection_id)?;
+        let secrets = self.store.get_connection_secrets(connection_id)?;
+        let (params, tunnel) = build_connect_params(&profile, &secrets).await?;
+        let sess = open_session(&params).await?;
+        Ok((sess, tunnel))
+    }
+
+    async fn get_or_create_entry(&self, connection_id: i64) -> MddResult<Arc<PoolEntry>> {
+        if let Some(existing) = self.pools.read().await.get(&connection_id).cloned() {
+            return Ok(existing);
+        }
+
+        // Build outside write lock so SSH/network handshakes never stall other connections
+        let profile = self.store.get_connection(connection_id)?;
+        let secrets = self.store.get_connection_secrets(connection_id)?;
+        let (connect_params, tunnel) = build_connect_params(&profile, &secrets).await?;
+        let max_size = self.max_pool_size();
+        let ssh_active = tunnel.is_some();
+
+        let new_entry = Arc::new(PoolEntry {
+            connection_id: profile.id,
+            connection_name: profile.name.clone(),
+            db_type: profile.db_type,
+            connect_params,
+            _ssh_tunnel: tunnel,
+            ssh_active,
+            max_size,
+            semaphore: Arc::new(Semaphore::new(max_size)),
+            idle: Arc::new(Mutex::new(VecDeque::new())),
+            active_count: Arc::new(AtomicUsize::new(0)),
+            waiting_count: Arc::new(AtomicUsize::new(0)),
+            last_used_epoch_ms: Arc::new(AtomicU64::new(Utc::now().timestamp_millis() as u64)),
+        });
+
+        let mut guard = self.pools.write().await;
+        if let Some(existing) = guard.get(&connection_id).cloned() {
+            return Ok(existing);
+        }
+        if guard.len() >= self.max_pools {
+            // Evict least-recently-used idle pool
+            let lru_id = guard
+                .values()
+                .filter(|p| p.active_count.load(Ordering::Relaxed) == 0)
+                .min_by_key(|p| p.last_used_epoch_ms.load(Ordering::Relaxed))
+                .map(|p| p.connection_id);
+            if let Some(evict_id) = lru_id {
+                guard.remove(&evict_id);
+            } else {
+                return Err(MddError::new(
+                    503,
+                    ErrorCode::RemotePoolExhausted,
+                    format!("已达到最大活动连接池数量上限（{}）。", self.max_pools),
+                ));
+            }
+        }
+        guard.insert(connection_id, new_entry.clone());
+        Ok(new_entry)
+    }
+
+    pub async fn evict(&self, connection_id: i64) -> bool {
+        self.pools.write().await.remove(&connection_id).is_some()
+    }
+
+    pub async fn evict_all(&self) {
+        self.pools.write().await.clear();
+    }
+
+    pub async fn overview(&self) -> ConnectionPoolOverview {
+        let entries: Vec<Arc<PoolEntry>> = self.pools.read().await.values().cloned().collect();
+        let mut pools = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let active = entry.active_count.load(Ordering::Relaxed);
+            let idle = entry.idle.lock().await.len();
+            let waiting = entry.waiting_count.load(Ordering::Relaxed);
+            let ts_ms = entry.last_used_epoch_ms.load(Ordering::Relaxed) as i64;
+            let last_used_at = chrono::DateTime::from_timestamp_millis(ts_ms)
+                .map(|d| d.to_rfc3339())
+                .unwrap_or_default();
+            pools.push(ConnectionPoolStats {
+                connection_id: entry.connection_id,
+                connection_name: entry.connection_name.clone(),
+                db_type: entry.db_type,
+                active,
+                idle,
+                total: active + idle,
+                waiting,
+                max_pool_size: entry.max_size,
+                ssh_active: entry.ssh_active,
+                last_used_at,
+            });
+        }
+        pools.sort_by_key(|p| p.connection_id);
+        ConnectionPoolOverview {
+            max_pools: self.max_pools,
+            active_pools: pools.len(),
+            maximum_pool_size: self.max_pool_size(),
+            pools,
+        }
+    }
+}
+
+pub async fn build_connect_params(
+    profile: &ConnectionProfile,
+    secrets: &ConnectionSecrets,
+) -> MddResult<(ConnectParams, Option<SshTunnelGuard>)> {
+    let mut effective_url = profile.jdbc_url.clone();
+    let mut tunnel = None;
+
+    if profile.ssh.enabled {
+        let ep = parse_endpoint(profile.db_type, &profile.jdbc_url).ok_or_else(|| {
+            MddError::bad_request(format!("启用 SSH 隧道时无法解析目标库地址：{}", profile.jdbc_url))
+        })?;
+        let ssh_cfg = SshTunnelConfig {
+            enabled: true,
+            host: profile.ssh.host.clone(),
+            port: profile.ssh.port,
+            username: profile.ssh.username.clone(),
+            auth_mode: profile.ssh.auth_mode,
+            password: secrets.ssh_password.clone(),
+            private_key: secrets.ssh_private_key.clone(),
+            passphrase: secrets.ssh_passphrase.clone(),
+            server_fingerprint: profile.ssh.server_fingerprint.clone(),
+            skip_host_key_check: profile.ssh.skip_host_key_check,
+        };
+        let guard = SshTunnelManager::open_tunnel(&ssh_cfg, &ep.host, ep.port).await?;
+        effective_url = rewrite_url_for_tunnel(profile.db_type, &profile.jdbc_url, guard.local_port());
+        tunnel = Some(guard);
+    }
+
+    Ok((
+        ConnectParams {
+            db_type: profile.db_type,
+            jdbc_url: effective_url,
+            username: profile.username.clone(),
+            password: secrets.password.clone().unwrap_or_default(),
+            default_schema: profile.default_schema.clone(),
+            init_sql: profile.init_sql.clone(),
+            connect_timeout_secs: DEFAULT_CONNECT_TIMEOUT_SECS,
+        },
+        tunnel,
+    ))
+}

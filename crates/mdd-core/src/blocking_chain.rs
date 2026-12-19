@@ -93,11 +93,10 @@ pub fn session_summary(page: &DatabaseSessionPage) -> String {
             .clone()
             .unwrap_or_else(|| "当前数据库类型暂不支持查看活动会话".into());
     }
-    if let Some(msg) = &page.message {
-        if !msg.is_empty() {
+    if let Some(msg) = &page.message
+        && !msg.is_empty() {
             return msg.clone();
         }
-    }
     let active = page.sessions.iter().filter(|s| !is_idle(s)).count();
     let idle = page.sessions.len().saturating_sub(active);
     if idle == 0 {

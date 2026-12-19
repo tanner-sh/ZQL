@@ -116,7 +116,7 @@ impl CronSchedule {
                         self.seconds[0],
                     )?;
                 } else {
-                    cursor = cursor + Duration::hours(1);
+                    cursor += Duration::hours(1);
                     cursor = cursor.with_minute(0).and_then(|d| d.with_second(0)).unwrap_or(cursor);
                 }
                 continue;
@@ -126,7 +126,7 @@ impl CronSchedule {
                 if let Some(ns) = self.seconds.iter().copied().find(|&s| s > cursor.second()) {
                     cursor = cursor.with_second(ns).unwrap_or(cursor);
                 } else {
-                    cursor = cursor + Duration::minutes(1);
+                    cursor += Duration::minutes(1);
                     cursor = cursor.with_second(0).unwrap_or(cursor);
                 }
                 continue;

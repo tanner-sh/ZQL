@@ -1,0 +1,1254 @@
+use crate::{
+    connections::{encrypt_new_secret, resolve_secret_update},
+    db::{Store, bool_to_int, int_to_bool, sqlite_err},
+};
+use chrono::Utc;
+use mdd_core::{BackupTask, ErrorCode, MddError, MddResult};
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+// ── Storage Profile ──────────────────────────────────────────────────────────
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageProfileRecord {
+    pub id: i64,
+    pub name: String,
+    pub storage_type: String, // SMB | NFS | FTP | SFTP
+    pub host: String,
+    pub port: Option<i32>,
+    pub base_path: Option<String>,
+    pub username: Option<String>,
+    pub has_password: bool,
+    pub smb_share: Option<String>,
+    pub smb_domain: Option<String>,
+    pub nfs_export_path: Option<String>,
+    pub nfs_uid: Option<i32>,
+    pub nfs_gid: Option<i32>,
+    pub nfs_groups: Option<String>,
+    pub ftp_tls_mode: Option<String>,
+    pub sftp_auth_mode: Option<String>,
+    pub has_private_key: bool,
+    pub has_private_key_passphrase: bool,
+    pub server_fingerprint: Option<String>,
+    pub skip_server_verification: bool,
+    pub enabled: bool,
+    pub last_test_status: Option<String>,
+    pub last_test_message: Option<String>,
+    pub last_tested_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageProfileRequest {
+    pub name: String,
+    pub storage_type: String,
+    pub host: String,
+    pub port: Option<i32>,
+    pub base_path: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub smb_share: Option<String>,
+    pub smb_domain: Option<String>,
+    pub nfs_export_path: Option<String>,
+    pub nfs_uid: Option<i32>,
+    pub nfs_gid: Option<i32>,
+    pub nfs_groups: Option<String>,
+    pub ftp_tls_mode: Option<String>,
+    pub sftp_auth_mode: Option<String>,
+    pub private_key: Option<String>,
+    pub private_key_passphrase: Option<String>,
+    pub server_fingerprint: Option<String>,
+    pub skip_server_verification: bool,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StorageProfileSecrets {
+    pub password: Option<String>,
+    pub private_key: Option<String>,
+    pub private_key_passphrase: Option<String>,
+}
+
+// ── Backup & Restore ─────────────────────────────────────────────────────────
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupTaskRequest {
+    pub name: String,
+    pub connection_id: i64,
+    pub scope: String,
+    pub schema_name: Option<String>,
+    pub table_name: Option<String>,
+    #[serde(default)]
+    pub table_names: Vec<String>,
+    pub backup_method: String,
+    pub tool_path: Option<String>,
+    pub extra_args: Option<String>,
+    pub native_connect_name: Option<String>,
+    pub cron: Option<String>,
+    pub schedule_zone: Option<String>,
+    pub retention_count: Option<i32>,
+    pub storage_profile_id: Option<i64>,
+    pub remote_path: Option<String>,
+    pub enabled: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupHistoryRecord {
+    pub id: i64,
+    pub task_id: i64,
+    pub connection_id: i64,
+    pub status: String,
+    pub message: Option<String>,
+    pub file_path: Option<String>,
+    pub remote_path: Option<String>,
+    pub storage_profile_id: Option<i64>,
+    pub staging_file_path: Option<String>,
+    pub upload_status: Option<String>,
+    pub file_size: Option<i64>,
+    pub checksum_sha256: Option<String>,
+    pub cancel_requested: bool,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreUploadRecord {
+    pub id: i64,
+    pub original_name: String,
+    pub file_path: String,
+    pub file_size: i64,
+    pub checksum_sha256: String,
+    pub file_format: String,
+    pub source_db_type: Option<String>,
+    pub owner_user_id: Option<i64>,
+    pub created_at: String,
+    pub expires_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreJobRecord {
+    pub id: i64,
+    pub source_kind: String,
+    pub source_id: i64,
+    pub source_name: String,
+    pub source_file_path: String,
+    pub source_checksum: Option<String>,
+    pub file_format: String,
+    pub source_db_type: Option<String>,
+    pub target_connection_id: i64,
+    pub target_db_type: String,
+    pub conflict_mode: String,
+    pub namespace_mapping: Option<String>,
+    pub status: String,
+    pub phase: Option<String>,
+    pub progress_current: i64,
+    pub progress_total: i64,
+    pub message: Option<String>,
+    pub cancel_requested: bool,
+    pub actor: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub created_at: String,
+}
+
+// ── Schema Snapshots & Scheduled Queries ─────────────────────────────────────
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaSnapshotRecord {
+    pub id: i64,
+    pub connection_id: i64,
+    pub schema_name: String,
+    pub label: Option<String>,
+    pub table_count: i64,
+    pub checksum_sha256: String,
+    pub content: String,
+    pub captured_by: String,
+    pub captured_at: String,
+    pub last_seen_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaSnapshotCaptureResult {
+    pub snapshot: SchemaSnapshotRecord,
+    pub deduplicated: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaSnapshotTargetRecord {
+    pub id: i64,
+    pub connection_id: i64,
+    pub schema_name: String,
+    pub cron: String,
+    pub schedule_zone: String,
+    pub enabled: bool,
+    pub keep_snapshots: i32,
+    pub last_run_at: Option<String>,
+    pub last_status: Option<String>,
+    pub last_message: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledQueryRecord {
+    pub id: i64,
+    pub connection_id: i64,
+    pub name: String,
+    pub sql_text: String,
+    pub export_format: String,
+    pub cron: String,
+    pub schedule_zone: String,
+    pub enabled: bool,
+    pub production_confirmed: bool,
+    pub last_run_at: Option<String>,
+    pub last_status: Option<String>,
+    pub last_message: Option<String>,
+    pub last_file: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledQueryRunRecord {
+    pub id: i64,
+    pub task_id: i64,
+    pub connection_id: i64,
+    pub task_name: String,
+    pub status: String,
+    pub message: Option<String>,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub file_name: Option<String>,
+    pub file_path: Option<String>,
+    pub file_size: Option<i64>,
+}
+
+// ── Migration Engine ─────────────────────────────────────────────────────────
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationArtifactRecord {
+    pub id: i64,
+    pub name: String,
+    pub file_path: String,
+    pub storage_profile_id: Option<i64>,
+    pub remote_path: Option<String>,
+    pub file_size: i64,
+    pub checksum: String,
+    pub source_db_type: String,
+    pub source_version: Option<String>,
+    pub source_schema: Option<String>,
+    pub format_version: i32,
+    pub table_count: i64,
+    pub total_rows: i64,
+    pub total_bytes: i64,
+    pub manifest_json: String,
+    pub owner_user_id: Option<i64>,
+    pub created_at: String,
+    pub expires_at: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationJobRecord {
+    pub id: i64,
+    pub mode: String,
+    pub source_kind: String,
+    pub source_connection_id: Option<i64>,
+    pub source_artifact_id: Option<i64>,
+    pub source_db_type: String,
+    pub source_schema: Option<String>,
+    pub target_connection_id: Option<i64>,
+    pub target_db_type: String,
+    pub target_schema: Option<String>,
+    pub output_artifact_id: Option<i64>,
+    pub conflict_mode: String,
+    pub options_json: String,
+    pub assessment_json: Option<String>,
+    pub snapshot_token: Option<String>,
+    pub status: String,
+    pub phase: Option<String>,
+    pub total_items: i64,
+    pub completed_items: i64,
+    pub failed_items: i64,
+    pub total_rows: i64,
+    pub migrated_rows: i64,
+    pub migrated_bytes: i64,
+    pub verify_status: Option<String>,
+    pub verify_report_json: Option<String>,
+    pub actor: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationItemRecord {
+    pub id: i64,
+    pub job_id: i64,
+    pub item_kind: String,
+    pub source_name: String,
+    pub target_name: String,
+    pub table_id: Option<String>,
+    pub execution_order: i64,
+    pub status: String,
+    pub source_rows: i64,
+    pub migrated_rows: i64,
+    pub migrated_bytes: i64,
+    pub total_parts: i64,
+    pub completed_parts: i64,
+    pub checkpoint_json: Option<String>,
+    pub ddl_json: Option<String>,
+    pub warnings_json: Option<String>,
+    pub verify_status: Option<String>,
+    pub verify_detail_json: Option<String>,
+    pub error_message: Option<String>,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+}
+
+impl Store {
+    // ── Storage Profiles ─────────────────────────────────────────────────────
+
+    pub fn create_storage_profile(&self, req: &StorageProfileRequest) -> MddResult<StorageProfileRecord> {
+        let name = req.name.trim();
+        if name.is_empty() {
+            return Err(MddError::bad_request("Storage profile name cannot be empty"));
+        }
+        let now = Utc::now().to_rfc3339();
+        let enc_pw = encrypt_new_secret(self.crypto(), req.password.as_deref())?;
+        let enc_pk = encrypt_new_secret(self.crypto(), req.private_key.as_deref())?;
+        let enc_pp = encrypt_new_secret(self.crypto(), req.private_key_passphrase.as_deref())?;
+        let id = {
+            let conn = self.lock_conn()?;
+            conn.execute(
+                "INSERT INTO storage_profile (
+                    name, type, host, port, base_path, username, encrypted_password,
+                    smb_share, smb_domain, nfs_export_path, nfs_uid, nfs_gid, nfs_groups,
+                    ftp_tls_mode, sftp_auth_mode, encrypted_private_key, encrypted_private_key_passphrase,
+                    server_fingerprint, skip_server_verification, enabled, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?21)",
+                params![
+                    name,
+                    req.storage_type.trim().to_ascii_uppercase(),
+                    req.host.trim(),
+                    req.port,
+                    req.base_path.as_deref(),
+                    req.username.as_deref(),
+                    enc_pw,
+                    req.smb_share.as_deref(),
+                    req.smb_domain.as_deref(),
+                    req.nfs_export_path.as_deref(),
+                    req.nfs_uid,
+                    req.nfs_gid,
+                    req.nfs_groups.as_deref(),
+                    req.ftp_tls_mode.as_deref(),
+                    req.sftp_auth_mode.as_deref(),
+                    enc_pk,
+                    enc_pp,
+                    req.server_fingerprint.as_deref(),
+                    bool_to_int(req.skip_server_verification),
+                    bool_to_int(req.enabled),
+                    &now,
+                ],
+            )
+            .map_err(sqlite_err)?;
+            conn.last_insert_rowid()
+        };
+        self.get_storage_profile(id)
+    }
+
+    pub fn update_storage_profile(
+        &self,
+        id: i64,
+        req: &StorageProfileRequest,
+    ) -> MddResult<StorageProfileRecord> {
+        let existing = self.get_storage_profile(id)?;
+        let req_type = req.storage_type.trim().to_ascii_uppercase();
+        if !req_type.is_empty() && req_type != existing.storage_type {
+            return Err(MddError::conflict(
+                ErrorCode::StorageProfileTypeImmutable,
+                "Storage profile type cannot be changed after creation",
+            ));
+        }
+        let existing_enc: (Option<String>, Option<String>, Option<String>) = {
+            let conn = self.lock_conn()?;
+            conn.query_row(
+                "SELECT encrypted_password, encrypted_private_key, encrypted_private_key_passphrase
+                 FROM storage_profile WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(sqlite_err)?
+        };
+        let enc_pw = resolve_secret_update(self.crypto(), req.password.as_deref(), existing_enc.0)?;
+        let enc_pk = resolve_secret_update(self.crypto(), req.private_key.as_deref(), existing_enc.1)?;
+        let enc_pp = resolve_secret_update(
+            self.crypto(),
+            req.private_key_passphrase.as_deref(),
+            existing_enc.2,
+        )?;
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.lock_conn()?;
+            conn.execute(
+                "UPDATE storage_profile SET
+                    name = ?1, host = ?2, port = ?3, base_path = ?4, username = ?5,
+                    encrypted_password = ?6, smb_share = ?7, smb_domain = ?8, nfs_export_path = ?9,
+                    nfs_uid = ?10, nfs_gid = ?11, nfs_groups = ?12, ftp_tls_mode = ?13,
+                    sftp_auth_mode = ?14, encrypted_private_key = ?15,
+                    encrypted_private_key_passphrase = ?16, server_fingerprint = ?17,
+                    skip_server_verification = ?18, enabled = ?19, updated_at = ?20
+                 WHERE id = ?21",
+                params![
+                    req.name.trim(),
+                    req.host.trim(),
+                    req.port,
+                    req.base_path.as_deref(),
+                    req.username.as_deref(),
+                    enc_pw,
+                    req.smb_share.as_deref(),
+                    req.smb_domain.as_deref(),
+                    req.nfs_export_path.as_deref(),
+                    req.nfs_uid,
+                    req.nfs_gid,
+                    req.nfs_groups.as_deref(),
+                    req.ftp_tls_mode.as_deref(),
+                    req.sftp_auth_mode.as_deref(),
+                    enc_pk,
+                    enc_pp,
+                    req.server_fingerprint.as_deref(),
+                    bool_to_int(req.skip_server_verification),
+                    bool_to_int(req.enabled),
+                    &now,
+                    id,
+                ],
+            )
+            .map_err(sqlite_err)?;
+        }
+        self.get_storage_profile(id)
+    }
+
+    pub fn get_storage_profile(&self, id: i64) -> MddResult<StorageProfileRecord> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT id, name, type, host, port, base_path, username, encrypted_password,
+                    smb_share, smb_domain, nfs_export_path, nfs_uid, nfs_gid, nfs_groups,
+                    ftp_tls_mode, sftp_auth_mode, encrypted_private_key, encrypted_private_key_passphrase,
+                    server_fingerprint, skip_server_verification, enabled,
+                    last_test_status, last_test_message, last_tested_at, created_at, updated_at
+             FROM storage_profile WHERE id = ?1",
+            params![id],
+            map_storage_profile_row,
+        )
+        .optional()
+        .map_err(sqlite_err)?
+        .ok_or_else(|| {
+            MddError::not_found(ErrorCode::NotFound, format!("Storage profile {id} not found"))
+        })
+    }
+
+    pub fn list_storage_profiles(&self) -> MddResult<Vec<StorageProfileRecord>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, type, host, port, base_path, username, encrypted_password,
+                        smb_share, smb_domain, nfs_export_path, nfs_uid, nfs_gid, nfs_groups,
+                        ftp_tls_mode, sftp_auth_mode, encrypted_private_key, encrypted_private_key_passphrase,
+                        server_fingerprint, skip_server_verification, enabled,
+                        last_test_status, last_test_message, last_tested_at, created_at, updated_at
+                 FROM storage_profile ORDER BY id ASC",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map([], map_storage_profile_row)
+            .map_err(sqlite_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
+    }
+
+    pub fn get_storage_profile_secrets(&self, id: i64) -> MddResult<StorageProfileSecrets> {
+        let conn = self.lock_conn()?;
+        let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT encrypted_password, encrypted_private_key, encrypted_private_key_passphrase
+                 FROM storage_profile WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        let (pw, pk, pp) = row.ok_or_else(|| {
+            MddError::not_found(ErrorCode::NotFound, format!("Storage profile {id} not found"))
+        })?;
+        Ok(StorageProfileSecrets {
+            password: self.crypto().decrypt_opt(pw.as_deref())?,
+            private_key: self.crypto().decrypt_opt(pk.as_deref())?,
+            private_key_passphrase: self.crypto().decrypt_opt(pp.as_deref())?,
+        })
+    }
+
+    pub fn delete_storage_profile(&self, id: i64) -> MddResult<()> {
+        let conn = self.lock_conn()?;
+        let in_use: i64 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM backup_task WHERE storage_profile_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .map_err(sqlite_err)?;
+        if in_use > 0 {
+            return Err(MddError::conflict(
+                ErrorCode::StorageProfileInUse,
+                format!("Storage profile {id} is referenced by {in_use} backup task(s)"),
+            ));
+        }
+        conn.execute("DELETE FROM storage_profile WHERE id = ?1", params![id])
+            .map_err(sqlite_err)?;
+        Ok(())
+    }
+
+    // ── Backup Tasks & History ───────────────────────────────────────────────
+
+    pub fn create_backup_task(&self, req: &BackupTaskRequest) -> MddResult<BackupTask> {
+        let now = Utc::now().to_rfc3339();
+        let id = {
+            let mut conn = self.lock_conn()?;
+            let tx = conn.transaction().map_err(sqlite_err)?;
+            tx.execute(
+                "INSERT INTO backup_task (
+                    name, connection_id, scope, schema_name, table_name, backup_method,
+                    tool_path, extra_args, native_connect_name, cron, schedule_zone,
+                    retention_count, storage_profile_id, remote_path, enabled, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![
+                    req.name.trim(),
+                    req.connection_id,
+                    req.scope.trim().to_ascii_uppercase(),
+                    req.schema_name.as_deref(),
+                    req.table_name.as_deref(),
+                    req.backup_method.trim().to_ascii_uppercase(),
+                    req.tool_path.as_deref(),
+                    req.extra_args.as_deref(),
+                    req.native_connect_name.as_deref(),
+                    req.cron.as_deref(),
+                    req.schedule_zone.as_deref().unwrap_or("UTC"),
+                    req.retention_count.unwrap_or(10),
+                    req.storage_profile_id,
+                    req.remote_path.as_deref(),
+                    bool_to_int(req.enabled),
+                    &now,
+                ],
+            )
+            .map_err(sqlite_err)?;
+            let task_id = tx.last_insert_rowid();
+            for (idx, tbl) in req.table_names.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO backup_task_table (task_id, target_order, table_name) VALUES (?1, ?2, ?3)",
+                    params![task_id, idx as i64, tbl],
+                )
+                .map_err(sqlite_err)?;
+            }
+            tx.commit().map_err(sqlite_err)?;
+            task_id
+        };
+        self.get_backup_task(id)
+    }
+
+    pub fn get_backup_task(&self, id: i64) -> MddResult<BackupTask> {
+        let conn = self.lock_conn()?;
+        let mut task = conn
+            .query_row(
+                "SELECT id, name, connection_id, scope, schema_name, table_name, backup_method,
+                        tool_path, extra_args, native_connect_name, cron, schedule_zone,
+                        retention_count, storage_profile_id, remote_path, enabled,
+                        last_status, last_message, last_file_path, last_file_size, last_run_at, created_at
+                 FROM backup_task WHERE id = ?1",
+                params![id],
+                map_backup_task_row,
+            )
+            .optional()
+            .map_err(sqlite_err)?
+            .ok_or_else(|| {
+                MddError::not_found(ErrorCode::NotFound, format!("Backup task {id} not found"))
+            })?;
+        task.table_names = load_backup_task_tables(&conn, id)?;
+        Ok(task)
+    }
+
+    pub fn list_backup_tasks(&self, connection_id: Option<i64>) -> MddResult<Vec<BackupTask>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, connection_id, scope, schema_name, table_name, backup_method,
+                        tool_path, extra_args, native_connect_name, cron, schedule_zone,
+                        retention_count, storage_profile_id, remote_path, enabled,
+                        last_status, last_message, last_file_path, last_file_size, last_run_at, created_at
+                 FROM backup_task
+                 WHERE (?1 IS NULL OR connection_id = ?1)
+                 ORDER BY id DESC",
+            )
+            .map_err(sqlite_err)?;
+        let mut tasks = stmt
+            .query_map(params![connection_id], map_backup_task_row)
+            .map_err(sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite_err)?;
+        for t in &mut tasks {
+            t.table_names = load_backup_task_tables(&conn, t.id)?;
+        }
+        Ok(tasks)
+    }
+
+    pub fn delete_backup_task(&self, id: i64) -> MddResult<()> {
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM backup_task WHERE id = ?1", params![id])
+            .map_err(sqlite_err)?;
+        Ok(())
+    }
+
+    pub fn insert_backup_history(&self, rec: &BackupHistoryRecord) -> MddResult<BackupHistoryRecord> {
+        let started_at = if rec.started_at.is_empty() {
+            Utc::now().to_rfc3339()
+        } else {
+            rec.started_at.clone()
+        };
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO backup_history (
+                task_id, connection_id, status, message, file_path, remote_path,
+                storage_profile_id, staging_file_path, upload_status, file_size,
+                checksum_sha256, cancel_requested, started_at, finished_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                rec.task_id,
+                rec.connection_id,
+                &rec.status,
+                rec.message.as_deref(),
+                rec.file_path.as_deref(),
+                rec.remote_path.as_deref(),
+                rec.storage_profile_id,
+                rec.staging_file_path.as_deref(),
+                rec.upload_status.as_deref(),
+                rec.file_size,
+                rec.checksum_sha256.as_deref(),
+                bool_to_int(rec.cancel_requested),
+                &started_at,
+                rec.finished_at.as_deref(),
+            ],
+        )
+        .map_err(sqlite_err)?;
+        let id = conn.last_insert_rowid();
+        let mut out = rec.clone();
+        out.id = id;
+        out.started_at = started_at;
+        Ok(out)
+    }
+
+    pub fn list_backup_history(
+        &self,
+        task_id: Option<i64>,
+        limit: usize,
+    ) -> MddResult<Vec<BackupHistoryRecord>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, task_id, connection_id, status, message, file_path, remote_path,
+                        storage_profile_id, staging_file_path, upload_status, file_size,
+                        checksum_sha256, cancel_requested, started_at, finished_at
+                 FROM backup_history
+                 WHERE (?1 IS NULL OR task_id = ?1)
+                 ORDER BY id DESC LIMIT ?2",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![task_id, limit as i64], |r| {
+                Ok(BackupHistoryRecord {
+                    id: r.get(0)?,
+                    task_id: r.get(1)?,
+                    connection_id: r.get(2)?,
+                    status: r.get(3)?,
+                    message: r.get(4)?,
+                    file_path: r.get(5)?,
+                    remote_path: r.get(6)?,
+                    storage_profile_id: r.get(7)?,
+                    staging_file_path: r.get(8)?,
+                    upload_status: r.get(9)?,
+                    file_size: r.get(10)?,
+                    checksum_sha256: r.get(11)?,
+                    cancel_requested: int_to_bool(r.get(12)?),
+                    started_at: r.get(13)?,
+                    finished_at: r.get(14)?,
+                })
+            })
+            .map_err(sqlite_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
+    }
+
+    // ── Restore Uploads & Jobs ───────────────────────────────────────────────
+
+    pub fn insert_restore_upload(&self, rec: &RestoreUploadRecord) -> MddResult<RestoreUploadRecord> {
+        let now = if rec.created_at.is_empty() {
+            Utc::now().to_rfc3339()
+        } else {
+            rec.created_at.clone()
+        };
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO restore_upload (original_name, file_path, file_size, checksum_sha256, file_format, source_db_type, owner_user_id, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                &rec.original_name,
+                &rec.file_path,
+                rec.file_size,
+                &rec.checksum_sha256,
+                &rec.file_format,
+                rec.source_db_type.as_deref(),
+                rec.owner_user_id,
+                &now,
+                &rec.expires_at,
+            ],
+        )
+        .map_err(sqlite_err)?;
+        let mut out = rec.clone();
+        out.id = conn.last_insert_rowid();
+        out.created_at = now;
+        Ok(out)
+    }
+
+    pub fn insert_restore_job(&self, rec: &RestoreJobRecord) -> MddResult<RestoreJobRecord> {
+        let now = if rec.created_at.is_empty() {
+            Utc::now().to_rfc3339()
+        } else {
+            rec.created_at.clone()
+        };
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO restore_job (
+                source_kind, source_id, source_name, source_file_path, source_checksum,
+                file_format, source_db_type, target_connection_id, target_db_type,
+                conflict_mode, namespace_mapping, status, phase, progress_current,
+                progress_total, message, cancel_requested, actor, started_at, finished_at, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+            params![
+                &rec.source_kind,
+                rec.source_id,
+                &rec.source_name,
+                &rec.source_file_path,
+                rec.source_checksum.as_deref(),
+                &rec.file_format,
+                rec.source_db_type.as_deref(),
+                rec.target_connection_id,
+                &rec.target_db_type,
+                &rec.conflict_mode,
+                rec.namespace_mapping.as_deref(),
+                &rec.status,
+                rec.phase.as_deref(),
+                rec.progress_current,
+                rec.progress_total,
+                rec.message.as_deref(),
+                bool_to_int(rec.cancel_requested),
+                &rec.actor,
+                rec.started_at.as_deref(),
+                rec.finished_at.as_deref(),
+                &now,
+            ],
+        )
+        .map_err(sqlite_err)?;
+        let mut out = rec.clone();
+        out.id = conn.last_insert_rowid();
+        out.created_at = now;
+        Ok(out)
+    }
+
+    // ── Schema Snapshots (with Deduplication) & Targets ──────────────────────
+
+    /// Capture a schema snapshot. If the latest snapshot for `(connection_id, schema_name)` has
+    /// the exact same `checksum_sha256`, advances `last_seen_at` in place and returns `deduplicated = true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_schema_snapshot(
+        &self,
+        connection_id: i64,
+        schema_name: &str,
+        label: Option<&str>,
+        table_count: i64,
+        checksum_sha256: &str,
+        content: &str,
+        captured_by: &str,
+    ) -> MddResult<SchemaSnapshotCaptureResult> {
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(sqlite_err)?;
+
+        let latest: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT id, checksum_sha256 FROM schema_snapshot
+                 WHERE connection_id = ?1 AND schema_name = ?2
+                 ORDER BY id DESC LIMIT 1",
+                params![connection_id, schema_name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+
+        if let Some((existing_id, existing_checksum)) = latest
+            && existing_checksum == checksum_sha256
+        {
+            tx.execute(
+                "UPDATE schema_snapshot SET last_seen_at = ?1, label = COALESCE(?2, label) WHERE id = ?3",
+                params![&now, label, existing_id],
+            )
+            .map_err(sqlite_err)?;
+            let snapshot = tx
+                .query_row(
+                    "SELECT id, connection_id, schema_name, label, table_count, checksum_sha256, content, captured_by, captured_at, last_seen_at
+                     FROM schema_snapshot WHERE id = ?1",
+                    params![existing_id],
+                    map_snapshot_row,
+                )
+                .map_err(sqlite_err)?;
+            tx.commit().map_err(sqlite_err)?;
+            return Ok(SchemaSnapshotCaptureResult {
+                snapshot,
+                deduplicated: true,
+            });
+        }
+
+        tx.execute(
+            "INSERT INTO schema_snapshot (connection_id, schema_name, label, table_count, checksum_sha256, content, captured_by, captured_at, last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+            params![
+                connection_id,
+                schema_name,
+                label,
+                table_count,
+                checksum_sha256,
+                content,
+                captured_by,
+                &now
+            ],
+        )
+        .map_err(sqlite_err)?;
+        let id = tx.last_insert_rowid();
+        let snapshot = tx
+            .query_row(
+                "SELECT id, connection_id, schema_name, label, table_count, checksum_sha256, content, captured_by, captured_at, last_seen_at
+                 FROM schema_snapshot WHERE id = ?1",
+                params![id],
+                map_snapshot_row,
+            )
+            .map_err(sqlite_err)?;
+        tx.commit().map_err(sqlite_err)?;
+        Ok(SchemaSnapshotCaptureResult {
+            snapshot,
+            deduplicated: false,
+        })
+    }
+
+    pub fn list_schema_snapshots(
+        &self,
+        connection_id: i64,
+        schema_name: Option<&str>,
+        limit: usize,
+    ) -> MddResult<Vec<SchemaSnapshotRecord>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, connection_id, schema_name, label, table_count, checksum_sha256, content, captured_by, captured_at, last_seen_at
+                 FROM schema_snapshot
+                 WHERE connection_id = ?1 AND (?2 IS NULL OR schema_name = ?2)
+                 ORDER BY id DESC LIMIT ?3",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![connection_id, schema_name, limit as i64], map_snapshot_row)
+            .map_err(sqlite_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
+    }
+
+    pub fn upsert_schema_snapshot_target(
+        &self,
+        connection_id: i64,
+        schema_name: &str,
+        cron: &str,
+        schedule_zone: &str,
+        enabled: bool,
+        keep_snapshots: i32,
+    ) -> MddResult<SchemaSnapshotTargetRecord> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO schema_snapshot_target (
+                connection_id, schema_name, cron, schedule_zone, enabled, keep_snapshots, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+            ON CONFLICT(connection_id, schema_name) DO UPDATE SET
+                cron = excluded.cron,
+                schedule_zone = excluded.schedule_zone,
+                enabled = excluded.enabled,
+                keep_snapshots = excluded.keep_snapshots,
+                updated_at = excluded.updated_at",
+            params![
+                connection_id,
+                schema_name,
+                cron,
+                schedule_zone,
+                bool_to_int(enabled),
+                keep_snapshots.max(1),
+                &now
+            ],
+        )
+        .map_err(sqlite_err)?;
+        conn.query_row(
+            "SELECT id, connection_id, schema_name, cron, schedule_zone, enabled, keep_snapshots,
+                    last_run_at, last_status, last_message, created_at, updated_at
+             FROM schema_snapshot_target WHERE connection_id = ?1 AND schema_name = ?2",
+            params![connection_id, schema_name],
+            |r| {
+                Ok(SchemaSnapshotTargetRecord {
+                    id: r.get(0)?,
+                    connection_id: r.get(1)?,
+                    schema_name: r.get(2)?,
+                    cron: r.get(3)?,
+                    schedule_zone: r.get(4)?,
+                    enabled: int_to_bool(r.get(5)?),
+                    keep_snapshots: r.get(6)?,
+                    last_run_at: r.get(7)?,
+                    last_status: r.get(8)?,
+                    last_message: r.get(9)?,
+                    created_at: r.get(10)?,
+                    updated_at: r.get(11)?,
+                })
+            },
+        )
+        .map_err(sqlite_err)
+    }
+
+    // ── Scheduled Queries & Runs ─────────────────────────────────────────────
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_scheduled_query(
+        &self,
+        connection_id: i64,
+        name: &str,
+        sql_text: &str,
+        export_format: &str,
+        cron: &str,
+        schedule_zone: &str,
+        enabled: bool,
+        production_confirmed: bool,
+    ) -> MddResult<ScheduledQueryRecord> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO scheduled_query (
+                connection_id, name, sql_text, export_format, cron, schedule_zone,
+                enabled, production_confirmed, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+            params![
+                connection_id,
+                name.trim(),
+                sql_text,
+                export_format,
+                cron,
+                schedule_zone,
+                bool_to_int(enabled),
+                bool_to_int(production_confirmed),
+                &now
+            ],
+        )
+        .map_err(sqlite_err)?;
+        let id = conn.last_insert_rowid();
+        Ok(ScheduledQueryRecord {
+            id,
+            connection_id,
+            name: name.trim().to_string(),
+            sql_text: sql_text.to_string(),
+            export_format: export_format.to_string(),
+            cron: cron.to_string(),
+            schedule_zone: schedule_zone.to_string(),
+            enabled,
+            production_confirmed,
+            last_run_at: None,
+            last_status: None,
+            last_message: None,
+            last_file: None,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub fn insert_scheduled_query_run(
+        &self,
+        rec: &ScheduledQueryRunRecord,
+    ) -> MddResult<ScheduledQueryRunRecord> {
+        let started_at = if rec.started_at.is_empty() {
+            Utc::now().to_rfc3339()
+        } else {
+            rec.started_at.clone()
+        };
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO scheduled_query_run (
+                task_id, connection_id, task_name, status, message, started_at, finished_at, file_name, file_path, file_size
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                rec.task_id,
+                rec.connection_id,
+                &rec.task_name,
+                &rec.status,
+                rec.message.as_deref(),
+                &started_at,
+                rec.finished_at.as_deref(),
+                rec.file_name.as_deref(),
+                rec.file_path.as_deref(),
+                rec.file_size,
+            ],
+        )
+        .map_err(sqlite_err)?;
+        let mut out = rec.clone();
+        out.id = conn.last_insert_rowid();
+        out.started_at = started_at;
+        Ok(out)
+    }
+
+    // ── Migration Artifacts, Jobs & Items ────────────────────────────────────
+
+    pub fn insert_migration_artifact(
+        &self,
+        rec: &MigrationArtifactRecord,
+    ) -> MddResult<MigrationArtifactRecord> {
+        let now = if rec.created_at.is_empty() {
+            Utc::now().to_rfc3339()
+        } else {
+            rec.created_at.clone()
+        };
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO migration_artifact (
+                name, file_path, storage_profile_id, remote_path, file_size, checksum,
+                source_db_type, source_version, source_schema, format_version,
+                table_count, total_rows, total_bytes, manifest_json, owner_user_id, created_at, expires_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            params![
+                &rec.name,
+                &rec.file_path,
+                rec.storage_profile_id,
+                rec.remote_path.as_deref(),
+                rec.file_size,
+                &rec.checksum,
+                &rec.source_db_type,
+                rec.source_version.as_deref(),
+                rec.source_schema.as_deref(),
+                rec.format_version,
+                rec.table_count,
+                rec.total_rows,
+                rec.total_bytes,
+                &rec.manifest_json,
+                rec.owner_user_id,
+                &now,
+                rec.expires_at.as_deref(),
+            ],
+        )
+        .map_err(sqlite_err)?;
+        let mut out = rec.clone();
+        out.id = conn.last_insert_rowid();
+        out.created_at = now;
+        Ok(out)
+    }
+
+    pub fn insert_migration_job(&self, rec: &MigrationJobRecord) -> MddResult<MigrationJobRecord> {
+        let now = if rec.created_at.is_empty() {
+            Utc::now().to_rfc3339()
+        } else {
+            rec.created_at.clone()
+        };
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO migration_job (
+                mode, source_kind, source_connection_id, source_artifact_id, source_db_type, source_schema,
+                target_connection_id, target_db_type, target_schema, output_artifact_id,
+                conflict_mode, options_json, assessment_json, snapshot_token, status, phase,
+                total_items, completed_items, failed_items, total_rows, migrated_rows, migrated_bytes,
+                verify_status, verify_report_json, actor, started_at, finished_at, created_at
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13, ?14, ?15, ?16,
+                ?17, ?18, ?19, ?20, ?21, ?22,
+                ?23, ?24, ?25, ?26, ?27, ?28
+            )",
+            params![
+                &rec.mode,
+                &rec.source_kind,
+                rec.source_connection_id,
+                rec.source_artifact_id,
+                &rec.source_db_type,
+                rec.source_schema.as_deref(),
+                rec.target_connection_id,
+                &rec.target_db_type,
+                rec.target_schema.as_deref(),
+                rec.output_artifact_id,
+                &rec.conflict_mode,
+                &rec.options_json,
+                rec.assessment_json.as_deref(),
+                rec.snapshot_token.as_deref(),
+                &rec.status,
+                rec.phase.as_deref(),
+                rec.total_items,
+                rec.completed_items,
+                rec.failed_items,
+                rec.total_rows,
+                rec.migrated_rows,
+                rec.migrated_bytes,
+                rec.verify_status.as_deref(),
+                rec.verify_report_json.as_deref(),
+                &rec.actor,
+                rec.started_at.as_deref(),
+                rec.finished_at.as_deref(),
+                &now,
+            ],
+        )
+        .map_err(sqlite_err)?;
+        let mut out = rec.clone();
+        out.id = conn.last_insert_rowid();
+        out.created_at = now;
+        Ok(out)
+    }
+
+    pub fn insert_migration_item(&self, rec: &MigrationItemRecord) -> MddResult<MigrationItemRecord> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO migration_item (
+                job_id, item_kind, source_name, target_name, table_id, execution_order,
+                status, source_rows, migrated_rows, migrated_bytes, total_parts, completed_parts,
+                checkpoint_json, ddl_json, warnings_json, verify_status, verify_detail_json,
+                error_message, started_at, finished_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+            params![
+                rec.job_id,
+                &rec.item_kind,
+                &rec.source_name,
+                &rec.target_name,
+                rec.table_id.as_deref(),
+                rec.execution_order,
+                &rec.status,
+                rec.source_rows,
+                rec.migrated_rows,
+                rec.migrated_bytes,
+                rec.total_parts,
+                rec.completed_parts,
+                rec.checkpoint_json.as_deref(),
+                rec.ddl_json.as_deref(),
+                rec.warnings_json.as_deref(),
+                rec.verify_status.as_deref(),
+                rec.verify_detail_json.as_deref(),
+                rec.error_message.as_deref(),
+                rec.started_at.as_deref(),
+                rec.finished_at.as_deref(),
+            ],
+        )
+        .map_err(sqlite_err)?;
+        let mut out = rec.clone();
+        out.id = conn.last_insert_rowid();
+        Ok(out)
+    }
+}
+
+fn map_storage_profile_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StorageProfileRecord> {
+    let pw: Option<String> = r.get(7)?;
+    let pk: Option<String> = r.get(16)?;
+    let pp: Option<String> = r.get(17)?;
+    Ok(StorageProfileRecord {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        storage_type: r.get(2)?,
+        host: r.get(3)?,
+        port: r.get(4)?,
+        base_path: r.get(5)?,
+        username: r.get(6)?,
+        has_password: pw.as_deref().is_some_and(|s| !s.is_empty()),
+        smb_share: r.get(8)?,
+        smb_domain: r.get(9)?,
+        nfs_export_path: r.get(10)?,
+        nfs_uid: r.get(11)?,
+        nfs_gid: r.get(12)?,
+        nfs_groups: r.get(13)?,
+        ftp_tls_mode: r.get(14)?,
+        sftp_auth_mode: r.get(15)?,
+        has_private_key: pk.as_deref().is_some_and(|s| !s.is_empty()),
+        has_private_key_passphrase: pp.as_deref().is_some_and(|s| !s.is_empty()),
+        server_fingerprint: r.get(18)?,
+        skip_server_verification: int_to_bool(r.get(19)?),
+        enabled: int_to_bool(r.get(20)?),
+        last_test_status: r.get(21)?,
+        last_test_message: r.get(22)?,
+        last_tested_at: r.get(23)?,
+        created_at: r.get(24)?,
+        updated_at: r.get(25)?,
+    })
+}
+
+fn map_backup_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BackupTask> {
+    Ok(BackupTask {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        connection_id: r.get(2)?,
+        scope: r.get(3)?,
+        schema_name: r.get(4)?,
+        table_name: r.get(5)?,
+        table_names: Vec::new(),
+        backup_method: r.get(6)?,
+        tool_path: r.get(7)?,
+        extra_args: r.get(8)?,
+        native_connect_name: r.get(9)?,
+        cron: r.get(10)?,
+        schedule_zone: r.get(11)?,
+        retention_count: r.get(12)?,
+        storage_profile_id: r.get(13)?,
+        remote_path: r.get(14)?,
+        enabled: int_to_bool(r.get(15)?),
+        last_status: r.get(16)?,
+        last_message: r.get(17)?,
+        last_file_path: r.get(18)?,
+        last_file_size: r.get(19)?,
+        last_run_at: r.get(20)?,
+        created_at: r.get(21)?,
+    })
+}
+
+fn load_backup_task_tables(conn: &rusqlite::Connection, task_id: i64) -> MddResult<Vec<String>> {
+    let mut stmt = conn
+        .prepare("SELECT table_name FROM backup_task_table WHERE task_id = ?1 ORDER BY target_order ASC")
+        .map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map(params![task_id], |r| r.get::<_, String>(0))
+        .map_err(sqlite_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
+}
+
+fn map_snapshot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SchemaSnapshotRecord> {
+    Ok(SchemaSnapshotRecord {
+        id: r.get(0)?,
+        connection_id: r.get(1)?,
+        schema_name: r.get(2)?,
+        label: r.get(3)?,
+        table_count: r.get(4)?,
+        checksum_sha256: r.get(5)?,
+        content: r.get(6)?,
+        captured_by: r.get(7)?,
+        captured_at: r.get(8)?,
+        last_seen_at: r.get(9)?,
+    })
+}
