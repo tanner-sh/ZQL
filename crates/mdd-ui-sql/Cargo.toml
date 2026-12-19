@@ -1,0 +1,17 @@
+[package]
+name = "mdd-ui-sql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GPUI SQL editor, result grid, GPUI canvas charts, EXPLAIN insights, command console, and drawers"
+
+[dependencies]
+mdd-core.workspace = true
+mdd-dialects.workspace = true
+mdd-engine.workspace = true
+mdd-ops.workspace = true
+mdd-ui-shell.workspace = true
+gpui-kit.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,101 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mdd-core",
+    "crates/mdd-store",
+    "crates/mdd-dialects",
+    "crates/mdd-engine",
+    "crates/mdd-ops",
+    "crates/mdd-server",
+    "crates/mdd-cli",
+    "crates/mdd-ui-shell",
+    "crates/mdd-ui-sql",
+    "crates/mdd-ui-table",
+    "crates/mdd-ui-mgmt",
+    "crates/mdd-app",
+]
+
+[workspace.package]
+version = "1.0.3"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
+
+[workspace.dependencies]
+# Internal workspace crates
+mdd-core = { path = "crates/mdd-core" }
+mdd-store = { path = "crates/mdd-store" }
+mdd-dialects = { path = "crates/mdd-dialects" }
+mdd-engine = { path = "crates/mdd-engine" }
+mdd-ops = { path = "crates/mdd-ops" }
+mdd-server = { path = "crates/mdd-server" }
+mdd-ui-shell = { path = "crates/mdd-ui-shell" }
+mdd-ui-sql = { path = "crates/mdd-ui-sql" }
+mdd-ui-table = { path = "crates/mdd-ui-table" }
+mdd-ui-mgmt = { path = "crates/mdd-ui-mgmt" }
+
+# GPUI + UI Components (includes runtime_shaders + Tree-sitter SQL & JSON highlighting)
+gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component", "assets", "tree-sitter-sql"] }
+
+# Async runtime & networking
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["compat", "codec", "io"] }
+futures = "0.3"
+async-trait = "0.1"
+bytes = "1"
+
+# Embedded HTTP / MCP server & HTTP client (pure-Rust rustls, zero OpenSSL)
+axum = { version = "0.8", features = ["json", "macros"] }
+tower-http = { version = "0.7", features = ["cors", "trace"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "charset", "http2", "json", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-native-certs = "0.8"
+webpki-roots = "1"
+
+# Database drivers (bundled SQLite + pure-Rust PG / MySQL / MSSQL with rustls)
+rusqlite = { version = "0.34", features = ["bundled"] }
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring", "native-certs"] }
+mysql_async = { version = "0.37", default-features = false, features = ["default-rustls-ring", "chrono"] }
+tiberius = { version = "0.13", default-features = false, features = ["tds80", "rustls-webpki-roots", "chrono", "sql-browser-tokio"] }
+
+# SQL parsing & caching
+sqlparser = "0.64"
+moka = { version = "0.12", features = ["future"] }
+
+# SSH tunnels, SFTP, FTP/FTPS (rustls+ring, zero OpenSSL)
+russh = { version = "0.66", default-features = false, features = ["flate2", "ring", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption"] }
+russh-sftp = "4"
+suppaftp = { version = "13.1", default-features = false, features = ["tokio-rustls-ring"] }
+
+# Cryptography & OS keychain (aligned with mdd-core digest 0.10 family)
+aes-gcm = "0.10"
+pbkdf2 = { version = "0.12", features = ["hmac"] }
+hmac = "0.12"
+sha2 = "0.10"
+argon2 = "0.5"
+keyring = { version = "3.6", features = ["apple-native"] }
+
+# Serialization, archives, XML/CSV, time, cron
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+flate2 = "1"
+quick-xml = "0.37"
+csv = "1"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+cron = "0.15"
+
+# CLI, utilities, errors, logging
+clap = { version = "4", features = ["derive"] }
+rustyline = "15"
+thiserror = "2"
+anyhow = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+base64 = "0.22"
+rand = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }

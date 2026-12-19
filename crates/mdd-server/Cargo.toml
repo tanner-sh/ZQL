@@ -1,0 +1,15 @@
+[package]
+name = "mdd-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Embedded Axum HTTP loopback server exposing /mcp (20 tools) and /api/* endpoints for MyDataDev"
+
+[dependencies]
+mdd-core.workspace = true
+mdd-store.workspace = true
+mdd-engine.workspace = true
+mdd-ops.workspace = true
+
+[lints]
+workspace = true

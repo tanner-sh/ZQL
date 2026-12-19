@@ -1,0 +1,15 @@
+[package]
+name = "mdd-ui-table"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GPUI table data editor, query builder, object detail/designer, schema objects, and ER diagram canvas"
+
+[dependencies]
+mdd-core.workspace = true
+mdd-engine.workspace = true
+mdd-ui-shell.workspace = true
+gpui-kit.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "mdd-ops"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Background coordinator, backup/restore/storage, diff, snapshots, transfer, search, and .mddpkg migration engine"
+
+[dependencies]
+mdd-core.workspace = true
+mdd-store.workspace = true
+mdd-dialects.workspace = true
+mdd-engine.workspace = true
+
+[lints]
+workspace = true

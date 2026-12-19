@@ -1,0 +1,12 @@
+[package]
+name = "mdd-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SQLite metadata repository, crypto/keychain, audit chain, RBAC, and preferences for MyDataDev"
+
+[dependencies]
+mdd-core.workspace = true
+
+[lints]
+workspace = true

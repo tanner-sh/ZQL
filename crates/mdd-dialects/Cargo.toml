@@ -1,0 +1,12 @@
+[package]
+name = "mdd-dialects"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DatabaseDialect trait, 11 database dialects, and SQL parser/splitter/formatter/pushdown for MyDataDev"
+
+[dependencies]
+mdd-core.workspace = true
+
+[lints]
+workspace = true

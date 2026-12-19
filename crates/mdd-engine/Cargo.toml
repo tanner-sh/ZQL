@@ -1,0 +1,14 @@
+[package]
+name = "mdd-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Database drivers, connection pools, SSH tunnels, metadata cache, and query/data services for MyDataDev"
+
+[dependencies]
+mdd-core.workspace = true
+mdd-store.workspace = true
+mdd-dialects.workspace = true
+
+[lints]
+workspace = true

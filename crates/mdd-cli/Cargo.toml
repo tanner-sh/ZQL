@@ -1,0 +1,16 @@
+[package]
+name = "mdd-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standalone mdd CLI binary and interactive REPL for MyDataDev"
+
+[[bin]]
+name = "mdd"
+path = "src/main.rs"
+
+[dependencies]
+mdd-core.workspace = true
+
+[lints]
+workspace = true
