@@ -251,6 +251,26 @@ impl ConfigArchiveCrypto {
         passphrase: &str,
         iterations: Option<u32>,
     ) -> ZqlResult<EncryptedConfigArchive> {
+        Self::encrypt_format(payload_json,passphrase,iterations,false)
+    }
+
+    const LEGACY_FORMAT:&'static str="mydatadev-config-archive";
+    const LEGACY_KDF:&'static str="PBKDF2WithHmacSHA256";
+    pub const LEGACY_CIPHER:&'static str="AES/GCM/NoPadding";
+
+    pub(crate) fn encrypt_legacy(payload_json:&str,passphrase:&str)->ZqlResult<EncryptedConfigArchive>{
+        Self::encrypt_format(payload_json,passphrase,None,true)
+    }
+
+    fn archive_aad(h:&ConfigArchiveHeader)->ZqlResult<Vec<u8>>{
+        if h.format==Self::LEGACY_FORMAT {
+            Ok(format!("{}|{}|{}|{}|{}|{}|{}",h.format,h.version,h.kdf,h.iterations,h.salt,Self::LEGACY_CIPHER,h.iv).into_bytes())
+        }else{
+            serde_json::to_vec(h).map_err(|_|ZqlError::internal("归档头编码失败。"))
+        }
+    }
+
+    fn encrypt_format(payload_json:&str,passphrase:&str,iterations:Option<u32>,legacy:bool)->ZqlResult<EncryptedConfigArchive>{
         if passphrase.chars().count() < Self::MIN_PASSPHRASE_LEN {
             return Err(ZqlError::bad_request(format!(
                 "Archive passphrase must be at least {} characters",
@@ -272,17 +292,14 @@ impl ConfigArchiveCrypto {
         rand::rng().fill_bytes(&mut iv);
 
         let header = ConfigArchiveHeader {
-            format: Self::FORMAT.to_string(),
+            format: if legacy {Self::LEGACY_FORMAT}else{Self::FORMAT}.into(),
             version: Self::VERSION,
-            kdf: Self::KDF.to_string(),
+            kdf: if legacy {Self::LEGACY_KDF}else{Self::KDF}.into(),
             iterations: iters,
             salt: B64.encode(salt),
             iv: B64.encode(iv),
         };
-        let aad = serde_json::to_vec(&header).map_err(|e| {
-            ZqlError::new(500, ErrorCode::InternalError, format!("Header serialize: {e}"))
-        })?;
-
+        let aad = Self::archive_aad(&header)?;
         let mut derived = [0u8; 32];
         pbkdf2_hmac::<Sha256>(passphrase.as_bytes(), &salt, iters, &mut derived);
 
@@ -307,7 +324,15 @@ impl ConfigArchiveCrypto {
     }
 
     pub fn decrypt(archive: &EncryptedConfigArchive, passphrase: &str) -> ZqlResult<String> {
-        if archive.header.format != Self::FORMAT {
+        Self::decrypt_format(archive,passphrase,Self::FORMAT,Self::KDF)
+    }
+
+    pub(crate) fn decrypt_legacy(archive:&EncryptedConfigArchive,passphrase:&str)->ZqlResult<String>{
+        Self::decrypt_format(archive,passphrase,Self::LEGACY_FORMAT,Self::LEGACY_KDF)
+    }
+
+    fn decrypt_format(archive:&EncryptedConfigArchive,passphrase:&str,format:&str,kdf:&str)->ZqlResult<String>{
+        if archive.header.format != format {
             return Err(ZqlError::bad_request(format!(
                 "Unsupported archive format: {}",
                 archive.header.format
@@ -319,7 +344,7 @@ impl ConfigArchiveCrypto {
                 archive.header.version
             )));
         }
-        if archive.header.kdf != Self::KDF {
+        if archive.header.kdf != kdf {
             return Err(ZqlError::bad_request(format!(
                 "Unsupported archive KDF: {}",
                 archive.header.kdf
@@ -348,10 +373,7 @@ impl ConfigArchiveCrypto {
             .decode(archive.ciphertext.trim())
             .map_err(|_| ZqlError::bad_request("Invalid archive ciphertext"))?;
 
-        let aad = serde_json::to_vec(&archive.header).map_err(|e| {
-            ZqlError::new(500, ErrorCode::InternalError, format!("Header serialize: {e}"))
-        })?;
-
+        let aad = Self::archive_aad(&archive.header)?;
         let mut derived = [0u8; 32];
         pbkdf2_hmac::<Sha256>(passphrase.as_bytes(), &salt, archive.header.iterations, &mut derived);
 

@@ -79,6 +79,8 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/admin/access/templates", get(templates))
         .route("/api/admin/access/connections/{id}", get(policy).put(save_policy))
         .route("/api/access/me", get(my_permissions))
+        .route("/api/admin/connections/archive/export", post(archive_export))
+        .route("/api/admin/connections/archive/import", post(archive_import).layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)))
         .route("/api/admin/tokens", get(admin_tokens))
         .route("/api/admin/tokens/{id}", delete(admin_revoke_token))
         .route("/api/auth/tokens/connections", get(token_connections))

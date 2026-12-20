@@ -356,3 +356,66 @@ pub(super) async fn test_alert(
     })?;
     Ok(Json(json!({"ok":true})))
 }
+
+use zql_store::connections::archive::Envelope;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ExportArchive {
+    passphrase: String,
+    connection_ids: Option<Vec<i64>>,
+    include_mcp: Option<bool>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum Conflict {
+    Skip,
+    Rename,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ImportArchive {
+    passphrase: String,
+    archive: Envelope,
+    on_conflict: Option<Conflict>,
+    import_mcp: Option<bool>,
+}
+pub(super) async fn archive_export(
+    State(s): State<ServerState>,
+    h: HeaderMap,
+    Json(req): Json<ExportArchive>,
+) -> ApiResult<Json<Envelope>> {
+    let ctx = admin(&s, &h, true)?;
+    let store = s.services.store.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        store.export_legacy_archive(
+            &ctx.actor,
+            &req.passphrase,
+            &req.connection_ids.unwrap_or_default(),
+            req.include_mcp.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(|_| ZqlError::internal("归档导出任务失败。"))??;
+    Ok(Json(result))
+}
+pub(super) async fn archive_import(
+    State(s): State<ServerState>,
+    h: HeaderMap,
+    Json(req): Json<ImportArchive>,
+) -> ApiResult<Json<Value>> {
+    let ctx = admin(&s, &h, true)?;
+    let store = s.services.store.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        store.import_legacy_archive(
+            &ctx.actor,
+            &req.passphrase,
+            req.archive,
+            matches!(req.on_conflict, Some(Conflict::Rename)),
+            req.import_mcp.unwrap_or(true),
+        )
+    })
+    .await
+    .map_err(|_| ZqlError::internal("归档导入任务失败。"))??;
+    Ok(Json(result))
+}

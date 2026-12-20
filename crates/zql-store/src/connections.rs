@@ -1,3 +1,4 @@
+pub mod archive;
 use crate::{
     crypto::{ConfigArchiveCrypto, EncryptedConfigArchive},
     db::{Store, bool_to_int, int_to_bool, sqlite_err},
@@ -141,6 +142,11 @@ impl Store {
     }
 
     pub fn create_connection(&self, req: &ConnectionRequest) -> ZqlResult<ConnectionProfile> {
+        let id = self.insert_connection(&*self.lock_conn()?,req)?;
+        self.get_connection(id)
+    }
+
+    fn insert_connection(&self,conn:&rusqlite::Connection,req:&ConnectionRequest)->ZqlResult<i64>{
         let name = req.name.trim();
         if name.is_empty() {
             return Err(ZqlError::bad_request("Connection name cannot be empty"));
@@ -156,8 +162,6 @@ impl Store {
         let ssh_enc_pk = encrypt_new_secret(self.crypto(), ssh.private_key.as_deref())?;
         let ssh_enc_pp = encrypt_new_secret(self.crypto(), ssh.passphrase.as_deref())?;
 
-        let id = {
-            let conn = self.lock_conn()?;
             conn.execute(
                 "INSERT INTO db_connection (
                     name, db_type, jdbc_url, username, encrypted_password,
@@ -200,10 +204,7 @@ impl Store {
                 ],
             )
             .map_err(|e| map_unique_conn_err(e, name))?;
-            conn.last_insert_rowid()
-        };
-
-        self.get_connection(id)
+        Ok(conn.last_insert_rowid())
     }
 
     pub fn update_connection(&self, id: i64, req: &ConnectionRequest) -> ZqlResult<ConnectionProfile> {
@@ -445,6 +446,18 @@ impl Store {
         passphrase: &str,
         connection_ids: Option<&[i64]>,
     ) -> ZqlResult<EncryptedConfigArchive> {
+        let exported=self.archive_connections(connection_ids)?;
+        let payload = ConfigArchivePayload {
+            exported_at: Utc::now().to_rfc3339(),
+            connections: exported,
+        };
+        let json = serde_json::to_string(&payload).map_err(|e| {
+            ZqlError::new(500, ErrorCode::InternalError, format!("Archive serialize: {e}"))
+        })?;
+        ConfigArchiveCrypto::encrypt(&json, passphrase, None)
+    }
+
+    fn archive_connections(&self,connection_ids:Option<&[i64]>)->ZqlResult<Vec<ExportedConnectionPayload>>{
         let all = self.list_connections()?;
         let mut exported = Vec::new();
         for profile in all {
@@ -485,14 +498,7 @@ impl Store {
                 }),
             });
         }
-        let payload = ConfigArchivePayload {
-            exported_at: Utc::now().to_rfc3339(),
-            connections: exported,
-        };
-        let json = serde_json::to_string(&payload).map_err(|e| {
-            ZqlError::new(500, ErrorCode::InternalError, format!("Archive serialize: {e}"))
-        })?;
-        ConfigArchiveCrypto::encrypt(&json, passphrase, None)
+        Ok(exported)
     }
 
     /// Decrypt and import a config archive into `db_connection`.

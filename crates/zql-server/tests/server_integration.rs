@@ -3293,3 +3293,108 @@ async fn audit_alert_signature_matches_received_body() {
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+// 由原版 ConfigArchiveCrypto.seal 生成，内容限合成的内存 SQLite 配置。
+#[tokio::test]
+async fn archive_java_fixture_roundtrip_skip_rename_and_authentication() {
+    init_tls();
+    let (home, dir) = temp_home("archive");
+    let store = Arc::new(
+        Store::open_with_crypto(
+            home,
+            Arc::new(zql_store::CryptoService::new("archive-fixture-key")),
+        )
+        .unwrap(),
+    );
+    let handle = ZqlServer::start(AppServices::from_store(store.clone()), ephemeral_loopback())
+        .await
+        .unwrap();
+    let client = Client::new();
+    let base = format!("{}/api/admin/connections/archive", handle.base_url());
+    let pass = "test-passphrase-12345";
+    let import = |v: &Value, mode: &str| {
+        client
+            .post(format!("{base}/import"))
+            .json(&json!({"archive":v,"passphrase":pass,"onConflict":mode}))
+    };
+    let source: Value =
+        serde_json::from_str(include_str!("fixtures/mydatadev-archive.json")).unwrap();
+    let imported: Value = import(&source, "SKIP")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(imported["imported"], 1);
+    let original = store.get_connection_by_name("java-db").unwrap().unwrap();
+    assert_eq!(
+        store
+            .get_connection_secrets(original.id)
+            .unwrap()
+            .password
+            .as_deref(),
+        Some("fixture-only")
+    );
+    store
+        .create_mcp_agent(
+            "archive-agent",
+            false,
+            false,
+            &[(original.id, McpAccessLevel::ReadOnly)],
+        )
+        .unwrap();
+    let exported: Value = client
+        .post(format!("{base}/export"))
+        .json(&json!({"passphrase":pass,"connectionIds":[original.id],"includeMcp":true}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(exported["format"], source["format"]);
+    assert!(!exported.to_string().contains("fixture-only"));
+    let skipped: Value = import(&exported, "SKIP")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(skipped["skipped"], 1);
+    store.delete_mcp_agent("archive-agent").unwrap();
+    let renamed: Value = import(&exported, "RENAME")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(renamed["renamed"], 1);
+    assert_eq!(renamed["importedNames"][0], "java-db（导入）");
+    let second = store
+        .get_connection_by_name("java-db（导入）")
+        .unwrap()
+        .unwrap();
+    let grants = store.get_mcp_agent("archive-agent").unwrap().connections;
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].connection_id, second.id);
+    let mut damaged = exported.clone();
+    damaged["iv"] = source["iv"].clone();
+    assert_eq!(
+        import(&damaged, "RENAME").send().await.unwrap().status(),
+        400
+    );
+    assert_eq!(store.list_connections().unwrap().len(), 2);
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
