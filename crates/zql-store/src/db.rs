@@ -9,6 +9,7 @@ pub struct Store {
     conn: Arc<Mutex<Connection>>,
     crypto: Arc<CryptoService>,
     home: AppHome,
+    pub(crate) alerts: Arc<std::sync::OnceLock<crate::audit::AlertSettings>>,
 }
 
 impl Store {
@@ -35,6 +36,7 @@ impl Store {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            alerts: Arc::default(),
             crypto,
             home,
         })
@@ -57,6 +59,7 @@ impl Store {
         );
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            alerts: Arc::default(),
             crypto,
             home: temp_home,
         })

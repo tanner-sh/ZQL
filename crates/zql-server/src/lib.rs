@@ -141,6 +141,7 @@ impl ZqlServer {
             EndpointFileGuard::noop(port)
         };
 
+        services.store.configure_alerts_from_env();
         let state = ServerState::new(services, config.mode, config.auth_mode);
         let router = build_router(state);
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();

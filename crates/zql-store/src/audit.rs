@@ -184,7 +184,7 @@ impl Store {
 
         tx.commit().map_err(sqlite_err)?;
 
-        Ok(AuditLogEntry {
+        let entry=AuditLogEntry {
             id,
             actor: actor.to_string(),
             action: event.action.clone(),
@@ -198,7 +198,15 @@ impl Store {
             prev_hash,
             event_hash: Some(event_hash),
             created_at,
-        })
+        };
+        drop(conn);
+        if let Some(settings)=self.alerts.get()
+            && let Some(service)=settings.service.as_ref()
+            && settings.status.actions.contains(&entry.action)
+        {
+            service.try_enqueue(entry.clone());
+        }
+        Ok(entry)
     }
 
     /// Verify the entire audit log SHA-256 hash chain from oldest to newest and against `audit_chain_state`.
@@ -546,12 +554,17 @@ impl AuditWebhookService {
         {
             handle.spawn(async move {
                 let client = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
                     .timeout(Duration::from_secs(10))
                     .build()
                     .ok();
                 while let Some(entry) = rx.recv().await {
                     let Some(ref client) = client else { continue };
-                    let Ok(body) = serde_json::to_vec(&entry) else {
+                    let Ok(body) = serde_json::to_vec(&serde_json::json!({
+                        "type":"mydatadev.audit","occurredAt":entry.created_at,"actor":entry.actor,
+                        "action":entry.action,"target":entry.target,"detail":entry.detail,"requestId":entry.request_id,
+                        "remoteAddress":entry.remote_address,"eventHash":entry.event_hash
+                    })) else {
                         continue;
                     };
                     let mut req = client
@@ -563,10 +576,11 @@ impl AuditWebhookService {
                         && !secret.is_empty()
                     {
                         let sig = Self::sign_payload(secret, &body);
-                        req = req.header("X-ZQL-Signature", sig);
+                        req = req.header("X-ZQL-Signature", &sig)
+                            .header("X-MyDataDev-Signature-256",sig);
                     }
-                    if let Err(err) = req.send().await {
-                        tracing::warn!(target: "zql_store::audit", "Audit webhook delivery failed: {err}");
+                    if let Err(err) = req.send().await.and_then(|r|r.error_for_status()) {
+                        tracing::warn!(target: "zql_store::audit", "审计告警发送失败：{}",err.without_url());
                     }
                 }
             });
@@ -636,6 +650,8 @@ impl AuditWebhookService {
             {
                 return false;
             }
+            state.last_by_key.retain(|_,last| now.saturating_duration_since(*last)<self.config.cooldown);
+            if state.last_by_key.len() >= 2000 { return false; }
             state.last_by_key.insert(key, now);
             state.recent_window.push_back(now);
         }
@@ -692,5 +708,91 @@ mod regression_tests {
         let csv = store2.export_audit_logs_csv(&AuditLogQuery::default()).unwrap();
         // 1 header line + 120 data lines
         assert_eq!(csv.lines().count(), 121);
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlertStatus {
+    pub enabled: bool,
+    pub webhook_configured: bool,
+    pub signed: bool,
+    pub cooldown_seconds: u64,
+    pub actions: Vec<String>,
+}
+pub(crate) struct AlertSettings {
+    status: AlertStatus,
+    service: Option<AuditWebhookService>,
+}
+impl Store {
+    pub fn configure_alerts_from_env(&self) {
+        let var = |key: &str| {
+            std::env::var(format!("ZQL_AUDIT_ALERT_{key}"))
+                .or_else(|_| std::env::var(format!("APP_AUDIT_ALERT_{key}")))
+                .unwrap_or_default()
+        };
+        let enabled = matches!(var("ENABLED").to_ascii_lowercase().as_str(), "true" | "1");
+        let secret = var("SIGNING_SECRET");
+        let config = AuditWebhookConfig {
+            url: var("WEBHOOK_URL").trim().into(),
+            hmac_secret: (!secret.trim().is_empty()).then_some(secret),
+            queue_capacity: var("QUEUE_CAPACITY")
+                .parse::<usize>()
+                .unwrap_or(100)
+                .clamp(1, 4096),
+            cooldown: Duration::from_secs(var("COOLDOWN_SECONDS").parse::<u64>().unwrap_or(30)),
+            max_per_minute: var("MAX_EVENTS_PER_MINUTE")
+                .parse::<usize>()
+                .unwrap_or(60)
+                .clamp(1, 2000),
+        };
+        self.configure_alerts(enabled, config);
+    }
+
+    pub fn configure_alerts(&self, enabled: bool, config: AuditWebhookConfig) {
+        self.alerts.get_or_init(|| {
+            let mut status = Self::default_alert_status();
+            status.webhook_configured = !config.url.trim().is_empty();
+            status.signed = config
+                .hmac_secret
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            status.cooldown_seconds = config.cooldown.as_secs();
+            status.enabled = enabled
+                && tokio::runtime::Handle::try_current().is_ok()
+                && reqwest::Url::parse(&config.url).is_ok_and(|u| {
+                    matches!(u.scheme(), "http" | "https")
+                        && u.has_host()
+                        && u.username().is_empty()
+                        && u.password().is_none()
+                });
+            let service = status.enabled.then(|| AuditWebhookService::start(config));
+            AlertSettings { status, service }
+        });
+    }
+    fn default_alert_status() -> AlertStatus {
+        AlertStatus {
+            enabled: false,
+            webhook_configured: false,
+            signed: false,
+            cooldown_seconds: 30,
+            actions: [
+                "AUTH_LOGIN_FAILED",
+                "AUTHORIZATION_DENIED",
+                "CONNECTION_ACCESS_DENIED",
+                "USER_ROLE_CHANGE",
+                "USER_DISABLE",
+                "CONNECTION_ACCESS_UPDATE",
+                "AUDIT_ALERT_TEST",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        }
+    }
+    pub fn alert_status(&self) -> AlertStatus {
+        self.alerts
+            .get()
+            .map_or_else(Self::default_alert_status, |s| s.status.clone())
     }
 }

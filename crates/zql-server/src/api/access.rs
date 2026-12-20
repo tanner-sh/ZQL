@@ -52,10 +52,17 @@ pub(super) async fn update_user(
     Json(req): Json<UserInput>,
 ) -> ApiResult<Json<Value>> {
     let ctx = admin(&state, &headers, true)?;
+    let previous = state.services.store.get_user(id)?;
     let user = state
         .services
         .store
         .save_local_user(Some(id), user_id(&ctx), &req)?;
+    if user.role != previous.role {
+        audit(&state, ctx.clone(), "USER_ROLE_CHANGE", id);
+    }
+    if !user.enabled && previous.enabled {
+        audit(&state, ctx.clone(), "USER_DISABLE", id);
+    }
     audit(&state, ctx, "USER_UPDATE", id);
     Ok(Json(json!(user)))
 }
@@ -325,4 +332,27 @@ pub(super) async fn change_token_scope(
     let result = token_view(user, &token);
     audit(&state, ctx, "TOKEN_UPDATE_SCOPE", id);
     Ok(Json(result))
+}
+
+pub(super) async fn alert_status(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    admin(&state, &headers, false)?;
+    Ok(Json(json!(state.services.store.alert_status())))
+}
+
+pub(super) async fn test_alert(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let ctx = admin(&state, &headers, true)?;
+    state.services.store.append_audit_log(&NewAuditEvent {
+        actor: ctx.actor,
+        action: "AUDIT_ALERT_TEST".into(),
+        target: Some("audit:webhook".into()),
+        detail: Some("管理员发送测试安全告警".into()),
+        ..Default::default()
+    })?;
+    Ok(Json(json!({"ok":true})))
 }

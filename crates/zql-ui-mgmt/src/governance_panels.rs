@@ -213,6 +213,7 @@ impl AuditLogPanelView {
                 let body = serde_json::to_vec(&payload)
                     .map_err(|e| format!("序列化测试负载失败：{e}"))?;
                 let client = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
                     .timeout(std::time::Duration::from_secs(8))
                     .build()
                     .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))?;
@@ -222,18 +223,18 @@ impl AuditLogPanelView {
                     .header("User-Agent", "ZQL-AuditWebhook/1.0");
                 if let Some(ref sec) = secret {
                     let sig = AuditWebhookService::sign_payload(sec, &body);
-                    req = req.header("X-ZQL-Signature", format!("sha256={sig}"));
+                    req = req.header("X-ZQL-Signature", &sig).header("X-MyDataDev-Signature-256", sig);
                 }
                 let resp = req
                     .body(body)
                     .send()
                     .await
-                    .map_err(|e| format!("Webhook POST 请求失败：{e}"))?;
+                    .map_err(|e| format!("Webhook POST 请求失败：{}",e.without_url()))?;
                 let status = resp.status();
                 if status.is_success() {
-                    Ok(format!("Webhook 测试 Ping 成功（HTTP {}）→ {url}", status.as_u16()))
+                    Ok(format!("Webhook 测试 Ping 成功（HTTP {}）", status.as_u16()))
                 } else {
-                    Err(format!("Webhook 返回非成功状态码（HTTP {}）→ {url}", status.as_u16()))
+                    Err(format!("Webhook 返回非成功状态码（HTTP {}）", status.as_u16()))
                 }
             })
             .await;

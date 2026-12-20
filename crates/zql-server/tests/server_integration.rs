@@ -1568,7 +1568,7 @@ async fn security_audit_regressions_all_8_fixes() {
             .starts_with("[ACCESS_DENIED]")
     );
 
-    for path in ["audit", "audit/export", "audit/chain", "mcp/config"] {
+    for path in ["audit", "audit/export", "audit/chain", "audit/alerts/status", "mcp/config"] {
         let response = client.get(format!("{base}/api/{path}"))
             .header("Cookie", &op_cookie).send().await.unwrap();
         assert_eq!(response.status(), 403, "{path}");
@@ -3206,6 +3206,90 @@ async fn cancel_running_restore_and_check_history() {
     assert_eq!(page["items"][0]["id"], id);
     assert_eq!(page["items"][0]["status"], "CANCELLED");
     assert!(page["items"][0].get("sourceFilePath").is_none());
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn audit_alert_signature_matches_received_body() {
+    init_tls();
+    let (home, dir) = temp_home("audit-alert");
+    let store = Arc::new(
+        Store::open_with_crypto(
+            home,
+            Arc::new(zql_store::CryptoService::new("audit-test-key")),
+        )
+        .unwrap(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let router = axum::Router::new().route(
+        "/hook",
+        axum::routing::post(
+            move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                let tx = tx.clone();
+                async move {
+                    tx.send((headers, body)).await.unwrap();
+                }
+            },
+        ),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    store.configure_alerts(
+        true,
+        zql_store::AuditWebhookConfig {
+            url: format!("http://{addr}/hook"),
+            hmac_secret: Some("local-signing-test".into()),
+            ..Default::default()
+        },
+    );
+    let handle = ZqlServer::start(AppServices::from_store(store), ephemeral_loopback())
+        .await
+        .unwrap();
+    let client = Client::new();
+    let base = format!("{}/api/audit/alerts", handle.base_url());
+    let status: Value = client
+        .get(format!("{base}/status"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["signed"], true);
+    assert_eq!(status["enabled"], true);
+    assert!(!status.to_string().contains("local-signing-test"));
+    assert!(!status.to_string().contains("/hook"));
+    for _ in 0..2 {
+        client
+            .post(format!("{base}/test"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    let (headers, body) = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let sig = zql_store::AuditWebhookService::sign_payload("local-signing-test", &body);
+    assert_eq!(headers["x-mydatadev-signature-256"], sig);
+    assert_eq!(headers["x-zql-signature"], sig);
+    let event: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(event["action"], "AUDIT_ALERT_TEST");
+    assert_eq!(event["type"], "mydatadev.audit");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
+            .await
+            .is_err()
+    );
+    server.abort();
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -90,6 +90,8 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/mcp/agents/{id}/rotate-key", post(rotate_agent))
         .route("/api/admin/mcp/settings", get(get_admin_mcp_settings))
         .route("/api/audit", get(get_audit_logs))
+        .route("/api/audit/alerts/status", get(alert_status))
+        .route("/api/audit/alerts/test", post(test_alert))
         .route("/api/audit/facets", get(get_audit_facets))
         .route("/api/audit/{id}/detail", get(get_audit_detail))
         .route("/api/audit/chain", get(get_audit_verification))
@@ -415,7 +417,12 @@ async fn post_login(
     let user = state
         .services
         .store
-        .authenticate_local_user(&req.username, &req.password)?;
+        .authenticate_local_user(&req.username, &req.password).inspect_err(|_|{
+            let _=state.services.store.append_audit_log(&zql_store::NewAuditEvent{
+                actor:req.username.chars().take(120).collect(),
+                action:"AUTH_LOGIN_FAILED".into(),target:Some("auth:login".into()),..Default::default()
+            });
+        })?;
     let session = state.sessions.create(&user);
     let cookie = format!(
         "{SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Lax; Path=/",

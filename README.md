@@ -71,6 +71,10 @@ cargo run -p zql-cli -- status
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `ZQL_HOME` | 系统应用数据目录（macOS `~/Library/Application Support/ZQL`，Windows `%LOCALAPPDATA%\ZQL`，Linux `$XDG_DATA_HOME/zql` 或 `~/.local/share/zql`） | 覆盖数据根目录（含 `data/zql.db`、`backups/`、`exports/`、`migrations/`、`logs/zql.log`、`runtime/`） |
+| `ZQL_AUDIT_ALERT_ENABLED` | `false` | 开启服务端审计告警，配置后重启生效 |
+| `ZQL_AUDIT_ALERT_WEBHOOK_URL` | 空 | 告警接收地址，生产环境请使用 HTTPS，禁止重定向 |
+| `ZQL_AUDIT_ALERT_SIGNING_SECRET` | 空 | 可选签名密钥，签名以 `X-ZQL-Signature` 和 `X-MyDataDev-Signature-256` 两个请求头发送 |
+| `ZQL_AUDIT_ALERT_COOLDOWN_SECONDS` / `MAX_EVENTS_PER_MINUTE` / `QUEUE_CAPACITY` | 30 / 60 / 100 | 后两项同样带 `ZQL_AUDIT_ALERT_` 前缀。上述告警配置兼容 `APP_AUDIT_ALERT_` 前缀 |
 | `ZQL_MASTER_KEY` | 系统钥匙串（`ZQL`）或 `<home>/secrets/zql-master.key` | 显式指定主加密密钥材料（适合无头测试或隔离环境，避免触发系统钥匙串弹窗） |
 | `ZQL_PORT` | `15173`（冲突时回退随机端口） | 嵌入式 HTTP/MCP 服务监听端口（设为 `0` 使用临时回环端口） |
 | `ZQL_LOG` | *(未设置)* | Tracing 日志过滤规则（如 `debug,zql_app=trace`） |
