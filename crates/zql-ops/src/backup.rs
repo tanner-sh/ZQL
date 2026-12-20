@@ -1,7 +1,10 @@
 use crate::coordinator::{BackgroundTaskCoordinator, OperationKind};
-use crate::native_tools::{NativeToolKind, NativeToolLocator};
+use crate::native_tools::{
+    NativeToolKind, NativeToolLocator, OracleParfile, open_native_ssh_tunnel,
+    parse_and_validate_extra_args, redact_secrets,
+};
 use crate::storage::BackupStorageRegistry;
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use zql_core::cron_eval::{parse_timezone, CronSchedule};
 use zql_core::{BackupTask, CellValue, ErrorCode, ZqlError, ZqlResult};
 use zql_dialects::DialectRegistry;
@@ -202,8 +205,9 @@ impl BackupService {
         let BackupRun {task, profile, op_id, guard:op_guard, mut history} = run;
         let cancel = op_guard.cancel_token();
         let backup_dir = self.store.home().backups_dir();
+        let ext = backup_file_extension(&task.backup_method, task.extra_args.as_deref());
         let file_name = format!(
-            "backup_{}_{}_{}.sql",
+            "backup_{}_{}_{}.{ext}",
             task.id,
             sanitize_filename(&task.name),
             Utc::now().format("%Y%m%d_%H%M%S_%9f")
@@ -234,14 +238,26 @@ impl BackupService {
                 history.status = "SUCCESS".into();
                 history.message = Some("备份完成".into());
 
-                // Optional remote storage upload (local-first atomic rename; retain staging on failure)
+                // Optional remote storage upload (local-first atomic rename + remote size verify; retain staging on failure)
                 if let Some(sp_id) = task.storage_profile_id {
                     self.coordinator.update_progress(&op_id, Some("UPLOADING"), 90, Some(100)).await;
                     let upload = async {
                         let sp = self.store.get_storage_profile(sp_id)?;
                         let secrets = self.store.get_storage_profile_secrets(sp_id)?;
                         let storage = BackupStorageRegistry::for_profile(sp, secrets)?;
-                        storage.upload_atomic(&local_path, &file_name).await
+                        let remote_path = storage.upload_atomic(&local_path, &file_name).await?;
+                        let remote_size = storage.size(&remote_path).await?;
+                        if remote_size != size {
+                            let _ = storage.delete(&remote_path).await;
+                            return Err(ZqlError::new(
+                                502,
+                                ErrorCode::StorageConnectionFailed,
+                                format!(
+                                    "远端备份大小校验失败（期望 {size} 字节，远端实际 {remote_size} 字节）。"
+                                ),
+                            ));
+                        }
+                        Ok(remote_path)
                     }.await;
                     match upload {
                         Ok(remote_path) => {
@@ -291,9 +307,14 @@ impl BackupService {
             ..Default::default()
         });
 
-        // Retention pruning on local backups
-        if let Some(keep) = task.retention_count.filter(|&k| k > 0) {
-            self.prune_retention(task.id, keep as usize);
+        // Retention pruning across local files, remote storage, staging files, and DB history
+        let keep_count = task.retention_count.filter(|&k| k > 0).map(|k| k as usize);
+        let retention_days = std::env::var("ZQL_BACKUP_RETENTION_DAYS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&d| d > 0);
+        if keep_count.is_some() || retention_days.is_some() {
+            let _ = self.prune_retention(task.id, keep_count, retention_days).await;
         }
 
         Ok(saved)
@@ -419,6 +440,7 @@ impl BackupService {
             "ORACLE_EXP" => NativeToolKind::OracleExp,
             other => return Err(ZqlError::bad_request(format!("不支持的原生备份方式：{other}"))),
         };
+        let extra_args = parse_and_validate_extra_args(kind, task.extra_args.as_deref())?;
         let bin = self
             .native_tools
             .resolve_or_err(kind, task.tool_path.as_deref())
@@ -430,18 +452,23 @@ impl BackupService {
             ))
         })?;
         let secrets = self.store.get_connection_secrets(profile.id)?;
-        let password = secrets.password.unwrap_or_default();
+        let password = secrets.password.clone().unwrap_or_default();
+        let (eff_host, eff_port, _ssh_tunnel) =
+            open_native_ssh_tunnel(profile, &secrets, &ep.host, ep.port).await?;
 
         let mut cmd = tokio::process::Command::new(&bin);
         cmd.kill_on_drop(true);
         cmd.stderr(std::process::Stdio::piped());
 
+        // Held until child completes or errors/cancels, guaranteeing 0600 parfile cleanup on Drop
+        let mut _oracle_parfile: Option<OracleParfile> = None;
+
         match kind {
             NativeToolKind::Mysqldump => {
                 cmd.arg("-h")
-                    .arg(&ep.host)
+                    .arg(&eff_host)
                     .arg("-P")
-                    .arg(ep.port.to_string())
+                    .arg(eff_port.to_string())
                     .arg("-u")
                     .arg(&profile.username)
                     .arg("--single-transaction")
@@ -450,10 +477,8 @@ impl BackupService {
                 if !password.is_empty() {
                     cmd.env("MYSQL_PWD", &password);
                 }
-                if let Some(extra) = task.extra_args.as_deref() {
-                    for arg in extra.split_whitespace() {
-                        cmd.arg(arg);
-                    }
+                for arg in &extra_args {
+                    cmd.arg(arg);
                 }
                 let db_name = task
                     .schema_name
@@ -477,15 +502,19 @@ impl BackupService {
             }
             NativeToolKind::PgDump => {
                 cmd.arg("-h")
-                    .arg(&ep.host)
+                    .arg(&eff_host)
                     .arg("-p")
-                    .arg(ep.port.to_string())
+                    .arg(eff_port.to_string())
                     .arg("-U")
                     .arg(&profile.username)
                     .arg("-d")
                     .arg(&ep.database)
                     .arg("-f")
                     .arg(dest);
+                // Default to custom binary format (--format=custom -> .dump) unless caller explicitly chose another format
+                if !pg_dump_has_explicit_format(&extra_args) {
+                    cmd.arg("--format=custom");
+                }
                 if !password.is_empty() {
                     cmd.env("PGPASSWORD", &password);
                 }
@@ -500,35 +529,43 @@ impl BackupService {
                 {
                     cmd.arg("-t").arg(t);
                 }
-                if let Some(extra) = task.extra_args.as_deref() {
-                    for arg in extra.split_whitespace() {
-                        cmd.arg(arg);
-                    }
+                for arg in &extra_args {
+                    cmd.arg(arg);
                 }
                 cmd.stdout(std::process::Stdio::null());
             }
             NativeToolKind::OracleExp => {
-                let connect_target = task
-                    .native_connect_name
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("//{}:{}/{}", ep.host, ep.port, ep.database));
-                // Avoid exposing password on process argv when possible; pass userid via stdin if needed
+                let connect_target = if _ssh_tunnel.is_some() {
+                    format!("//{eff_host}:{eff_port}/{}", ep.database)
+                } else {
+                    task.native_connect_name
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("//{eff_host}:{eff_port}/{}", ep.database))
+                };
+                // Pass userid=user/pass@target via 0600 temporary parfile (never on argv!)
+                let parfile = OracleParfile::create(
+                    &self.store.home().backups_dir(),
+                    &profile.username,
+                    &password,
+                    &connect_target,
+                )?;
+                cmd.arg(format!("parfile={}", parfile.path().display()));
                 cmd.arg(format!("file={}", dest.display()));
-                cmd.arg(format!("userid={}/@{connect_target}", profile.username));
                 if let Some(schema) = task.schema_name.as_deref().filter(|s| !s.is_empty()) {
                     cmd.arg(format!("owner={schema}"));
                 }
                 if !task.table_names.is_empty() {
                     cmd.arg(format!("tables=({})", task.table_names.join(",")));
+                } else if let Some(t) = task.table_name.as_deref().filter(|s| !s.is_empty()) {
+                    cmd.arg(format!("tables=({t})"));
                 }
-                if let Some(extra) = task.extra_args.as_deref() {
-                    for arg in extra.split_whitespace() {
-                        cmd.arg(arg);
-                    }
+                for arg in &extra_args {
+                    cmd.arg(arg);
                 }
                 cmd.stdout(std::process::Stdio::null());
+                _oracle_parfile = Some(parfile);
             }
             _ => {
                 return Err(ZqlError::bad_request(format!(
@@ -566,21 +603,30 @@ impl BackupService {
                 use tokio::io::AsyncReadExt;
                 let _ = se.read_to_string(&mut err_text).await;
             }
-            let detail = err_text.trim();
+            let secret_refs: Vec<&str> = [
+                Some(password.as_str()),
+                secrets.ssh_password.as_deref(),
+                secrets.ssh_passphrase.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .collect();
+            let detail = redact_secrets(err_text.trim(), &secret_refs);
             return Err(ZqlError::internal(format!(
                 "原生备份工具 {} 退出失败（exit={:?}）：{}",
                 kind.display_name(),
                 status.code(),
-                if detail.is_empty() { "无错误输出" } else { detail }
+                if detail.is_empty() { "无错误输出" } else { &detail }
             )));
         }
 
         // Stream SHA-256 & byte size of the generated backup file
-        let (size, sha256, _) = stream_file_sha256_and_tail(dest).await?;
+        let (size, sha256, _, _) = stream_file_sha256_head_and_tail(dest).await?;
         Ok((size, sha256))
     }
 
-    /// File-level backup integrity verification (streams full file in 64 KiB chunks, compares byte size & SHA-256, checks SQL tail hint).
+    /// File-level backup integrity verification (streams full file in 64 KiB chunks, compares byte size & SHA-256, checks format/tail hint).
     pub async fn materialize(&self, history: &BackupHistoryRecord) -> ZqlResult<BackupFile> {
         let root = self.store.home().backups_dir();
         if let Some(lp) = history.file_path.as_deref().or(history.staging_file_path.as_deref()) {
@@ -598,7 +644,15 @@ impl BackupService {
             self.store.get_storage_profile(sp_id)?, self.store.get_storage_profile_secrets(sp_id)?,
         )?;
         std::fs::create_dir_all(&root).map_err(|_| ZqlError::internal("创建备份暂存目录失败。"))?;
-        let file = BackupFile {path: root.join(format!(".download-{}.sql", uuid::Uuid::new_v4())), temporary:true};
+        let ext = Path::new(rp)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| matches!(e.to_ascii_lowercase().as_str(), "sql" | "dump" | "dmp" | "tar"))
+            .unwrap_or("sql");
+        let file = BackupFile {
+            path: root.join(format!(".download-{}.{ext}", uuid::Uuid::new_v4())),
+            temporary: true,
+        };
         storage.download(rp, &file.path).await?;
         Ok(file)
     }
@@ -607,15 +661,28 @@ impl BackupService {
         let profile = history.storage_profile_id.filter(|_|history.upload_status.as_deref()==Some("FAILED"))
             .ok_or_else(||ZqlError::bad_request("只能重试上传失败的备份。"))?;
         let file = self.materialize(history).await?;
-        if !self.verify_history(history, actor).await?.valid {
+        let verified = self.verify_history(history, actor).await?;
+        if !verified.valid {
             return Err(ZqlError::bad_request("暂存文件完整性校验失败。"));
         }
         let storage = BackupStorageRegistry::for_profile(
             self.store.get_storage_profile(profile)?, self.store.get_storage_profile_secrets(profile)?,
         )?;
         let name = file.path.file_name().and_then(|s|s.to_str()).ok_or_else(||ZqlError::bad_request("备份文件名无效。"))?;
-        let remote = storage.upload_atomic(&file.path,name).await?;
-        let result = self.store.backup_uploaded(history.id,&remote)?;
+        let remote = storage.upload_atomic(&file.path, name).await?;
+        let remote_size = storage.size(&remote).await?;
+        if remote_size != verified.actual_size {
+            let _ = storage.delete(&remote).await;
+            return Err(ZqlError::new(
+                502,
+                ErrorCode::StorageConnectionFailed,
+                format!(
+                    "远端备份大小校验失败（期望 {} 字节，远端实际 {remote_size} 字节）。",
+                    verified.actual_size
+                ),
+            ));
+        }
+        let result = self.store.backup_uploaded(history.id, &remote)?;
         let _ = std::fs::remove_file(&file.path);
         Ok(result)
     }
@@ -627,7 +694,8 @@ impl BackupService {
         actor: &str,
     ) -> ZqlResult<BackupVerificationResponse> {
         let file = self.materialize(history).await?;
-        let (actual_size, actual_checksum, tail_bytes) = stream_file_sha256_and_tail(&file.path).await?;
+        let (actual_size, actual_checksum, head_bytes, tail_bytes) =
+            stream_file_sha256_head_and_tail(&file.path).await?;
         let size_ok = history
             .file_size
             .map(|exp| exp as u64 == actual_size)
@@ -638,12 +706,7 @@ impl BackupService {
             .map(|exp| exp.eq_ignore_ascii_case(&actual_checksum))
             .unwrap_or(true);
 
-        let tail_str = String::from_utf8_lossy(&tail_bytes);
-        let tail_hint = if tail_str.contains("-- End of ZQL Logical Backup") {
-            Some("尾部包含完整逻辑备份结束标记".into())
-        } else {
-            Some("未检测到标准逻辑备份尾部标记（仅作提示，不作判据）".into())
-        };
+        let tail_hint = Some(detect_backup_tail_hint(&file.path, &head_bytes, &tail_bytes));
 
         let valid = size_ok && hash_ok;
         let message = if valid {
@@ -673,14 +736,140 @@ impl BackupService {
         })
     }
 
-    fn prune_retention(&self, task_id: i64, keep: usize) {
-        if let Ok(history) = self.store.list_backup_history(Some(task_id), 200) {
-            for old in history.into_iter().skip(keep) {
-                if let Some(p) = old.file_path {
-                    let _ = std::fs::remove_file(p);
-                }
+    /// Prune old backup history records according to both `keep_count` and `retention_days`,
+    /// removing local files, staging files, remote storage files, and database history rows.
+    pub async fn prune_retention(
+        &self,
+        task_id: i64,
+        keep_count: Option<usize>,
+        retention_days: Option<u32>,
+    ) -> usize {
+        let Ok(history) = self.store.list_backup_history(Some(task_id), 1000) else {
+            return 0;
+        };
+        let cutoff = retention_days
+            .filter(|&d| d > 0)
+            .map(|d| Utc::now() - Duration::days(i64::from(d)));
+
+        let mut pruned = 0usize;
+        let mut completed_seen = 0usize;
+        for old in history {
+            if matches!(
+                old.status.to_ascii_uppercase().as_str(),
+                "RUNNING" | "QUEUED"
+            ) {
+                continue;
+            }
+            completed_seen += 1;
+            let exceeds_count = keep_count.is_some_and(|keep| completed_seen > keep);
+            let exceeds_age = cutoff.is_some_and(|cut| {
+                let ts = old.finished_at.as_deref().unwrap_or(&old.started_at);
+                chrono::DateTime::parse_from_rfc3339(ts)
+                    .map(|dt| dt.with_timezone(&Utc) < cut)
+                    .unwrap_or(false)
+            });
+            if !exceeds_count && !exceeds_age {
+                continue;
+            }
+
+            if let Some(p) = old.file_path.as_deref() {
+                let _ = std::fs::remove_file(p);
+            }
+            if let Some(sp) = old.staging_file_path.as_deref() {
+                let _ = std::fs::remove_file(sp);
+            }
+            if let (Some(sp_id), Some(rp)) = (old.storage_profile_id, old.remote_path.as_deref())
+                && let (Ok(profile), Ok(secrets)) = (
+                    self.store.get_storage_profile(sp_id),
+                    self.store.get_storage_profile_secrets(sp_id),
+                )
+                && let Ok(storage) = BackupStorageRegistry::for_profile(profile, secrets)
+                && let Err(err) = storage.delete(rp).await
+            {
+                tracing::warn!(
+                    task_id,
+                    history_id = old.id,
+                    "保留策略清理远端备份文件失败：{}",
+                    err.message
+                );
+            }
+            if self.store.delete_backup_history(task_id, old.id).is_ok() {
+                pruned += 1;
             }
         }
+        pruned
+    }
+}
+
+fn pg_dump_has_explicit_format(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        a == "-F"
+            || a == "--format"
+            || a.starts_with("-F")
+            || a.starts_with("--format=")
+    })
+}
+
+fn backup_file_extension(method: &str, extra_args: Option<&str>) -> &'static str {
+    match method.to_ascii_uppercase().as_str() {
+        "PG_DUMP" => {
+            let tokens: Vec<String> = extra_args
+                .unwrap_or("")
+                .split_whitespace()
+                .map(|s| s.to_ascii_lowercase())
+                .collect();
+            let is_plain = tokens.iter().enumerate().any(|(i, t)| {
+                t == "-fp"
+                    || t == "--format=plain"
+                    || t == "--format=p"
+                    || ((t == "-f" || t == "--format")
+                        && tokens.get(i + 1).is_some_and(|v| v == "p" || v == "plain"))
+            });
+            let is_tar = tokens.iter().enumerate().any(|(i, t)| {
+                t == "-ft"
+                    || t == "--format=tar"
+                    || t == "--format=t"
+                    || ((t == "-f" || t == "--format")
+                        && tokens.get(i + 1).is_some_and(|v| v == "t" || v == "tar"))
+            });
+            if is_plain {
+                "sql"
+            } else if is_tar {
+                "tar"
+            } else {
+                "dump"
+            }
+        }
+        "ORACLE_EXP" => "dmp",
+        _ => "sql",
+    }
+}
+
+fn detect_backup_tail_hint(path: &Path, head: &[u8], tail: &[u8]) -> String {
+    if head.starts_with(b"PGDMP") {
+        return "检测到 PostgreSQL Custom Dump (PGDMP) 二进制归档格式（仅作提示，不作判据）".into();
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let head_str = String::from_utf8_lossy(head);
+    if ext == "dmp" || head_str.contains("EXPORT:") {
+        return "检测到 Oracle Export (.dmp) 二进制导出格式（仅作提示，不作判据）".into();
+    }
+    if ext == "dump" {
+        return "检测到原生二进制备份文件（.dump，仅作提示，不作判据）".into();
+    }
+    let tail_str = String::from_utf8_lossy(tail);
+    if tail_str.contains("-- End of ZQL Logical Backup") {
+        "尾部包含完整逻辑备份结束标记".into()
+    } else if tail_str.contains("Dump completed")
+        || tail_str.contains("PostgreSQL database dump complete")
+    {
+        "尾部包含原生 SQL 导出结束标记".into()
+    } else {
+        "未检测到标准逻辑备份尾部标记（仅作提示，不作判据）".into()
     }
 }
 
@@ -694,8 +883,8 @@ fn sanitize_filename(name: &str) -> String {
 }
 
 /// Stream a potentially multi-GB backup file in 64 KiB chunks to compute byte length, SHA-256,
-/// and the last 512 bytes for SQL tail-marker inspection without loading the full file into RAM.
-async fn stream_file_sha256_and_tail(path: &Path) -> ZqlResult<(u64, String, Vec<u8>)> {
+/// the first 64 bytes (binary magic header), and the last 512 bytes (SQL tail marker) without loading the full file into RAM.
+async fn stream_file_sha256_head_and_tail(path: &Path) -> ZqlResult<(u64, String, Vec<u8>, Vec<u8>)> {
     use tokio::io::AsyncReadExt;
     let file = tokio::fs::File::open(path)
         .await
@@ -704,6 +893,7 @@ async fn stream_file_sha256_and_tail(path: &Path) -> ZqlResult<(u64, String, Vec
     let mut hasher = Sha256::new();
     let mut total_size = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
+    let mut head: Vec<u8> = Vec::with_capacity(64);
     let mut tail: Vec<u8> = Vec::with_capacity(512);
     loop {
         let n = reader
@@ -715,6 +905,10 @@ async fn stream_file_sha256_and_tail(path: &Path) -> ZqlResult<(u64, String, Vec
         }
         hasher.update(&buf[..n]);
         total_size += n as u64;
+        if head.len() < 64 {
+            let take = (64 - head.len()).min(n);
+            head.extend_from_slice(&buf[..take]);
+        }
         if n >= 512 {
             tail.clear();
             tail.extend_from_slice(&buf[n - 512..n]);
@@ -726,7 +920,7 @@ async fn stream_file_sha256_and_tail(path: &Path) -> ZqlResult<(u64, String, Vec
             tail.extend_from_slice(&buf[..n]);
         }
     }
-    Ok((total_size, format!("{:x}", hasher.finalize()), tail))
+    Ok((total_size, format!("{:x}", hasher.finalize()), head, tail))
 }
 
 /// Extract PostgreSQL `nextval('...seq'::regclass)` sequence references from table DDL

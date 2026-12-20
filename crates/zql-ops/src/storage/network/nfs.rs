@@ -288,6 +288,10 @@ impl Session for Nfs {
         self.file(name).await?;
         self.remove(name).await
     }
+    async fn size(&mut self, name: &str) -> ZqlResult<u64> {
+        let (_, size) = self.file(name).await?;
+        Ok(size)
+    }
     async fn list(&mut self) -> ZqlResult<Vec<RemoteFileMeta>> {
         let mut files = Vec::new();
         let mut args = READDIR3args {

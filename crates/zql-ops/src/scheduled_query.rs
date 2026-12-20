@@ -199,8 +199,19 @@ impl ScheduledQueryService {
                     format.extension()
                 );
                 let file_path = task_dir.join(&file_name);
-                std::fs::write(&file_path, &art.bytes)
-                    .map_err(|e| ZqlError::internal(format!("写入导出文件失败：{e}")))?;
+                let part_path = task_dir.join(format!(".{file_name}.part"));
+                if let Err(e) = (|| -> std::io::Result<()> {
+                    use std::io::Write;
+                    let mut f = std::fs::File::create(&part_path)?;
+                    f.write_all(&art.bytes)?;
+                    f.flush()?;
+                    drop(f);
+                    std::fs::rename(&part_path, &file_path)?;
+                    Ok(())
+                })() {
+                    let _ = std::fs::remove_file(&part_path);
+                    return Err(ZqlError::internal(format!("写入导出文件失败：{e}")));
+                }
 
                 self.prune_old_files(&task_dir);
 
@@ -260,6 +271,51 @@ impl ScheduledQueryService {
             .home()
             .exports_dir()
             .join(format!("task_{task_id}"))
+    }
+
+    /// Delete a scheduled query task safely: rejects deletion while a run is active, removes the DB
+    /// record, cleans up `<home>/exports/task_<id>/`, and records a `SCHEDULED_QUERY_DELETE` audit event.
+    pub fn delete(&self, task_id: i64, actor: &str) -> ZqlResult<()> {
+        if self.coordinator.is_active(&format!("sched_query:{task_id}")) {
+            return Err(ZqlError::conflict(
+                ErrorCode::ExportAlreadyRunning,
+                "定时导出任务正在运行中，请先取消后再删除。",
+            ));
+        }
+        let task = self.store.get_scheduled_query(task_id)?;
+        let active_db_run = self
+            .store
+            .list_scheduled_query_runs(task_id, 20)?
+            .into_iter()
+            .any(|r| {
+                matches!(
+                    r.status.to_ascii_uppercase().as_str(),
+                    "RUNNING" | "QUEUED"
+                )
+            });
+        if active_db_run {
+            return Err(ZqlError::conflict(
+                ErrorCode::ExportAlreadyRunning,
+                "定时导出任务存在运行中的执行记录，无法删除。",
+            ));
+        }
+        self.store.delete_scheduled_query(task_id)?;
+        let dir = self.task_export_dir(task_id);
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let _ = self.store.append_audit_log(&NewAuditEvent {
+            actor: actor.into(),
+            action: "SCHEDULED_QUERY_DELETE".into(),
+            connection_id: Some(task.connection_id),
+            target: Some(format!(
+                "connection:{} scheduled_query:{}",
+                task.connection_id, task.name
+            )),
+            detail: Some(format!("taskId={task_id}")),
+            ..Default::default()
+        });
+        Ok(())
     }
 
     fn prune_old_files(&self, dir: &PathBuf) {

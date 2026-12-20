@@ -86,6 +86,7 @@ trait Session: Send {
     async fn upload(&mut self, src: File, name: &str, tmp: &str) -> ZqlResult<()>;
     async fn download(&mut self, name: &str, dst: &mut File) -> ZqlResult<u64>;
     async fn delete(&mut self, name: &str) -> ZqlResult<()>;
+    async fn size(&mut self, name: &str) -> ZqlResult<u64>;
     async fn list(&mut self) -> ZqlResult<Vec<RemoteFileMeta>>;
     async fn close(self: Box<Self>) {}
 }
@@ -126,7 +127,9 @@ impl BackupStorage for NetworkStorage {
         let mut session = self.connect().await?;
         let result = session.probe().await;
         session.close().await;
-        result.map(|()| format!("{} 共享目录连接正常。", self.protocol()))
+        result?;
+        super::probe_write_read_delete(self).await?;
+        Ok(format!("{} 共享目录读写与删除探测正常。", self.protocol()))
     }
     async fn upload_atomic(&self, local_path: &Path, remote_name: &str) -> ZqlResult<String> {
         check_name(remote_name)?;
@@ -160,6 +163,13 @@ impl BackupStorage for NetworkStorage {
         check_name(remote_path)?;
         let mut session = self.connect().await?;
         let result = session.delete(remote_path).await;
+        session.close().await;
+        result
+    }
+    async fn size(&self, remote_path: &str) -> ZqlResult<u64> {
+        check_name(remote_path)?;
+        let mut session = self.connect().await?;
+        let result = session.size(remote_path).await;
         session.close().await;
         result
     }

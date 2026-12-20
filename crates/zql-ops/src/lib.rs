@@ -34,10 +34,14 @@ pub use coordinator::{
     OperationGuard, OperationKind,
 };
 pub use data_search::{DataSearchRequest, DataSearchResponse, DataSearchService, DataSearchTableHit};
-pub use data_transfer::{DataTransferRequest, DataTransferResult, DataTransferService};
+pub use data_transfer::{
+    DataTransferPreparedTask, DataTransferRequest, DataTransferResult, DataTransferService,
+};
 pub use diff::{
-    DataDiffRequest, DataDiffResponse, DataDiffRowChange, DataDiffService, SchemaDiffRequest,
+    DATA_DIFF_MAX_DIFFERENCES, DataDiffRequest, DataDiffResponse, DataDiffRowChange,
+    DataDiffService, SchemaDiffCompareRequest, SchemaDiffOptions, SchemaDiffRequest,
     SchemaDiffResponse, SchemaDiffService, TableDiffItem, compare_object_details,
+    compare_object_details_with_options, compare_snapshot_drift,
 };
 pub use migration::package::{
     ZqlbCell, ZqlbPartReader, ZqlbPartWriter, ZqlPackageReader, ZqlPackageWriter, ZqlTableStream,
@@ -51,8 +55,14 @@ pub use migration::{
     MigrationRunSummary, MigrationVerificationReport, RowDigestAccumulator, TableAssessment,
     TableVerificationResult, VerificationLevel, accumulate_rows_digest, is_valid_sql_decimal,
 };
-pub use native_tools::{NativeToolKind, NativeToolLocator, NativeToolStatus, NativeToolsResponse};
-pub use restore::{RestorePreflightResponse, RestoreService, RestoreStartRequest};
+pub use native_tools::{
+    NativeToolKind, NativeToolLocator, NativeToolStatus, NativeToolsResponse,
+    parse_and_validate_extra_args, redact_secrets,
+};
+pub use restore::{
+    RESTORE_CACHE_TTL_SECS, RestoreNativeOptions, RestorePreflightResponse, RestoreService,
+    RestoreStartRequest, detect_restore_file_format,
+};
 pub use scheduled_query::{ScheduledQueryCreateRequest, ScheduledQueryService};
 pub use schema_export::{SchemaExportItem, SchemaExportResponse, SchemaExportService};
 pub use snapshots::{SchemaDriftResponse, SchemaSnapshotService};
@@ -64,18 +74,39 @@ pub use storage::{
     BackupStorage, BackupStorageRegistry, FtpBackupStorage, LocalBackupStorage,
     MountBackedStorage, RemoteFileMeta, SftpBackupStorage,
 };
+pub use zql_store::{
+    ConfigArchiveConflictStrategy, ConfigArchiveExportOptions, ConfigArchiveImportOptions,
+    InterruptedRecoveryReport,
+};
 
-use chrono::Utc;
-use zql_core::ZqlResult;
+use chrono::{Duration as ChronoDuration, Utc};
+use serde::{Deserialize, Serialize};
+use zql_core::{ZqlError, ZqlResult};
 use zql_dialects::DialectRegistry;
 use zql_engine::EngineHub;
-use zql_store::{AppHome, ConfigArchiveImportSummary, EncryptedConfigArchive, Store};
-use std::path::PathBuf;
+use zql_store::{AppHome, ConfigArchiveImportSummary, EncryptedConfigArchive, NewAuditEvent, Store};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::broadcast;
+
+const PERIODIC_TEMP_FILE_GRACE_SECS: u64 = 3600;
+const FAILED_BACKUP_STAGING_TTL_DAYS: i64 = 7;
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StagingCleanupReport {
+    pub removed_part_files: usize,
+    pub removed_restore_uploads: usize,
+    pub removed_restore_cache: usize,
+    pub removed_failed_staging: usize,
+    pub total_removed: usize,
+}
 
 /// Unified facade over all operational & background automation services.
 pub struct OpsHub {
+    store: Arc<Store>,
     pub coordinator: Arc<BackgroundTaskCoordinator>,
     pub native_tools: Arc<NativeToolLocator>,
     pub backup: Arc<BackupService>,
@@ -108,17 +139,19 @@ impl OpsHub {
             coordinator.clone(),
             native_tools.clone(),
         ));
-        let restore = Arc::new(RestoreService::new(
-            store.clone(),
-            engine.clone(),
-            dialects.clone(),
-            coordinator.clone(),
-        ));
-        let sql_file = Arc::new(SqlFileExecutionService::new(
-            store.clone(),
-            engine.clone(),
-            coordinator.clone(),
-        ));
+        let restore = Arc::new(
+            RestoreService::new(
+                store.clone(),
+                engine.clone(),
+                dialects.clone(),
+                coordinator.clone(),
+            )
+            .with_native_tools(native_tools.clone()),
+        );
+        let sql_file = Arc::new(
+            SqlFileExecutionService::new(store.clone(), engine.clone(), coordinator.clone())
+                .with_dialects(dialects.clone()),
+        );
         let scheduled_query = Arc::new(ScheduledQueryService::new(
             store.clone(),
             engine.clone(),
@@ -148,13 +181,14 @@ impl OpsHub {
             coordinator.clone(),
         ));
         let migration = Arc::new(MigrationEngine::new(
-            store,
+            store.clone(),
             dialects,
             engine,
             coordinator.clone(),
         ));
 
         Self {
+            store,
             coordinator,
             native_tools,
             backup,
@@ -174,6 +208,256 @@ impl OpsHub {
     pub async fn has_active_tasks(&self) -> bool {
         self.coordinator.has_active_tasks().await
     }
+
+    /// Startup recovery after an unexpected crash/restart:
+    /// 1. Recovers lingering `RUNNING`/`QUEUED` records across all 8 background task tables;
+    /// 2. Removes residual half-written files inside `ZQL_HOME` referenced by interrupted jobs;
+    /// 3. Sweeps leftover `.part`/`.tmp`/`.download-*`/`.oracle-*.par` files, expired restore
+    ///    uploads, restore cache, and expired failed upload staging files.
+    pub fn recover_interrupted_jobs(&self) -> ZqlResult<InterruptedRecoveryReport> {
+        let report = self.store.recover_interrupted_jobs()?;
+        let home_root = self.store.home().root();
+        let home_canon = std::fs::canonicalize(home_root).unwrap_or_else(|_| home_root.to_path_buf());
+
+        for raw_path in &report.residual_file_paths {
+            let p = Path::new(raw_path);
+            if let Ok(canon) = std::fs::canonicalize(p)
+                && canon.is_file()
+                && canon.starts_with(&home_canon)
+            {
+                let _ = std::fs::remove_file(&canon);
+            }
+        }
+
+        let cleanup = self.cleanup_staging_and_uploads_inner(Duration::ZERO, Duration::ZERO)?;
+        if report.has_recovered() || cleanup.total_removed > 0 {
+            tracing::warn!(
+                total_recovered = report.total_recovered,
+                files_cleaned = cleanup.total_removed,
+                "启动恢复完成：已回收异常中断的后台任务并清理残留暂存文件"
+            );
+            let _ = self.store.append_audit_log(&NewAuditEvent {
+                actor: "system".into(),
+                action: "INTERRUPTED_JOBS_RECOVERED".into(),
+                connection_id: None,
+                target: Some("system:startup-recovery".into()),
+                detail: Some(format!(
+                    "recovered={}, cleaned_files={}",
+                    report.total_recovered, cleanup.total_removed
+                )),
+                ..Default::default()
+            });
+        }
+        Ok(report)
+    }
+
+    /// Periodic maintenance sweep invoked by background schedulers to clean up stale `.part`/`.tmp`
+    /// artifacts, expired `restore_upload` records & files, expired `.restore-cache/` downloads,
+    /// and expired failed backup upload staging files.
+    pub fn cleanup_expired_staging_and_uploads(&self) -> ZqlResult<StagingCleanupReport> {
+        self.cleanup_staging_and_uploads_inner(
+            Duration::from_secs(PERIODIC_TEMP_FILE_GRACE_SECS),
+            Duration::from_secs(RESTORE_CACHE_TTL_SECS),
+        )
+    }
+
+    fn cleanup_staging_and_uploads_inner(
+        &self,
+        temp_file_max_age: Duration,
+        restore_cache_max_age: Duration,
+    ) -> ZqlResult<StagingCleanupReport> {
+        let home = self.store.home();
+        let mut report = StagingCleanupReport::default();
+
+        // 1. Clean stale .part / .tmp / .download-* / .oracle-*.par across ZQL_HOME operational dirs
+        for dir in [
+            home.backups_dir(),
+            home.exports_dir(),
+            home.sql_files_dir(),
+            home.migrations_dir(),
+        ] {
+            report.removed_part_files += sweep_temp_files_recursive(&dir, temp_file_max_age, 2);
+        }
+
+        // 2. Clean expired restore-cache downloads
+        report.removed_restore_cache = self.restore.cleanup_restore_cache(restore_cache_max_age);
+
+        // 3. Clean expired restore_upload rows & files + orphaned files in restore-uploads/
+        let now_rfc3339 = Utc::now().to_rfc3339();
+        let uploads_dir = home.backups_dir().join("restore-uploads");
+        let uploads_canon = std::fs::canonicalize(&uploads_dir).ok();
+        let (expired_paths, active_paths): (Vec<(i64, String)>, HashSet<PathBuf>) =
+            self.store.with_conn(|conn| {
+                let mut expired = Vec::new();
+                {
+                    let mut stmt = conn
+                        .prepare("SELECT id, file_path FROM restore_upload WHERE expires_at <= ?1")
+                        .map_err(|e| ZqlError::internal(format!("查询过期恢复上传记录失败：{e}")))?;
+                    let rows = stmt
+                        .query_map([&now_rfc3339], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .map_err(|e| ZqlError::internal(format!("读取过期恢复上传记录失败：{e}")))?;
+                    for row in rows {
+                        expired.push(
+                            row.map_err(|e| ZqlError::internal(format!("解析过期上传记录失败：{e}")))?,
+                        );
+                    }
+                }
+                for (id, _) in &expired {
+                    let _ = conn.execute("DELETE FROM restore_upload WHERE id = ?1", [id]);
+                }
+                let mut active = HashSet::new();
+                {
+                    let mut stmt = conn
+                        .prepare("SELECT file_path FROM restore_upload")
+                        .map_err(|e| ZqlError::internal(format!("查询有效恢复上传记录失败：{e}")))?;
+                    let rows = stmt
+                        .query_map([], |r| r.get::<_, String>(0))
+                        .map_err(|e| ZqlError::internal(format!("读取有效恢复上传记录失败：{e}")))?;
+                    for row in rows.flatten() {
+                        if let Ok(canon) = std::fs::canonicalize(&row) {
+                            active.insert(canon);
+                        }
+                    }
+                }
+                Ok((expired, active))
+            })?;
+
+        for (_, raw_path) in expired_paths {
+            let p = Path::new(&raw_path);
+            if let (Some(root), Ok(canon)) = (&uploads_canon, std::fs::canonicalize(p))
+                && canon.is_file()
+                && canon.starts_with(root)
+                && std::fs::remove_file(&canon).is_ok()
+            {
+                report.removed_restore_uploads += 1;
+            }
+        }
+        if let Some(root) = &uploads_canon
+            && let Ok(rd) = std::fs::read_dir(root)
+        {
+            let orphan_age = Duration::from_secs(24 * 3600);
+            for entry in rd.flatten() {
+                let p = entry.path();
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let Ok(canon) = std::fs::canonicalize(&p) else {
+                    continue;
+                };
+                if !active_paths.contains(&canon)
+                    && meta
+                        .modified()
+                        .ok()
+                        .and_then(|m| m.elapsed().ok())
+                        .is_some_and(|age| age >= orphan_age)
+                    && std::fs::remove_file(&canon).is_ok()
+                {
+                    report.removed_restore_uploads += 1;
+                }
+            }
+        }
+
+        // 4. Clean expired failed backup upload staging files (older than 7 days)
+        let staging_cutoff = (Utc::now() - ChronoDuration::days(FAILED_BACKUP_STAGING_TTL_DAYS)).to_rfc3339();
+        let backups_canon = std::fs::canonicalize(home.backups_dir()).ok();
+        let expired_staging: Vec<(i64, String)> = self.store.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, staging_file_path FROM backup_history
+                     WHERE UPPER(COALESCE(upload_status, '')) = 'FAILED'
+                       AND staging_file_path IS NOT NULL
+                       AND COALESCE(finished_at, started_at) <= ?1",
+                )
+                .map_err(|e| ZqlError::internal(format!("查询过期失败暂存记录失败：{e}")))?;
+            let rows = stmt
+                .query_map([&staging_cutoff], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| ZqlError::internal(format!("读取过期失败暂存记录失败：{e}")))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| ZqlError::internal(format!("解析失败暂存记录失败：{e}")))?);
+            }
+            Ok(out)
+        })?;
+        for (hist_id, raw_path) in expired_staging {
+            let mut removed = false;
+            if let (Some(root), Ok(canon)) = (&backups_canon, std::fs::canonicalize(&raw_path))
+                && canon.is_file()
+                && canon.starts_with(root)
+                && std::fs::remove_file(&canon).is_ok()
+            {
+                removed = true;
+            }
+            let _ = self.store.with_conn(|conn| {
+                let _ = conn.execute(
+                    "UPDATE backup_history SET staging_file_path = NULL, upload_status = 'EXPIRED' WHERE id = ?1",
+                    [hist_id],
+                );
+                Ok(())
+            });
+            if removed {
+                report.removed_failed_staging += 1;
+            }
+        }
+
+        report.total_removed = report.removed_part_files
+            + report.removed_restore_uploads
+            + report.removed_restore_cache
+            + report.removed_failed_staging;
+        Ok(report)
+    }
+}
+
+fn is_residual_temp_name(name: &str) -> bool {
+    name.ends_with(".part")
+        || name.ends_with(".tmp")
+        || name.starts_with(".download-")
+        || (name.starts_with(".oracle-") && name.ends_with(".par"))
+}
+
+fn sweep_temp_files_recursive(dir: &Path, max_age: Duration, depth: usize) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            if depth > 0 {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name != restore::RESTORE_CACHE_DIR_NAME && name != "restore-uploads" {
+                    removed += sweep_temp_files_recursive(&path, max_age, depth - 1);
+                }
+            }
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_residual_temp_name(&name) {
+            continue;
+        }
+        let stale = max_age.is_zero()
+            || meta
+                .modified()
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|age| age >= max_age);
+        if stale && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Top-level `Arc`-shared application service container consumed by GPUI views,
@@ -220,12 +504,29 @@ impl AppServices {
         self.ops.has_active_tasks().await
     }
 
+    pub fn recover_interrupted_jobs(&self) -> ZqlResult<InterruptedRecoveryReport> {
+        self.ops.recover_interrupted_jobs()
+    }
+
+    pub fn cleanup_expired_staging_and_uploads(&self) -> ZqlResult<StagingCleanupReport> {
+        self.ops.cleanup_expired_staging_and_uploads()
+    }
+
     pub fn export_config_archive(
         &self,
         passphrase: &str,
         connection_ids: Option<&[i64]>,
     ) -> ZqlResult<EncryptedConfigArchive> {
         self.store.export_config_archive(passphrase, connection_ids)
+    }
+
+    pub fn export_config_archive_with_options(
+        &self,
+        passphrase: &str,
+        options: &ConfigArchiveExportOptions,
+    ) -> ZqlResult<EncryptedConfigArchive> {
+        self.store
+            .export_config_archive_with_options(passphrase, options)
     }
 
     pub fn import_config_archive(
@@ -236,6 +537,16 @@ impl AppServices {
     ) -> ZqlResult<ConfigArchiveImportSummary> {
         self.store
             .import_config_archive(archive, passphrase, overwrite_existing)
+    }
+
+    pub fn import_config_archive_with_options(
+        &self,
+        archive: &EncryptedConfigArchive,
+        passphrase: &str,
+        options: &ConfigArchiveImportOptions,
+    ) -> ZqlResult<ConfigArchiveImportSummary> {
+        self.store
+            .import_config_archive_with_options(archive, passphrase, options)
     }
 }
 

@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 pub const DATA_DIFF_MAX_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 pub const DATA_DIFF_MAX_CELL_CHARS: usize = 262_144;
 pub const DATA_DIFF_MAX_CONCURRENT: usize = 2;
+pub const DATA_DIFF_MAX_DIFFERENCES: usize = 2_000;
 
 // ── Schema Diff ──────────────────────────────────────────────────────────────
 
@@ -25,6 +26,28 @@ pub struct SchemaDiffRequest {
     pub target_connection_id: i64,
     pub target_schema: Option<String>,
     pub actor: Option<String>,
+}
+
+/// Optional extensions for schema diff without breaking existing `SchemaDiffRequest` struct literals.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaDiffOptions {
+    /// Emit `DROP TABLE` statements for tables only present in target (defaults to `false` for safety).
+    #[serde(default)]
+    pub include_drops: bool,
+    /// Optional case-insensitive subset of table names to compare.
+    #[serde(default)]
+    pub tables: Option<Vec<String>>,
+}
+
+/// Combined JSON-friendly request carrying both `SchemaDiffRequest` and `SchemaDiffOptions`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaDiffCompareRequest {
+    #[serde(flatten)]
+    pub base: SchemaDiffRequest,
+    #[serde(flatten)]
+    pub options: SchemaDiffOptions,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -47,6 +70,8 @@ pub struct SchemaDiffResponse {
     pub identical_tables: usize,
     pub items: Vec<TableDiffItem>,
     pub migration_script: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 pub struct SchemaDiffService {
@@ -69,23 +94,59 @@ impl SchemaDiffService {
     }
 
     pub async fn compare(&self, req: &SchemaDiffRequest) -> ZqlResult<SchemaDiffResponse> {
-        let src_tables = self
-            .load_schema_tables(req.source_connection_id, req.source_schema.as_deref())
+        self.compare_with_options(req, &SchemaDiffOptions::default())
+            .await
+    }
+
+    pub async fn compare_with_options(
+        &self,
+        req: &SchemaDiffRequest,
+        options: &SchemaDiffOptions,
+    ) -> ZqlResult<SchemaDiffResponse> {
+        let table_filter: Option<HashSet<String>> = options
+            .tables
+            .as_ref()
+            .filter(|list| !list.is_empty())
+            .map(|list| {
+                list.iter()
+                    .map(|t| t.trim().to_lowercase())
+                    .filter(|t| !t.is_empty())
+                    .collect()
+            })
+            .filter(|set: &HashSet<String>| !set.is_empty());
+
+        let (src_tables, mut warnings) = self
+            .load_schema_tables(
+                req.source_connection_id,
+                req.source_schema.as_deref(),
+                table_filter.as_ref(),
+                "源",
+            )
             .await?;
-        let dst_tables = self
-            .load_schema_tables(req.target_connection_id, req.target_schema.as_deref())
+        let (dst_tables, dst_warnings) = self
+            .load_schema_tables(
+                req.target_connection_id,
+                req.target_schema.as_deref(),
+                table_filter.as_ref(),
+                "目标",
+            )
             .await?;
+        warnings.extend(dst_warnings);
+
         let dst_profile = self.store.get_connection(req.target_connection_id)?;
         let target_dialect = self
             .dialects
             .dialect_for(dst_profile.db_type, &dst_profile.jdbc_url);
 
-        let result = compare_object_details(
+        let mut result = compare_object_details_with_options(
             &src_tables,
             &dst_tables,
             req.target_schema.as_deref(),
             Some(target_dialect.as_ref()),
+            options.include_drops,
         )?;
+        warnings.extend(result.warnings);
+        result.warnings = warnings;
 
         let actor = req.actor.as_deref().unwrap_or("desktop");
         let _ = self.store.append_audit_log(&NewAuditEvent {
@@ -97,8 +158,11 @@ impl SchemaDiffService {
                 req.source_connection_id, req.target_connection_id
             )),
             detail: Some(format!(
-                "added={}, modified={}, removed={}",
-                result.added_tables, result.modified_tables, result.removed_tables
+                "added={}, modified={}, removed={}, includeDrops={}",
+                result.added_tables,
+                result.modified_tables,
+                result.removed_tables,
+                options.include_drops
             )),
             ..Default::default()
         });
@@ -110,7 +174,9 @@ impl SchemaDiffService {
         &self,
         connection_id: i64,
         schema: Option<&str>,
-    ) -> ZqlResult<Vec<ObjectDetail>> {
+        table_filter: Option<&HashSet<String>>,
+        side_label: &str,
+    ) -> ZqlResult<(Vec<ObjectDetail>, Vec<String>)> {
         let objs = self
             .engine
             .metadata
@@ -119,32 +185,55 @@ impl SchemaDiffService {
         let base: Vec<_> = objs
             .into_iter()
             .filter(|o| o.object_type.eq_ignore_ascii_case("TABLE"))
+            .filter(|o| {
+                table_filter.is_none_or(|filter| filter.contains(&o.name.to_lowercase()))
+            })
             .collect();
         if base.len() > 500 {
             return Err(ZqlError::bad_request("单次结构对比最多支持 500 张表。")
                 .with_details(serde_json::json!({ "code": ErrorCode::SchemaDiffTooManyTables })));
         }
         let mut details = Vec::with_capacity(base.len());
+        let mut warnings = Vec::new();
         for o in base {
-            let d = self
+            match self
                 .engine
                 .metadata
                 .object_detail(connection_id, o.schema_name.as_deref().or(schema), &o.name)
-                .await?;
-            details.push(d);
+                .await
+            {
+                Ok(d) => details.push(d),
+                Err(err) => {
+                    warnings.push(format!(
+                        "未能读取{side_label}端表「{}」的结构（已跳过）：{}",
+                        o.name, err.message
+                    ));
+                }
+            }
         }
         details.sort_by_key(|a| a.name.to_lowercase());
-        Ok(details)
+        Ok((details, warnings))
     }
 }
 
-/// Pure deterministic schema comparison shared by `SchemaDiffService` AND `SchemaSnapshotService` (drift).
-/// When `target_dialect` is `None` (snapshot drift mode), intentionally generates NO DDL!
+/// Pure deterministic schema comparison shared by `SchemaDiffService` AND `SchemaSnapshotService`.
+/// Defaults to `include_drops = false` so `DROP TABLE` statements are never emitted unconditionally.
 pub fn compare_object_details(
     source: &[ObjectDetail],
     target: &[ObjectDetail],
     target_schema: Option<&str>,
     target_dialect: Option<&dyn zql_dialects::DatabaseDialect>,
+) -> ZqlResult<SchemaDiffResponse> {
+    compare_object_details_with_options(source, target, target_schema, target_dialect, false)
+}
+
+/// Pure deterministic schema comparison with explicit control over destructive `DROP TABLE` DDL emission.
+pub fn compare_object_details_with_options(
+    source: &[ObjectDetail],
+    target: &[ObjectDetail],
+    target_schema: Option<&str>,
+    target_dialect: Option<&dyn zql_dialects::DatabaseDialect>,
+    include_drops: bool,
 ) -> ZqlResult<SchemaDiffResponse> {
     let src_map: BTreeMap<String, &ObjectDetail> = source
         .iter()
@@ -161,6 +250,7 @@ pub fn compare_object_details(
 
     let mut items = Vec::new();
     let mut script_parts = Vec::new();
+    let mut warnings = Vec::new();
     let (mut added, mut removed, mut modified, mut identical) = (0, 0, 0, 0);
 
     for k in all_keys {
@@ -169,7 +259,16 @@ pub fn compare_object_details(
                 added += 1;
                 let ddl = if let Some(d) = target_dialect {
                     let req = detail_to_design(s, target_schema, d.supports_column_comments());
-                    d.create_table_sql(target_schema, &s.name, &req)?
+                    match d.create_table_sql(target_schema, &s.name, &req) {
+                        Ok(stmts) => stmts,
+                        Err(err) => {
+                            warnings.push(format!(
+                                "表「{}」未能自动生成建表 DDL（已保留差异明细）：{}",
+                                s.name, err.message
+                            ));
+                            vec![]
+                        }
+                    }
                 } else {
                     vec![]
                 };
@@ -184,7 +283,9 @@ pub fn compare_object_details(
             }
             (None, Some(t)) => {
                 removed += 1;
-                let ddl = if let Some(d) = target_dialect {
+                let ddl = if include_drops
+                    && let Some(d) = target_dialect
+                {
                     vec![d.drop_table_sql(target_schema, &t.name)]
                 } else {
                     vec![]
@@ -213,7 +314,16 @@ pub fn compare_object_details(
                     modified += 1;
                     let ddl = if let Some(d) = target_dialect {
                         let req = detail_to_design(s, target_schema, d.supports_column_comments());
-                        d.alter_table_sql(target_schema, &t.name, t, &req)?
+                        match d.alter_table_sql(target_schema, &t.name, t, &req) {
+                            Ok(stmts) => stmts,
+                            Err(err) => {
+                                warnings.push(format!(
+                                    "表「{}」未能自动生成同步 DDL（已保留差异明细）：{}",
+                                    t.name, err.message
+                                ));
+                                vec![]
+                            }
+                        }
                     } else {
                         vec![]
                     };
@@ -238,7 +348,114 @@ pub fn compare_object_details(
         identical_tables: identical,
         items,
         migration_script: script_parts.join("\n"),
+        warnings,
     })
+}
+
+/// Chronological drift comparison (`baseline -> current`), intentionally emitting NO rollback DDL.
+/// Tables created after `baseline` (present in `current`, absent in `baseline`) are reported as `ADDED`
+/// (`added_tables`), while tables dropped after `baseline` are reported as `REMOVED` (`removed_tables`).
+pub fn compare_snapshot_drift(
+    baseline: &[ObjectDetail],
+    current: &[ObjectDetail],
+) -> SchemaDiffResponse {
+    let base_map: BTreeMap<String, &ObjectDetail> = baseline
+        .iter()
+        .map(|t| (t.name.to_lowercase(), t))
+        .collect();
+    let cur_map: BTreeMap<String, &ObjectDetail> = current
+        .iter()
+        .map(|t| (t.name.to_lowercase(), t))
+        .collect();
+
+    let mut all_keys: Vec<String> = base_map.keys().chain(cur_map.keys()).cloned().collect();
+    all_keys.sort();
+    all_keys.dedup();
+
+    let mut items = Vec::new();
+    let (mut added, mut removed, mut modified, mut identical) = (0, 0, 0, 0);
+
+    for k in all_keys {
+        match (base_map.get(&k), cur_map.get(&k)) {
+            (None, Some(cur)) => {
+                added += 1;
+                items.push(TableDiffItem {
+                    table_name: cur.name.clone(),
+                    status: "ADDED".into(),
+                    column_diffs: vec![format!("当前结构较基线新增表（{} 列）", cur.columns.len())],
+                    index_diffs: vec![],
+                    ddl_statements: vec![],
+                });
+            }
+            (Some(base), None) => {
+                removed += 1;
+                items.push(TableDiffItem {
+                    table_name: base.name.clone(),
+                    status: "REMOVED".into(),
+                    column_diffs: vec!["当前结构较基线已删除表".into()],
+                    index_diffs: vec![],
+                    ddl_statements: vec![],
+                });
+            }
+            (Some(base), Some(cur)) => {
+                let (col_diffs, idx_diffs) = diff_single_table(cur, base);
+                let col_diffs: Vec<String> = col_diffs
+                    .into_iter()
+                    .map(|d| d.replace("目标端多余列 ", "较基线已删除列 "))
+                    .collect();
+                let idx_diffs: Vec<String> = idx_diffs
+                    .into_iter()
+                    .map(|d| d.replace("目标端多余索引 ", "较基线已删除索引 "))
+                    .collect();
+                if col_diffs.is_empty() && idx_diffs.is_empty() {
+                    identical += 1;
+                    items.push(TableDiffItem {
+                        table_name: cur.name.clone(),
+                        status: "IDENTICAL".into(),
+                        column_diffs: vec![],
+                        index_diffs: vec![],
+                        ddl_statements: vec![],
+                    });
+                } else {
+                    modified += 1;
+                    items.push(TableDiffItem {
+                        table_name: cur.name.clone(),
+                        status: "MODIFIED".into(),
+                        column_diffs: col_diffs,
+                        index_diffs: idx_diffs,
+                        ddl_statements: vec![],
+                    });
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    SchemaDiffResponse {
+        added_tables: added,
+        removed_tables: removed,
+        modified_tables: modified,
+        identical_tables: identical,
+        items,
+        migration_script: String::new(),
+        warnings: Vec::new(),
+    }
+}
+
+fn normalize_default(raw: Option<&str>) -> &str {
+    raw.map(str::trim).unwrap_or("")
+}
+
+fn extract_primary_keys(detail: &ObjectDetail) -> Vec<String> {
+    if !detail.primary_keys.is_empty() {
+        return detail.primary_keys.clone();
+    }
+    detail
+        .columns
+        .iter()
+        .filter(|c| c.primary_key)
+        .map(|c| c.name.clone())
+        .collect()
 }
 
 fn diff_single_table(s: &ObjectDetail, t: &ObjectDetail) -> (Vec<String>, Vec<String>) {
@@ -264,6 +481,22 @@ fn diff_single_table(s: &ObjectDetail, t: &ObjectDetail) -> (Vec<String>, Vec<St
                 if sc.nullable != tc.nullable {
                     col_diffs.push(format!("列 {} 可空性变化：{} -> {}", sc.name, tc.nullable, sc.nullable));
                 }
+                let s_def = normalize_default(sc.default_value.as_deref());
+                let t_def = normalize_default(tc.default_value.as_deref());
+                if s_def != t_def {
+                    col_diffs.push(format!(
+                        "列 {} 默认值变化：{} -> {}",
+                        sc.name,
+                        if t_def.is_empty() { "<无>" } else { t_def },
+                        if s_def.is_empty() { "<无>" } else { s_def }
+                    ));
+                }
+                if sc.auto_increment != tc.auto_increment {
+                    col_diffs.push(format!(
+                        "列 {} 自增属性变化：{} -> {}",
+                        sc.name, tc.auto_increment, sc.auto_increment
+                    ));
+                }
                 if sc.remarks.as_deref().unwrap_or("") != tc.remarks.as_deref().unwrap_or("") {
                     col_diffs.push(format!("列 {} 注释变化", sc.name));
                 }
@@ -277,6 +510,18 @@ fn diff_single_table(s: &ObjectDetail, t: &ObjectDetail) -> (Vec<String>, Vec<St
     }
 
     let mut idx_diffs = Vec::new();
+    let s_pks = extract_primary_keys(s);
+    let t_pks = extract_primary_keys(t);
+    let s_pks_lower: Vec<String> = s_pks.iter().map(|k| k.to_lowercase()).collect();
+    let t_pks_lower: Vec<String> = t_pks.iter().map(|k| k.to_lowercase()).collect();
+    if s_pks_lower != t_pks_lower {
+        idx_diffs.push(format!(
+            "主键变化：[{}] -> [{}]",
+            t_pks.join(", "),
+            s_pks.join(", ")
+        ));
+    }
+
     let s_idx: HashMap<String, &zql_core::IndexInfo> = s
         .indexes
         .iter()
@@ -385,6 +630,8 @@ pub struct DataDiffResponse {
     pub identical_count: usize,
     pub changes: Vec<DataDiffRowChange>,
     pub sync_script: String,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 pub struct DataDiffService {
@@ -445,6 +692,11 @@ impl DataDiffService {
                 .with_details(serde_json::json!({ "code": ErrorCode::DataDiffNoKey })));
         }
 
+        let src_col_map: HashMap<String, &zql_core::ColumnInfo> = src_detail
+            .columns
+            .iter()
+            .map(|c| (c.name.to_lowercase(), c))
+            .collect();
         let dst_col_map: HashMap<String, &zql_core::ColumnInfo> = dst_detail
             .columns
             .iter()
@@ -457,7 +709,7 @@ impl DataDiffService {
         for sc in &src_detail.columns {
             let Some(tc) = dst_col_map.get(&sc.name.to_lowercase()) else {
                 skipped_columns.push(sc.name.clone());
-                warnings.push(format!("列「{}」在目标表不存在，已跳过。", sc.name));
+                warnings.push(format!("源表独有列「{}」在目标表不存在，已跳过。", sc.name));
                 continue;
             };
             if is_binary_or_lob(&sc.type_name) || is_binary_or_lob(&tc.type_name) {
@@ -466,6 +718,12 @@ impl DataDiffService {
                 continue;
             }
             compared_columns.push(sc.name.clone());
+        }
+        for tc in &dst_detail.columns {
+            if !src_col_map.contains_key(&tc.name.to_lowercase()) {
+                skipped_columns.push(tc.name.clone());
+                warnings.push(format!("目标表独有列「{}」在源表不存在，已跳过。", tc.name));
+            }
         }
 
         let requested = if keys.is_empty() { &src_detail.primary_keys } else { keys };
@@ -508,6 +766,7 @@ impl DataDiffService {
 
         let mut changes = Vec::new();
         let mut sync_stmts = Vec::new();
+        let mut truncated = false;
         let (mut src_only, mut dst_only, mut modified, mut identical) = (0, 0, 0, 0);
         let dst_qualified = dst_dialect.qualified_name(req.target_schema.as_deref(), &dst_detail.name);
         let col_list_sql = compared_columns
@@ -518,18 +777,36 @@ impl DataDiffService {
 
         let key_set: HashSet<String> = key_columns.iter().map(|k| k.to_lowercase()).collect();
 
+        let mut push_sync_stmt = |stmt: String, est: &mut usize| -> ZqlResult<()> {
+            *est += stmt.len() + 1;
+            if *est > DATA_DIFF_MAX_BYTES {
+                return Err(ZqlError::new(
+                    413,
+                    ErrorCode::DataDiffMemoryLimit,
+                    "数据对比内存预算已达上限（64 MiB，含同步脚本），请缩小对比范围。",
+                ));
+            }
+            sync_stmts.push(stmt);
+            Ok(())
+        };
+
         for (pk_hash, (pk_vals, s_map)) in &src_rows {
             match dst_rows.get(pk_hash) {
                 None => {
                     src_only += 1;
+                    if changes.len() >= DATA_DIFF_MAX_DIFFERENCES {
+                        truncated = true;
+                        continue;
+                    }
                     let vals = compared_columns
                         .iter()
                         .map(|c| dst_dialect.script_literal(s_map.get(c).unwrap_or(&CellValue::Null)))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    sync_stmts.push(format!(
-                        "INSERT INTO {dst_qualified} ({col_list_sql}) VALUES ({vals});"
-                    ));
+                    push_sync_stmt(
+                        format!("INSERT INTO {dst_qualified} ({col_list_sql}) VALUES ({vals});"),
+                        &mut estimated_bytes,
+                    )?;
                     changes.push(DataDiffRowChange {
                         key: pk_vals.clone(),
                         kind: "SOURCE_ONLY".into(),
@@ -548,6 +825,10 @@ impl DataDiffService {
                         identical += 1;
                     } else {
                         modified += 1;
+                        if changes.len() >= DATA_DIFF_MAX_DIFFERENCES {
+                            truncated = true;
+                            continue;
+                        }
                         let set_sql = changed
                             .iter()
                             .filter(|c| !key_set.contains(&c.to_lowercase()))
@@ -568,7 +849,10 @@ impl DataDiffService {
                             .collect::<Vec<_>>()
                             .join(" AND ");
                         if !set_sql.is_empty() {
-                            sync_stmts.push(format!("UPDATE {dst_qualified} SET {set_sql} WHERE {where_sql};"));
+                            push_sync_stmt(
+                                format!("UPDATE {dst_qualified} SET {set_sql} WHERE {where_sql};"),
+                                &mut estimated_bytes,
+                            )?;
                         }
                         changes.push(DataDiffRowChange {
                             key: pk_vals.clone(),
@@ -585,6 +869,10 @@ impl DataDiffService {
         for (pk_hash, (pk_vals, t_map)) in &dst_rows {
             if !src_rows.contains_key(pk_hash) {
                 dst_only += 1;
+                if changes.len() >= DATA_DIFF_MAX_DIFFERENCES {
+                    truncated = true;
+                    continue;
+                }
                 if req.include_delete {
                     let where_sql = pk_vals
                         .iter()
@@ -593,7 +881,10 @@ impl DataDiffService {
                         })
                         .collect::<Vec<_>>()
                         .join(" AND ");
-                    sync_stmts.push(format!("DELETE FROM {dst_qualified} WHERE {where_sql};"));
+                    push_sync_stmt(
+                        format!("DELETE FROM {dst_qualified} WHERE {where_sql};"),
+                        &mut estimated_bytes,
+                    )?;
                 }
                 changes.push(DataDiffRowChange {
                     key: pk_vals.clone(),
@@ -605,6 +896,12 @@ impl DataDiffService {
             }
         }
 
+        if truncated {
+            warnings.push(format!(
+                "差异行数超过单次展示上限（{DATA_DIFF_MAX_DIFFERENCES} 行），已截断差异明细与同步脚本，汇总计数保持完整。"
+            ));
+        }
+
         let actor = req.actor.as_deref().unwrap_or("desktop");
         let _ = self.store.append_audit_log(&NewAuditEvent {
             actor: actor.into(),
@@ -612,7 +909,7 @@ impl DataDiffService {
             connection_id: Some(req.target_connection_id),
             target: Some(format!("connection:{} table:{}", req.target_connection_id, dst_detail.name)),
             detail: Some(format!(
-                "srcOnly={src_only}, dstOnly={dst_only}, modified={modified}, identical={identical}"
+                "srcOnly={src_only}, dstOnly={dst_only}, modified={modified}, identical={identical}, truncated={truncated}"
             )),
             ..Default::default()
         });
@@ -628,6 +925,7 @@ impl DataDiffService {
             identical_count: identical,
             changes,
             sync_script: sync_stmts.join("\n"),
+            truncated,
         })
     }
 

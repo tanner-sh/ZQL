@@ -1,4 +1,4 @@
-use crate::diff::{compare_object_details, SchemaDiffResponse};
+use crate::diff::{SchemaDiffResponse, compare_snapshot_drift};
 use zql_core::{AuditLogEntry, ErrorCode, ZqlError, ZqlResult, ObjectDetail};
 use zql_engine::EngineHub;
 use zql_store::{
@@ -54,6 +54,20 @@ impl SchemaSnapshotService {
             actor,
         )?;
 
+        // Enforce retention pruning whenever a snapshot schedule target exists for this (connection, schema)
+        let mut pruned = 0usize;
+        if let Ok(targets) = self.store.snapshot_targets(connection_id)
+            && let Some(target) = targets
+                .into_iter()
+                .find(|t| t.schema_name.eq_ignore_ascii_case(schema_name))
+            && target.keep_snapshots > 0
+        {
+            pruned = self
+                .store
+                .prune_schema_snapshots(connection_id, schema_name, target.keep_snapshots as usize)
+                .unwrap_or(0);
+        }
+
         let action = if res.deduplicated {
             "SCHEMA_SNAPSHOT_UNCHANGED"
         } else {
@@ -64,11 +78,70 @@ impl SchemaSnapshotService {
             action: action.into(),
             connection_id: Some(connection_id),
             target: Some(format!("connection:{connection_id} schema:{schema_name}")),
-            detail: Some(format!("tables={}, deduplicated={}", details.len(), res.deduplicated)),
+            detail: Some(format!(
+                "tables={}, deduplicated={}, pruned={pruned}",
+                details.len(),
+                res.deduplicated
+            )),
             ..Default::default()
         });
 
         Ok((res, warnings))
+    }
+
+    /// Execute a scheduled snapshot target: capture, prune to `target.keep_snapshots`, and record run status.
+    pub async fn run_target(
+        &self,
+        target: &SchemaSnapshotTargetRecord,
+        actor: &str,
+    ) -> ZqlResult<(SchemaSnapshotCaptureResult, Vec<String>, usize)> {
+        match self
+            .capture(
+                target.connection_id,
+                &target.schema_name,
+                Some("定时快照"),
+                actor,
+            )
+            .await
+        {
+            Ok((res, warnings)) => {
+                let pruned = self.store.prune_schema_snapshots(
+                    target.connection_id,
+                    &target.schema_name,
+                    target.keep_snapshots.max(1) as usize,
+                )?;
+                let msg = if res.deduplicated {
+                    format!("结构无变化（保留最新 {} 份，本次清理 {pruned} 份）", target.keep_snapshots)
+                } else {
+                    format!(
+                        "已采集快照 #{}（{} 张表，清理 {pruned} 份旧快照）",
+                        res.snapshot.id, res.snapshot.table_count
+                    )
+                };
+                let _ = self
+                    .store
+                    .record_schema_snapshot_target_run(target.id, "SUCCESS", Some(&msg));
+                Ok((res, warnings, pruned))
+            }
+            Err(err) => {
+                let _ = self.store.record_schema_snapshot_target_run(
+                    target.id,
+                    "FAILED",
+                    Some(&err.message),
+                );
+                Err(err)
+            }
+        }
+    }
+
+    pub fn prune(
+        &self,
+        connection_id: i64,
+        schema_name: &str,
+        keep_snapshots: usize,
+    ) -> ZqlResult<usize> {
+        self.store
+            .prune_schema_snapshots(connection_id, schema_name, keep_snapshots)
     }
 
     pub fn timeline(
@@ -144,26 +217,26 @@ impl SchemaSnapshotService {
         } else {
             self.read_sorted_details(connection_id, &baseline.schema_name).await?
         };
-        // Source = live_tables, Target = baseline_tables, dialect = None (intentionally NO rollback DDL!)
-        let diff = compare_object_details(&live_tables, &baseline_tables, None, None)?;
+        // Chronological comparison: baseline -> current (live/target), intentionally emitting NO rollback DDL!
+        let diff = compare_snapshot_drift(&baseline_tables, &live_tables);
 
         let audit_events = self
             .store
             .query_audit_logs(&AuditLogQuery {
                 connection_id: Some(connection_id),
-                from_ms: chrono::DateTime::parse_from_rfc3339(&baseline.captured_at).ok().map(|t|t.timestamp_millis()),
-                to_ms: target.as_ref().and_then(|s|chrono::DateTime::parse_from_rfc3339(&s.captured_at).ok()).map(|t|t.timestamp_millis()),
+                from_ms: chrono::DateTime::parse_from_rfc3339(&baseline.captured_at)
+                    .ok()
+                    .map(|t| t.timestamp_millis()),
+                to_ms: target
+                    .as_ref()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s.captured_at).ok())
+                    .map(|t| t.timestamp_millis()),
                 limit: Some(50),
                 ..Default::default()
             })
             .unwrap_or_default()
             .into_iter()
-            .filter(|a| {
-                matches!(
-                    a.action.as_str(),
-                    "TABLE_CREATE" | "TABLE_DESIGN_EXECUTE" | "TABLE_RENAME" | "TABLE_DROP" | "TABLE_PROPERTIES_UPDATE"
-                )
-            })
+            .filter(|a| is_drift_relevant_audit_action(&a.action))
             .collect::<Vec<_>>();
 
         let audit_notice = if audit_events.is_empty() {
@@ -232,4 +305,30 @@ impl SchemaSnapshotService {
         details.sort_by_key(|a| a.name.to_lowercase());
         Ok((details, warnings))
     }
+}
+
+pub(crate) fn is_drift_relevant_audit_action(action: &str) -> bool {
+    matches!(
+        action,
+        "TABLE_CREATE"
+            | "TABLE_DESIGN_EXECUTE"
+            | "TABLE_RENAME"
+            | "TABLE_DROP"
+            | "TABLE_PROPERTIES_UPDATE"
+            | "SCHEMA_DIFF"
+            | "SQL_FILE_START"
+            | "SQL_FILE_SUCCESS"
+            | "SQL_EXECUTE"
+            | "SQL_EXECUTE_SCRIPT"
+            | "RESTORE_START"
+            | "RESTORE_SUCCESS"
+            | "MIGRATION_START"
+            | "MIGRATION_COMPLETE"
+            | "MIGRATION_CREATE_SCHEMA"
+            | "OBJECT_CREATE"
+            | "OBJECT_REPLACE"
+            | "OBJECT_DROP"
+            | "OBJECT_DDL_EXECUTE"
+            | "DDL_EXECUTE"
+    ) || action.starts_with("SCHEMA_OBJECT_")
 }
