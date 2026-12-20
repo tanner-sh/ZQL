@@ -3,6 +3,7 @@
 //! `DocumentTabStripView`, `ResourceExplorerView`, `WorkspaceStatusBarView`,
 //! `CommandPaletteModal`, `ObjectSearchModal`, and global keybindings.
 
+pub mod brand;
 pub mod explorer;
 pub mod header;
 pub mod modals;
@@ -14,6 +15,7 @@ pub mod status_bar;
 pub mod tab_strip;
 pub mod theme;
 
+pub use brand::{ZQL_BRAND_GLYPH_SVG, ZQL_BRAND_MARK_PNG, zql_brand_glyph, zql_brand_icon};
 pub use explorer::{ExplorerFilterTab, ExplorerObjectKind, ResourceExplorerView};
 pub use gpui_kit;
 pub use header::AppHeaderView;

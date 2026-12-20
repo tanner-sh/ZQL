@@ -10,7 +10,7 @@
 
 - [ ] **CI 自动化工作流建设**。建立 `.github/workflows/ci.yml`，覆盖 `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 及跨平台构建基线；落地后在 [验证矩阵](docs/agents/verification.md) 补充 CI 排查章节。
 - [ ] **专有数据库驱动可选桥接**。评估并以可选 Cargo feature 接入 Oracle / OceanBase Oracle（ODPI-C）与达梦 DM8（ODBC）连接能力，保持默认构建纯 Rust 零外部依赖。[架构与契约 §4.1](docs/architecture.md#41-数据库驱动实现矩阵)
-- [ ] **补齐 `zql-app` 桌面打包与跨平台发行流程**。梳理 macOS（arm64/x64）、Windows 与 Linux 打包脚本、图标资源与版本同步规则。
+- [ ] **补齐 `zql-app` 桌面打包与跨平台发行流程**。全平台产品图标资产（`assets/icons/` 含 SVG/PNG/`.icns`/`.ico` 及 `scripts/generate_icons.py`）已就绪，待补齐 macOS（arm64/x64）、Windows 与 Linux 打包脚本与版本同步规则。
 
 ## 待验证
 

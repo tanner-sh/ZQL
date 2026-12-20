@@ -1,4 +1,5 @@
 use crate::{
+    brand::zql_brand_icon,
     primitives::{db_type_badge, env_badge, readonly_badge, status_dot},
     state::{AppState, DocumentTabId, WorkbenchEvent},
     theme::{FONT_LG, FONT_SM, FONT_XS, HEADER_HEIGHT, ThemeTokens, WIDE_DOCK_BREAKPOINT},
@@ -8,7 +9,7 @@ use gpui_kit::{
     Subscription, Window,
     assets::IconName,
     component::{
-        Disableable as _, Icon, Sizable as _,
+        Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     },
@@ -140,26 +141,12 @@ impl Render for AppHeaderView {
         let app_state_for_schema = self.app_state.clone();
         let app_state_for_ops = self.app_state.clone();
 
-        // Column 1 (Left): Explorer toggle + 30x30 blue brand mark + 2-line stacked brand copy
-        let mut brand_row = div().flex().items_center().gap(px(8.0)).child(
-            div()
-                .w(px(30.0))
-                .h(px(30.0))
-                .rounded(px(8.0))
-                .bg(ThemeTokens::color(tokens.primary))
-                .border_1()
-                .border_color(ThemeTokens::color_alpha(tokens.primary_foreground(), 0.20))
-                .shadow_sm()
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .child(
-                    Icon::new(IconName::Database)
-                        .size(px(16.0))
-                        .text_color(ThemeTokens::color(tokens.primary_foreground())),
-                ),
-        );
+        // Column 1 (Left): Explorer toggle + 30x30 ZQL database brand mark + 2-line stacked brand copy
+        let mut brand_row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(zql_brand_icon(30.0));
         if show_brand_copy || header_dock.actions.is_empty() {
             brand_row = brand_row.child(
                 div()

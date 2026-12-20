@@ -11,7 +11,6 @@ use gpui_kit::{
     Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        Icon,
         button::{Button, ButtonVariants as _},
     },
     div, px,
@@ -24,7 +23,7 @@ use zql_ui_shell::{
     CommandPaletteModal, ConfirmationPrompt, DocumentTab, DocumentTabId, DocumentTabStripView,
     ErrorCenterModal, FONT_MD, FONT_SM, FONT_XL, HeaderDockState,
     ObjectSearchModal, PaneResizer, ResourceExplorerView, SchemaCatalog, ThemeTokens,
-    TypedConfirmationModal, WorkbenchEvent, WorkspaceStatusBarView,
+    TypedConfirmationModal, WorkbenchEvent, WorkspaceStatusBarView, zql_brand_icon,
     shortcuts::{
         ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
         ActivateTab7, ActivateTab8, ActivateTab9, CloseActiveTab, CloseModal, ExecuteSql,
@@ -919,21 +918,7 @@ impl WorkbenchRootView {
             .justify_center()
             .gap(px(14.0))
             .p(px(24.0))
-            .child(
-                div()
-                    .w(px(48.0))
-                    .h(px(48.0))
-                    .rounded(ThemeTokens::radius_lg())
-                    .bg(ThemeTokens::color(tokens.primary_soft))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Icon::new(IconName::Database)
-                            .size(px(24.0))
-                            .text_color(ThemeTokens::color(tokens.primary)),
-                    ),
-            )
+            .child(zql_brand_icon(52.0))
             .child(
                 div()
                     .flex()

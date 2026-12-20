@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="assets/icons/zql-mark.svg" width="56" height="56" alt="ZQL 产品图标" />
+</p>
+
 # ZQL
 
 纯 Rust + GPUI 构建的原生桌面数据库工作台、命令行工具（`zql`）与嵌入式 Streamable HTTP MCP 服务端。基于 **Rust（Edition 2024）+ GPUI（`gpui-kit 1.0.0`）** 从零实现，无 JVM、无 Electron/Node.js、无系统 OpenSSL 依赖。
