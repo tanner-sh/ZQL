@@ -78,6 +78,8 @@ cargo run -p zql-cli -- status
 | `ZQL_MASTER_KEY` | 系统钥匙串（`ZQL`）或 `<home>/secrets/zql-master.key` | 显式指定主加密密钥材料（适合无头测试或隔离环境，避免触发系统钥匙串弹窗） |
 | `ZQL_PORT` | `15173`（冲突时回退随机端口） | 嵌入式 HTTP/MCP 服务监听端口（设为 `0` 使用临时回环端口） |
 | `ZQL_LOG` | *(未设置)* | Tracing 日志过滤规则（如 `debug,zql_app=trace`） |
+| `ZQL_TRAY` | macOS / Windows 开启 | 设为 `0` 禁用。托盘可用时关闭窗口会隐藏应用（Windows 最小化），通过菜单退出可停止后台任务 |
+| `ZQL_UPDATE_URL` | 未设置，不联网检查 | GitHub Releases 格式的 HTTPS 发布接口，需返回 `tag_name`、`html_url`。发行构建启动时自动检查，也可在菜单手动检查，确认后打开下载页 |
 | `ZQL_THEME` | 持久化用户偏好 | 强制初始主题（`light` 或 `dark`） |
 | `ZQL_OPEN_MGMT` | *(未设置)* | 启动时自动打开指定管理分区（如 `connections`、`mcp`、`audit`） |
 | `ZQL_ALLOW_MULTI_INSTANCE` | `0` | 设为 `1` 跳过同目录单实例锁 |

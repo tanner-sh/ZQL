@@ -1,5 +1,5 @@
 use crate::menus::{
-    AboutZql, InstallZqlCli, NewCommandWindow, OpenAccessTokens, OpenAuditMgmt,
+    AboutZql, CheckUpdates, InstallZqlCli, NewCommandWindow, OpenAccessTokens, OpenAuditMgmt,
     OpenBackupsMgmt, OpenConnectionsMgmt, OpenDataDir, OpenLogsDir, OpenMcpMgmt,
     OpenMigrationMgmt, OpenSchemaDiffMgmt, QuitApp, install_zql_cli, open_directory_in_os,
     parse_management_section,
@@ -1167,6 +1167,9 @@ impl Render for WorkbenchRootView {
                         cx,
                     );
                 });
+            }))
+            .on_action(cx.listener(|_, _: &CheckUpdates, window, cx| {
+                crate::updates::request(window, cx, true);
             }))
             .on_action(cx.listener(|this, _: &OpenDataDir, _, cx| {
                 let dir = this.services.store.home().root().to_path_buf();

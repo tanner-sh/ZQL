@@ -4,6 +4,9 @@ mod app;
 mod menus;
 mod runtime;
 mod workbench;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod tray;
+mod updates;
 
 use runtime::DesktopRuntime;
 

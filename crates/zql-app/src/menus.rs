@@ -9,6 +9,7 @@ gpui_kit::actions!(
     zql_app,
     [
         AboutZql,
+        CheckUpdates,
         OpenDataDir,
         OpenLogsDir,
         InstallZqlCli,
@@ -34,6 +35,7 @@ pub fn register_menus(cx: &mut App) {
     cx.set_menus(vec![
         Menu::new("ZQL").items(vec![
             MenuItem::action("关于 ZQL", AboutZql),
+            MenuItem::action("检查更新…", CheckUpdates),
             MenuItem::separator(),
             MenuItem::action("打开数据目录", OpenDataDir),
             MenuItem::action("打开日志目录", OpenLogsDir),

@@ -6,7 +6,7 @@
 
 ## 待实现
 
-- [ ] **原版接口和桌面功能对齐**。按[对齐审查](docs/PARITY_REVIEW.md)逐项核对请求响应、后台任务、OIDC、托盘与更新检查，静态方法和路径已覆盖 194/194，仍需用原版客户端验证行为和字段。
+- [ ] **原版接口和桌面功能对齐**。按[对齐审查](docs/PARITY_REVIEW.md)逐项核对请求响应、后台任务、OIDC、托盘恢复与正式发布源检查，静态方法和路径已覆盖 194/194，仍需用原版客户端验证行为和字段。
 
 - [ ] **CI 自动化工作流建设**。建立 `.github/workflows/ci.yml`，覆盖 `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 及跨平台构建基线；落地后在 [验证矩阵](docs/agents/verification.md) 补充 CI 排查章节。
 - [ ] **专有数据库驱动可选桥接**。评估并以可选 Cargo feature 接入 Oracle / OceanBase Oracle（ODPI-C）与达梦 DM8（ODBC）连接能力，保持默认构建纯 Rust 零外部依赖。[架构与契约 §4.1](docs/architecture.md#41-数据库驱动实现矩阵)

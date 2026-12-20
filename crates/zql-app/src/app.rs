@@ -120,9 +120,25 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
                 let focus = root.read(cx).focus_handle(cx);
                 window.focus(&focus, cx);
 
-                // Quit Guard on window close button
+                if quit_after_ms.is_none() && !cfg!(debug_assertions) {
+                    crate::updates::request(window, cx, false);
+                }
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                let tray_available = std::env::var("ZQL_TRAY").as_deref() != Ok("0")
+                    && crate::tray::install(window, cx, &url_for_win);
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                let tray_available = false;
+
                 let shutdown_for_close = shutdown_for_win.clone();
                 window.on_window_should_close(cx, move |_window, cx| {
+                    if tray_available {
+                        app_state.read(cx).flush_sql_session();
+                        #[cfg(target_os = "macos")]
+                        cx.hide();
+                        #[cfg(not(target_os = "macos"))]
+                        _window.minimize_window();
+                        return false;
+                    }
                     let should_close = root_weak
                         .update(cx, |root, cx| root.request_quit(cx))
                         .unwrap_or_else(|_| {
