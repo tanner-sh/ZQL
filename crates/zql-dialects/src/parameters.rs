@@ -1,3 +1,4 @@
+use crate::splitter::match_dollar_tag;
 use zql_core::{CellValue, ZqlError, ZqlResult};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -82,14 +83,44 @@ fn scan_param_spans(sql: &str) -> Vec<(usize, usize, String)> {
         // Block comment `/* ... */`
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+            let mut closed = false;
+            while i + 1 < len {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
                 i += 1;
             }
-            i = (i + 2).min(len);
+            if !closed {
+                i = len;
+            }
             continue;
         }
-        // Single/double/backtick quotes
-        if matches!(b, b'\'' | b'"' | b'`') {
+        // Single-quoted string literal (skips both '' and MySQL/ClickHouse \' / \\)
+        if b == b'\'' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    let next_len = sql[i + 1..].chars().next().map_or(0, char::len_utf8);
+                    i += 1 + next_len;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            continue;
+        }
+        // Double/backtick quoted identifiers
+        if matches!(b, b'"' | b'`') {
             let q = b;
             i += 1;
             while i < len {
@@ -101,8 +132,43 @@ fn scan_param_spans(sql: &str) -> Vec<(usize, usize, String)> {
                     i += 1;
                     break;
                 }
+                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            continue;
+        }
+        // SQL Server bracket identifier `[...]`
+        if b == b'[' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b']' {
+                    if i + 1 < len && bytes[i + 1] == b']' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            continue;
+        }
+        // PostgreSQL dollar-quoted strings `$tag$...$tag$`
+        if b == b'$'
+            && let Some(tag_end) = match_dollar_tag(bytes, i)
+        {
+            let tag = &bytes[i..=tag_end];
+            i = tag_end + 1;
+            let mut found_end = None;
+            while i + tag.len() <= len {
+                if &bytes[i..i + tag.len()] == tag {
+                    found_end = Some(i + tag.len());
+                    break;
+                }
                 i += 1;
             }
+            i = found_end.unwrap_or(len);
             continue;
         }
         // Skip `::` PostgreSQL cast and `:=` PL/SQL assignment
@@ -127,7 +193,8 @@ fn scan_param_spans(sql: &str) -> Vec<(usize, usize, String)> {
                 continue;
             }
         }
-        i += 1;
+        let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
     }
     spans
 }
@@ -159,5 +226,20 @@ mod tests {
     fn missing_param_errors_clearly() {
         let err = SqlParameters::bind("SELECT * FROM t WHERE id = :id", &HashMap::new(), false).unwrap_err();
         assert!(err.message.contains(":id"));
+    }
+
+    #[test]
+    fn skips_dollar_quotes_mysql_backslash_escapes_and_brackets() {
+        let pg_sql = "SELECT $$:inside_dollar$$, $tag$中文 :also_inside$tag$ FROM t WHERE id = :real_id";
+        assert_eq!(SqlParameters::parse(pg_sql), vec!["real_id"]);
+
+        let mysql_sql = r"SELECT 'it\'s :not_param', 'slash\\' FROM t WHERE name = :user_name";
+        assert_eq!(SqlParameters::parse(mysql_sql), vec!["user_name"]);
+
+        let mssql_sql = "SELECT [col:not_param] FROM dbo.t WHERE id = :id";
+        assert_eq!(SqlParameters::parse(mssql_sql), vec!["id"]);
+
+        // Unterminated dollar quote with UTF-8 must not panic
+        assert!(SqlParameters::parse("SELECT $$中文 :ignored").is_empty());
     }
 }

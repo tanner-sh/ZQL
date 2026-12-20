@@ -1,6 +1,7 @@
+use crate::splitter::{SqlSplitter, match_dollar_tag};
 use zql_core::{DbType, StatementKind};
 use serde::{Deserialize, Serialize};
-use sqlparser::ast::Statement;
+use sqlparser::ast::{Expr, Statement, UtilityOption, Value};
 use sqlparser::dialect::{
     ClickHouseDialect as ParserClickHouse, GenericDialect, MsSqlDialect as ParserMsSql,
     MySqlDialect as ParserMySql, PostgreSqlDialect as ParserPg, SQLiteDialect as ParserSqlite,
@@ -57,15 +58,7 @@ pub struct SqlClassifier;
 
 impl SqlClassifier {
     pub fn classify(sql: &str, db_type: DbType) -> ClassifiedStatement {
-        let routine_header = detect_routine_header(sql);
-
-        // Try sqlparser AST first for high-accuracy classification & unscoped mutation check
-        if let Some(ast_result) = classify_via_ast(sql, db_type, routine_header.clone()) {
-            return ast_result;
-        }
-
-        // Lexical fallback for dialect extensions (Oracle PL/SQL, SHOWPLAN, etc.)
-        classify_lexically(sql, routine_header)
+        classify_with_depth(sql, db_type, 0)
     }
 
     pub fn is_readonly_query(sql: &str, db_type: DbType) -> bool {
@@ -74,6 +67,70 @@ impl SqlClassifier {
 
     pub fn is_unscoped_mutation(sql: &str, db_type: DbType) -> bool {
         Self::classify(sql, db_type).is_unscoped_mutation
+    }
+}
+
+const MAX_CLASSIFY_RECURSION: usize = 4;
+
+fn classify_with_depth(sql: &str, db_type: DbType, recursion_depth: usize) -> ClassifiedStatement {
+    let routine_header = detect_routine_header(sql);
+
+    // 1. Try sqlparser AST first (handles single AND multi-statement batches by merging all statements)
+    if let Some(ast_result) = classify_via_ast(sql, db_type, routine_header.clone()) {
+        return ast_result;
+    }
+
+    // 2. When AST parsing fails (dialect extensions, T-SQL batches, PL/SQL, etc.),
+    //    split top-level statements safely (including `;` for SQL Server) and merge every statement.
+    let spans = SqlSplitter::split_for_classification(sql, db_type);
+    if spans.len() > 1 && recursion_depth < MAX_CLASSIFY_RECURSION {
+        let mut combined: Option<ClassifiedStatement> = None;
+        for span in &spans {
+            let part = classify_with_depth(&span.sql, db_type, recursion_depth + 1);
+            combined = Some(match combined {
+                None => part,
+                Some(prev) => merge_classified(prev, part),
+            });
+        }
+        if let Some(mut res) = combined {
+            if res.routine_header.is_none() {
+                res.routine_header = routine_header;
+            }
+            return res;
+        }
+    }
+
+    // 3. Single-statement lexical fallback (scans all paren depths and handles EXPLAIN ANALYZE)
+    classify_lexically(sql, db_type, routine_header, recursion_depth)
+}
+
+fn detailed_kind_rank(kind: DetailedStatementKind) -> u8 {
+    match kind {
+        DetailedStatementKind::Query => 0,
+        DetailedStatementKind::TransactionControl => 1,
+        DetailedStatementKind::Other => 2,
+        DetailedStatementKind::RoutineCall => 3,
+        DetailedStatementKind::Dml => 4,
+        DetailedStatementKind::Ddl => 5,
+    }
+}
+
+fn merge_kind(a: DetailedStatementKind, b: DetailedStatementKind) -> DetailedStatementKind {
+    if detailed_kind_rank(b) > detailed_kind_rank(a) {
+        b
+    } else {
+        a
+    }
+}
+
+fn merge_classified(a: ClassifiedStatement, b: ClassifiedStatement) -> ClassifiedStatement {
+    let detailed_kind = merge_kind(a.detailed_kind, b.detailed_kind);
+    ClassifiedStatement {
+        detailed_kind,
+        kind: detailed_kind.to_statement_kind(),
+        readonly_safe: a.readonly_safe && b.readonly_safe && detailed_kind.is_readonly_safe(),
+        is_unscoped_mutation: a.is_unscoped_mutation || b.is_unscoped_mutation,
+        routine_header: a.routine_header.or(b.routine_header),
     }
 }
 
@@ -94,11 +151,68 @@ fn classify_via_ast(
     }
     .ok()?;
 
-    if parsed.len() != 1 {
+    if parsed.is_empty() {
         return None;
     }
 
-    let stmt = &parsed[0];
+    let mut worst_detailed: Option<DetailedStatementKind> = None;
+    let mut any_unscoped = false;
+
+    for stmt in &parsed {
+        let (detailed, unscoped) = classify_ast_statement(stmt);
+        worst_detailed = Some(match worst_detailed {
+            None => detailed,
+            Some(prev) => merge_kind(prev, detailed),
+        });
+        any_unscoped |= unscoped;
+    }
+
+    let detailed = worst_detailed?;
+    Some(ClassifiedStatement {
+        detailed_kind: detailed,
+        kind: detailed.to_statement_kind(),
+        readonly_safe: detailed.is_readonly_safe(),
+        is_unscoped_mutation: any_unscoped,
+        routine_header,
+    })
+}
+
+fn is_explain_analyze(analyze: bool, options: Option<&[UtilityOption]>) -> bool {
+    if analyze {
+        return true;
+    }
+    let Some(opts) = options else {
+        return false;
+    };
+    for opt in opts {
+        if opt.name.value.eq_ignore_ascii_case("ANALYZE") {
+            let explicitly_false = match &opt.arg {
+                None => false,
+                Some(Expr::Value(v)) => match &v.value {
+                    Value::Boolean(b) => !*b,
+                    Value::Number(n, _) => n == "0",
+                    Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => {
+                        matches!(s.trim().to_ascii_lowercase().as_str(), "false" | "off" | "0")
+                    }
+                    _ => false,
+                },
+                Some(Expr::Identifier(ident)) => {
+                    matches!(
+                        ident.value.trim().to_ascii_lowercase().as_str(),
+                        "false" | "off" | "0"
+                    )
+                }
+                _ => false,
+            };
+            if !explicitly_false {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn classify_ast_statement(stmt: &Statement) -> (DetailedStatementKind, bool) {
     let mut unscoped = false;
 
     let detailed = match stmt {
@@ -118,8 +232,18 @@ fn classify_via_ast(
                 DetailedStatementKind::Query
             }
         }
-        Statement::Explain { .. }
-        | Statement::ShowTables { .. }
+        Statement::Explain {
+            analyze,
+            options,
+            statement,
+            ..
+        } => {
+            if is_explain_analyze(*analyze, options.as_deref()) {
+                return classify_ast_statement(statement);
+            }
+            DetailedStatementKind::Query
+        }
+        Statement::ShowTables { .. }
         | Statement::ShowColumns { .. }
         | Statement::ShowDatabases { .. }
         | Statement::ShowSchemas { .. }
@@ -157,7 +281,9 @@ fn classify_via_ast(
         | Statement::DropFunction(_)
         | Statement::DropProcedure { .. }
         | Statement::DropTrigger(_)
-        | Statement::Comment { .. } => DetailedStatementKind::Ddl,
+        | Statement::Comment { .. }
+        | Statement::Grant(_)
+        | Statement::Revoke(_) => DetailedStatementKind::Ddl,
         Statement::StartTransaction { .. }
         | Statement::Commit { .. }
         | Statement::Rollback { .. }
@@ -167,13 +293,7 @@ fn classify_via_ast(
         _ => DetailedStatementKind::Other,
     };
 
-    Some(ClassifiedStatement {
-        detailed_kind: detailed,
-        kind: detailed.to_statement_kind(),
-        readonly_safe: detailed.is_readonly_safe(),
-        is_unscoped_mutation: unscoped,
-        routine_header,
-    })
+    (detailed, unscoped)
 }
 
 fn check_query_for_mutations(
@@ -202,16 +322,18 @@ fn check_set_expr_for_mutations(
         SetExpr::Update(stmt) => {
             *is_dml = true;
             if let Statement::Update(upd) = stmt
-                && upd.selection.is_none() {
-                    *unscoped = true;
-                }
+                && upd.selection.is_none()
+            {
+                *unscoped = true;
+            }
         }
         SetExpr::Delete(stmt) => {
             *is_dml = true;
             if let Statement::Delete(del) = stmt
-                && del.selection.is_none() {
-                    *unscoped = true;
-                }
+                && del.selection.is_none()
+            {
+                *unscoped = true;
+            }
         }
         SetExpr::Query(inner) => check_query_for_mutations(inner, is_dml, unscoped),
         SetExpr::SetOperation { left, right, .. } => {
@@ -222,53 +344,87 @@ fn check_set_expr_for_mutations(
     }
 }
 
-fn classify_lexically(sql: &str, routine_header: Option<RoutineHeader>) -> ClassifiedStatement {
-    let tokens = top_level_words(sql);
-    let first = tokens.first().map(|s| s.as_str()).unwrap_or("");
-    let second = tokens.get(1).map(|s| s.as_str()).unwrap_or("");
+#[derive(Clone, Debug)]
+struct LexToken {
+    word: String,
+    depth: usize,
+    start: usize,
+    followed_by_lparen: bool,
+}
+
+fn classify_lexically(
+    sql: &str,
+    db_type: DbType,
+    routine_header: Option<RoutineHeader>,
+    recursion_depth: usize,
+) -> ClassifiedStatement {
+    let all_tokens = scan_lex_tokens(sql, db_type);
+    let top_tokens: Vec<&LexToken> = all_tokens.iter().filter(|t| t.depth == 0).collect();
+    let first = top_tokens.first().map(|t| t.word.as_str()).unwrap_or("");
+    let second = top_tokens.get(1).map(|t| t.word.as_str()).unwrap_or("");
 
     let mut unscoped = false;
     let detailed = match first {
-        "SELECT" | "VALUES" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "PRAGMA" => {
-            // Check SELECT ... FOR UPDATE or SELECT ... INTO
-            let has_for_update = tokens.windows(2).any(|w| w[0] == "FOR" && w[1] == "UPDATE");
-            if has_for_update {
+        "EXPLAIN" | "DESCRIBE" | "DESC" => {
+            if let Some(analyze_info) = inspect_explain_analyze(sql, &all_tokens) {
+                if let Some(inner_sql) = analyze_info.inner_sql
+                    && recursion_depth < MAX_CLASSIFY_RECURSION
+                {
+                    let mut inner = classify_with_depth(inner_sql, db_type, recursion_depth + 1);
+                    if inner.routine_header.is_none() {
+                        inner.routine_header = routine_header;
+                    }
+                    return inner;
+                }
+                // ANALYZE enabled but inner statement could not be isolated: fail safe, never Query
+                if let Some((k, u)) = scan_tokens_for_writes(&all_tokens[1..]) {
+                    unscoped = u;
+                    k
+                } else {
+                    DetailedStatementKind::Other
+                }
+            } else {
+                DetailedStatementKind::Query
+            }
+        }
+        "SELECT" | "VALUES" | "SHOW" | "PRAGMA" | "WITH" => {
+            if let Some((write_kind, write_unscoped)) = scan_tokens_for_writes(&all_tokens) {
+                unscoped = write_unscoped;
+                write_kind
+            } else if has_top_level_select_into(&top_tokens) {
+                DetailedStatementKind::Dml
+            } else if has_locking_clause(&top_tokens) {
                 DetailedStatementKind::Other
             } else {
                 DetailedStatementKind::Query
             }
         }
-        "WITH" => {
-            // CTE followed by INSERT/UPDATE/DELETE/MERGE is DML, not Query!
-            if tokens.iter().any(|t| t == "DELETE") {
-                unscoped = !tokens.iter().any(|t| t == "WHERE");
-                DetailedStatementKind::Dml
-            } else if tokens.iter().any(|t| t == "UPDATE") {
-                unscoped = !tokens.iter().any(|t| t == "WHERE");
-                DetailedStatementKind::Dml
-            } else if tokens.iter().any(|t| matches!(t.as_str(), "INSERT" | "MERGE")) {
-                DetailedStatementKind::Dml
-            } else {
-                DetailedStatementKind::Query
+        "INSERT" | "REPLACE" | "MERGE" => {
+            if let Some((_, write_unscoped)) = scan_tokens_for_writes(&all_tokens) {
+                unscoped = write_unscoped;
             }
+            DetailedStatementKind::Dml
         }
-        "INSERT" | "REPLACE" | "MERGE" => DetailedStatementKind::Dml,
         "UPDATE" | "DELETE" => {
-            unscoped = !tokens.iter().any(|t| t == "WHERE");
+            unscoped = !has_where_in_scope(&all_tokens, 0);
             DetailedStatementKind::Dml
         }
         "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "RENAME" | "COMMENT" | "GRANT" | "REVOKE" => {
             DetailedStatementKind::Ddl
         }
         "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" => {
-            if first == "BEGIN" && second != "TRANSACTION" && second != "WORK" && !second.is_empty() {
+            if first == "BEGIN"
+                && second != "TRANSACTION"
+                && second != "WORK"
+                && !second.is_empty()
+            {
                 // Oracle anonymous PL/SQL `BEGIN ... END;`
                 DetailedStatementKind::RoutineCall
             } else {
                 DetailedStatementKind::TransactionControl
             }
         }
-        "CALL" | "EXEC" | "EXECUTE" | "DECLARE" => DetailedStatementKind::RoutineCall,
+        "CALL" | "EXEC" | "EXECUTE" | "DECLARE" | "DO" => DetailedStatementKind::RoutineCall,
         _ => DetailedStatementKind::Other,
     };
 
@@ -281,13 +437,175 @@ fn classify_lexically(sql: &str, routine_header: Option<RoutineHeader>) -> Class
     }
 }
 
-/// Extract top-level uppercase keywords (depth == 0, outside comments and string literals).
-fn top_level_words(sql: &str) -> Vec<String> {
+struct ExplainAnalyzeInfo<'a> {
+    inner_sql: Option<&'a str>,
+}
+
+fn inspect_explain_analyze<'a>(sql: &'a str, tokens: &[LexToken]) -> Option<ExplainAnalyzeInfo<'a>> {
+    let mut has_analyze = false;
+    let mut inner_start: Option<usize> = None;
+
+    let mut idx = 1;
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+        if tok.depth == 1 {
+            // PostgreSQL `EXPLAIN (ANALYZE [true|false], ...)` option list
+            if tok.word == "ANALYZE" {
+                let next_false = tokens
+                    .get(idx + 1)
+                    .is_some_and(|n| {
+                        n.depth == 1 && matches!(n.word.as_str(), "FALSE" | "OFF" | "0")
+                    });
+                if !next_false {
+                    has_analyze = true;
+                }
+            }
+            idx += 1;
+            continue;
+        }
+        if tok.depth == 0 {
+            if tok.word == "ANALYZE" {
+                let next_false = tokens
+                    .get(idx + 1)
+                    .is_some_and(|n| {
+                        n.depth == 0 && matches!(n.word.as_str(), "FALSE" | "OFF" | "0")
+                    });
+                if !next_false {
+                    has_analyze = true;
+                }
+                idx += 1;
+                continue;
+            }
+            if matches!(
+                tok.word.as_str(),
+                "SELECT"
+                    | "WITH"
+                    | "VALUES"
+                    | "TABLE"
+                    | "INSERT"
+                    | "UPDATE"
+                    | "DELETE"
+                    | "REPLACE"
+                    | "MERGE"
+                    | "CREATE"
+                    | "ALTER"
+                    | "DROP"
+                    | "TRUNCATE"
+                    | "GRANT"
+                    | "REVOKE"
+                    | "CALL"
+                    | "EXEC"
+                    | "EXECUTE"
+                    | "DO"
+            ) {
+                inner_start = Some(tok.start);
+                break;
+            }
+        }
+        idx += 1;
+    }
+
+    if !has_analyze {
+        return None;
+    }
+
+    Some(ExplainAnalyzeInfo {
+        inner_sql: inner_start.map(|s| &sql[s..]),
+    })
+}
+
+fn has_where_in_scope(tokens: &[LexToken], start_idx: usize) -> bool {
+    let base_depth = tokens[start_idx].depth;
+    for tok in &tokens[start_idx + 1..] {
+        if tok.depth < base_depth {
+            break;
+        }
+        if tok.depth == base_depth && tok.word == "WHERE" {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_top_level_select_into(top_tokens: &[&LexToken]) -> bool {
+    // Detect `SELECT ... INTO <tbl>` (excluding `INSERT INTO`, `MERGE INTO`, etc.)
+    if !matches!(top_tokens.first().map(|t| t.word.as_str()), Some("SELECT" | "WITH")) {
+        return false;
+    }
+    top_tokens.iter().any(|t| t.word == "INTO")
+}
+
+fn has_locking_clause(top_tokens: &[&LexToken]) -> bool {
+    top_tokens.windows(2).any(|w| {
+        w[0].word == "FOR"
+            && matches!(w[1].word.as_str(), "UPDATE" | "SHARE" | "NO" | "KEY")
+    })
+}
+
+/// Scan all tokens across all parenthesis depths for embedded write/DDL/routine keywords
+/// (e.g. data-modifying CTE `WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d`).
+fn scan_tokens_for_writes(tokens: &[LexToken]) -> Option<(DetailedStatementKind, bool)> {
+    let mut worst: Option<DetailedStatementKind> = None;
+    let mut unscoped = false;
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        let prev_word = idx.checked_sub(1).map(|p| tokens[p].word.as_str());
+        let kind = match tok.word.as_str() {
+            "DELETE" if !tok.followed_by_lparen => {
+                if !has_where_in_scope(tokens, idx) {
+                    unscoped = true;
+                }
+                Some(DetailedStatementKind::Dml)
+            }
+            "UPDATE" if !tok.followed_by_lparen => {
+                // Ignore `FOR UPDATE` / `FOR NO KEY UPDATE` locking clause (handled separately as Other)
+                let is_locking = matches!(prev_word, Some("FOR" | "KEY"));
+                if is_locking {
+                    None
+                } else {
+                    if !has_where_in_scope(tokens, idx) {
+                        unscoped = true;
+                    }
+                    Some(DetailedStatementKind::Dml)
+                }
+            }
+            "INSERT" | "REPLACE" | "MERGE" if !tok.followed_by_lparen => {
+                Some(DetailedStatementKind::Dml)
+            }
+            "DROP" | "ALTER" | "TRUNCATE" | "CREATE" | "GRANT" | "REVOKE"
+                if !tok.followed_by_lparen =>
+            {
+                Some(DetailedStatementKind::Ddl)
+            }
+            "CALL" | "EXEC" | "EXECUTE" if !tok.followed_by_lparen => {
+                Some(DetailedStatementKind::RoutineCall)
+            }
+            _ => None,
+        };
+        if let Some(k) = kind {
+            worst = Some(match worst {
+                None => k,
+                Some(prev) => merge_kind(prev, k),
+            });
+        }
+    }
+
+    worst.map(|k| (k, unscoped))
+}
+
+/// Scan all SQL words with parenthesis depth, skipping strings, quoted identifiers,
+/// dollar-quoted strings, bracket identifiers, and comments (UTF-8 safe).
+fn scan_lex_tokens(sql: &str, db_type: DbType) -> Vec<LexToken> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
+    let is_mysql_family = db_type.is_mysql_compatible();
+    let backslash_escapes_quote = is_mysql_family || db_type == DbType::ClickHouse;
+    let supports_dollar_quote = matches!(db_type, DbType::PostgreSql | DbType::H2);
+    let is_sqlserver = db_type == DbType::SqlServer;
+
     let mut i = 0;
     let mut depth = 0usize;
-    let mut words = Vec::new();
+    let mut tokens = Vec::new();
 
     while i < len {
         let b = bytes[i];
@@ -301,15 +619,50 @@ fn top_level_words(sql: &str) -> Vec<String> {
             }
             continue;
         }
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+        if is_mysql_family && b == b'#' {
+            while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
-            i = (i + 2).min(len);
             continue;
         }
-        if b == b'\'' || b == b'"' || b == b'`' {
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < len {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                i = len;
+            }
+            continue;
+        }
+        if b == b'\'' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && backslash_escapes_quote && i + 1 < len {
+                    let next_len = sql[i + 1..].chars().next().map_or(0, char::len_utf8);
+                    i += 1 + next_len;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'`' {
             let q = b;
             i += 1;
             while i < len {
@@ -321,8 +674,42 @@ fn top_level_words(sql: &str) -> Vec<String> {
                     i += 1;
                     break;
                 }
+                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            continue;
+        }
+        if is_sqlserver && b == b'[' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b']' {
+                    if i + 1 < len && bytes[i + 1] == b']' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            continue;
+        }
+        if supports_dollar_quote
+            && b == b'$'
+            && let Some(tag_end) = match_dollar_tag(bytes, i)
+        {
+            let tag = &bytes[i..=tag_end];
+            i = tag_end + 1;
+            let mut found_end = None;
+            while i + tag.len() <= len {
+                if &bytes[i..i + tag.len()] == tag {
+                    found_end = Some(i + tag.len());
+                    break;
+                }
                 i += 1;
             }
+            i = found_end.unwrap_or(len);
             continue;
         }
         if b == b'(' {
@@ -340,14 +727,36 @@ fn top_level_words(sql: &str) -> Vec<String> {
             while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            if depth == 0 {
-                words.push(sql[start..i].to_ascii_uppercase());
+            let mut lookahead = i;
+            while lookahead < len && bytes[lookahead].is_ascii_whitespace() {
+                lookahead += 1;
             }
+            let followed_by_lparen = lookahead < len && bytes[lookahead] == b'(';
+            tokens.push(LexToken {
+                word: sql[start..i].to_ascii_uppercase(),
+                depth,
+                start,
+                followed_by_lparen,
+            });
             continue;
         }
-        i += 1;
+        if b.is_ascii_digit() {
+            let start = i;
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            tokens.push(LexToken {
+                word: sql[start..i].to_string(),
+                depth,
+                start,
+                followed_by_lparen: false,
+            });
+            continue;
+        }
+        let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
     }
-    words
+    tokens
 }
 
 /// Detect `CREATE [OR REPLACE] PROCEDURE|FUNCTION|PACKAGE|TRIGGER|TYPE [schema.]name`
@@ -483,5 +892,112 @@ mod tests {
         assert_eq!(h.object_type, "PROCEDURE");
         assert_eq!(h.schema_name.as_deref(), Some("hr"));
         assert_eq!(h.object_name, "calc_bonus");
+    }
+
+    #[test]
+    fn bug01_explain_analyze_inherits_inner_statement_classification() {
+        // EXPLAIN ANALYZE DELETE (unscoped) must NOT be readonly and must flag unscoped mutation
+        let del = SqlClassifier::classify("EXPLAIN ANALYZE DELETE FROM orders", DbType::PostgreSql);
+        assert_eq!(del.detailed_kind, DetailedStatementKind::Dml);
+        assert_eq!(del.kind, StatementKind::Mutation);
+        assert!(!del.readonly_safe);
+        assert!(del.is_unscoped_mutation);
+
+        // PG option form: EXPLAIN (ANALYZE, BUFFERS) UPDATE ... WHERE ...
+        let upd = SqlClassifier::classify(
+            "EXPLAIN (ANALYZE, BUFFERS) UPDATE orders SET status = 'X' WHERE id = 1",
+            DbType::PostgreSql,
+        );
+        assert_eq!(upd.detailed_kind, DetailedStatementKind::Dml);
+        assert!(!upd.readonly_safe);
+        assert!(!upd.is_unscoped_mutation);
+
+        // PG option form: EXPLAIN (FORMAT JSON, ANALYZE true) INSERT ...
+        let ins = SqlClassifier::classify(
+            "EXPLAIN (FORMAT JSON, ANALYZE true) INSERT INTO orders VALUES (1)",
+            DbType::PostgreSql,
+        );
+        assert_eq!(ins.detailed_kind, DetailedStatementKind::Dml);
+        assert!(!ins.readonly_safe);
+
+        // Lexical fallback EXPLAIN ANALYZE with syntax sqlparser rejects (e.g. non-standard option)
+        let lex_del = SqlClassifier::classify(
+            "EXPLAIN (ANALYZE, NONSTANDARD_OPT 123) DELETE FROM orders",
+            DbType::PostgreSql,
+        );
+        assert_eq!(lex_del.detailed_kind, DetailedStatementKind::Dml);
+        assert!(!lex_del.readonly_safe);
+        assert!(lex_del.is_unscoped_mutation);
+
+        // EXPLAIN ANALYZE SELECT remains read-only Query
+        let sel = SqlClassifier::classify("EXPLAIN ANALYZE SELECT * FROM orders", DbType::PostgreSql);
+        assert_eq!(sel.detailed_kind, DetailedStatementKind::Query);
+        assert!(sel.readonly_safe);
+        assert!(!sel.is_unscoped_mutation);
+
+        // EXPLAIN (ANALYZE false) DELETE does not execute
+        let dry = SqlClassifier::classify(
+            "EXPLAIN (ANALYZE false) DELETE FROM orders",
+            DbType::PostgreSql,
+        );
+        assert!(dry.readonly_safe);
+    }
+
+    #[test]
+    fn bug02_multi_statement_and_lexical_fallback_block_readonly_bypass() {
+        // Multi-statement parsed by sqlparser (parsed.len() > 1)
+        let ms = SqlClassifier::classify(
+            "SELECT 1; DELETE FROM dbo.orders",
+            DbType::SqlServer,
+        );
+        assert_eq!(ms.detailed_kind, DetailedStatementKind::Dml);
+        assert_eq!(ms.kind, StatementKind::Mutation);
+        assert!(!ms.readonly_safe);
+        assert!(ms.is_unscoped_mutation);
+
+        // Multi-statement across PG/MySQL/SQLite
+        for db in [DbType::PostgreSql, DbType::MySql, DbType::Sqlite] {
+            let c = SqlClassifier::classify("SELECT 1; DROP TABLE users", db);
+            assert_eq!(c.detailed_kind, DetailedStatementKind::Ddl, "{db:?}");
+            assert!(!c.readonly_safe, "{db:?}");
+        }
+
+        // T-SQL batch that fails sqlparser AST and falls back to splitter + lexical
+        let tsql = SqlClassifier::classify(
+            "SELECT 1; PRINT 'hello'; DELETE FROM dbo.orders",
+            DbType::SqlServer,
+        );
+        assert!(!tsql.readonly_safe);
+        assert!(tsql.is_unscoped_mutation);
+        assert_eq!(tsql.detailed_kind, DetailedStatementKind::Dml);
+
+        // SQL Server semicolon inside string/comment does NOT falsely trigger mutation
+        let safe_mssql = SqlClassifier::classify(
+            "SELECT 'a; DELETE FROM dbo.orders' AS txt -- ; DROP TABLE x",
+            DbType::SqlServer,
+        );
+        assert!(safe_mssql.readonly_safe);
+        assert!(!safe_mssql.is_unscoped_mutation);
+
+        // Data-modifying CTE in lexical fallback (unparseable outer clause + CTE DELETE without WHERE)
+        let lex_cte = SqlClassifier::classify(
+            "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d WHERE id = 1 SETTINGS max_threads = 1",
+            DbType::PostgreSql,
+        );
+        assert!(!lex_cte.readonly_safe);
+        assert!(lex_cte.is_unscoped_mutation);
+
+        // DO $$ ... $$ block is not readonly
+        let do_blk = SqlClassifier::classify(
+            "DO $$ BEGIN DELETE FROM users; END $$;",
+            DbType::PostgreSql,
+        );
+        assert!(!do_blk.readonly_safe);
+
+        // String function REPLACE(...) / INSERT(...) in SELECT must remain readonly Query
+        assert!(SqlClassifier::is_readonly_query(
+            "SELECT REPLACE(name, 'a', 'b'), INSERT(code, 1, 1, 'X') FROM users",
+            DbType::MySql,
+        ));
     }
 }

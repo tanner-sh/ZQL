@@ -181,6 +181,16 @@ pub trait DatabaseDialect: Send + Sync {
         Some(format!("EXPLAIN {sql}"))
     }
 
+    /// Optional session setup batch to execute before `explain` (e.g. SQL Server `SET SHOWPLAN_XML ON`).
+    fn explain_setup_sql(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Optional session teardown batch to execute after `explain` (e.g. SQL Server `SET SHOWPLAN_XML OFF`).
+    fn explain_teardown_sql(&self) -> Option<&'static str> {
+        None
+    }
+
     fn supports_column_comments(&self) -> bool {
         true
     }

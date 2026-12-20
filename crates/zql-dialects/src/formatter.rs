@@ -1,3 +1,4 @@
+use crate::splitter::match_dollar_tag;
 use zql_core::DbType;
 
 const MAJOR_CLAUSES: &[&str] = &[
@@ -44,7 +45,8 @@ const UPPERCASE_KEYWORDS: &[&str] = &[
 #[derive(Clone, Debug)]
 enum FmtTok {
     Word(String),
-    Raw(String), // string literal, quoted ident, comment, parameter
+    Raw(String), // string literal, quoted ident, comment, parameter, ::
+    Op(String),  // single or multi-char SQL operator (>=, <=, <>, !=, ||, ->>, ->, <=>, =, ...)
     Punct(char),
 }
 
@@ -52,12 +54,12 @@ enum FmtTok {
 pub struct SqlFormatter;
 
 impl SqlFormatter {
-    pub fn format(sql: &str, _db_type: DbType) -> String {
+    pub fn format(sql: &str, db_type: DbType) -> String {
         let trimmed = sql.trim();
         if trimmed.is_empty() {
             return String::new();
         }
-        let tokens = lex(trimmed);
+        let tokens = lex(trimmed, db_type);
         let mut out = String::with_capacity(trimmed.len() + 32);
         let mut indent: usize = 0;
         let mut i = 0;
@@ -70,7 +72,18 @@ impl SqlFormatter {
                     out.push('\n');
                     push_indent(&mut out, indent);
                 }
-                let extra_indent = matches!(clause, "ON" | "JOIN" | "LEFT JOIN" | "RIGHT JOIN" | "INNER JOIN" | "FULL JOIN" | "CROSS JOIN" | "LEFT OUTER JOIN" | "RIGHT OUTER JOIN" | "FULL OUTER JOIN");
+                let extra_indent = matches!(
+                    clause,
+                    "ON" | "JOIN"
+                        | "LEFT JOIN"
+                        | "RIGHT JOIN"
+                        | "INNER JOIN"
+                        | "FULL JOIN"
+                        | "CROSS JOIN"
+                        | "LEFT OUTER JOIN"
+                        | "RIGHT OUTER JOIN"
+                        | "FULL OUTER JOIN"
+                );
                 if extra_indent && out.ends_with('\n') {
                     push_indent(&mut out, indent);
                 }
@@ -101,16 +114,26 @@ impl SqlFormatter {
                     }
                 }
                 FmtTok::Raw(r) => {
-                    if need_space && !r.starts_with("::") {
+                    let is_cast = r == "::";
+                    let is_line_comment = r.starts_with("--") || r.starts_with('#');
+                    if need_space && !is_cast {
                         out.push(' ');
                     }
                     out.push_str(r);
-                    need_space = !r.starts_with("--");
-                    if r.starts_with("--") {
+                    if is_line_comment {
                         out.push('\n');
                         push_indent(&mut out, indent);
                         need_space = false;
+                    } else {
+                        need_space = !is_cast;
                     }
+                }
+                FmtTok::Op(op) => {
+                    if need_space {
+                        out.push(' ');
+                    }
+                    out.push_str(op);
+                    need_space = true;
                 }
                 FmtTok::Punct(',') => {
                     out.push(',');
@@ -147,16 +170,8 @@ impl SqlFormatter {
                     need_space = false;
                 }
                 FmtTok::Punct(ch) => {
-                    if matches!(ch, '=' | '<' | '>' | '+' | '-' | '*' | '/') {
-                        if need_space {
-                            out.push(' ');
-                        }
-                        out.push(*ch);
-                        need_space = true;
-                    } else {
-                        out.push(*ch);
-                        need_space = false;
-                    }
+                    out.push(*ch);
+                    need_space = false;
                 }
             }
             i += 1;
@@ -190,9 +205,22 @@ fn match_major_clause(tokens: &[FmtTok], start: usize) -> Option<(&'static str, 
     None
 }
 
-fn lex(sql: &str) -> Vec<FmtTok> {
+fn match_multi_char_op(rest: &str) -> Option<&'static str> {
+    const OPS: &[&str] = &[
+        "<=>", "->>", "#>>", "!~*", ">=", "<=", "<>", "!=", "||", "->", "#>", "@>", "<@", ":=",
+        "=>", "<<", ">>", "&&", "~*", "!~",
+    ];
+    OPS.iter().copied().find(|&op| rest.starts_with(op))
+}
+
+fn lex(sql: &str, db_type: DbType) -> Vec<FmtTok> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
+    let is_mysql_family = db_type.is_mysql_compatible();
+    let backslash_escapes_quote = is_mysql_family || db_type == DbType::ClickHouse;
+    let supports_dollar_quote = matches!(db_type, DbType::PostgreSql | DbType::H2);
+    let is_sqlserver = db_type == DbType::SqlServer;
+
     let mut i = 0;
     let mut out = Vec::new();
 
@@ -211,19 +239,60 @@ fn lex(sql: &str) -> Vec<FmtTok> {
             out.push(FmtTok::Raw(sql[start..i].to_string()));
             continue;
         }
+        // MySQL # line comment
+        if is_mysql_family && b == b'#' {
+            let start = i;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push(FmtTok::Raw(sql[start..i].to_string()));
+            continue;
+        }
         // /* comment */
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             let start = i;
             i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+            let mut closed = false;
+            while i + 1 < len {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
                 i += 1;
             }
-            i = (i + 2).min(len);
+            if !closed {
+                i = len;
+            }
             out.push(FmtTok::Raw(sql[start..i].to_string()));
             continue;
         }
-        // Strings & quoted idents
-        if matches!(b, b'\'' | b'"' | b'`') {
+        // Single-quoted string literal (handles '' and MySQL/ClickHouse \')
+        if b == b'\'' {
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && backslash_escapes_quote && i + 1 < len {
+                    let next_len = sql[i + 1..].chars().next().map_or(0, char::len_utf8);
+                    i += 1 + next_len;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            out.push(FmtTok::Raw(sql[start..i].to_string()));
+            continue;
+        }
+        // Double-quoted or backtick identifier
+        if matches!(b, b'"' | b'`') {
             let q = b;
             let start = i;
             i += 1;
@@ -236,15 +305,87 @@ fn lex(sql: &str) -> Vec<FmtTok> {
                     i += 1;
                     break;
                 }
+                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            out.push(FmtTok::Raw(sql[start..i].to_string()));
+            continue;
+        }
+        // SQL Server bracket identifier `[...]`
+        if is_sqlserver && b == b'[' {
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b']' {
+                    if i + 1 < len && bytes[i + 1] == b']' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            out.push(FmtTok::Raw(sql[start..i].to_string()));
+            continue;
+        }
+        // PostgreSQL / H2 dollar-quoted string `$tag$...$tag$`
+        if supports_dollar_quote
+            && b == b'$'
+            && let Some(tag_end) = match_dollar_tag(bytes, i)
+        {
+            let start = i;
+            let tag = &bytes[i..=tag_end];
+            i = tag_end + 1;
+            let mut found_end = None;
+            while i + tag.len() <= len {
+                if &bytes[i..i + tag.len()] == tag {
+                    found_end = Some(i + tag.len());
+                    break;
+                }
+                i += 1;
+            }
+            i = found_end.unwrap_or(len);
+            out.push(FmtTok::Raw(sql[start..i].to_string()));
+            continue;
+        }
+        // Positional placeholder `$1`, `$2`, ...
+        if b == b'$' && i + 1 < len && bytes[i + 1].is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < len && bytes[i].is_ascii_digit() {
                 i += 1;
             }
             out.push(FmtTok::Raw(sql[start..i].to_string()));
             continue;
         }
-        // :: cast or :param
+        // Named `@param` placeholder
+        if b == b'@' && i + 1 < len && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+        {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.push(FmtTok::Raw(sql[start..i].to_string()));
+            continue;
+        }
+        // Positional `?` placeholder
+        if b == b'?' {
+            out.push(FmtTok::Raw("?".into()));
+            i += 1;
+            continue;
+        }
+        // :: cast, := assignment, or :param
         if b == b':' {
             if i + 1 < len && bytes[i + 1] == b':' {
                 out.push(FmtTok::Raw("::".into()));
+                i += 2;
+                continue;
+            }
+            if i + 1 < len && bytes[i + 1] == b'=' {
+                out.push(FmtTok::Op(":=".into()));
                 i += 2;
                 continue;
             }
@@ -258,7 +399,18 @@ fn lex(sql: &str) -> Vec<FmtTok> {
                 continue;
             }
         }
+        // Multi-character operators (>=, <=, <>, !=, ||, ->, ->>, <=>, ...)
+        if let Some(op) = match_multi_char_op(&sql[i..]) {
+            out.push(FmtTok::Op(op.to_string()));
+            i += op.len();
+            continue;
+        }
         let ch = sql[i..].chars().next().unwrap();
+        if matches!(ch, '=' | '<' | '>' | '+' | '-' | '*' | '/' | '%') {
+            out.push(FmtTok::Op(ch.to_string()));
+            i += 1;
+            continue;
+        }
         if ch.is_alphanumeric() || ch == '_' {
             let start = i;
             i += ch.len_utf8();
@@ -290,5 +442,48 @@ mod tests {
             DbType::PostgreSql,
         );
         assert!(formatted.starts_with("SELECT u.id,\n  u.name\nFROM users u\nLEFT JOIN orders o\nON o.user_id = u.id\nWHERE u.status = 'from where'\n  AND u.id = :user_id\nORDER BY u.id DESC"));
+    }
+
+    #[test]
+    fn bug19_preserves_multi_char_operators_and_dialect_literals() {
+        let formatted = SqlFormatter::format(
+            "select id::text, payload->>'name', payload->'meta', a||b from orders where total>=100 and qty<=5 and status<>'X' and flag!=0",
+            DbType::PostgreSql,
+        );
+        assert!(formatted.contains("id::text"), "got:\n{formatted}");
+        assert!(formatted.contains("payload ->> 'name'"), "got:\n{formatted}");
+        assert!(formatted.contains("payload -> 'meta'"), "got:\n{formatted}");
+        assert!(formatted.contains("a || b"), "got:\n{formatted}");
+        assert!(formatted.contains("total >= 100"), "got:\n{formatted}");
+        assert!(formatted.contains("qty <= 5"), "got:\n{formatted}");
+        assert!(formatted.contains("status <> 'X'"), "got:\n{formatted}");
+        assert!(formatted.contains("flag != 0"), "got:\n{formatted}");
+        assert!(!formatted.contains("> =") && !formatted.contains("< =") && !formatted.contains("< >"));
+
+        // MySQL backslash escape inside string literal
+        let mysql_fmt = SqlFormatter::format(
+            r"select * from users where name = 'it\'s >= 1' and id <=> 1",
+            DbType::MySql,
+        );
+        assert!(mysql_fmt.contains(r"'it\'s >= 1'"), "got:\n{mysql_fmt}");
+        assert!(mysql_fmt.contains("id <=> 1"), "got:\n{mysql_fmt}");
+
+        // PostgreSQL dollar-quoted body preserved verbatim
+        let pg_fmt = SqlFormatter::format(
+            "select $$a>=b; select from where$$ as body where id = $1",
+            DbType::PostgreSql,
+        );
+        assert!(pg_fmt.contains("$$a>=b; select from where$$"), "got:\n{pg_fmt}");
+        assert!(pg_fmt.contains("id = $1"), "got:\n{pg_fmt}");
+
+        // SQL Server bracketed identifiers preserved verbatim
+        let mssql_fmt = SqlFormatter::format(
+            "select [select from], [a>=b] from [dbo].[order items] where [qty] >= 10",
+            DbType::SqlServer,
+        );
+        assert!(mssql_fmt.contains("[select from]"), "got:\n{mssql_fmt}");
+        assert!(mssql_fmt.contains("[a>=b]"), "got:\n{mssql_fmt}");
+        assert!(mssql_fmt.contains("[dbo].[order items]"), "got:\n{mssql_fmt}");
+        assert!(mssql_fmt.contains("[qty] >= 10"), "got:\n{mssql_fmt}");
     }
 }

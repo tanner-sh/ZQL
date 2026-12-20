@@ -40,23 +40,53 @@ pub struct CanonicalType {
     pub raw_type: String,
 }
 
+/// Unwrap ClickHouse type wrappers such as `Nullable(...)` and `LowCardinality(...)`.
+fn unwrap_clickhouse_wrappers(raw_lower: &str) -> &str {
+    let mut cur = raw_lower.trim();
+    loop {
+        let unwrapped = cur
+            .strip_prefix("nullable(")
+            .and_then(|s| s.strip_suffix(')'))
+            .or_else(|| {
+                cur.strip_prefix("lowcardinality(")
+                    .and_then(|s| s.strip_suffix(')'))
+            })
+            .map(str::trim);
+        match unwrapped {
+            Some(next) if !next.is_empty() => cur = next,
+            _ => return cur,
+        }
+    }
+}
+
+/// Strip trailing MySQL numeric modifiers (`unsigned`, `signed`, `zerofill`) from a base type name.
+fn strip_mysql_modifiers(base: &str) -> String {
+    let parts: Vec<&str> = base
+        .split_whitespace()
+        .filter(|w| !matches!(*w, "unsigned" | "signed" | "zerofill"))
+        .collect();
+    parts.join(" ")
+}
+
 /// Normalize a source database column type string into a `CanonicalType`.
 pub fn normalize_type(raw: &str) -> CanonicalType {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
-    let (base, params) = match lower.split_once('(') {
+    let unwrapped = unwrap_clickhouse_wrappers(&lower);
+    let (raw_base, params) = match unwrapped.split_once('(') {
         Some((b, rest)) => (
             b.trim(),
             rest.split(')').next().unwrap_or("").trim(),
         ),
-        None => (lower.as_str(), ""),
+        None => (unwrapped, ""),
     };
+    let base = strip_mysql_modifiers(raw_base);
     let nums: Vec<u32> = params
         .split(',')
         .filter_map(|p| p.split_whitespace().next()?.parse::<u32>().ok())
         .collect();
 
-    let (kind, length, precision, scale) = match base {
+    let (kind, length, precision, scale) = match base.as_str() {
         "bool" | "boolean" | "bit" => (CanonicalTypeKind::Boolean, None, None, None),
         "tinyint" | "int1" => {
             if nums.first() == Some(&1) {
@@ -65,24 +95,29 @@ pub fn normalize_type(raw: &str) -> CanonicalType {
                 (CanonicalTypeKind::TinyInt, None, None, None)
             }
         }
-        "smallint" | "int2" | "smallserial" => (CanonicalTypeKind::SmallInt, None, None, None),
-        "int" | "integer" | "mediumint" | "int4" | "serial" | "int32" => {
+        "smallint" | "int2" | "smallserial" | "int16" | "uint8" => {
+            (CanonicalTypeKind::SmallInt, None, None, None)
+        }
+        "int" | "integer" | "mediumint" | "int4" | "serial" | "int32" | "uint16" => {
             (CanonicalTypeKind::Int, None, None, None)
         }
-        "bigint" | "int8" | "bigserial" | "int64" => (CanonicalTypeKind::BigInt, None, None, None),
+        "bigint" | "int8" | "bigserial" | "int64" | "uint32" | "uint64" => {
+            (CanonicalTypeKind::BigInt, None, None, None)
+        }
         "float" | "real" | "float4" | "binary_float" | "float32" => {
             (CanonicalTypeKind::Float, None, None, None)
         }
         "double" | "double precision" | "float8" | "binary_double" | "float64" => {
             (CanonicalTypeKind::Double, None, None, None)
         }
-        "decimal" | "numeric" | "number" | "dec" | "money" | "smallmoney" => (
+        "decimal" | "numeric" | "number" | "dec" | "money" | "smallmoney" | "decimal32"
+        | "decimal64" | "decimal128" | "decimal256" => (
             CanonicalTypeKind::Decimal,
             None,
             nums.first().copied(),
             nums.get(1).copied(),
         ),
-        "char" | "nchar" | "character" | "bpchar" => {
+        "char" | "nchar" | "character" | "bpchar" | "fixedstring" => {
             (CanonicalTypeKind::Char, nums.first().copied(), None, None)
         }
         "varchar" | "varchar2" | "nvarchar" | "nvarchar2" | "character varying" | "string" => {
@@ -99,9 +134,10 @@ pub fn normalize_type(raw: &str) -> CanonicalType {
         "blob" | "tinyblob" | "mediumblob" | "longblob" | "image" => {
             (CanonicalTypeKind::Blob, None, None, None)
         }
-        "date" => (CanonicalTypeKind::Date, None, None, None),
+        "date" | "date32" => (CanonicalTypeKind::Date, None, None, None),
         "time" | "time without time zone" => (CanonicalTypeKind::Time, None, None, None),
-        "datetime" | "datetime2" | "smalldatetime" | "timestamp" | "timestamp without time zone" => {
+        "datetime" | "datetime2" | "datetime64" | "smalldatetime" | "timestamp"
+        | "timestamp without time zone" => {
             (CanonicalTypeKind::DateTime, None, None, None)
         }
         "timestamptz" | "timestamp with time zone" | "datetimeoffset" | "timestamp with local time zone" => {
@@ -304,5 +340,38 @@ mod tests {
         assert_eq!(map_type_to_dialect(&big_vc, DbType::Oracle), "CLOB");
         assert_eq!(map_type_to_dialect(&big_vc, DbType::SqlServer), "NVARCHAR(MAX)");
         assert_eq!(map_type_to_dialect(&big_vc, DbType::Sqlite), "TEXT");
+    }
+
+    #[test]
+    fn bug28_unwraps_clickhouse_wrappers_and_mysql_unsigned() {
+        let ch_i32 = normalize_type("Nullable(Int32)");
+        assert_eq!(ch_i32.kind, CanonicalTypeKind::Int);
+        assert_eq!(map_type_to_dialect(&ch_i32, DbType::PostgreSql), "INTEGER");
+
+        let ch_str = normalize_type("LowCardinality(Nullable(String))");
+        assert_eq!(ch_str.kind, CanonicalTypeKind::Varchar);
+
+        let ch_dec = normalize_type("Nullable(Decimal(18, 4))");
+        assert_eq!(ch_dec.kind, CanonicalTypeKind::Decimal);
+        assert_eq!(ch_dec.precision, Some(18));
+        assert_eq!(ch_dec.scale, Some(4));
+
+        let ch_dt = normalize_type("Nullable(DateTime64(3, 'UTC'))");
+        assert_eq!(ch_dt.kind, CanonicalTypeKind::DateTime);
+
+        let ch_u32 = normalize_type("UInt32");
+        assert_eq!(ch_u32.kind, CanonicalTypeKind::BigInt);
+
+        let my_int = normalize_type("int unsigned");
+        assert_eq!(my_int.kind, CanonicalTypeKind::Int);
+        assert_eq!(map_type_to_dialect(&my_int, DbType::PostgreSql), "INTEGER");
+
+        let my_big = normalize_type("BIGINT UNSIGNED ZEROFILL");
+        assert_eq!(my_big.kind, CanonicalTypeKind::BigInt);
+
+        let my_dec = normalize_type("DECIMAL(12, 2) UNSIGNED");
+        assert_eq!(my_dec.kind, CanonicalTypeKind::Decimal);
+        assert_eq!(my_dec.precision, Some(12));
+        assert_eq!(my_dec.scale, Some(2));
     }
 }

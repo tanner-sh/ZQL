@@ -148,15 +148,30 @@ where
 }
 
 /// Expand `env:VAR_NAME` header values using the supplied environment map.
-pub fn expand_header_value(raw: &str, env: &HashMap<String, String>) -> String {
+/// Returns an explicit error if the referenced environment variable is missing or empty.
+pub fn expand_header_value(raw: &str, env: &HashMap<String, String>) -> CliResult<String> {
     if let Some(rest) = raw.strip_prefix("env:") {
         let var_name = rest.trim();
         if var_name.is_empty() {
-            return String::new();
+            return Err(CliError::usage(
+                "INVALID_ENV_VAR",
+                format!("Header value '{raw}' must specify a non-empty environment variable name."),
+            ));
         }
-        return env.get(var_name).cloned().unwrap_or_default();
+        return env
+            .get(var_name)
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .ok_or_else(|| {
+                CliError::usage(
+                    "MISSING_ENV_VAR",
+                    format!(
+                        "Environment variable '{var_name}' referenced by '{raw}' is not set or empty."
+                    ),
+                )
+            });
     }
-    raw.to_string()
+    Ok(raw.to_string())
 }
 
 /// Validate a profile name (`[A-Za-z0-9._-]{1,64}`).

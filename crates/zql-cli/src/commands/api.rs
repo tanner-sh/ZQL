@@ -109,7 +109,8 @@ pub fn parse_allowed_method(raw: &str) -> CliResult<Method> {
     }
 }
 
-/// Validate that `zql api` only targets `/api/*` relative paths (never full URLs or protocol-relative paths).
+/// Validate that `zql api` only targets `/api/*` relative paths (never full URLs,
+/// protocol-relative paths, or `..` path traversal segments).
 pub fn validate_relative_api_path(api_path: &str) -> CliResult<()> {
     let trimmed = api_path.trim();
     if trimmed.starts_with("//") || has_uri_scheme(trimmed) {
@@ -124,7 +125,65 @@ pub fn validate_relative_api_path(api_path: &str) -> CliResult<()> {
             format!("`zql api` path must start with '/api/': '{api_path}'."),
         ));
     }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(CliError::usage(
+            "INVALID_API_PATH",
+            format!("`zql api` path contains invalid whitespace or control characters: '{api_path}'."),
+        ));
+    }
+    let path_only = trimmed
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(trimmed);
+    if path_only.contains('\\') {
+        return Err(CliError::usage(
+            "INVALID_API_PATH",
+            format!("`zql api` path must not contain backslashes: '{api_path}'."),
+        ));
+    }
+    for segment in path_only.split('/') {
+        let decoded = percent_decode_ascii(segment);
+        if segment == ".."
+            || decoded == ".."
+            || decoded.contains('/')
+            || decoded.contains('\\')
+            || decoded.contains('\0')
+        {
+            return Err(CliError::usage(
+                "INVALID_API_PATH",
+                format!("`zql api` path must not contain path traversal segments ('..'): '{api_path}'."),
+            ));
+        }
+    }
     Ok(())
+}
+
+fn percent_decode_ascii(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn has_uri_scheme(s: &str) -> bool {

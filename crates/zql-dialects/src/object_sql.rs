@@ -64,9 +64,13 @@ impl SchemaObjectSql for MySqlObjectSql {
                 "SELECT ACTION_STATEMENT AS source, EVENT_OBJECT_TABLE AS target_table, ACTION_TIMING, EVENT_MANIPULATION \
                  FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = COALESCE(?, DATABASE()) AND TRIGGER_NAME = ?",
             ),
-            SchemaObjectKind::Procedure | SchemaObjectKind::Function => Some(
+            SchemaObjectKind::Procedure => Some(
                 "SELECT ROUTINE_DEFINITION AS source, DATA_TYPE AS return_type, ROUTINE_COMMENT AS remarks \
-                 FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = COALESCE(?, DATABASE()) AND ROUTINE_NAME = ?",
+                 FROM information_schema.ROUTINES WHERE ROUTINE_TYPE = 'PROCEDURE' AND ROUTINE_SCHEMA = COALESCE(?, DATABASE()) AND ROUTINE_NAME = ?",
+            ),
+            SchemaObjectKind::Function => Some(
+                "SELECT ROUTINE_DEFINITION AS source, DATA_TYPE AS return_type, ROUTINE_COMMENT AS remarks \
+                 FROM information_schema.ROUTINES WHERE ROUTINE_TYPE = 'FUNCTION' AND ROUTINE_SCHEMA = COALESCE(?, DATABASE()) AND ROUTINE_NAME = ?",
             ),
             SchemaObjectKind::Sequence if self.mariadb => Some(
                 "SELECT TABLE_NAME AS object_name FROM information_schema.TABLES \
@@ -166,10 +170,15 @@ impl SchemaObjectSql for PostgreSqlObjectSql {
                  FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
                  WHERE NOT t.tgisinternal AND n.nspname = COALESCE($1, current_schema()) AND t.tgname = $2",
             ),
-            SchemaObjectKind::Procedure | SchemaObjectKind::Function => Some(
+            SchemaObjectKind::Procedure => Some(
                 "SELECT pg_get_functiondef(p.oid) AS source FROM pg_proc p \
                  JOIN pg_namespace n ON n.oid = p.pronamespace \
-                 WHERE n.nspname = COALESCE($1, current_schema()) AND p.proname = $2",
+                 WHERE p.prokind = 'p' AND n.nspname = COALESCE($1, current_schema()) AND p.proname = $2",
+            ),
+            SchemaObjectKind::Function => Some(
+                "SELECT pg_get_functiondef(p.oid) AS source FROM pg_proc p \
+                 JOIN pg_namespace n ON n.oid = p.pronamespace \
+                 WHERE p.prokind = 'f' AND n.nspname = COALESCE($1, current_schema()) AND p.proname = $2",
             ),
         }
     }
@@ -294,9 +303,17 @@ impl SchemaObjectSql for OracleObjectSql {
                 "SELECT MIN_VALUE, MAX_VALUE, INCREMENT_BY, LAST_NUMBER, CACHE_SIZE, CYCLE_FLAG \
                  FROM ALL_SEQUENCES WHERE UPPER(SEQUENCE_OWNER) = UPPER(NVL(?, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'))) AND UPPER(SEQUENCE_NAME) = UPPER(?)",
             ),
-            SchemaObjectKind::Trigger | SchemaObjectKind::Procedure | SchemaObjectKind::Function => Some(
+            SchemaObjectKind::Trigger => Some(
                 "SELECT TEXT AS line_text FROM ALL_SOURCE \
-                 WHERE UPPER(OWNER) = UPPER(NVL(?, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'))) AND UPPER(NAME) = UPPER(?) ORDER BY LINE",
+                 WHERE UPPER(OWNER) = UPPER(NVL(?, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'))) AND UPPER(NAME) = UPPER(?) AND TYPE = 'TRIGGER' ORDER BY LINE",
+            ),
+            SchemaObjectKind::Procedure => Some(
+                "SELECT TEXT AS line_text FROM ALL_SOURCE \
+                 WHERE UPPER(OWNER) = UPPER(NVL(?, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'))) AND UPPER(NAME) = UPPER(?) AND TYPE = 'PROCEDURE' ORDER BY LINE",
+            ),
+            SchemaObjectKind::Function => Some(
+                "SELECT TEXT AS line_text FROM ALL_SOURCE \
+                 WHERE UPPER(OWNER) = UPPER(NVL(?, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'))) AND UPPER(NAME) = UPPER(?) AND TYPE = 'FUNCTION' ORDER BY LINE",
             ),
         }
     }
@@ -634,5 +651,25 @@ impl SchemaObjectSql for H2ObjectSql {
             SchemaObjectKind::Function => Some(format!("DROP ALIAS IF EXISTS {q}")),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bug28_oracle_all_source_detail_sql_filters_by_object_type() {
+        let trig = ORACLE_OBJECT_SQL.detail_sql(SchemaObjectKind::Trigger).unwrap();
+        assert!(trig.contains("ALL_SOURCE") && trig.contains("AND TYPE = 'TRIGGER'"));
+        assert_eq!(trig.matches('?').count(), 2);
+
+        let proc_sql = ORACLE_OBJECT_SQL.detail_sql(SchemaObjectKind::Procedure).unwrap();
+        assert!(proc_sql.contains("ALL_SOURCE") && proc_sql.contains("AND TYPE = 'PROCEDURE'"));
+        assert_eq!(proc_sql.matches('?').count(), 2);
+
+        let fn_sql = ORACLE_OBJECT_SQL.detail_sql(SchemaObjectKind::Function).unwrap();
+        assert!(fn_sql.contains("ALL_SOURCE") && fn_sql.contains("AND TYPE = 'FUNCTION'"));
+        assert_eq!(fn_sql.matches('?').count(), 2);
     }
 }

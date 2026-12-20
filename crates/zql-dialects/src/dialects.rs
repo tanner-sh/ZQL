@@ -7,8 +7,12 @@ use zql_core::{
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-fn quote_sql_str(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+fn quote_sql_str_for(db_type: DbType, s: &str) -> String {
+    if db_type.is_mysql_compatible() || db_type == DbType::ClickHouse {
+        format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
+    } else {
+        format!("'{}'", s.replace('\'', "''"))
+    }
 }
 
 fn validate_column_comments(dialect: &dyn DatabaseDialect, design: &TableDesignRequest) -> ZqlResult<()> {
@@ -59,7 +63,7 @@ fn build_column_def(
         if let Some(comment) = effective
             && !comment.is_empty() {
                 def.push_str(" COMMENT ");
-                def.push_str(&quote_sql_str(comment));
+                def.push_str(&quote_sql_str_for(dialect.db_type(), comment));
             }
     }
     def
@@ -121,7 +125,7 @@ fn common_create_table_sql(
                     "COMMENT ON COLUMN {}.{} IS {}",
                     qualified,
                     dialect.quote_identifier(&col.name),
-                    quote_sql_str(remarks)
+                    quote_sql_str_for(dialect.db_type(), remarks)
                 ));
             }
         }
@@ -174,7 +178,7 @@ fn common_alter_table_sql(
                             "COMMENT ON COLUMN {}.{} IS {}",
                             qualified,
                             dialect.quote_identifier(&col.name),
-                            quote_sql_str(remarks)
+                            quote_sql_str_for(dialect.db_type(), remarks)
                         ));
                     }
             }
@@ -189,8 +193,8 @@ fn common_alter_table_sql(
                         };
                         stmts.push(format!(
                             "EXEC sp_rename N{}, N{}, 'COLUMN'",
-                            quote_sql_str(&target_obj),
-                            quote_sql_str(&col.name)
+                            quote_sql_str_for(dialect.db_type(), &target_obj),
+                            quote_sql_str_for(dialect.db_type(), &col.name)
                         ));
                     } else {
                         stmts.push(format!(
@@ -282,7 +286,7 @@ fn common_alter_table_sql(
                             "COMMENT ON COLUMN {}.{} IS {}",
                             qualified,
                             dialect.quote_identifier(&col.name),
-                            quote_sql_str(text)
+                            quote_sql_str_for(dialect.db_type(), text)
                         ));
                     }
                 }
@@ -405,42 +409,175 @@ fn mysql_script_literal(val: &CellValue) -> String {
     }
 }
 
-fn has_top_level_order_by(sql: &str) -> bool {
-    let mut depth = 0usize;
-    let mut in_single = false;
+/// Scan top-level (depth == 0) uppercase ASCII words with byte offsets,
+/// safely advancing on UTF-8 char boundaries and skipping strings, quoted idents, and comments.
+fn scan_top_level_words_with_offsets(sql: &str) -> Vec<(String, usize, usize)> {
     let bytes = sql.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
+    let len = bytes.len();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    let mut out = Vec::new();
+
+    while i < len {
         let b = bytes[i];
-        if b == b'\'' {
-            in_single = !in_single;
+        if b.is_ascii_whitespace() {
             i += 1;
             continue;
         }
-        if !in_single {
-            if b == b'(' {
-                depth += 1;
-            } else if b == b')' {
-                depth = depth.saturating_sub(1);
-            } else if depth == 0 && bytes[i..].len() >= 8 {
-                let slice = &sql[i..];
-                if slice.len() >= 8
-                    && slice.is_char_boundary(5)
-                    && slice[..5].eq_ignore_ascii_case("ORDER")
-                {
-                    let rest = slice[5..].trim_start();
-                    if rest.len() >= 2
-                        && rest.is_char_boundary(2)
-                        && rest[..2].eq_ignore_ascii_case("BY")
-                    {
-                        return true;
-                    }
-                }
+        // Line comment `--`
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
             }
+            continue;
         }
-        i += 1;
+        // Block comment `/* ... */`
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < len {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                i = len;
+            }
+            continue;
+        }
+        // Single-quoted string literal
+        if b == b'\'' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\'' {
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            continue;
+        }
+        // Double-quoted or backtick identifier
+        if b == b'"' || b == b'`' {
+            let q = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == q {
+                    if i + 1 < len && bytes[i + 1] == q {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            continue;
+        }
+        // SQL Server bracket identifier `[...]`
+        if b == b'[' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b']' {
+                    if i + 1 < len && bytes[i + 1] == b']' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if depth == 0 {
+                out.push((sql[start..i].to_ascii_uppercase(), start, i));
+            }
+            continue;
+        }
+        let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
     }
-    false
+    out
+}
+
+pub(crate) fn find_top_level_order_by(sql: &str) -> Option<usize> {
+    let words = scan_top_level_words_with_offsets(sql);
+    for pair in words.windows(2) {
+        if pair[0].0 == "ORDER" && pair[1].0 == "BY" {
+            return Some(pair[0].1);
+        }
+    }
+    None
+}
+
+/// Returns the byte offset of a top-level `ORDER BY` clause that would trigger SQL Server
+/// Error 1033 inside a derived table (i.e. lacking `TOP`, `OFFSET`, or `FOR XML`).
+pub(crate) fn sqlserver_bare_order_by_offset(sql: &str) -> Option<usize> {
+    let words = scan_top_level_words_with_offsets(sql);
+    let order_idx = words
+        .windows(2)
+        .position(|w| w[0].0 == "ORDER" && w[1].0 == "BY")?;
+
+    // Check if `OFFSET` or `FOR XML` appears after `ORDER BY` at top level
+    let after = &words[order_idx + 2..];
+    if after.iter().any(|w| w.0 == "OFFSET")
+        || after.windows(2).any(|w| w[0].0 == "FOR" && w[1].0 == "XML")
+    {
+        return None;
+    }
+
+    // Check if `SELECT [DISTINCT|ALL] TOP ...` appears at the head (and there is no UNION/INTERSECT/EXCEPT)
+    let before = &words[..order_idx];
+    let has_set_op = before
+        .iter()
+        .any(|w| matches!(w.0.as_str(), "UNION" | "INTERSECT" | "EXCEPT"));
+    if !has_set_op {
+        let has_leading_top = match before.first().map(|w| w.0.as_str()) {
+            Some("SELECT") => matches!(
+                before.get(1).map(|w| w.0.as_str()),
+                Some("TOP")
+            ) || (matches!(
+                before.get(1).map(|w| w.0.as_str()),
+                Some("DISTINCT" | "ALL")
+            ) && before.get(2).map(|w| w.0.as_str()) == Some("TOP")),
+            _ => false,
+        };
+        if has_leading_top {
+            return None;
+        }
+    }
+
+    Some(words[order_idx].1)
+}
+
+fn has_top_level_order_by(sql: &str) -> bool {
+    find_top_level_order_by(sql).is_some()
 }
 
 // ============================================================================
@@ -457,6 +594,7 @@ impl DatabaseDialect for MySqlDialect {
     fn quote_identifier(&self, ident: &str) -> String { format!("`{}`", ident.replace('`', "``")) }
     fn cast_to_text(&self, expr: &str) -> String { format!("CAST({expr} AS CHAR)") }
     fn ddl_commits_implicitly(&self) -> bool { true }
+    fn literal(&self, val: &CellValue) -> String { mysql_script_literal(val) }
     fn script_literal(&self, val: &CellValue) -> String { mysql_script_literal(val) }
     fn capabilities(&self) -> DialectCapabilities {
         DialectCapabilities {
@@ -509,6 +647,7 @@ impl DatabaseDialect for MariaDbDialect {
     fn quote_identifier(&self, ident: &str) -> String { format!("`{}`", ident.replace('`', "``")) }
     fn cast_to_text(&self, expr: &str) -> String { format!("CAST({expr} AS CHAR)") }
     fn ddl_commits_implicitly(&self) -> bool { true }
+    fn literal(&self, val: &CellValue) -> String { mysql_script_literal(val) }
     fn script_literal(&self, val: &CellValue) -> String { mysql_script_literal(val) }
     fn capabilities(&self) -> DialectCapabilities {
         DialectCapabilities {
@@ -565,6 +704,7 @@ impl DatabaseDialect for OceanBaseMySqlDialect {
     fn quote_identifier(&self, ident: &str) -> String { format!("`{}`", ident.replace('`', "``")) }
     fn cast_to_text(&self, expr: &str) -> String { format!("CAST({expr} AS CHAR)") }
     fn ddl_commits_implicitly(&self) -> bool { true }
+    fn literal(&self, val: &CellValue) -> String { mysql_script_literal(val) }
     fn script_literal(&self, val: &CellValue) -> String { mysql_script_literal(val) }
     fn capabilities(&self) -> DialectCapabilities {
         DialectCapabilities {
@@ -873,6 +1013,14 @@ impl DatabaseDialect for SqlServerDialect {
     fn quote_identifier(&self, ident: &str) -> String { format!("[{}]", ident.replace(']', "]]")) }
     fn supports_column_comments(&self) -> bool { false }
     fn supports_cte_result_pushdown(&self) -> bool { false }
+    fn result_pushdown_source(&self, sql: &str) -> String {
+        let trimmed = sql.trim();
+        if sqlserver_bare_order_by_offset(trimmed).is_some() {
+            format!("{trimmed}\nOFFSET 0 ROWS")
+        } else {
+            trimmed.to_string()
+        }
+    }
     fn cast_to_text(&self, expr: &str) -> String { format!("CAST({expr} AS NVARCHAR(MAX))") }
     fn script_statement_separator(&self) -> &'static str { "\nGO" }
     fn page_query(&self, base_sql: &str, limit: usize, offset: usize) -> String {
@@ -884,7 +1032,14 @@ impl DatabaseDialect for SqlServerDialect {
         format!("{ordered} OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY")
     }
     fn explain_sql(&self, sql: &str) -> Option<String> {
-        Some(format!("SET SHOWPLAN_XML ON;\nGO\n{sql}\nGO\nSET SHOWPLAN_XML OFF;"))
+        let clean = sql.trim().trim_end_matches(';');
+        Some(format!("SET STATISTICS XML ON;\n{clean};\nSET STATISTICS XML OFF;"))
+    }
+    fn explain_setup_sql(&self) -> Option<&'static str> {
+        Some("SET SHOWPLAN_XML ON")
+    }
+    fn explain_teardown_sql(&self) -> Option<&'static str> {
+        Some("SET SHOWPLAN_XML OFF")
     }
     fn capabilities(&self) -> DialectCapabilities {
         DialectCapabilities {
@@ -908,7 +1063,11 @@ impl DatabaseDialect for SqlServerDialect {
             Some(s) => format!("{s}.{old}"),
             None => old.to_string(),
         };
-        format!("EXEC sp_rename {}, {}", quote_sql_str(&full), quote_sql_str(new))
+        format!(
+            "EXEC sp_rename {}, {}",
+            quote_sql_str_for(DbType::SqlServer, &full),
+            quote_sql_str_for(DbType::SqlServer, new)
+        )
     }
     fn schema_objects(&self) -> &dyn SchemaObjectSql { &SQLSERVER_OBJECT_SQL }
 }
@@ -967,6 +1126,8 @@ impl DatabaseDialect for ClickHouseDialect {
     }
     fn quote_identifier(&self, ident: &str) -> String { format!("`{}`", ident.replace('`', "``")) }
     fn cast_to_text(&self, expr: &str) -> String { format!("toString({expr})") }
+    fn literal(&self, val: &CellValue) -> String { mysql_script_literal(val) }
+    fn script_literal(&self, val: &CellValue) -> String { mysql_script_literal(val) }
     fn capabilities(&self) -> DialectCapabilities {
         DialectCapabilities {
             table_browse: true,
@@ -1362,5 +1523,72 @@ mod tests {
         // SQLite: modifying column type/nullability rejected cleanly instead of emitting invalid ALTER COLUMN
         let sqlite = reg.dialect_for(DbType::Sqlite, "");
         assert!(sqlite.alter_table_sql(None, "users", &orig, &design).is_err());
+    }
+
+    #[test]
+    fn bug09_sqlserver_explain_omits_go_and_provides_showplan_hooks() {
+        let mssql = SqlServerDialect;
+        let sql = mssql.explain_sql("SELECT * FROM dbo.orders;").unwrap();
+        assert!(!sql.lines().any(|l| l.trim().eq_ignore_ascii_case("GO")), "GO must not appear: {sql}");
+        assert!(sql.contains("SET STATISTICS XML ON;"));
+        assert!(sql.contains("SELECT * FROM dbo.orders;"));
+        assert!(sql.contains("SET STATISTICS XML OFF;"));
+        assert_eq!(mssql.explain_setup_sql(), Some("SET SHOWPLAN_XML ON"));
+        assert_eq!(mssql.explain_teardown_sql(), Some("SET SHOWPLAN_XML OFF"));
+    }
+
+    #[test]
+    fn bug11b_has_top_level_order_by_handles_multibyte_utf8_safely() {
+        let mssql = SqlServerDialect;
+        let q1 = "SELECT 名称, 备注 FROM dbo.订单表 WHERE 名称 = N'测试订单'";
+        let paged1 = mssql.page_query(q1, 20, 0);
+        assert!(paged1.contains("ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT 20 ROWS ONLY"));
+
+        let q2 = "SELECT 名称 FROM dbo.订单表 WHERE 备注 = '含中文 ORDER BY 字面量' ORDER BY 名称 DESC";
+        let paged2 = mssql.page_query(q2, 10, 5);
+        assert!(!paged2.contains("ORDER BY (SELECT NULL)"));
+        assert!(paged2.ends_with("OFFSET 5 ROWS FETCH NEXT 10 ROWS ONLY"));
+
+        // ORDER BY only inside string literal must NOT count as top-level ORDER BY
+        let q3 = "SELECT '中文 ORDER BY 伪造' AS txt FROM dbo.订单表";
+        assert!(!has_top_level_order_by(q3));
+    }
+
+    #[test]
+    fn bug28_mysql_and_clickhouse_escape_backslashes_in_comments_and_literals() {
+        let mysql = MySqlDialect;
+        let design = TableDesignRequest {
+            schema_name: Some("shop".into()),
+            table_name: "notes".into(),
+            columns: vec![ColumnDesign {
+                original_name: None,
+                name: "body".into(),
+                type_name: "VARCHAR(100)".into(),
+                nullable: true,
+                default_value: None,
+                primary_key: false,
+                auto_increment: false,
+                remarks: Some(r"path\to\'quoted'".into()),
+            }],
+            indexes: vec![],
+            expected_structure_version: None,
+            production_confirmation: None,
+        };
+        let stmts = mysql.create_table_sql(Some("shop"), "notes", &design).unwrap();
+        assert!(
+            stmts[0].contains(r"COMMENT 'path\\to\\''quoted'''"),
+            "got: {}",
+            stmts[0]
+        );
+        assert_eq!(
+            mysql.literal(&CellValue::String(r"a\'b".into())),
+            r"'a\\''b'"
+        );
+
+        let ch = ClickHouseDialect;
+        assert_eq!(
+            ch.literal(&CellValue::String(r"a\'b".into())),
+            r"'a\\''b'"
+        );
     }
 }

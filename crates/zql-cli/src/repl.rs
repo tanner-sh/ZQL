@@ -1,5 +1,6 @@
 use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
+use std::path::Path;
 
 use crate::cli::ReplArgs;
 use crate::commands::conn::{handle_conn_info, handle_conn_ls, handle_conn_test};
@@ -12,7 +13,7 @@ use crate::commands::sql::{
     tx_commit, tx_exec, tx_rollback, tx_status,
 };
 use crate::commands::status::handle_status;
-use crate::commands::{CommandContext, resolve_connection};
+use crate::commands::{CommandContext, match_dollar_tag, resolve_connection};
 use crate::config::profiles::resolve_history_path_with;
 use crate::errors::{CliError, CliResult};
 use crate::format::format_error_output;
@@ -279,7 +280,8 @@ pub fn parse_repl_command(raw_line: &str) -> CliResult<ReplCommand> {
 }
 
 /// Returns `true` when the accumulated SQL buffer terminates with a semicolon `;`
-/// outside string literals, quoted identifiers, and SQL comments.
+/// outside string literals (including `\'` and PG `$$...$$`), quoted identifiers
+/// (`"..."` and `` `...` ``), and SQL comments.
 pub fn sql_statement_complete(sql: &str) -> bool {
     let bytes = sql.as_bytes();
     let len = bytes.len();
@@ -303,22 +305,30 @@ pub fn sql_statement_complete(sql: &str) -> bool {
         // Block comment /* ... */
         if ch == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+            let mut closed = false;
+            while i + 1 < len {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
                 i += 1;
             }
-            if i + 1 < len {
-                i += 2;
-            } else {
-                // Unterminated block comment
+            if !closed {
                 return false;
             }
             continue;
         }
-        // Single-quoted string
+        // Single-quoted string (supports '' and MySQL/ClickHouse \' / \\)
         if ch == b'\'' {
             i += 1;
             let mut closed = false;
             while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    let next_len = sql[i + 1..].chars().next().map_or(0, char::len_utf8);
+                    i += 1 + next_len;
+                    continue;
+                }
                 if bytes[i] == b'\'' {
                     i += 1;
                     if i < len && bytes[i] == b'\'' {
@@ -328,7 +338,8 @@ pub fn sql_statement_complete(sql: &str) -> bool {
                         break;
                     }
                 } else {
-                    i += 1;
+                    let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                    i += ch_len;
                 }
             }
             if !closed {
@@ -337,49 +348,330 @@ pub fn sql_statement_complete(sql: &str) -> bool {
             last_sig = Some(b'\'');
             continue;
         }
-        // Double-quoted identifier
-        if ch == b'"' {
+        // Double-quoted or backtick-quoted identifier
+        if ch == b'"' || ch == b'`' {
+            let quote = ch;
             i += 1;
             let mut closed = false;
             while i < len {
-                if bytes[i] == b'"' {
+                if bytes[i] == quote {
                     i += 1;
-                    if i < len && bytes[i] == b'"' {
+                    if i < len && bytes[i] == quote {
                         i += 1;
                     } else {
                         closed = true;
                         break;
                     }
                 } else {
-                    i += 1;
+                    let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                    i += ch_len;
                 }
             }
             if !closed {
                 return false;
             }
-            last_sig = Some(b'"');
+            last_sig = Some(quote);
+            continue;
+        }
+        // PostgreSQL dollar-quoted string (`$$...$$`, `$tag$...$tag$`)
+        if ch == b'$'
+            && let Some(tag_end) = match_dollar_tag(bytes, i)
+        {
+            let tag = &bytes[i..=tag_end];
+            i = tag_end + 1;
+            let mut found_end = None;
+            while i + tag.len() <= len {
+                if &bytes[i..i + tag.len()] == tag {
+                    found_end = Some(i + tag.len());
+                    break;
+                }
+                i += 1;
+            }
+            let Some(end_pos) = found_end else {
+                return false;
+            };
+            i = end_pos;
+            last_sig = Some(b'$');
             continue;
         }
 
         last_sig = Some(ch);
-        i += 1;
+        let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
     }
 
     last_sig == Some(b';')
 }
 
-/// Returns `true` if a SQL statement starts with a read-only keyword (`SELECT`, `WITH`, `SHOW`, `EXPLAIN`, `VALUES`, `PRAGMA`).
+struct ReplLexTok {
+    word: String,
+    depth: usize,
+    followed_by_lparen: bool,
+}
+
+/// Returns `true` if every SQL statement in `sql` is a read-only query, properly skipping
+/// leading/inline `--` and `/* */` comments, string literals, quoted identifiers, and dollar-quotes,
+/// while rejecting data-modifying CTEs, `EXPLAIN ANALYZE <DML>`, `FOR UPDATE`, and multi-statement writes.
 pub fn is_readonly_sql_statement(sql: &str) -> bool {
-    let first_word = sql
-        .trim_start()
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .next()
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    matches!(
-        first_word.as_str(),
-        "SELECT" | "WITH" | "SHOW" | "EXPLAIN" | "VALUES" | "PRAGMA" | "DESCRIBE" | "DESC"
-    )
+    let statements = tokenize_statements(sql);
+    if statements.is_empty() {
+        return false;
+    }
+    statements.iter().all(|stmt| is_single_statement_readonly(stmt))
+}
+
+fn is_single_statement_readonly(tokens: &[ReplLexTok]) -> bool {
+    let top: Vec<&ReplLexTok> = tokens.iter().filter(|t| t.depth == 0).collect();
+    let Some(first) = top.first().map(|t| t.word.as_str()) else {
+        return false;
+    };
+
+    match first {
+        "EXPLAIN" | "DESCRIBE" | "DESC" => {
+            if let Some(inner_idx) = explain_analyze_inner_index(tokens) {
+                if inner_idx >= tokens.len() {
+                    return false;
+                }
+                return is_single_statement_readonly(&tokens[inner_idx..]);
+            }
+            true
+        }
+        "SELECT" | "WITH" | "VALUES" | "SHOW" | "PRAGMA" => {
+            if has_write_keyword(tokens) {
+                return false;
+            }
+            if matches!(first, "SELECT" | "WITH") && top.iter().any(|t| t.word == "INTO") {
+                return false;
+            }
+            if top
+                .windows(2)
+                .any(|w| w[0].word == "FOR" && matches!(w[1].word.as_str(), "UPDATE" | "SHARE" | "NO" | "KEY"))
+            {
+                return false;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn explain_analyze_inner_index(tokens: &[ReplLexTok]) -> Option<usize> {
+    let mut has_analyze = false;
+    let mut inner_idx = None;
+    for (idx, tok) in tokens.iter().enumerate().skip(1) {
+        if tok.depth == 1 {
+            if tok.word == "ANALYZE" {
+                let next_false = tokens
+                    .get(idx + 1)
+                    .is_some_and(|n| n.depth == 1 && matches!(n.word.as_str(), "FALSE" | "OFF" | "0"));
+                if !next_false {
+                    has_analyze = true;
+                }
+            }
+            continue;
+        }
+        if tok.depth == 0 {
+            if tok.word == "ANALYZE" {
+                let next_false = tokens
+                    .get(idx + 1)
+                    .is_some_and(|n| n.depth == 0 && matches!(n.word.as_str(), "FALSE" | "OFF" | "0"));
+                if !next_false {
+                    has_analyze = true;
+                }
+                continue;
+            }
+            if matches!(
+                tok.word.as_str(),
+                "SELECT"
+                    | "WITH"
+                    | "VALUES"
+                    | "TABLE"
+                    | "INSERT"
+                    | "UPDATE"
+                    | "DELETE"
+                    | "REPLACE"
+                    | "MERGE"
+                    | "CREATE"
+                    | "ALTER"
+                    | "DROP"
+                    | "TRUNCATE"
+                    | "GRANT"
+                    | "REVOKE"
+                    | "CALL"
+                    | "EXEC"
+                    | "EXECUTE"
+                    | "DO"
+            ) {
+                inner_idx = Some(idx);
+                break;
+            }
+        }
+    }
+    if !has_analyze {
+        return None;
+    }
+    Some(inner_idx.unwrap_or(tokens.len()))
+}
+
+fn has_write_keyword(tokens: &[ReplLexTok]) -> bool {
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.followed_by_lparen {
+            continue;
+        }
+        let prev = idx.checked_sub(1).map(|p| tokens[p].word.as_str());
+        match tok.word.as_str() {
+            "DELETE" | "INSERT" | "REPLACE" | "MERGE" | "DROP" | "ALTER" | "TRUNCATE"
+            | "CREATE" | "GRANT" | "REVOKE" | "CALL" | "EXEC" | "EXECUTE" => return true,
+            "UPDATE" if !matches!(prev, Some("FOR" | "KEY")) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn tokenize_statements(sql: &str) -> Vec<Vec<ReplLexTok>> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut statements = Vec::new();
+    let mut current = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < len {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                i = len;
+            }
+            continue;
+        }
+        if b == b'\'' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    let next_len = sql[i + 1..].chars().next().map_or(0, char::len_utf8);
+                    i += 1 + next_len;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'`' {
+            let q = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == q {
+                    if i + 1 < len && bytes[i + 1] == q {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            continue;
+        }
+        if b == b'$'
+            && let Some(tag_end) = match_dollar_tag(bytes, i)
+        {
+            let tag = &bytes[i..=tag_end];
+            i = tag_end + 1;
+            let mut found_end = None;
+            while i + tag.len() <= len {
+                if &bytes[i..i + tag.len()] == tag {
+                    found_end = Some(i + tag.len());
+                    break;
+                }
+                i += 1;
+            }
+            i = found_end.unwrap_or(len);
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if b == b';' && depth == 0 {
+            if !current.is_empty() {
+                statements.push(std::mem::take(&mut current));
+            }
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let mut lookahead = i;
+            while lookahead < len && bytes[lookahead].is_ascii_whitespace() {
+                lookahead += 1;
+            }
+            current.push(ReplLexTok {
+                word: sql[start..i].to_ascii_uppercase(),
+                depth,
+                followed_by_lparen: lookahead < len && bytes[lookahead] == b'(',
+            });
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let start = i;
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            current.push(ReplLexTok {
+                word: sql[start..i].to_string(),
+                depth,
+                followed_by_lparen: false,
+            });
+            continue;
+        }
+        let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+
+    if !current.is_empty() {
+        statements.push(current);
+    }
+    statements
 }
 
 fn strip_two_word_prefix(line: &str) -> String {
@@ -489,11 +781,37 @@ pub async fn run_repl(base_ctx: &CommandContext, args: &ReplArgs) -> CliResult<(
         }
     }
 
+    save_history_secure(&mut editor, &history_path);
+    Ok(())
+}
+
+/// Persist REPL history with restrictive Unix permissions (`0700` dir, `0600` file).
+pub fn save_history_secure(editor: &mut DefaultEditor, history_path: &Path) {
     if let Some(parent) = history_path.parent() {
         let _ = std::fs::create_dir_all(parent);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
-    let _ = editor.save_history(&history_path);
-    Ok(())
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if !history_path.exists() {
+            let _ = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(history_path);
+        }
+    }
+    let _ = editor.save_history(history_path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(history_path, std::fs::Permissions::from_mode(0o600));
+    }
 }
 
 async fn dispatch_repl_command(

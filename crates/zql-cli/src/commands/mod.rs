@@ -204,12 +204,74 @@ pub fn parse_sql_params(raw_params: &[String]) -> CliResult<BTreeMap<String, Str
     Ok(map)
 }
 
-/// Bind `:param` named placeholders outside SQL string literals, quoted identifiers, and comments.
-/// PostgreSQL `::type` casts are preserved untouched.
+/// Convert parsed `--param key=val` pairs into a structured JSON object matching `zql_core::CellValue`
+/// so `/api/sql/query` and `/api/sql/execute` bind parameters via native database prepared statements.
+pub fn params_to_json_map(
+    params: &BTreeMap<String, String>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut map = serde_json::Map::with_capacity(params.len());
+    for (k, v) in params {
+        map.insert(k.clone(), parse_param_json_value(v));
+    }
+    map
+}
+
+fn parse_param_json_value(raw: &str) -> serde_json::Value {
+    if raw.eq_ignore_ascii_case("null") {
+        return serde_json::Value::Null;
+    }
+    if raw.eq_ignore_ascii_case("true") {
+        return serde_json::Value::Bool(true);
+    }
+    if raw.eq_ignore_ascii_case("false") {
+        return serde_json::Value::Bool(false);
+    }
+    if is_plain_sql_number(raw) {
+        if let Ok(i) = raw.parse::<i64>() {
+            return serde_json::Value::Number(i.into());
+        }
+        if let Ok(f) = raw.parse::<f64>()
+            && f.is_finite()
+            && let Some(num) = serde_json::Number::from_f64(f)
+        {
+            return serde_json::Value::Number(num);
+        }
+    }
+    serde_json::Value::String(raw.to_string())
+}
+
+/// Bind `:param` named placeholders outside SQL string literals, quoted identifiers, dollar-quotes,
+/// and comments, escaping backslashes and single quotes safely against SQL injection.
 pub fn bind_sql_params(sql: &str, params: &BTreeMap<String, String>) -> String {
+    bind_sql_params_for_db(sql, params, None)
+}
+
+/// Dialect-aware client-side `:param` fallback binding for endpoints that do not accept structured `params`.
+/// Escapes `\` -> `\\` and `'` -> `''` for MySQL/MariaDB/ClickHouse (or unknown dialect) to prevent
+/// backslash quote-breakout SQL injection.
+pub fn bind_sql_params_for_db(
+    sql: &str,
+    params: &BTreeMap<String, String>,
+    db_type: Option<&str>,
+) -> String {
     if params.is_empty() {
         return sql.to_string();
     }
+
+    let escape_backslash = !matches!(
+        db_type.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some(
+            "postgresql"
+                | "postgres"
+                | "sqlite"
+                | "sqlserver"
+                | "mssql"
+                | "oracle"
+                | "oceanbase_oracle"
+                | "dameng"
+                | "h2"
+        )
+    );
 
     let bytes = sql.as_bytes();
     let len = bytes.len();
@@ -218,11 +280,19 @@ pub fn bind_sql_params(sql: &str, params: &BTreeMap<String, String>) -> String {
 
     while i < len {
         let ch = bytes[i];
-        // Single-quoted string literal
+        // Single-quoted string literal (handles '' and MySQL/ClickHouse \')
         if ch == b'\'' {
             out.push('\'');
             i += 1;
             while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    out.push('\\');
+                    i += 1;
+                    let c = sql[i..].chars().next().unwrap();
+                    out.push(c);
+                    i += c.len_utf8();
+                    continue;
+                }
                 if bytes[i] == b'\'' {
                     out.push('\'');
                     i += 1;
@@ -241,16 +311,17 @@ pub fn bind_sql_params(sql: &str, params: &BTreeMap<String, String>) -> String {
             }
             continue;
         }
-        // Double-quoted identifier
-        if ch == b'"' {
-            out.push('"');
+        // Double-quoted or backtick identifier
+        if ch == b'"' || ch == b'`' {
+            let quote = ch;
+            out.push(quote as char);
             i += 1;
             while i < len {
-                if bytes[i] == b'"' {
-                    out.push('"');
+                if bytes[i] == quote {
+                    out.push(quote as char);
                     i += 1;
-                    if i < len && bytes[i] == b'"' {
-                        out.push('"');
+                    if i < len && bytes[i] == quote {
+                        out.push(quote as char);
                         i += 1;
                     } else {
                         break;
@@ -262,6 +333,48 @@ pub fn bind_sql_params(sql: &str, params: &BTreeMap<String, String>) -> String {
                     i += c.len_utf8();
                 }
             }
+            continue;
+        }
+        // SQL Server bracket identifier `[...]`
+        if ch == b'[' {
+            out.push('[');
+            i += 1;
+            while i < len {
+                if bytes[i] == b']' {
+                    out.push(']');
+                    i += 1;
+                    if i < len && bytes[i] == b']' {
+                        out.push(']');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    let s = &sql[i..];
+                    let c = s.chars().next().unwrap();
+                    out.push(c);
+                    i += c.len_utf8();
+                }
+            }
+            continue;
+        }
+        // PostgreSQL dollar-quoted string `$tag$...$tag$`
+        if ch == b'$'
+            && let Some(tag_end) = match_dollar_tag(bytes, i)
+        {
+            let tag = &bytes[i..=tag_end];
+            let start = i;
+            i = tag_end + 1;
+            let mut found_end = None;
+            while i + tag.len() <= len {
+                if &bytes[i..i + tag.len()] == tag {
+                    found_end = Some(i + tag.len());
+                    break;
+                }
+                i += 1;
+            }
+            i = found_end.unwrap_or(len);
+            out.push_str(&sql[start..i]);
             continue;
         }
         // Line comment --
@@ -292,9 +405,10 @@ pub fn bind_sql_params(sql: &str, params: &BTreeMap<String, String>) -> String {
             }
             continue;
         }
-        // PostgreSQL :: cast
-        if ch == b':' && i + 1 < len && bytes[i + 1] == b':' {
-            out.push_str("::");
+        // PostgreSQL :: cast or PL/SQL := assignment
+        if ch == b':' && i + 1 < len && matches!(bytes[i + 1], b':' | b'=') {
+            out.push(':');
+            out.push(bytes[i + 1] as char);
             i += 2;
             continue;
         }
@@ -311,7 +425,7 @@ pub fn bind_sql_params(sql: &str, params: &BTreeMap<String, String>) -> String {
             }
             let name = &sql[start..end];
             if let Some(val) = params.get(name) {
-                out.push_str(&format_sql_param_literal(val));
+                out.push_str(&format_sql_param_literal(val, escape_backslash));
                 i = end;
                 continue;
             }
@@ -325,7 +439,31 @@ pub fn bind_sql_params(sql: &str, params: &BTreeMap<String, String>) -> String {
     out
 }
 
-fn format_sql_param_literal(raw: &str) -> String {
+pub(crate) fn match_dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'$') {
+        return None;
+    }
+    let mut j = start + 1;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b == b'$' {
+            return Some(j);
+        }
+        if j == start + 1 && b.is_ascii_digit() {
+            return None;
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        if j - start > 32 {
+            return None;
+        }
+        j += 1;
+    }
+    None
+}
+
+fn format_sql_param_literal(raw: &str, escape_backslash: bool) -> String {
     if raw.eq_ignore_ascii_case("null") {
         return "NULL".to_string();
     }
@@ -338,7 +476,15 @@ fn format_sql_param_literal(raw: &str) -> String {
     if is_plain_sql_number(raw) {
         return raw.to_string();
     }
-    format!("'{}'", raw.replace('\'', "''"))
+    let sanitized = raw.replace('\0', "");
+    if escape_backslash {
+        format!(
+            "'{}'",
+            sanitized.replace('\\', "\\\\").replace('\'', "''")
+        )
+    } else {
+        format!("'{}'", sanitized.replace('\'', "''"))
+    }
 }
 
 fn is_plain_sql_number(s: &str) -> bool {

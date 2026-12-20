@@ -1,6 +1,8 @@
+use crate::dialects::sqlserver_bare_order_by_offset;
 use crate::traits::DatabaseDialect;
 use zql_core::{
-    FilterLogic, FilterOperator, ZqlError, ZqlResult, ResultColumn, SortDirection, TableQuery,
+    DbType, FilterLogic, FilterOperator, ZqlError, ZqlResult, ResultColumn, SortDirection,
+    TableQuery,
 };
 use std::collections::HashSet;
 
@@ -72,9 +74,36 @@ impl SqlResultPushdown {
 
     /// Build a `LIKE` pattern escaping `%`, `_`, and `\`.
     pub fn escape_like_value(raw: &str) -> String {
-        raw.replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_")
+        Self::escape_like_value_with(raw, '\\', false)
+    }
+
+    /// Return `(escape_char, sql_escape_clause)` appropriate for `db_type`:
+    /// - MySQL / MariaDB / OceanBaseMySql: `('!', " ESCAPE '!'")` (safe under any `NO_BACKSLASH_ESCAPES` mode)
+    /// - ClickHouse: `('\\', "")` (ClickHouse `LIKE` uses `\` natively and rejects `ESCAPE` clause)
+    /// - Other SQL dialects (PG / MSSQL / SQLite / Oracle / DM / H2): `('\\', " ESCAPE '\\'")`
+    pub fn like_escape_clause(db_type: DbType) -> (char, &'static str) {
+        match db_type {
+            DbType::ClickHouse => ('\\', ""),
+            DbType::MySql | DbType::MariaDb | DbType::OceanBaseMySql => ('!', " ESCAPE '!'"),
+            _ => ('\\', " ESCAPE '\\'"),
+        }
+    }
+
+    /// Escape a `LIKE` literal value using the dialect's safe escape character.
+    pub fn escape_like_value_for(db_type: DbType, raw: &str) -> String {
+        let (esc, _) = Self::like_escape_clause(db_type);
+        Self::escape_like_value_with(raw, esc, db_type == DbType::SqlServer)
+    }
+
+    fn escape_like_value_with(raw: &str, esc: char, escape_brackets: bool) -> String {
+        let mut out = String::with_capacity(raw.len());
+        for ch in raw.chars() {
+            if ch == esc || ch == '%' || ch == '_' || (escape_brackets && ch == '[') {
+                out.push(esc);
+            }
+            out.push(ch);
+        }
+        out
     }
 
     /// Wrap `base_sql` with `WHERE` (all 14 `FilterOperator`s) and `ORDER BY`, returning SQL + bound string parameters.
@@ -97,10 +126,21 @@ impl SqlResultPushdown {
         numbered_placeholders: bool,
         param_offset: usize,
     ) -> ZqlResult<PushdownSql> {
-        let source = dialect.result_pushdown_source(base_sql.trim().trim_end_matches(';'));
+        let clean_base = base_sql.trim().trim_end_matches(';').trim_end();
+        let source = if dialect.db_type() == DbType::SqlServer && !query.sorts.is_empty() {
+            if let Some(order_pos) = sqlserver_bare_order_by_offset(clean_base) {
+                clean_base[..order_pos].trim_end().to_string()
+            } else {
+                dialect.result_pushdown_source(clean_base)
+            }
+        } else {
+            dialect.result_pushdown_source(clean_base)
+        };
         let mut sql = format!("SELECT * FROM ({source}) zql_view");
         let mut bind_values: Vec<String> = Vec::new();
         let empty_is_null = dialect.db_type().is_oracle_family();
+        let db_type = dialect.db_type();
+        let (_, like_escape_clause) = Self::like_escape_clause(db_type);
 
         let next_placeholder = |binds: &mut Vec<String>, val: String| -> String {
             binds.push(val);
@@ -145,24 +185,24 @@ impl SqlResultPushdown {
                         format!("({col_q} IS NULL OR {text_expr} <> {p})")
                     }
                     FilterOperator::Contains => {
-                        let pat = format!("%{}%", Self::escape_like_value(&val.to_lowercase()));
+                        let pat = format!("%{}%", Self::escape_like_value_for(db_type, &val.to_lowercase()));
                         let p = next_placeholder(&mut bind_values, pat);
-                        format!("{lower_expr} LIKE {p} ESCAPE '\\'")
+                        format!("{lower_expr} LIKE {p}{like_escape_clause}")
                     }
                     FilterOperator::NotContains => {
-                        let pat = format!("%{}%", Self::escape_like_value(&val.to_lowercase()));
+                        let pat = format!("%{}%", Self::escape_like_value_for(db_type, &val.to_lowercase()));
                         let p = next_placeholder(&mut bind_values, pat);
-                        format!("({col_q} IS NULL OR {lower_expr} NOT LIKE {p} ESCAPE '\\')")
+                        format!("({col_q} IS NULL OR {lower_expr} NOT LIKE {p}{like_escape_clause})")
                     }
                     FilterOperator::StartsWith => {
-                        let pat = format!("{}%", Self::escape_like_value(&val.to_lowercase()));
+                        let pat = format!("{}%", Self::escape_like_value_for(db_type, &val.to_lowercase()));
                         let p = next_placeholder(&mut bind_values, pat);
-                        format!("{lower_expr} LIKE {p} ESCAPE '\\'")
+                        format!("{lower_expr} LIKE {p}{like_escape_clause}")
                     }
                     FilterOperator::EndsWith => {
-                        let pat = format!("%{}", Self::escape_like_value(&val.to_lowercase()));
+                        let pat = format!("%{}", Self::escape_like_value_for(db_type, &val.to_lowercase()));
                         let p = next_placeholder(&mut bind_values, pat);
-                        format!("{lower_expr} LIKE {p} ESCAPE '\\'")
+                        format!("{lower_expr} LIKE {p}{like_escape_clause}")
                     }
                     FilterOperator::Gt => {
                         let p = next_placeholder(&mut bind_values, val.to_string());
@@ -397,5 +437,143 @@ mod tests {
         assert!(pushed.sql.contains("= $3"), "got: {}", pushed.sql);
         assert!(pushed.sql.contains("BETWEEN $4 AND $5"), "got: {}", pushed.sql);
         assert_eq!(pushed.bind_values, vec!["PAID", "10", "90"]);
+    }
+
+    #[test]
+    fn bug08_like_escape_clause_safe_across_all_six_major_dialects() {
+        let reg = DialectRegistry::new();
+        let make_query = || TableQuery {
+            filter_logic: FilterLogic::And,
+            filters: vec![
+                TableFilterRule {
+                    column: "note".into(),
+                    operator: FilterOperator::Contains,
+                    value: Some("a!b%c_d\\e".into()),
+                    second_value: None,
+                    values: vec![],
+                },
+                TableFilterRule {
+                    column: "note".into(),
+                    operator: FilterOperator::NotContains,
+                    value: Some("100%".into()),
+                    second_value: None,
+                    values: vec![],
+                },
+                TableFilterRule {
+                    column: "note".into(),
+                    operator: FilterOperator::StartsWith,
+                    value: Some("pre_".into()),
+                    second_value: None,
+                    values: vec![],
+                },
+                TableFilterRule {
+                    column: "note".into(),
+                    operator: FilterOperator::EndsWith,
+                    value: Some("_end".into()),
+                    second_value: None,
+                    values: vec![],
+                },
+            ],
+            sorts: vec![],
+        };
+
+        // MySQL & MariaDB: ESCAPE '!' so single backslash never eats closing quote
+        for db in [DbType::MySql, DbType::MariaDb, DbType::OceanBaseMySql] {
+            let d = reg.dialect_for(db, "");
+            let pushed = SqlResultPushdown::wrap(d.as_ref(), "SELECT * FROM items", &make_query(), false).unwrap();
+            assert!(!pushed.sql.contains("ESCAPE '\\'"), "{db:?} must not emit ESCAPE '\\': {}", pushed.sql);
+            assert!(pushed.sql.contains("LIKE ? ESCAPE '!'"), "{db:?}: {}", pushed.sql);
+            assert!(pushed.sql.contains("NOT LIKE ? ESCAPE '!'"), "{db:?}: {}", pushed.sql);
+            assert_eq!(pushed.bind_values[0], "%a!!b!%c!_d\\e%");
+            assert_eq!(pushed.bind_values[1], "%100!%%");
+            assert_eq!(pushed.bind_values[2], "pre!_%");
+            assert_eq!(pushed.bind_values[3], "%!_end");
+        }
+
+        // ClickHouse: no ESCAPE clause (ClickHouse LIKE rejects ESCAPE), native backslash escaping
+        let ch = reg.dialect_for(DbType::ClickHouse, "");
+        let ch_pushed = SqlResultPushdown::wrap(ch.as_ref(), "SELECT * FROM items", &make_query(), false).unwrap();
+        assert!(!ch_pushed.sql.contains("ESCAPE"), "ClickHouse must omit ESCAPE: {}", ch_pushed.sql);
+        assert!(ch_pushed.sql.contains("LIKE ?"), "{}", ch_pushed.sql);
+        assert!(ch_pushed.sql.contains("NOT LIKE ?"), "{}", ch_pushed.sql);
+        assert_eq!(ch_pushed.bind_values[0], "%a!b\\%c\\_d\\\\e%");
+
+        // PostgreSQL, SQL Server, SQLite: standard SQL ESCAPE '\'
+        for (db, numbered) in [
+            (DbType::PostgreSql, true),
+            (DbType::SqlServer, false),
+            (DbType::Sqlite, false),
+        ] {
+            let d = reg.dialect_for(db, "");
+            let pushed = SqlResultPushdown::wrap(d.as_ref(), "SELECT * FROM items", &make_query(), numbered).unwrap();
+            assert!(pushed.sql.contains("ESCAPE '\\'"), "{db:?}: {}", pushed.sql);
+            assert_eq!(pushed.bind_values[0], "%a!b\\%c\\_d\\\\e%");
+        }
+    }
+
+    #[test]
+    fn bug27_sqlserver_derived_table_order_by_avoids_error_1033() {
+        let reg = DialectRegistry::new();
+        let mssql = reg.dialect_for(DbType::SqlServer, "");
+
+        // 1. No outer sorts: appends OFFSET 0 ROWS so SQL Server derived table is valid
+        let empty_q = TableQuery::default();
+        let p1 = SqlResultPushdown::wrap(
+            mssql.as_ref(),
+            "SELECT id, name FROM dbo.orders ORDER BY id DESC;",
+            &empty_q,
+            false,
+        )
+        .unwrap();
+        assert!(
+            p1.sql.contains("ORDER BY id DESC\nOFFSET 0 ROWS) zql_view"),
+            "got: {}",
+            p1.sql
+        );
+
+        // 2. Explicit outer sort: strips bare inner ORDER BY cleanly
+        let sorted_q = TableQuery {
+            filter_logic: FilterLogic::And,
+            filters: vec![],
+            sorts: vec![TableSortRule {
+                column: "name".into(),
+                direction: SortDirection::Asc,
+            }],
+        };
+        let p2 = SqlResultPushdown::wrap(
+            mssql.as_ref(),
+            "SELECT id, name FROM dbo.orders ORDER BY id DESC",
+            &sorted_q,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            p2.sql,
+            "SELECT * FROM (SELECT id, name FROM dbo.orders) zql_view ORDER BY [name] ASC"
+        );
+
+        // 3. Query with TOP 10 + ORDER BY must preserve inner TOP/ORDER BY (already valid in derived table)
+        let p3 = SqlResultPushdown::wrap(
+            mssql.as_ref(),
+            "SELECT TOP 10 id, name FROM dbo.orders ORDER BY id DESC",
+            &sorted_q,
+            false,
+        )
+        .unwrap();
+        assert!(
+            p3.sql.contains("(SELECT TOP 10 id, name FROM dbo.orders ORDER BY id DESC) zql_view"),
+            "got: {}",
+            p3.sql
+        );
+
+        // 4. Query already having OFFSET ... FETCH must not duplicate OFFSET 0 ROWS
+        let p4 = SqlResultPushdown::wrap(
+            mssql.as_ref(),
+            "SELECT id FROM dbo.orders ORDER BY id DESC OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY",
+            &empty_q,
+            false,
+        )
+        .unwrap();
+        assert_eq!(p4.sql.matches("OFFSET").count(), 1, "got: {}", p4.sql);
     }
 }

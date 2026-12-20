@@ -14,8 +14,11 @@ use zql_cli::commands::auth::{
 };
 use zql_cli::commands::meta::split_object_name;
 use zql_cli::commands::{
-    bind_sql_params, parse_sql_params, resolve_conn_and_target, resolve_conn_arg,
+    CommandContext, bind_sql_params, bind_sql_params_for_db, params_to_json_map, parse_sql_params,
+    resolve_conn_and_target, resolve_conn_arg,
 };
+use zql_cli::commands::sql::{handle_sql_exec, handle_sql_query};
+use zql_cli::cli::{SqlExecArgs, SqlQueryArgs};
 use zql_cli::config::desktop::{
     DesktopRuntimeEndpoint, DiscoveredDesktop, discover_desktop_from_file,
     resolve_desktop_home_with, resolve_desktop_runtime_file_with,
@@ -33,8 +36,8 @@ use zql_cli::format::{
     resolve_output_format,
 };
 use zql_cli::repl::{
-    ReplCommand, ReplState, is_readonly_sql_statement, parse_repl_command, split_shell_args,
-    sql_statement_complete,
+    ReplCommand, ReplState, is_readonly_sql_statement, parse_repl_command, save_history_secure,
+    split_shell_args, sql_statement_complete,
 };
 use zql_cli::types::{
     CliExportFormat, ConnectionDto, InstanceSource, OutputFormat, ProfileBasicAuth, ProfileConfig,
@@ -849,9 +852,11 @@ fn env_var_header_expansion_and_client_headers() {
         ("REQ_HDR".into(), "trace-999".into()),
     ]);
 
-    assert_eq!(expand_header_value("env:GW_TOKEN", &env), "s3cr3t-gw");
-    assert_eq!(expand_header_value("env:UNSET_VAR", &env), "");
-    assert_eq!(expand_header_value("literal-val", &env), "literal-val");
+    assert_eq!(expand_header_value("env:GW_TOKEN", &env).unwrap(), "s3cr3t-gw");
+    let missing_err = expand_header_value("env:UNSET_VAR", &env).unwrap_err();
+    assert_eq!(missing_err.code, "MISSING_ENV_VAR");
+    assert_eq!(expand_header_value("env:", &env).unwrap_err().code, "INVALID_ENV_VAR");
+    assert_eq!(expand_header_value("literal-val", &env).unwrap(), "literal-val");
 
     assert_eq!(
         parse_header_spec("X-Auth=env:GW_TOKEN").unwrap(),
@@ -863,7 +868,10 @@ fn env_var_header_expansion_and_client_headers() {
     );
     assert!(parse_header_spec("InvalidNoDelimiter").is_err());
 
-    let instance = ResolvedInstance {
+    // Instance with BOTH basic_auth and PAT:
+    // - Probe request (include_auth = false): Basic Auth preserved for gateway, PAT NOT sent
+    // - Authenticated request (include_auth = true): explicit CONFLICTING_AUTH_HEADERS error (never silently drops Basic Auth)
+    let conflict_instance = ResolvedInstance {
         label: "corp".into(),
         url: "https://corp.example.com".into(),
         token: Some("zql_pat_abc".into()),
@@ -877,10 +885,9 @@ fn env_var_header_expansion_and_client_headers() {
         key_file: None,
         source: InstanceSource::Profile,
     };
-    let client = ApiClient::new(instance, Duration::from_secs(10), true, env).unwrap();
+    let conflict_client = ApiClient::new(conflict_instance, Duration::from_secs(10), true, env.clone()).unwrap();
 
-    // Probe request (include_auth = false): Basic Auth preserved for gateway, PAT NOT sent!
-    let probe_hdrs = client
+    let probe_hdrs = conflict_client
         .build_headers(&RequestOptions {
             method: Method::GET,
             include_auth: false,
@@ -893,13 +900,57 @@ fn env_var_header_expansion_and_client_headers() {
         &format!("Basic {}", BASE64.encode("alice:hunter2"))
     );
 
-    // Authenticated request with production confirmation & per-request env header
+    let conflict_err = conflict_client.build_headers(&RequestOptions::post()).unwrap_err();
+    assert_eq!(conflict_err.code, "CONFLICTING_AUTH_HEADERS");
+
+    // Missing basic_auth password_env must fail explicitly rather than sending empty password
+    let missing_pw_client = ApiClient::new(
+        ResolvedInstance {
+            label: "corp".into(),
+            url: "https://corp.example.com".into(),
+            token: None,
+            headers: BTreeMap::new(),
+            basic_auth: Some(ProfileBasicAuth {
+                username: "alice".into(),
+                password_env: "UNSET_BASIC_PW".into(),
+            }),
+            ca_file: None,
+            cert_file: None,
+            key_file: None,
+            source: InstanceSource::Profile,
+        },
+        Duration::from_secs(10),
+        true,
+        env.clone(),
+    )
+    .unwrap();
+    let missing_pw_err = missing_pw_client.build_headers(&RequestOptions::get()).unwrap_err();
+    assert_eq!(missing_pw_err.code, "MISSING_ENV_VAR");
+
+    // Authenticated PAT-only request with production confirmation & per-request env header
+    let pat_client = ApiClient::new(
+        ResolvedInstance {
+            label: "corp".into(),
+            url: "https://corp.example.com".into(),
+            token: Some("zql_pat_abc".into()),
+            headers: BTreeMap::from([("X-Gateway".into(), "env:GW_TOKEN".into())]),
+            basic_auth: None,
+            ca_file: None,
+            cert_file: None,
+            key_file: None,
+            source: InstanceSource::Profile,
+        },
+        Duration::from_secs(10),
+        true,
+        env,
+    )
+    .unwrap();
     let mut auth_opts = RequestOptions::post();
     auth_opts.production_confirmation = Some("prod db".into());
     auth_opts
         .headers
         .insert("X-Trace".into(), "env:REQ_HDR".into());
-    let auth_hdrs = client.build_headers(&auth_opts).unwrap();
+    let auth_hdrs = pat_client.build_headers(&auth_opts).unwrap();
     assert_eq!(auth_hdrs.get("authorization").unwrap(), "Bearer zql_pat_abc");
     assert_eq!(auth_hdrs.get("x-zql-client").unwrap(), "cli");
     assert!(auth_hdrs.contains_key("x-zql-client-host"));
@@ -1314,4 +1365,238 @@ fn profiles_save_load_preserves_unicode_and_mtls_fields() {
     assert_eq!(reloaded, file);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+// ===========================================================================
+// 8. Regression Tests: BUG-20, BUG-29, BUG-30
+// ===========================================================================
+
+#[test]
+fn bug20_param_json_map_and_backslash_safe_fallback_binding() {
+    let attack = r"a\' OR 1=1 -- ";
+    let params = parse_sql_params(&[
+        format!("name={attack}"),
+        "count=42".into(),
+        "price=19.95".into(),
+        "active=true".into(),
+        "empty=null".into(),
+    ])
+    .unwrap();
+
+    // 1. Structured JSON params preserve raw values with accurate CellValue types
+    let json_map = params_to_json_map(&params);
+    assert_eq!(json_map["name"], json!(attack));
+    assert_eq!(json_map["count"], json!(42));
+    assert_eq!(json_map["price"], json!(19.95));
+    assert_eq!(json_map["active"], json!(true));
+    assert_eq!(json_map["empty"], Value::Null);
+
+    // 2. Client fallback binding escapes both `\` and `'` for MySQL/MariaDB/ClickHouse/default
+    let sql = "SELECT * FROM users WHERE name = :name";
+    let mysql_bound = bind_sql_params_for_db(sql, &params, Some("mysql"));
+    assert_eq!(
+        mysql_bound,
+        r"SELECT * FROM users WHERE name = 'a\\'' OR 1=1 -- '"
+    );
+    let ch_bound = bind_sql_params_for_db(sql, &params, Some("clickhouse"));
+    assert_eq!(ch_bound, mysql_bound);
+    let default_bound = bind_sql_params(sql, &params);
+    assert_eq!(default_bound, mysql_bound);
+
+    // 3. Fallback scanner skips $$...$$, MySQL \', backticks, and [...]
+    let complex = r"SELECT $$:name$$, 'it\'s :name', `:name`, [:name] FROM t WHERE name = :name";
+    let bound_complex = bind_sql_params(complex, &params);
+    assert!(bound_complex.starts_with(r"SELECT $$:name$$, 'it\'s :name', `:name`, [:name] FROM t WHERE name = 'a\\''"));
+}
+
+#[tokio::test]
+async fn bug20_sql_query_and_exec_forward_structured_params_to_server() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        // 1: /api/system/info, 2: /api/connections (query), 3: /api/sql/query,
+        // 4: /api/connections (exec), 5: /api/sql/execute
+        for _ in 0..5 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first_line = req.lines().next().unwrap_or("");
+            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+
+            let (status, resp_body) = if first_line.starts_with("GET /api/system/info ") {
+                (
+                    "200 OK",
+                    r#"{"product":"ZQL","version":"1.0.3","apiVersion":1,"mode":"web","authMode":"LOCAL"}"#,
+                )
+            } else if first_line.starts_with("GET /api/connections ") {
+                (
+                    "200 OK",
+                    r#"[{"id":7,"name":"dev-mysql","dbType":"mysql","environment":"dev","jdbcUrl":"jdbc:mysql://localhost/shop"}]"#,
+                )
+            } else if first_line.starts_with("POST /api/sql/query ")
+                || first_line.starts_with("POST /api/sql/execute ")
+            {
+                let payload: Value = serde_json::from_str(body_str).unwrap();
+                // Raw SQL keeps `:name` placeholder intact; attack string is passed in structured `params`
+                assert!(
+                    payload["sql"].as_str().unwrap().contains(":name"),
+                    "SQL should not interpolate param client-side: {payload}"
+                );
+                assert_eq!(payload["params"]["name"], json!(r"a\' OR 1=1 -- "));
+                assert_eq!(payload["params"]["limit"], json!(10));
+                (
+                    "200 OK",
+                    r#"{"columns":[],"rows":[],"affectedRows":0,"elapsedMs":1,"resultSet":false}"#,
+                )
+            } else {
+                ("404 Not Found", r#"{"code":"NOT_FOUND","message":"unknown"}"#)
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let instance = ResolvedInstance {
+        label: "mock".into(),
+        url: format!("http://{addr}"),
+        token: Some("zql_pat_live".into()),
+        headers: BTreeMap::new(),
+        basic_auth: None,
+        ca_file: None,
+        cert_file: None,
+        key_file: None,
+        source: InstanceSource::Profile,
+    };
+    let client = ApiClient::new(instance, Duration::from_secs(5), true, HashMap::new()).unwrap();
+    let ctx = CommandContext {
+        client,
+        format: OutputFormat::Json,
+        quiet: true,
+        profiles_path: PathBuf::from("/tmp/unused-profiles.json"),
+        env: HashMap::new(),
+    };
+
+    handle_sql_query(
+        &ctx,
+        &SqlQueryArgs {
+            conn: Some("dev-mysql".into()),
+            connection: None,
+            sql: Some("SELECT * FROM users WHERE name = :name LIMIT :limit".into()),
+            file: None,
+            schema: None,
+            params: vec![r"name=a\' OR 1=1 -- ".into(), "limit=10".into()],
+            max_rows: None,
+            page: None,
+            size: None,
+            confirm_unscoped: false,
+            confirm_prod: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    handle_sql_exec(
+        &ctx,
+        &SqlExecArgs {
+            conn: Some("dev-mysql".into()),
+            connection: None,
+            sql: Some("UPDATE users SET note = :name WHERE id = :limit".into()),
+            file: None,
+            schema: None,
+            params: vec![r"name=a\' OR 1=1 -- ".into(), "limit=10".into()],
+            delimiter: None,
+            max_rows: None,
+            page: None,
+            size: None,
+            confirm_unscoped: false,
+            allow_large_script: false,
+            confirm_prod: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    server_task.await.unwrap();
+}
+
+#[test]
+fn bug29_api_path_traversal_and_history_permissions() {
+    // Path traversal rejection (raw, percent-encoded, backslash, whitespace/control chars)
+    for bad in [
+        "/api/../mcp",
+        "/api/connections/../../mcp",
+        "/api/%2e%2e/mcp",
+        "/api/%2E%2E%2Fmcp",
+        "/api/foo/..",
+        r"/api/foo\..\mcp",
+        "/api/connections\r\nX-Injected: 1",
+    ] {
+        let err = validate_relative_api_path(bad).unwrap_err();
+        assert_eq!(err.code, "INVALID_API_PATH", "expected rejection for {bad}");
+    }
+    // Query params containing `..` remain valid
+    assert!(validate_relative_api_path("/api/connections?filter=a..b").is_ok());
+
+    // History file saved with 0600 permissions on Unix
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("history-perms");
+        let nested = dir.join("cfg");
+        let hist_path = nested.join("history.txt");
+        let mut editor = rustyline::DefaultEditor::new().unwrap();
+        let _ = editor.add_history_entry("SELECT 1;");
+        save_history_secure(&mut editor, &hist_path);
+        let file_mode = fs::metadata(&hist_path).unwrap().permissions().mode() & 0o777;
+        let dir_mode = fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "history.txt must be 0600, got {file_mode:o}");
+        assert_eq!(dir_mode, 0o700, "config dir must be 0700, got {dir_mode:o}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn bug30_repl_statement_complete_and_readonly_detection() {
+    // Dollar-quoted strings, MySQL \', and backtick identifiers
+    assert!(!sql_statement_complete("CREATE FUNCTION f() RETURNS INT AS $$\nBEGIN\n  RETURN 1;"));
+    assert!(sql_statement_complete(
+        "CREATE FUNCTION f() RETURNS INT AS $$\nBEGIN\n  RETURN 1;\nEND;\n$$ LANGUAGE plpgsql;"
+    ));
+    assert!(!sql_statement_complete("SELECT $tag$中文 ; 未闭合"));
+    assert!(sql_statement_complete("SELECT $tag$中文 ; 已闭合$tag$;"));
+    assert!(!sql_statement_complete(r"SELECT 'it\'s ; incomplete"));
+    assert!(sql_statement_complete(r"SELECT 'it\'s ; complete';"));
+    assert!(sql_statement_complete(r"SELECT 'trailing\\';"));
+    assert!(!sql_statement_complete("SELECT `col;name` FROM t"));
+    assert!(sql_statement_complete("SELECT `col;name` FROM t;"));
+
+    // Leading comments still recognized as read-only SELECT
+    assert!(is_readonly_sql_statement("-- leading comment\nSELECT 1"));
+    assert!(is_readonly_sql_statement("/* block comment */\n-- line\nSELECT * FROM users"));
+    assert!(is_readonly_sql_statement("SELECT REPLACE(name, 'a', 'b') FROM users"));
+    assert!(is_readonly_sql_statement("EXPLAIN SELECT * FROM users"));
+    assert!(is_readonly_sql_statement("EXPLAIN (ANALYZE false) DELETE FROM users"));
+
+    // Data-modifying CTE, EXPLAIN ANALYZE DML, FOR UPDATE, and multi-statement writes rejected
+    assert!(!is_readonly_sql_statement(
+        "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d"
+    ));
+    assert!(!is_readonly_sql_statement(
+        "WITH u AS (UPDATE users SET status = 'X' RETURNING *) SELECT * FROM u"
+    ));
+    assert!(!is_readonly_sql_statement(
+        "WITH ins AS (INSERT INTO logs VALUES (1) RETURNING *) SELECT * FROM ins"
+    ));
+    assert!(!is_readonly_sql_statement("EXPLAIN ANALYZE DELETE FROM users"));
+    assert!(!is_readonly_sql_statement(
+        "EXPLAIN (ANALYZE, BUFFERS) UPDATE users SET a = 1"
+    ));
+    assert!(!is_readonly_sql_statement("SELECT 1; DELETE FROM users"));
+    assert!(!is_readonly_sql_statement("SELECT * FROM users FOR UPDATE"));
 }

@@ -1,4 +1,5 @@
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -8,8 +9,8 @@ use crate::cli::{
 };
 use crate::client::RequestOptions;
 use crate::commands::{
-    CommandContext, bind_sql_params, parse_sql_params, read_sql_input, resolve_conn_arg,
-    resolve_connection,
+    CommandContext, bind_sql_params, bind_sql_params_for_db, params_to_json_map, parse_sql_params,
+    read_sql_input, resolve_conn_arg, resolve_connection,
 };
 use crate::errors::{CliError, CliResult};
 use crate::format::{format_key_value, format_tabular};
@@ -32,11 +33,11 @@ pub async fn handle_sql_query(ctx: &CommandContext, args: &SqlQueryArgs) -> CliR
     let conn_ref = resolve_conn_arg(args.conn.as_deref(), args.connection.as_deref())?;
     let raw_sql = read_sql_input(args.sql.as_deref(), args.file.as_deref(), true)?;
     let params = parse_sql_params(&args.params)?;
-    let sql = bind_sql_params(&raw_sql, &params);
-    execute_sql_query_inner(
+    execute_sql_query_with_params(
         ctx,
         &conn_ref,
-        &sql,
+        &raw_sql,
+        if params.is_empty() { None } else { Some(&params) },
         args.schema.as_deref(),
         args.max_rows,
         args.page,
@@ -57,6 +58,32 @@ pub async fn execute_sql_query_inner(
     size: Option<usize>,
     confirm_prod: Option<&str>,
 ) -> CliResult<()> {
+    execute_sql_query_with_params(
+        ctx,
+        conn_ref,
+        sql,
+        None,
+        schema,
+        max_rows,
+        page,
+        size,
+        confirm_prod,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_sql_query_with_params(
+    ctx: &CommandContext,
+    conn_ref: &str,
+    sql: &str,
+    params: Option<&BTreeMap<String, String>>,
+    schema: Option<&str>,
+    max_rows: Option<usize>,
+    page: Option<usize>,
+    size: Option<usize>,
+    confirm_prod: Option<&str>,
+) -> CliResult<()> {
     let connection = resolve_connection(&ctx.client, conn_ref).await?;
     let execution_id = Uuid::new_v4().to_string();
 
@@ -64,6 +91,11 @@ pub async fn execute_sql_query_inner(
     body.insert("connectionId".into(), json!(connection.id));
     body.insert("sql".into(), json!(sql));
     body.insert("executionId".into(), json!(execution_id));
+    if let Some(p) = params
+        && !p.is_empty()
+    {
+        body.insert("params".into(), Value::Object(params_to_json_map(p)));
+    }
     if let Some(s) = schema {
         body.insert("schemaName".into(), json!(s));
     }
@@ -97,9 +129,8 @@ pub async fn handle_sql_exec(ctx: &CommandContext, args: &SqlExecArgs) -> CliRes
     let conn_ref = resolve_conn_arg(args.conn.as_deref(), args.connection.as_deref())?;
     let raw_sql = read_sql_input(args.sql.as_deref(), args.file.as_deref(), true)?;
     let params = parse_sql_params(&args.params)?;
-    let sql = bind_sql_params(&raw_sql, &params);
 
-    if args.file.is_none() && is_bare_tx_control(&sql) {
+    if args.file.is_none() && is_bare_tx_control(&raw_sql) {
         return Err(CliError::usage(
             "TRANSACTION_ID_REQUIRED",
             "Use `zql sql tx begin`, `zql sql tx exec`, and `zql sql tx commit|rollback` for manual transactions.",
@@ -111,7 +142,6 @@ pub async fn handle_sql_exec(ctx: &CommandContext, args: &SqlExecArgs) -> CliRes
 
     let mut body = Map::new();
     body.insert("connectionId".into(), json!(connection.id));
-    body.insert("sql".into(), json!(sql));
     body.insert("executionId".into(), json!(execution_id));
     body.insert(
         "unscopedMutationConfirmed".into(),
@@ -135,6 +165,8 @@ pub async fn handle_sql_exec(ctx: &CommandContext, args: &SqlExecArgs) -> CliRes
     opts.production_confirmation = args.confirm_prod.clone();
 
     if args.file.is_some() {
+        let bound_sql = bind_sql_params_for_db(&raw_sql, &params, Some(&connection.db_type));
+        body.insert("sql".into(), json!(bound_sql));
         if let Some(delim) = &args.delimiter {
             body.insert("delimiterMode".into(), json!("CUSTOM"));
             body.insert("delimiter".into(), json!(delim));
@@ -149,6 +181,10 @@ pub async fn handle_sql_exec(ctx: &CommandContext, args: &SqlExecArgs) -> CliRes
         return Ok(());
     }
 
+    body.insert("sql".into(), json!(raw_sql));
+    if !params.is_empty() {
+        body.insert("params".into(), Value::Object(params_to_json_map(&params)));
+    }
     opts.json_body = Some(Value::Object(body));
     let result: SqlResultDto = ctx.client.request_json("/api/sql/execute", &opts).await?;
     render_sql_result(ctx, &result);
@@ -190,15 +226,21 @@ pub async fn handle_sql_explain(ctx: &CommandContext, args: &SqlExplainArgs) -> 
     let conn_ref = resolve_conn_arg(args.conn.as_deref(), args.connection.as_deref())?;
     let raw_sql = read_sql_input(args.sql.as_deref(), args.file.as_deref(), true)?;
     let params = parse_sql_params(&args.params)?;
-    let sql = bind_sql_params(&raw_sql, &params);
-    execute_sql_explain_inner(
-        ctx,
-        &conn_ref,
-        &sql,
-        args.schema.as_deref(),
-        args.confirm_prod.as_deref(),
-    )
-    .await
+    let connection = resolve_connection(&ctx.client, &conn_ref).await?;
+    let sql = bind_sql_params_for_db(&raw_sql, &params, Some(&connection.db_type));
+    let mut body = Map::new();
+    body.insert("connectionId".into(), json!(connection.id));
+    body.insert("sql".into(), json!(sql));
+    if let Some(s) = args.schema.as_deref() {
+        body.insert("schemaName".into(), json!(s));
+    }
+    let mut opts = RequestOptions::post();
+    opts.json_body = Some(Value::Object(body));
+    opts.production_confirmation = args.confirm_prod.clone();
+
+    let result: SqlResultDto = ctx.client.request_json("/api/sql/explain", &opts).await?;
+    render_sql_result(ctx, &result);
+    Ok(())
 }
 
 pub async fn execute_sql_explain_inner(

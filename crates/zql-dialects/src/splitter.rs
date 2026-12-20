@@ -26,6 +26,22 @@ pub struct SqlSplitter;
 
 impl SqlSplitter {
     pub fn split(sql: &str, db_type: DbType, custom_delimiter: Option<&str>) -> Vec<SqlStatementSpan> {
+        Self::split_inner(sql, db_type, custom_delimiter, false)
+    }
+
+    /// Split SQL into individual statements for safety classification.
+    /// Unlike `split`, SQL Server batches are also split on top-level `;` (in addition to `GO`)
+    /// while still respecting strings, comments, and `[...]` identifiers.
+    pub fn split_for_classification(sql: &str, db_type: DbType) -> Vec<SqlStatementSpan> {
+        Self::split_inner(sql, db_type, None, true)
+    }
+
+    fn split_inner(
+        sql: &str,
+        db_type: DbType,
+        custom_delimiter: Option<&str>,
+        split_sqlserver_semicolons: bool,
+    ) -> Vec<SqlStatementSpan> {
         let mut out = Vec::new();
         let bytes = sql.as_bytes();
         let len = bytes.len();
@@ -39,6 +55,8 @@ impl SqlSplitter {
         let is_sqlserver = db_type == DbType::SqlServer && custom_delimiter.is_none();
         let is_oracle_family = db_type.is_oracle_family() && custom_delimiter.is_none();
         let is_mysql_family = db_type.is_mysql_compatible();
+        let backslash_escapes_quote = is_mysql_family || db_type == DbType::ClickHouse;
+        let supports_dollar_quote = matches!(db_type, DbType::PostgreSql | DbType::H2);
 
         let line_starts = compute_line_starts(sql);
 
@@ -139,10 +157,18 @@ impl SqlSplitter {
             // Block comment `/* ... */`
             if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
                 i += 2;
-                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                let mut closed = false;
+                while i + 1 < len {
+                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        i += 2;
+                        closed = true;
+                        break;
+                    }
                     i += 1;
                 }
-                i = (i + 2).min(len);
+                if !closed {
+                    i = len;
+                }
                 continue;
             }
 
@@ -164,8 +190,9 @@ impl SqlSplitter {
             if b == b'\'' {
                 i += 1;
                 while i < len {
-                    if bytes[i] == b'\\' && is_mysql_family && i + 1 < len {
-                        i += 2;
+                    if bytes[i] == b'\\' && backslash_escapes_quote && i + 1 < len {
+                        let next_len = sql[i + 1..].chars().next().map_or(0, char::len_utf8);
+                        i += 1 + next_len;
                         continue;
                     }
                     if bytes[i] == b'\'' {
@@ -176,7 +203,8 @@ impl SqlSplitter {
                         i += 1;
                         break;
                     }
-                    i += 1;
+                    let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                    i += ch_len;
                 }
                 last_non_ws_end = i;
                 continue;
@@ -195,7 +223,8 @@ impl SqlSplitter {
                         i += 1;
                         break;
                     }
-                    i += 1;
+                    let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                    i += ch_len;
                 }
                 last_non_ws_end = i;
                 continue;
@@ -213,30 +242,36 @@ impl SqlSplitter {
                         i += 1;
                         break;
                     }
-                    i += 1;
+                    let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                    i += ch_len;
                 }
                 last_non_ws_end = i;
                 continue;
             }
 
-            // PostgreSQL dollar-quoted string `$tag$...$tag$`
-            if b == b'$'
-                && let Some(tag_end) = match_dollar_tag(bytes, i) {
-                    let tag = &bytes[i..=tag_end];
-                    i = tag_end + 1;
-                    while i + tag.len() <= len {
-                        if &bytes[i..i + tag.len()] == tag {
-                            i += tag.len();
-                            break;
-                        }
-                        i += 1;
+            // PostgreSQL / H2 dollar-quoted string `$tag$...$tag$`
+            if supports_dollar_quote
+                && b == b'$'
+                && let Some(tag_end) = match_dollar_tag(bytes, i)
+            {
+                let tag = &bytes[i..=tag_end];
+                i = tag_end + 1;
+                let mut found_end = None;
+                while i + tag.len() <= len {
+                    if &bytes[i..i + tag.len()] == tag {
+                        found_end = Some(i + tag.len());
+                        break;
                     }
-                    last_non_ws_end = i;
-                    continue;
+                    i += 1;
                 }
+                i = found_end.unwrap_or(len);
+                last_non_ws_end = i;
+                continue;
+            }
 
             // Check statement delimiter (not active inside SQL Server default GO mode or Oracle PL/SQL blocks)
-            let split_on_delim = !is_sqlserver && !(is_oracle_family && in_plsql_block && delimiter == ";");
+            let split_on_delim = (!is_sqlserver || split_sqlserver_semicolons)
+                && !(is_oracle_family && in_plsql_block && delimiter == ";");
             if split_on_delim && sql[i..].starts_with(&delimiter) {
                 if let Some(st) = stmt_start.take() {
                     push_stmt(&mut out, st, last_non_ws_end);
@@ -285,7 +320,7 @@ fn looks_like_plsql_block(head: &str) -> bool {
     false
 }
 
-fn match_dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
+pub(crate) fn match_dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
     if bytes.get(start) != Some(&b'$') {
         return None;
     }
@@ -294,6 +329,9 @@ fn match_dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
         let b = bytes[j];
         if b == b'$' {
             return Some(j);
+        }
+        if j == start + 1 && b.is_ascii_digit() {
+            return None;
         }
         if !(b.is_ascii_alphanumeric() || b == b'_') {
             return None;
@@ -389,5 +427,41 @@ mod tests {
         assert_eq!(stmts.len(), 2);
         assert!(stmts[0].sql.contains("NULL;"));
         assert_eq!(stmts[1].sql, "SELECT 1 FROM DUAL");
+    }
+
+    #[test]
+    fn unterminated_dollar_quote_and_non_pg_dollar_with_utf8_never_panics() {
+        // BUG-11a: unterminated PG dollar-quote ending with multi-byte UTF-8
+        let pg_stmts = SqlSplitter::split("SELECT $$中", DbType::PostgreSql, None);
+        assert_eq!(pg_stmts.len(), 1);
+        assert_eq!(pg_stmts[0].sql, "SELECT $$中");
+
+        let pg_tag = SqlSplitter::split("SELECT $body$中文测试", DbType::PostgreSql, None);
+        assert_eq!(pg_tag.len(), 1);
+
+        // Non-PG dialects must not treat $tag$ as dollar-quoting
+        for db in [DbType::MySql, DbType::MariaDb, DbType::Oracle, DbType::SqlServer, DbType::Sqlite, DbType::ClickHouse] {
+            let stmts = SqlSplitter::split("SELECT $tag$中文; SELECT 2;", db, None);
+            assert!(!stmts.is_empty());
+        }
+
+        // MySQL backslash escape before multi-byte UTF-8 char
+        let mysql_utf8 = SqlSplitter::split("SELECT '\\中'; SELECT 2;", DbType::MySql, None);
+        assert_eq!(mysql_utf8.len(), 2);
+    }
+
+    #[test]
+    fn split_for_classification_splits_sqlserver_semicolons_safely() {
+        let sql = "SELECT 'a;b' AS [c;d] -- ; comment\n; DELETE FROM dbo.orders; /* ; */ SELECT 2";
+        // Default split preserves GO batching
+        let go_batches = SqlSplitter::split(sql, DbType::SqlServer, None);
+        assert_eq!(go_batches.len(), 1);
+
+        // Classification split splits top-level semicolons without breaking strings/comments/brackets
+        let cls_stmts = SqlSplitter::split_for_classification(sql, DbType::SqlServer);
+        assert_eq!(cls_stmts.len(), 3);
+        assert!(cls_stmts[0].sql.contains("'a;b'"));
+        assert_eq!(cls_stmts[1].sql, "DELETE FROM dbo.orders");
+        assert_eq!(cls_stmts[2].sql, "SELECT 2");
     }
 }

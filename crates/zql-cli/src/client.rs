@@ -347,7 +347,7 @@ impl ApiClient {
 
         // Custom gateway headers from profile with env:VAR expansion
         for (k, raw_v) in &self.instance.headers {
-            let expanded = expand_header_value(raw_v, &self.env);
+            let expanded = expand_header_value(raw_v, &self.env)?;
             let name = HeaderName::from_bytes(k.as_bytes()).map_err(|_| {
                 CliError::usage("INVALID_HEADER", format!("Invalid header name: '{k}'."))
             })?;
@@ -360,19 +360,6 @@ impl ApiClient {
             map.insert(name, value);
         }
 
-        // Gateway Basic Auth
-        if let Some(basic) = &self.instance.basic_auth {
-            let password = self
-                .env
-                .get(&basic.password_env)
-                .map(String::as_str)
-                .unwrap_or("");
-            let encoded = BASE64.encode(format!("{}:{password}", basic.username));
-            if let Ok(val) = HeaderValue::from_str(&format!("Basic {encoded}")) {
-                map.insert(AUTHORIZATION, val);
-            }
-        }
-
         // PAT auth: never send PAT when authMode == DISABLED
         let auth_disabled = self
             .system_info
@@ -381,12 +368,41 @@ impl ApiClient {
             .and_then(|g| g.as_ref().map(|i| i.auth_mode == "DISABLED"))
             .unwrap_or(false);
 
+        let will_send_pat = !auth_disabled && options.include_auth && self.instance.token.is_some();
+        if self.instance.basic_auth.is_some() && will_send_pat {
+            return Err(CliError::usage(
+                "CONFLICTING_AUTH_HEADERS",
+                "Profile configures both Basic Auth and a Personal Access Token, which conflict on the HTTP Authorization header. Remove one (`zql profile set <name> --clear-basic-auth` or `zql logout`), or pass gateway credentials via a custom header (`--header`).",
+            ));
+        }
+
+        // Gateway Basic Auth (require non-empty password env var)
+        if let Some(basic) = &self.instance.basic_auth {
+            let password = self
+                .env
+                .get(&basic.password_env)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    CliError::usage(
+                        "MISSING_ENV_VAR",
+                        format!(
+                            "Basic auth password environment variable '{}' is not set or empty.",
+                            basic.password_env
+                        ),
+                    )
+                })?;
+            let encoded = BASE64.encode(format!("{}:{password}", basic.username));
+            if let Ok(val) = HeaderValue::from_str(&format!("Basic {encoded}")) {
+                map.insert(AUTHORIZATION, val);
+            }
+        }
+
         if auth_disabled {
             map.insert(
                 HeaderName::from_static("x-user"),
                 HeaderValue::from_static("admin"),
             );
-        } else if options.include_auth
+        } else if will_send_pat
             && let Some(token) = &self.instance.token
             && let Ok(val) = HeaderValue::from_str(&format!("Bearer {token}"))
         {
@@ -402,7 +418,7 @@ impl ApiClient {
 
         // Per-request custom headers (with env:VAR expansion)
         for (k, raw_v) in &options.headers {
-            let expanded = expand_header_value(raw_v, &self.env);
+            let expanded = expand_header_value(raw_v, &self.env)?;
             let name = HeaderName::from_bytes(k.as_bytes()).map_err(|_| {
                 CliError::usage("INVALID_HEADER", format!("Invalid header name: '{k}'."))
             })?;

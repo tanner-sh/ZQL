@@ -164,11 +164,62 @@ fn save_logged_in_profile(
     })
 }
 
+#[cfg(unix)]
+struct TerminalEchoGuard {
+    disabled: bool,
+}
+
+#[cfg(unix)]
+impl TerminalEchoGuard {
+    fn disable_echo() -> Self {
+        if !io::stdin().is_terminal() {
+            return Self { disabled: false };
+        }
+        let ok = run_stty("-echo");
+        Self { disabled: ok }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TerminalEchoGuard {
+    fn drop(&mut self) {
+        if self.disabled {
+            let _ = run_stty("echo");
+        }
+    }
+}
+
+#[cfg(unix)]
+fn run_stty(arg: &str) -> bool {
+    use std::process::{Command, Stdio};
+    let try_bin = |bin: &str| {
+        Command::new(bin)
+            .arg(arg)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    try_bin("/bin/stty") || try_bin("stty")
+}
+
 fn prompt_token() -> CliResult<String> {
     eprint!("Paste Personal Access Token (zql_pat_*): ");
     let _ = io::stderr().flush();
+    #[cfg(unix)]
+    let echo_guard = TerminalEchoGuard::disable_echo();
     let mut line = String::new();
-    io::stdin().read_line(&mut line).map_err(|err| {
+    let read_res = io::stdin().read_line(&mut line);
+    #[cfg(unix)]
+    let was_disabled = echo_guard.disabled;
+    #[cfg(unix)]
+    drop(echo_guard);
+    #[cfg(unix)]
+    if was_disabled {
+        eprintln!();
+    }
+    read_res.map_err(|err| {
         CliError::usage(
             "STDIN_READ_FAILED",
             format!("Failed to read token input: {err}"),
