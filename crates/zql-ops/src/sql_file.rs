@@ -275,10 +275,11 @@ impl StreamingSqlFileReader {
 
         // Handle top-level batch directives (`DELIMITER`, SQL Server `GO`, Oracle `/`)
         if self.at_top_level() {
+            let trimmed_bytes = trimmed.as_bytes();
             if self.buf.trim().is_empty()
-                && trimmed.len() >= 10
-                && trimmed[..9].eq_ignore_ascii_case("DELIMITER")
-                && trimmed.as_bytes()[9].is_ascii_whitespace()
+                && trimmed_bytes.len() >= 10
+                && trimmed_bytes[..9].eq_ignore_ascii_case(b"DELIMITER")
+                && trimmed_bytes[9].is_ascii_whitespace()
             {
                 let new_delim = trimmed[9..].trim();
                 if !new_delim.is_empty() {
@@ -599,6 +600,24 @@ impl SqlFileExecutionService {
         let file_size = meta.len() as i64;
         let (checksum, charset) = compute_file_checksum_and_charset(path)?;
 
+        // Streaming pre-flight scan for unscoped UPDATE/DELETE BEFORE opening a DB session or
+        // executing any statement (prevents partial AUTOCOMMIT execution and returns HTTP 409).
+        if !req.unscoped_mutation_confirmed {
+            let (mut preflight_reader, _) =
+                StreamingSqlFileReader::open(path, profile.db_type, req.delimiter.as_deref())?;
+            let mut unscoped = Vec::new();
+            while let Some(stmt) = preflight_reader.next_statement()? {
+                if has_unscoped_mutation_in_stmt(&stmt.sql, profile.db_type) {
+                    if unscoped.len() < 20 {
+                        unscoped.push(stmt.sql.chars().take(500).collect());
+                    } else {
+                        break;
+                    }
+                }
+            }
+            ExecutionGuard::check_unscoped_mutations(&unscoped, req.unscoped_mutation_confirmed)?;
+        }
+
         let actor = req.actor.as_deref().unwrap_or("desktop");
         let now = Utc::now().to_rfc3339();
         let initial = SqlFileExecutionRecord {
@@ -640,7 +659,7 @@ impl SqlFileExecutionService {
         let mut rec = self.store.create_sql_file_execution(&initial)?;
 
         let op_id = format!("sqlfile:{}", rec.id);
-        let op_guard = self
+        let op_guard = match self
             .coordinator
             .register_guarded(
                 &op_id,
@@ -649,32 +668,80 @@ impl SqlFileExecutionService {
                 &req.file_name,
                 file_size.max(1) as u64,
             )
-            .await?;
+            .await
+        {
+            Ok(g) => g,
+            Err(err) => {
+                rec.status = "FAILED".into();
+                rec.phase = Some("FINISHED".into());
+                rec.finished_at = Some(Utc::now().to_rfc3339());
+                rec.message = Some(err.message.clone());
+                let _ = self.store.update_sql_file_execution(&rec);
+                return Err(err);
+            }
+        };
         let cancel = op_guard.cancel_token();
 
-        let (session, _tunnel) = self.engine.pools.open_dedicated(profile.id).await?;
-        let use_tx = req.transaction_mode == ScriptTransactionMode::Script;
-        if use_tx {
-            session.begin_transaction().await?;
+        let setup_res: ZqlResult<(_, _, StreamingSqlFileReader)> = async {
+            let (session, tunnel) = self.engine.pools.open_dedicated(profile.id).await?;
+            let use_tx = req.transaction_mode == ScriptTransactionMode::Script;
+            if use_tx {
+                session.begin_transaction().await?;
+            }
+            let (stream_reader, _) =
+                StreamingSqlFileReader::open(path, profile.db_type, req.delimiter.as_deref())?;
+            Ok((session, tunnel, stream_reader))
         }
+        .await;
 
-        let (mut stream_reader, _) =
-            StreamingSqlFileReader::open(path, profile.db_type, req.delimiter.as_deref())?;
+        let (session, _tunnel, mut stream_reader) = match setup_res {
+            Ok(v) => v,
+            Err(err) => {
+                rec.status = "FAILED".into();
+                rec.phase = Some("FINISHED".into());
+                rec.finished_at = Some(Utc::now().to_rfc3339());
+                rec.message = Some(err.message.clone());
+                let _ = self.store.update_sql_file_execution(&rec);
+                op_guard.finish();
+                let _ = self.store.append_audit_log(&NewAuditEvent {
+                    actor: actor.into(),
+                    action: "SQL_FILE_FAILED".into(),
+                    connection_id: Some(profile.id),
+                    target: Some(format!("connection:{} file:{}", profile.id, req.file_name)),
+                    detail: rec.message.clone(),
+                    ..Default::default()
+                });
+                return Err(err);
+            }
+        };
+        let use_tx = req.transaction_mode == ScriptTransactionMode::Script;
 
         let mut processed_bytes: i64 = 0;
         let mut stmt_done: i64 = 0;
         let mut failed = false;
 
-        while let Some(stmt) = stream_reader.next_statement()? {
+        loop {
+            let next_stmt = match stream_reader.next_statement() {
+                Ok(opt) => opt,
+                Err(err) => {
+                    failed = true;
+                    rec.message = Some(err.message);
+                    break;
+                }
+            };
+            let Some(stmt) = next_stmt else {
+                break;
+            };
             if cancel.is_cancelled() {
                 rec.cancel_requested = true;
                 break;
             }
             processed_bytes = stmt.processed_bytes;
 
-            // Enforce unscoped mutation guard on EVERY statement (including trailing buffer flush!)
-            let cls = SqlClassifier::classify(&stmt.sql, profile.db_type);
-            if cls.is_unscoped_mutation && !req.unscoped_mutation_confirmed {
+            // Defense-in-depth check in case file was modified on disk after preflight scan
+            if has_unscoped_mutation_in_stmt(&stmt.sql, profile.db_type)
+                && !req.unscoped_mutation_confirmed
+            {
                 failed = true;
                 rec.failed_start_line = Some(stmt.start_line);
                 rec.failed_end_line = Some(stmt.end_line);
@@ -709,8 +776,11 @@ impl SqlFileExecutionService {
                 let _ = session.rollback_transaction().await;
                 rec.rollback_count += 1;
                 rec.transaction_outcome = Some("ROLLED_BACK".into());
+            } else if let Err(err) = session.commit_transaction().await {
+                failed = true;
+                rec.message = Some(format!("提交 SQL 文件事务失败：{}", err.message));
+                rec.transaction_outcome = Some("COMMIT_FAILED".into());
             } else {
-                session.commit_transaction().await?;
                 rec.commit_count += 1;
                 rec.transaction_outcome = Some("COMMITTED".into());
             }
@@ -832,7 +902,7 @@ impl SqlFileExecutionService {
         let mut cmd_job = self.store.create_sql_command_job(rec.id, on_error)?;
 
         let op_id = format!("cmd:{}", rec.id);
-        let op_guard = self
+        let op_guard = match self
             .coordinator
             .register_guarded(
                 &op_id,
@@ -841,10 +911,32 @@ impl SqlFileExecutionService {
                 "命令窗口",
                 spans.len() as u64,
             )
-            .await?;
+            .await
+        {
+            Ok(g) => g,
+            Err(err) => {
+                rec.status = "FAILED".into();
+                rec.phase = Some("FINISHED".into());
+                rec.finished_at = Some(Utc::now().to_rfc3339());
+                rec.message = Some(err.message.clone());
+                let _ = self.store.update_sql_file_execution(&rec);
+                return Err(err);
+            }
+        };
         let cancel = op_guard.cancel_token();
 
-        let (session, _tunnel) = self.engine.pools.open_dedicated(profile.id).await?;
+        let (session, _tunnel) = match self.engine.pools.open_dedicated(profile.id).await {
+            Ok(v) => v,
+            Err(err) => {
+                rec.status = "FAILED".into();
+                rec.phase = Some("FINISHED".into());
+                rec.finished_at = Some(Utc::now().to_rfc3339());
+                rec.message = Some(err.message.clone());
+                let _ = self.store.update_sql_file_execution(&rec);
+                op_guard.finish();
+                return Err(err);
+            }
+        };
         let mut done = 0i64;
         let mut failed_count = 0i64;
 
@@ -939,6 +1031,20 @@ impl SqlFileExecutionService {
             logs,
         })
     }
+}
+
+fn has_unscoped_mutation_in_stmt(sql: &str, db_type: DbType) -> bool {
+    if SqlClassifier::classify(sql, db_type).is_unscoped_mutation {
+        return true;
+    }
+    if db_type == DbType::SqlServer {
+        for sub in SqlSplitter::split(sql, db_type, Some(";")) {
+            if SqlClassifier::classify(&sub.sql, db_type).is_unscoped_mutation {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn compute_file_checksum_and_charset(path: &Path) -> ZqlResult<(String, String)> {

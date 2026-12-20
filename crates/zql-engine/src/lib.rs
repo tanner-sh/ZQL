@@ -18,8 +18,8 @@ pub use design::{
     MySqlTablePropertiesChange, TableDesignResponse, TableDesignService, TableLifecycleAction,
 };
 pub use drivers::{
-    open_session, parse_endpoint, rewrite_url_for_tunnel, ConnectParams, DatabaseServerInfo,
-    DbSession, ParsedEndpoint, RawObjectSummary, RawQueryResult,
+    open_session, parse_endpoint, rewrite_url_for_tunnel, uses_postgres_wire_protocol,
+    ConnectParams, DatabaseServerInfo, DbSession, ParsedEndpoint, RawObjectSummary, RawQueryResult,
 };
 pub use import::{DataImportService, ImportFormat, ImportRequest, ImportResult};
 pub use metadata::{
@@ -1374,6 +1374,192 @@ mod tests {
         let overview = hub.pools.overview().await;
         let stats = overview.pools.iter().find(|p| p.connection_id == conn.id).unwrap();
         assert_eq!(stats.idle, 0);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn qa_regressions_bug02_bug13_bug14_bug25_bug28() {
+        let hub = Arc::new(make_hub());
+        let (url, path) = temp_sqlite_url("qa_regressions");
+        let conn = create_sqlite_conn(&hub, "qa-rw", &url, Environment::Dev, false);
+        let ro_conn = create_sqlite_conn(&hub, "qa-ro", &url, Environment::Dev, true);
+
+        hub.sql
+            .execute_script(&SqlScriptRequest {
+                connection_id: conn.id,
+                script: "CREATE TABLE orders (id INTEGER PRIMARY KEY, note TEXT);\n\
+                         INSERT INTO orders VALUES (1, 'a'), (2, 'b');"
+                    .into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // BUG-02: Multi-statement batch `SELECT 1; DELETE FROM orders` blocked in query, readonly execute, and unscoped execute
+        let (ms_cls, ms_unscoped, ms_cnt) =
+            sql::classify_sql_batch("SELECT 1; DELETE FROM dbo.orders", DbType::SqlServer);
+        assert_eq!(ms_cnt, 2);
+        assert!(!ms_cls.readonly_safe);
+        assert_eq!(ms_cls.kind, zql_core::StatementKind::Mutation);
+        assert!(ms_cls.is_unscoped_mutation);
+        assert_eq!(ms_unscoped.len(), 1);
+
+        let err_ro_query = hub
+            .sql
+            .execute(
+                &SqlExecuteRequest {
+                    connection_id: conn.id,
+                    sql: "SELECT 1; DELETE FROM orders".into(),
+                    ..Default::default()
+                },
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_ro_query.code, ErrorCode::ReadonlyQueryRequired);
+
+        let err_ro_conn = hub
+            .sql
+            .execute(
+                &SqlExecuteRequest {
+                    connection_id: ro_conn.id,
+                    sql: "SELECT 1; DELETE FROM orders".into(),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_ro_conn.code, ErrorCode::ReadonlyConnection);
+
+        let err_unscoped = hub
+            .sql
+            .execute(
+                &SqlExecuteRequest {
+                    connection_id: conn.id,
+                    sql: "SELECT 1; DELETE FROM orders".into(),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_unscoped.code, ErrorCode::UnscopedMutationConfirmationRequired);
+
+        // BUG-13: SQL format import enforces unscoped mutation guard & invalidates metadata cache on DDL
+        let before_objs = hub.metadata.list_all_objects(conn.id, None).await.unwrap();
+        assert!(!before_objs.iter().any(|o| o.name == "imported_ddl_tbl"));
+
+        let err_imp_unscoped = hub
+            .import
+            .execute_import(&ImportRequest {
+                connection_id: conn.id,
+                schema_name: None,
+                table_name: "orders".into(),
+                format: ImportFormat::Sql,
+                conflict_mode: ImportConflictMode::Insert,
+                payload: b"DELETE FROM orders;".to_vec(),
+                production_confirmation: None,
+                actor: Some("tester".into()),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err_imp_unscoped.code, ErrorCode::UnscopedMutationConfirmationRequired);
+        // Verify rows survived intact
+        assert_eq!(hub.data_edit.count_rows(conn.id, None, "orders", 10).await.unwrap(), 2);
+
+        hub.import
+            .execute_import(&ImportRequest {
+                connection_id: conn.id,
+                schema_name: None,
+                table_name: "imported_ddl_tbl".into(),
+                format: ImportFormat::Sql,
+                conflict_mode: ImportConflictMode::Insert,
+                payload: b"CREATE TABLE imported_ddl_tbl (id INTEGER PRIMARY KEY);".to_vec(),
+                production_confirmation: None,
+                actor: Some("tester".into()),
+            })
+            .await
+            .unwrap();
+        let after_objs = hub.metadata.list_all_objects(conn.id, None).await.unwrap();
+        assert!(after_objs.iter().any(|o| o.name == "imported_ddl_tbl"));
+
+        // BUG-25: Concurrent begin_transaction TOCTOU — only 1 of 8 succeeds for the same (actor, connection_id)
+        let mut futs = Vec::new();
+        for _ in 0..8 {
+            let h = Arc::clone(&hub);
+            let cid = conn.id;
+            futs.push(tokio::spawn(async move {
+                h.sql.begin_transaction(cid, None, "race-actor", None).await
+            }));
+        }
+        let mut ok_txs = Vec::new();
+        let mut conflicts = 0usize;
+        for f in futs {
+            match f.await.unwrap() {
+                Ok(info) => ok_txs.push(info),
+                Err(e) if e.code == ErrorCode::TransactionAlreadyOpen => conflicts += 1,
+                Err(other) => panic!("unexpected tx error: {other:?}"),
+            }
+        }
+        assert_eq!(ok_txs.len(), 1);
+        assert_eq!(conflicts, 7);
+        assert!(hub.sql.active_transaction(conn.id, "race-actor").await.is_some());
+        hub.sql
+            .finish_transaction(&ok_txs[0].id, false, "race-actor")
+            .await
+            .unwrap();
+        assert!(hub.sql.active_transaction(conn.id, "race-actor").await.is_none());
+
+        // BUG-25: RAII execution guard cleans up on early borrow failure
+        let bad_conn = hub
+            .store
+            .create_connection(&ConnectionRequest {
+                name: "bad-oracle".into(),
+                db_type: DbType::Oracle,
+                jdbc_url: "jdbc:oracle:thin:@//localhost:1521/ORCL".into(),
+                username: "sys".into(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+        let _ = hub
+            .sql
+            .execute(
+                &SqlExecuteRequest {
+                    connection_id: bad_conn.id,
+                    sql: "SELECT 1 FROM DUAL".into(),
+                    execution_id: Some("raii-early-exit".into()),
+                    ..Default::default()
+                },
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(hub.executions.active_count(), 0);
+
+        // BUG-14: PooledSession drop outside Tokio runtime does not panic
+        let pooled_for_sync_drop = hub.pools.borrow(conn.id).await.unwrap();
+        std::thread::spawn(move || {
+            drop(pooled_for_sync_drop);
+        })
+        .join()
+        .expect("dropping PooledSession outside Tokio runtime must not panic");
+
+        // BUG-28 (H2-PG): uses_postgres_wire_protocol
+        assert!(uses_postgres_wire_protocol(DbType::PostgreSql, "jdbc:postgresql://h:5432/db"));
+        assert!(uses_postgres_wire_protocol(DbType::H2, "jdbc:postgresql://h:5435/db"));
+        assert!(uses_postgres_wire_protocol(DbType::H2, "postgresql://h:5435/db"));
+        assert!(!uses_postgres_wire_protocol(DbType::H2, "jdbc:h2:mem:test"));
+        assert!(!uses_postgres_wire_protocol(DbType::MySql, "jdbc:mysql://h:3306/db"));
 
         let _ = std::fs::remove_file(path);
     }

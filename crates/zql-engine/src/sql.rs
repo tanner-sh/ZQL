@@ -1,4 +1,4 @@
-use crate::drivers::DbSession;
+use crate::drivers::{uses_postgres_wire_protocol, DbSession};
 use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
 use crate::ssh::SshTunnelGuard;
@@ -9,13 +9,13 @@ use zql_core::{
     ScriptEofAction, ScriptTransactionMode, SqlResult, StatementKind, TableQuery,
 };
 use zql_dialects::{
-    DetailedStatementKind, DialectRegistry, SqlClassifier, SqlParameters, SqlResultPushdown,
-    SqlSplitter,
+    ClassifiedStatement, DetailedStatementKind, DialectRegistry, SqlClassifier, SqlParameters,
+    SqlResultPushdown, SqlSplitter,
 };
 use zql_store::{NewAuditEvent, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
@@ -144,7 +144,7 @@ pub struct SqlTransactionScriptResponse {
 /// Registry tracking active foreground SQL executions for cancellation by `execution_id`.
 #[derive(Default)]
 pub struct SqlExecutionRegistry {
-    tokens: std::sync::Mutex<HashMap<String, CancellationToken>>,
+    tokens: StdMutex<HashMap<String, CancellationToken>>,
 }
 
 /// 在执行 future 提前返回或被丢弃时也释放注册项。
@@ -160,6 +160,26 @@ impl Drop for ExecutionLease<'_> {
     }
 }
 
+/// RAII guard that guarantees `execution_id` is removed from `SqlExecutionRegistry` on drop
+/// (including early `?` returns, cancellations, or panics).
+pub struct ExecutionRegistrationGuard {
+    registry: Arc<SqlExecutionRegistry>,
+    execution_id: String,
+    token: CancellationToken,
+}
+
+impl ExecutionRegistrationGuard {
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.token.clone()
+    }
+}
+
+impl Drop for ExecutionRegistrationGuard {
+    fn drop(&mut self) {
+        self.registry.unregister_sync(&self.execution_id);
+    }
+}
+
 impl SqlExecutionRegistry {
     fn lock_tokens(&self) -> std::sync::MutexGuard<'_, HashMap<String, CancellationToken>> {
         self.tokens.lock().unwrap_or_else(|e| e.into_inner())
@@ -168,18 +188,49 @@ impl SqlExecutionRegistry {
     pub(crate) fn acquire<'a>(&'a self, id: &'a str) -> ZqlResult<ExecutionLease<'a>> {
         let mut active = self.lock_tokens();
         if active.contains_key(id) {
-            return Err(ZqlError::conflict(ErrorCode::SqlFileAlreadyRunning, "该执行编号正在使用。"));
+            return Err(ZqlError::conflict(
+                ErrorCode::SqlFileAlreadyRunning,
+                "该执行编号正在使用。",
+            ));
         }
         let token = CancellationToken::new();
-        active.insert(id.to_owned(),token.clone());
-        Ok(ExecutionLease { registry:self, id, token })
+        active.insert(id.to_owned(), token.clone());
+        Ok(ExecutionLease {
+            registry: self,
+            id,
+            token,
+        })
     }
 
     pub async fn register(&self, execution_id: &str) -> CancellationToken {
-        self.lock_tokens().entry(execution_id.to_string()).or_default().clone()
+        self.register_sync(execution_id)
+    }
+
+    pub fn register_sync(&self, execution_id: &str) -> CancellationToken {
+        self.lock_tokens()
+            .entry(execution_id.to_string())
+            .or_default()
+            .clone()
+    }
+
+    pub fn register_guard(
+        self: &Arc<Self>,
+        execution_id: impl Into<String>,
+    ) -> ExecutionRegistrationGuard {
+        let execution_id = execution_id.into();
+        let token = self.register_sync(&execution_id);
+        ExecutionRegistrationGuard {
+            registry: Arc::clone(self),
+            execution_id,
+            token,
+        }
     }
 
     pub async fn unregister(&self, execution_id: &str) {
+        self.unregister_sync(execution_id);
+    }
+
+    pub fn unregister_sync(&self, execution_id: &str) {
         self.lock_tokens().remove(execution_id);
     }
 
@@ -190,6 +241,130 @@ impl SqlExecutionRegistry {
             true
         } else {
             false
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.lock_tokens().len()
+    }
+}
+
+/// Split SQL into individual statements (including `;` splitting inside SQL Server batches)
+/// and classify every statement, returning the merged strictest classification, all unscoped
+/// mutation statements, and the total statement count (engine-layer defense-in-depth for BUG-02).
+pub(crate) fn classify_sql_batch(
+    sql: &str,
+    db_type: DbType,
+) -> (ClassifiedStatement, Vec<String>, usize) {
+    let initial_spans = SqlSplitter::split(sql, db_type, None);
+    let mut statements: Vec<String> = Vec::new();
+    if db_type == DbType::SqlServer {
+        for span in initial_spans {
+            let sub = SqlSplitter::split(&span.sql, db_type, Some(";"));
+            if sub.is_empty() {
+                statements.push(span.sql);
+            } else {
+                for s in sub {
+                    statements.push(s.sql);
+                }
+            }
+        }
+    } else {
+        statements.extend(initial_spans.into_iter().map(|s| s.sql));
+    }
+
+    let whole = SqlClassifier::classify(sql, db_type);
+    if statements.is_empty() {
+        let unscoped = if whole.is_unscoped_mutation {
+            vec![sql.to_string()]
+        } else {
+            vec![]
+        };
+        return (whole, unscoped, 0);
+    }
+
+    let mut worst_detailed = whole.detailed_kind;
+    let mut worst_kind = whole.kind;
+    let mut readonly_safe = whole.readonly_safe && statements.len() == 1;
+    let mut unscoped = Vec::new();
+    let mut routine_header = whole.routine_header.clone();
+
+    fn kind_rank(k: StatementKind) -> u8 {
+        match k {
+            StatementKind::Query => 0,
+            StatementKind::Unknown => 1,
+            StatementKind::Mutation => 2,
+            StatementKind::Ddl => 3,
+        }
+    }
+
+    fn detailed_rank(k: DetailedStatementKind) -> u8 {
+        match k {
+            DetailedStatementKind::Query => 0,
+            DetailedStatementKind::TransactionControl => 1,
+            DetailedStatementKind::RoutineCall => 2,
+            DetailedStatementKind::Other => 3,
+            DetailedStatementKind::Dml => 4,
+            DetailedStatementKind::Ddl => 5,
+        }
+    }
+
+    for stmt in &statements {
+        let c = SqlClassifier::classify(stmt, db_type);
+        if detailed_rank(c.detailed_kind) > detailed_rank(worst_detailed) {
+            worst_detailed = c.detailed_kind;
+        }
+        if kind_rank(c.kind) > kind_rank(worst_kind) {
+            worst_kind = c.kind;
+        }
+        if !c.readonly_safe {
+            readonly_safe = false;
+        }
+        if c.is_unscoped_mutation {
+            unscoped.push(stmt.clone());
+        }
+        if routine_header.is_none() && c.routine_header.is_some() {
+            routine_header = c.routine_header;
+        }
+    }
+    if whole.is_unscoped_mutation && unscoped.is_empty() {
+        unscoped.push(sql.to_string());
+    }
+
+    let merged = ClassifiedStatement {
+        detailed_kind: worst_detailed,
+        kind: worst_kind,
+        readonly_safe,
+        is_unscoped_mutation: !unscoped.is_empty(),
+        routine_header,
+    };
+    (merged, unscoped, statements.len())
+}
+
+enum TxOwnerEntry {
+    Starting,
+    Active(SqlTransactionInfo),
+}
+
+struct PendingTxSlotGuard {
+    owners: Arc<StdMutex<HashMap<(String, i64), TxOwnerEntry>>>,
+    key: (String, i64),
+    armed: bool,
+}
+
+impl PendingTxSlotGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingTxSlotGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut guard) = self.owners.lock()
+            && matches!(guard.get(&self.key), Some(TxOwnerEntry::Starting))
+        {
+            guard.remove(&self.key);
         }
     }
 }
@@ -229,6 +404,7 @@ pub struct SqlService {
     metadata: Arc<MetadataCacheService>,
     executions: Arc<SqlExecutionRegistry>,
     transactions: Arc<RwLock<HashMap<String, Arc<Mutex<ActiveTransaction>>>>>,
+    tx_owners: Arc<StdMutex<HashMap<(String, i64), TxOwnerEntry>>>,
 }
 
 impl SqlService {
@@ -246,6 +422,7 @@ impl SqlService {
             metadata,
             executions,
             transactions: Arc::new(RwLock::new(HashMap::new())),
+            tx_owners: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
@@ -266,19 +443,14 @@ impl SqlService {
             return Err(ZqlError::bad_request("SQL 语句不能为空。"));
         }
 
-        let classified = SqlClassifier::classify(sql_trimmed, profile.db_type);
-        if readonly_only && !classified.readonly_safe {
+        let (classified, unscoped, stmt_count) = classify_sql_batch(sql_trimmed, profile.db_type);
+        if readonly_only && (stmt_count != 1 || !classified.readonly_safe) {
             return Err(ZqlError::forbidden(
                 ErrorCode::ReadonlyQueryRequired,
                 "只读查询通道仅允许执行单条只读查询语句。",
             ));
         }
 
-        let unscoped = if classified.is_unscoped_mutation {
-            vec![sql_trimmed.to_string()]
-        } else {
-            vec![]
-        };
         ExecutionGuard::check_execution(
             &profile,
             classified.kind,
@@ -301,7 +473,7 @@ impl SqlService {
 
         // Bind `:param` if supplied
         let (exec_sql, bind_vals) = if let Some(ref param_map) = req.params {
-            let numbered = profile.db_type == DbType::PostgreSql;
+            let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
             let bound = SqlParameters::bind(sql_trimmed, param_map, numbered)?;
             (bound.sql, bound.values)
         } else {
@@ -404,7 +576,10 @@ impl SqlService {
 
                 // Attempt single-table editability resolution for SELECT queries
                 let (editable, edit_schema, edit_table, row_locators) =
-                    if classified.detailed_kind == DetailedStatementKind::Query && !profile.readonly {
+                    if classified.detailed_kind == DetailedStatementKind::Query
+                        && !profile.readonly
+                        && profile.db_type != DbType::ClickHouse
+                    {
                         self.resolve_result_editability(
                             profile.id,
                             req.schema_name.as_deref(),
@@ -466,13 +641,11 @@ impl SqlService {
         let mut unscoped = Vec::new();
         let mut worst_kind = StatementKind::Query;
         for span in &spans {
-            let c = SqlClassifier::classify(&span.sql, profile.db_type);
+            let (c, span_unscoped, _) = classify_sql_batch(&span.sql, profile.db_type);
             if c.kind != StatementKind::Query {
                 worst_kind = c.kind;
             }
-            if c.is_unscoped_mutation {
-                unscoped.push(span.sql.clone());
-            }
+            unscoped.extend(span_unscoped);
         }
         ExecutionGuard::check_execution(
             &profile,
@@ -623,7 +796,8 @@ impl SqlService {
         let profile = self.store.get_connection(req.connection_id)?;
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let base_sql = req.sql.trim().trim_end_matches(';');
-        if !SqlClassifier::is_readonly_query(base_sql, profile.db_type) {
+        let (classified, _, stmt_count) = classify_sql_batch(base_sql, profile.db_type);
+        if stmt_count != 1 || !classified.readonly_safe {
             return Err(ZqlError::forbidden(
                 ErrorCode::ReadonlyQueryRequired,
                 "分页查询仅支持只读 SELECT 语句。",
@@ -631,7 +805,7 @@ impl SqlService {
         }
         ExecutionGuard::check_production(&profile, req.production_confirmation.as_deref())?;
 
-        let numbered = profile.db_type == DbType::PostgreSql;
+        let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
         let (effective_base, mut bind_vals) = if let Some(ref pmap) = req.params {
             let b = SqlParameters::bind(base_sql, pmap, numbered)?;
             (b.sql, b.values)
@@ -735,7 +909,8 @@ impl SqlService {
         let profile = self.store.get_connection(req.connection_id)?;
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let sql_trimmed = req.sql.trim().trim_end_matches(';');
-        if !SqlClassifier::is_readonly_query(sql_trimmed, profile.db_type) {
+        let (classified, _, stmt_count) = classify_sql_batch(sql_trimmed, profile.db_type);
+        if stmt_count != 1 || !classified.readonly_safe {
             return Err(ZqlError::forbidden(
                 ErrorCode::ReadonlyQueryRequired,
                 "执行计划仅支持只读查询语句。",
@@ -743,15 +918,91 @@ impl SqlService {
         }
         ExecutionGuard::check_production(&profile, req.production_confirmation.as_deref())?;
 
-        let explain_sql = dialect.explain_sql(sql_trimmed).ok_or_else(|| {
-            ZqlError::bad_request(format!("{} 暂不支持执行计划。", profile.db_type.label()))
-        })?;
+        let setup_sql = dialect.explain_setup_sql();
+        let teardown_sql = dialect.explain_teardown_sql();
+        let target_sql = if setup_sql.is_some() {
+            sql_trimmed.to_string()
+        } else {
+            dialect.explain_sql(sql_trimmed).ok_or_else(|| {
+                ZqlError::bad_request(format!("{} 暂不支持执行计划。", profile.db_type.label()))
+            })?
+        };
+        let (exec_sql, bind_vals) = if let Some(ref param_map) = req.params {
+            let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
+            let bound = SqlParameters::bind(&target_sql, param_map, numbered)?;
+            (bound.sql, bound.values)
+        } else {
+            (target_sql, vec![])
+        };
+
         let started = Instant::now();
-        let pooled = self.pools.borrow(profile.id).await?;
-        let raw = pooled
-            .session()
-            .execute_query(&explain_sql, &[], 500, DEFAULT_SQL_TIMEOUT_SECS, CancellationToken::new())
-            .await?;
+        let mut pooled = self.pools.borrow(profile.id).await?;
+        let orig_ns = pooled.session().current_namespace().await.ok().flatten();
+        if let Some(ns) = req.schema_name.as_deref().filter(|s| !s.is_empty()) {
+            let _ = pooled.session().activate_namespace(ns).await;
+        }
+
+        let raw_res = if let Some(setup) = setup_sql {
+            if let Err(err) = pooled.session().execute_session_batch(setup).await {
+                pooled.mark_broken();
+                Err(err)
+            } else {
+                let query_res = pooled
+                    .session()
+                    .execute_query(
+                        &exec_sql,
+                        &bind_vals,
+                        500,
+                        DEFAULT_SQL_TIMEOUT_SECS,
+                        CancellationToken::new(),
+                    )
+                    .await;
+                // Always reset session explain mode (e.g. SET SHOWPLAN_XML OFF).
+                // If teardown fails or is missing, mark session broken so a dirty SHOWPLAN session never returns to the pool.
+                match teardown_sql {
+                    Some(teardown) => {
+                        if pooled.session().execute_session_batch(teardown).await.is_err() {
+                            pooled.mark_broken();
+                        }
+                    }
+                    None => {
+                        pooled.mark_broken();
+                    }
+                }
+                if matches!(
+                    &query_res,
+                    Err(e) if matches!(e.code, ErrorCode::SqlCancelled | ErrorCode::SqlTimeout)
+                ) {
+                    pooled.mark_broken();
+                }
+                query_res
+            }
+        } else {
+            let query_res = pooled
+                .session()
+                .execute_query(
+                    &exec_sql,
+                    &bind_vals,
+                    500,
+                    DEFAULT_SQL_TIMEOUT_SECS,
+                    CancellationToken::new(),
+                )
+                .await;
+            if matches!(
+                &query_res,
+                Err(e) if matches!(e.code, ErrorCode::SqlCancelled | ErrorCode::SqlTimeout)
+            ) {
+                pooled.mark_broken();
+            }
+            query_res
+        };
+
+        if !pooled.is_broken()
+            && let Some(ns) = orig_ns.as_deref()
+        {
+            let _ = pooled.session().activate_namespace(ns).await;
+        }
+        let raw = raw_res?;
 
         let insights = analyze_explain_rows(&raw.rows);
         let row_count = raw.rows.len();
@@ -806,6 +1057,9 @@ impl SqlService {
         for id in expired_ids {
             if let Some(tx_arc) = self.transactions.write().await.remove(&id) {
                 let tx = tx_arc.lock().await;
+                if let Ok(mut owners) = self.tx_owners.lock() {
+                    owners.remove(&(tx.actor.clone(), tx.connection_id));
+                }
                 let _ = tx.session.rollback_transaction().await;
                 let _ = self.store.append_audit_log(&NewAuditEvent {
                     actor: tx.actor.clone(),
@@ -831,19 +1085,27 @@ impl SqlService {
         ExecutionGuard::check_readonly(&profile, StatementKind::Mutation)?;
         ExecutionGuard::check_production(&profile, production_confirmation)?;
 
-        // Only one open manual transaction per (actor, connection_id)
-        {
-            let guard = self.transactions.read().await;
-            for tx_arc in guard.values() {
-                let tx = tx_arc.lock().await;
-                if tx.connection_id == connection_id && tx.actor == actor {
-                    return Err(ZqlError::conflict(
-                        ErrorCode::TransactionAlreadyOpen,
-                        "当前连接上已有未结束的手动事务，请先提交或回滚。",
-                    ));
-                }
+        // Atomically reserve (actor, connection_id) slot BEFORE opening a dedicated session
+        // to eliminate TOCTOU race conditions under concurrent begin_transaction calls.
+        let owner_key = (actor.to_string(), connection_id);
+        let mut pending_guard = {
+            let mut owners = self
+                .tx_owners
+                .lock()
+                .map_err(|_| ZqlError::internal("事务状态锁异常。"))?;
+            if owners.contains_key(&owner_key) {
+                return Err(ZqlError::conflict(
+                    ErrorCode::TransactionAlreadyOpen,
+                    "当前连接上已有未结束的手动事务，请先提交或回滚。",
+                ));
             }
-        }
+            owners.insert(owner_key.clone(), TxOwnerEntry::Starting);
+            PendingTxSlotGuard {
+                owners: Arc::clone(&self.tx_owners),
+                key: owner_key.clone(),
+                armed: true,
+            }
+        };
 
         let (session, tunnel) = self.pools.open_dedicated(connection_id).await?;
         if let Some(ns) = schema_name.as_deref().filter(|s| !s.is_empty()) {
@@ -870,6 +1132,10 @@ impl SqlService {
             .write()
             .await
             .insert(id.clone(), Arc::new(Mutex::new(active)));
+        if let Ok(mut owners) = self.tx_owners.lock() {
+            owners.insert(owner_key, TxOwnerEntry::Active(info.clone()));
+        }
+        pending_guard.disarm();
 
         let _ = self.store.append_audit_log(&NewAuditEvent {
             actor: actor.into(),
@@ -888,14 +1154,12 @@ impl SqlService {
         actor: &str,
     ) -> Option<SqlTransactionInfo> {
         self.reap_idle_transactions().await;
-        let guard = self.transactions.read().await;
-        for tx_arc in guard.values() {
-            if let Ok(tx) = tx_arc.try_lock()
-                && tx.connection_id == connection_id && tx.actor == actor {
-                    return Some(tx.info());
-                }
+        let key = (actor.to_string(), connection_id);
+        let guard = self.tx_owners.lock().ok()?;
+        match guard.get(&key) {
+            Some(TxOwnerEntry::Active(info)) => Some(info.clone()),
+            _ => None,
         }
-        None
     }
 
     pub async fn execute_in_transaction(
@@ -935,7 +1199,7 @@ impl SqlService {
         // Reject DDL, transaction control, and routine calls inside manual transaction!
         let mut unscoped = Vec::new();
         for span in &spans {
-            let c = SqlClassifier::classify(&span.sql, profile.db_type);
+            let (c, span_unscoped, _) = classify_sql_batch(&span.sql, profile.db_type);
             if !matches!(c.detailed_kind, DetailedStatementKind::Query | DetailedStatementKind::Dml) {
                 return Err(ZqlError::new(
                     400,
@@ -946,9 +1210,7 @@ impl SqlService {
                     ),
                 ));
             }
-            if c.is_unscoped_mutation {
-                unscoped.push(span.sql.clone());
-            }
+            unscoped.extend(span_unscoped);
         }
         ExecutionGuard::check_unscoped_mutations(&unscoped, unscoped_mutation_confirmed)?;
 
@@ -1021,8 +1283,16 @@ impl SqlService {
             }
         }
 
+        let info = tx.info();
+        if let Ok(mut owners) = self.tx_owners.lock() {
+            owners.insert(
+                (tx.actor.clone(), tx.connection_id),
+                TxOwnerEntry::Active(info.clone()),
+            );
+        }
+
         Ok(SqlTransactionScriptResponse {
-            transaction: tx.info(),
+            transaction: info,
             status: if failed { "FAILED".into() } else { "SUCCESS".into() },
             elapsed_ms: started.elapsed().as_millis() as u64,
             executed_count: results.len(),
@@ -1075,9 +1345,13 @@ impl SqlService {
         let info = tx.info();
         let connection_id = tx.connection_id;
         let statement_count = tx.statement_count;
+        let owner_key = (tx.actor.clone(), connection_id);
         drop(tx);
         // Remove only after the database operation has completed successfully.
         self.transactions.write().await.remove(tx_id);
+        if let Ok(mut owners) = self.tx_owners.lock() {
+            owners.remove(&owner_key);
+        }
         let _ = self.store.append_audit_log(&NewAuditEvent {
             actor: actor.into(),
             action: if commit { "SQL_TRANSACTION_COMMIT" } else { "SQL_TRANSACTION_ROLLBACK" }.into(),
@@ -1222,6 +1496,9 @@ fn analyze_explain_rows(rows: &[Vec<CellValue>]) -> Vec<ExplainInsight> {
     if upper.contains("SEQ SCAN")
         || upper.contains("TABLE ACCESS FULL")
         || upper.contains("SCAN TABLE")
+        || upper.contains("PHYSICALOP=\"TABLE SCAN\"")
+        || upper.contains("PHYSICALOP=\"CLUSTERED INDEX SCAN\"")
+        || upper.contains("PHYSICALOP=\"INDEX SCAN\"")
         || upper.contains("SCAN ")
             && !upper.contains("SEARCH ")
     {
@@ -1231,11 +1508,22 @@ fn analyze_explain_rows(rows: &[Vec<CellValue>]) -> Vec<ExplainInsight> {
             detail: "执行计划包含全表扫描（Seq Scan / SCAN），大表场景下建议检查 WHERE 条件是否命中索引。".into(),
         });
     }
-    if upper.contains("USING TEMPORARY") || upper.contains("USING FILESORT") || upper.contains("USE TEMP B-TREE") {
+    if upper.contains("USING TEMPORARY")
+        || upper.contains("USING FILESORT")
+        || upper.contains("USE TEMP B-TREE")
+        || upper.contains("PHYSICALOP=\"SORT\"")
+    {
         insights.push(ExplainInsight {
             severity: "warning".into(),
             title: "检测到临时表或外部排序".into(),
             detail: "查询触发了临时表/文件排序，可考虑建立覆盖 ORDER BY / GROUP BY 的联合索引。".into(),
+        });
+    }
+    if upper.contains("<MISSINGINDEXES>") {
+        insights.push(ExplainInsight {
+            severity: "warning".into(),
+            title: "检测到缺失索引建议".into(),
+            detail: "SQL Server XML 执行计划包含 MissingIndexes 提示，建议评估补充对应索引。".into(),
         });
     }
     if insights.is_empty() && !rows.is_empty() {
@@ -1249,7 +1537,7 @@ fn analyze_explain_rows(rows: &[Vec<CellValue>]) -> Vec<ExplainInsight> {
 }
 
 #[cfg(test)]
-mod execution_lifetime_tests {
+mod tests {
     use super::*;
 
     #[tokio::test]
@@ -1263,5 +1551,28 @@ mod execution_lifetime_tests {
         assert!(!registry.cancel("query").await);
         let second = registry.acquire("query").unwrap();
         assert!(!second.token.is_cancelled());
+    }
+
+    #[test]
+    fn analyze_explain_rows_extracts_mssql_xml_showplan_insights() {
+        let xml_plan = r#"<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan">
+            <BatchSequence><Batch><Statements><StmtSimple>
+                <QueryPlan>
+                    <MissingIndexes><MissingIndexGroup Impact="85.2"/></MissingIndexes>
+                    <RelOp PhysicalOp="Sort" LogicalOp="Sort">
+                        <RelOp PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan"/>
+                    </RelOp>
+                </QueryPlan>
+            </StmtSimple></Statements></Batch></BatchSequence>
+        </ShowPlanXML>"#;
+        let insights = analyze_explain_rows(&[vec![CellValue::String(xml_plan.into())]]);
+        assert!(insights.iter().any(|i| i.title.contains("全表扫描")));
+        assert!(insights.iter().any(|i| i.title.contains("临时表或外部排序")));
+        assert!(insights.iter().any(|i| i.title.contains("缺失索引")));
+
+        let seek_xml = r#"<ShowPlanXML><RelOp PhysicalOp="Clustered Index Seek"/></ShowPlanXML>"#;
+        let seek_insights = analyze_explain_rows(&[vec![CellValue::String(seek_xml.into())]]);
+        assert_eq!(seek_insights.len(), 1);
+        assert_eq!(seek_insights[0].severity, "info");
     }
 }

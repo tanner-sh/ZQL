@@ -6,9 +6,10 @@ use zql_core::{
     CellValue, ColumnInfo, DbType, ErrorCode, ForeignKeyInfo, IndexInfo, ZqlError, ZqlResult,
     ResultColumn,
 };
+use futures::TryStreamExt;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use tiberius::{AuthMethod, Client, ColumnData, Config, EncryptionLevel, Query};
+use tiberius::{AuthMethod, Client, ColumnData, Config, EncryptionLevel, FromSql, Query, QueryItem};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
@@ -203,7 +204,72 @@ fn from_tds_col(data: &ColumnData<'_>) -> CellValue {
             }
             CellValue::String(hex)
         }
-        _ => CellValue::Null,
+        ColumnData::Date(Some(d)) => {
+            let owned = ColumnData::Date(Some(*d));
+            chrono::NaiveDate::from_sql(&owned)
+                .ok()
+                .flatten()
+                .map(|v| CellValue::String(v.format("%Y-%m-%d").to_string()))
+                .unwrap_or_else(|| CellValue::String(format!("{d:?}")))
+        }
+        ColumnData::Time(Some(t)) => {
+            let owned = ColumnData::Time(Some(*t));
+            chrono::NaiveTime::from_sql(&owned)
+                .ok()
+                .flatten()
+                .map(|v| CellValue::String(v.to_string()))
+                .unwrap_or_else(|| CellValue::String(format!("{t:?}")))
+        }
+        ColumnData::DateTime(Some(dt)) => {
+            let owned = ColumnData::DateTime(Some(*dt));
+            chrono::NaiveDateTime::from_sql(&owned)
+                .ok()
+                .flatten()
+                .map(|v| CellValue::String(v.to_string()))
+                .unwrap_or_else(|| CellValue::String(format!("{dt:?}")))
+        }
+        ColumnData::SmallDateTime(Some(sdt)) => {
+            let owned = ColumnData::SmallDateTime(Some(*sdt));
+            chrono::NaiveDateTime::from_sql(&owned)
+                .ok()
+                .flatten()
+                .map(|v| CellValue::String(v.to_string()))
+                .unwrap_or_else(|| CellValue::String(format!("{sdt:?}")))
+        }
+        ColumnData::DateTime2(Some(dt2)) => {
+            let owned = ColumnData::DateTime2(Some(*dt2));
+            chrono::NaiveDateTime::from_sql(&owned)
+                .ok()
+                .flatten()
+                .map(|v| CellValue::String(v.to_string()))
+                .unwrap_or_else(|| CellValue::String(format!("{dt2:?}")))
+        }
+        ColumnData::DateTimeOffset(Some(dto)) => {
+            let owned = ColumnData::DateTimeOffset(Some(*dto));
+            chrono::DateTime::<chrono::FixedOffset>::from_sql(&owned)
+                .ok()
+                .flatten()
+                .map(|v| CellValue::String(v.to_rfc3339()))
+                .unwrap_or_else(|| CellValue::String(format!("{dto:?}")))
+        }
+        ColumnData::Bit(None)
+        | ColumnData::U8(None)
+        | ColumnData::I16(None)
+        | ColumnData::I32(None)
+        | ColumnData::I64(None)
+        | ColumnData::F32(None)
+        | ColumnData::F64(None)
+        | ColumnData::String(None)
+        | ColumnData::Numeric(None)
+        | ColumnData::Guid(None)
+        | ColumnData::Xml(None)
+        | ColumnData::Binary(None)
+        | ColumnData::Date(None)
+        | ColumnData::Time(None)
+        | ColumnData::DateTime(None)
+        | ColumnData::SmallDateTime(None)
+        | ColumnData::DateTime2(None)
+        | ColumnData::DateTimeOffset(None) => CellValue::Null,
     }
 }
 
@@ -258,21 +324,63 @@ impl DbSession for MsSqlSession {
         };
         let mut client = self.client.lock().await;
         let fut = async {
-            let mut q = Query::new(&translated);
-            for p in params {
-                match p {
-                    CellValue::Null => q.bind(None::<&str>),
-                    CellValue::Bool(b) => q.bind(*b),
-                    CellValue::Int(n) => q.bind(*n),
-                    CellValue::Float(f) => q.bind(*f),
-                    CellValue::String(s) => q.bind(s.as_str()),
+            let mut stream = if params.is_empty() {
+                client.simple_query(&translated).await?
+            } else {
+                let mut q = Query::new(&translated);
+                for p in params {
+                    match p {
+                        CellValue::Null => q.bind(None::<&str>),
+                        CellValue::Bool(b) => q.bind(*b),
+                        CellValue::Int(n) => q.bind(*n),
+                        CellValue::Float(f) => q.bind(*f),
+                        CellValue::String(s) => q.bind(s.as_str()),
+                    }
+                }
+                q.query(&mut *client).await?
+            };
+            let mut columns: Vec<ResultColumn> = Vec::new();
+            let mut rows = Vec::new();
+            let mut target_result_idx: Option<usize> = None;
+            while let Some(item) = stream.try_next().await? {
+                match item {
+                    QueryItem::Metadata(meta) => {
+                        if target_result_idx.is_none() && !meta.columns().is_empty() {
+                            target_result_idx = Some(meta.result_index());
+                            let mut seen: HashMap<String, usize> = HashMap::new();
+                            for col in meta.columns() {
+                                let label = col.name().to_string();
+                                let entry = seen.entry(label.clone()).or_insert(0);
+                                *entry += 1;
+                                let key = if *entry == 1 {
+                                    label.clone()
+                                } else {
+                                    format!("{label}_{}", *entry)
+                                };
+                                columns.push(ResultColumn {
+                                    key,
+                                    label,
+                                    type_name: Some(format!("{:?}", col.column_type())),
+                                    nullable: true,
+                                    source_table: None,
+                                    source_column: None,
+                                    editable: false,
+                                });
+                            }
+                        }
+                    }
+                    QueryItem::Row(row) => {
+                        if target_result_idx.is_none() || target_result_idx == Some(row.result_index())
+                        {
+                            rows.push(row);
+                        }
+                    }
                 }
             }
-            let stream = q.query(&mut *client).await?;
-            stream.into_first_result().await
+            Ok::<_, tiberius::error::Error>((columns, rows))
         };
         let timeout = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs.max(1)));
-        let tds_rows = tokio::select! {
+        let (mut columns, tds_rows) = tokio::select! {
             res = fut => res.map_err(mssql_err)?,
             _ = cancel.cancelled() => {
                 self.broken.store(true, Ordering::Release);
@@ -284,8 +392,9 @@ impl DbSession for MsSqlSession {
             }
         };
 
-        let mut columns = Vec::new();
-        if let Some(first) = tds_rows.first() {
+        if columns.is_empty()
+            && let Some(first) = tds_rows.first()
+        {
             let mut seen: HashMap<String, usize> = HashMap::new();
             for col in first.columns() {
                 let label = col.name().to_string();
@@ -361,15 +470,39 @@ impl DbSession for MsSqlSession {
     }
 
     async fn begin_transaction(&self) -> ZqlResult<()> {
-        self.execute_update("BEGIN TRANSACTION", &[], 15, CancellationToken::new()).await?;
+        let mut client = self.client.lock().await;
+        client
+            .simple_query("BEGIN TRANSACTION")
+            .await
+            .map_err(mssql_err)?
+            .into_results()
+            .await
+            .map_err(mssql_err)?;
         Ok(())
     }
     async fn commit_transaction(&self) -> ZqlResult<()> {
-        self.execute_update("COMMIT TRANSACTION", &[], 15, CancellationToken::new()).await?;
+        let mut client = self.client.lock().await;
+        client
+            .simple_query("COMMIT TRANSACTION")
+            .await
+            .map_err(mssql_err)?
+            .into_results()
+            .await
+            .map_err(mssql_err)?;
         Ok(())
     }
     async fn rollback_transaction(&self) -> ZqlResult<()> {
-        self.execute_update("ROLLBACK TRANSACTION", &[], 15, CancellationToken::new()).await?;
+        self.execute_session_batch("ROLLBACK TRANSACTION").await
+    }
+    async fn execute_session_batch(&self, sql: &str) -> ZqlResult<()> {
+        let mut client = self.client.lock().await;
+        client
+            .simple_query(sql)
+            .await
+            .map_err(mssql_err)?
+            .into_results()
+            .await
+            .map_err(mssql_err)?;
         Ok(())
     }
     async fn current_namespace(&self) -> ZqlResult<Option<String>> {
@@ -566,8 +699,33 @@ impl DbSession for MsSqlSession {
             })
             .collect())
     }
-    async fn inspect_ddl(&self, _namespace: Option<&str>, _object_name: &str) -> ZqlResult<Option<String>> {
-        Ok(None)
+    async fn inspect_ddl(&self, namespace: Option<&str>, object_name: &str) -> ZqlResult<Option<String>> {
+        let ns_param = namespace
+            .map(|s| CellValue::String(s.to_string()))
+            .unwrap_or(CellValue::Null);
+        let res = self
+            .execute_query(
+                "SELECT m.definition \
+                 FROM sys.sql_modules m \
+                 JOIN sys.objects o ON o.object_id = m.object_id \
+                 JOIN sys.schemas s ON s.schema_id = o.schema_id \
+                 WHERE o.type IN ('V', 'P', 'FN', 'IF', 'TF', 'TR') \
+                   AND s.name = COALESCE(@P1, SCHEMA_NAME()) \
+                   AND o.name = @P2",
+                &[ns_param, CellValue::String(object_name.to_string())],
+                1,
+                15,
+                CancellationToken::new(),
+            )
+            .await?;
+        let def = res
+            .rows
+            .first()
+            .and_then(|r| r.first())
+            .filter(|v| !v.is_null())
+            .map(|v| v.as_display_string().trim().to_string())
+            .filter(|s| !s.is_empty());
+        Ok(def)
     }
 
     fn is_broken(&self) -> bool {
@@ -587,5 +745,52 @@ mod tests {
             out,
             "SELECT 'a?b', [col?name] FROM [dbo].[t] -- ? comment\n WHERE a = @P1 AND b = /* ? */ @P2 AND c = @P9"
         );
+    }
+
+    #[test]
+    fn decodes_all_mssql_temporal_and_numeric_column_data_variants() {
+        use tiberius::numeric::Numeric;
+        use tiberius::time::{Date, DateTime, DateTime2, DateTimeOffset, SmallDateTime, Time};
+
+        assert_eq!(
+            from_tds_col(&ColumnData::Date(Some(Date::new(739_251)))),
+            CellValue::String("2025-01-01".into())
+        );
+        assert_eq!(
+            from_tds_col(&ColumnData::Time(Some(Time::new(36_610_000_000, 7)))),
+            CellValue::String("01:01:01".into())
+        );
+        // DateTime: 2000-01-01 00:00:00 (36524 days since 1900-01-01, 0/300 sec)
+        let dt_val = from_tds_col(&ColumnData::DateTime(Some(DateTime::new(36_524, 0))));
+        assert_eq!(dt_val, CellValue::String("2000-01-01 00:00:00".into()));
+
+        // SmallDateTime: 1900-01-02 01:30:00 (1 day, 90 mins)
+        let sdt_val = from_tds_col(&ColumnData::SmallDateTime(Some(SmallDateTime::new(1, 90))));
+        assert_eq!(sdt_val, CellValue::String("1900-01-02 01:30:00".into()));
+
+        // DateTime2
+        let dt2_val = from_tds_col(&ColumnData::DateTime2(Some(DateTime2::new(
+            Date::new(739_251),
+            Time::new(432_000_000_000, 7),
+        ))));
+        assert_eq!(dt2_val, CellValue::String("2025-01-01 12:00:00".into()));
+
+        // DateTimeOffset (+08:00 = +480 mins)
+        let dto_val = from_tds_col(&ColumnData::DateTimeOffset(Some(DateTimeOffset::new(
+            DateTime2::new(Date::new(739_251), Time::new(0, 7)),
+            480,
+        ))));
+        match dto_val {
+            CellValue::String(s) => assert!(s.contains("2025-01-01") && s.contains("+08:00"), "got {s}"),
+            other => panic!("expected String for DateTimeOffset, got {other:?}"),
+        }
+
+        // Numeric
+        let num_val = from_tds_col(&ColumnData::Numeric(Some(Numeric::new_with_scale(12345, 2))));
+        assert_eq!(num_val, CellValue::String("123.45".into()));
+
+        // Explicit None returns Null
+        assert_eq!(from_tds_col(&ColumnData::Date(None)), CellValue::Null);
+        assert_eq!(from_tds_col(&ColumnData::DateTime2(None)), CellValue::Null);
     }
 }

@@ -7,6 +7,7 @@ use zql_core::{
 use rusqlite::types::{Value as SqliteValue, ValueRef};
 use rusqlite::{Connection, InterruptHandle};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -41,6 +42,7 @@ enum SqliteCmd {
 pub struct SqliteSession {
     tx: std_mpsc::Sender<SqliteCmd>,
     interrupt: InterruptHandle,
+    broken: AtomicBool,
 }
 
 impl SqliteSession {
@@ -84,13 +86,18 @@ impl SqliteSession {
         let (tx, interrupt) = init_rx
             .await
             .map_err(|_| ZqlError::internal("SQLite 工作线程意外退出。"))??;
-        Ok(Self { tx, interrupt })
+        Ok(Self {
+            tx,
+            interrupt,
+            broken: AtomicBool::new(false),
+        })
     }
 
     fn send_cmd(&self, cmd: SqliteCmd) -> ZqlResult<()> {
-        self.tx
-            .send(cmd)
-            .map_err(|_| ZqlError::new(502, ErrorCode::ConnectionOperationFailed, "SQLite 会话已关闭。"))
+        self.tx.send(cmd).map_err(|_| {
+            self.broken.store(true, Ordering::Release);
+            ZqlError::new(502, ErrorCode::ConnectionOperationFailed, "SQLite 会话已关闭。")
+        })
     }
 }
 
@@ -453,12 +460,17 @@ impl DbSession for SqliteSession {
 
         let timeout = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs.max(1)));
         tokio::select! {
-            res = rx => res.map_err(|_| ZqlError::internal("SQLite 查询通道中断"))?,
+            res = rx => res.map_err(|_| {
+                self.broken.store(true, Ordering::Release);
+                ZqlError::internal("SQLite 查询通道中断")
+            })?,
             _ = cancel.cancelled() => {
+                self.broken.store(true, Ordering::Release);
                 self.interrupt.interrupt();
                 Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"))
             }
             _ = timeout => {
+                self.broken.store(true, Ordering::Release);
                 self.interrupt.interrupt();
                 Err(ZqlError::new(408, ErrorCode::SqlTimeout, format!("SQL 执行超时（超过 {timeout_secs} 秒）。")))
             }
@@ -483,12 +495,17 @@ impl DbSession for SqliteSession {
         })?;
         let timeout = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs.max(1)));
         tokio::select! {
-            res = rx => res.map_err(|_| ZqlError::internal("SQLite 更新通道中断"))?,
+            res = rx => res.map_err(|_| {
+                self.broken.store(true, Ordering::Release);
+                ZqlError::internal("SQLite 更新通道中断")
+            })?,
             _ = cancel.cancelled() => {
+                self.broken.store(true, Ordering::Release);
                 self.interrupt.interrupt();
                 Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"))
             }
             _ = timeout => {
+                self.broken.store(true, Ordering::Release);
                 self.interrupt.interrupt();
                 Err(ZqlError::new(408, ErrorCode::SqlTimeout, format!("SQL 执行超时（超过 {timeout_secs} 秒）。")))
             }
@@ -555,5 +572,9 @@ impl DbSession for SqliteSession {
         let (tx, rx) = oneshot::channel();
         self.send_cmd(SqliteCmd::InspectDdl(object_name.to_string(), tx))?;
         rx.await.map_err(|_| ZqlError::internal("SQLite 通道中断"))?
+    }
+
+    fn is_broken(&self) -> bool {
+        self.broken.load(Ordering::Acquire)
     }
 }

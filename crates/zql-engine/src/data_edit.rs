@@ -1,12 +1,14 @@
+use crate::drivers::uses_postgres_wire_protocol;
 use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
+use crate::sql::classify_sql_batch;
 use zql_core::codec::{CursorDirection, RowLocatorCodec, RowLocatorPayload, TableCursorCodec, TableCursorPayload};
 use zql_core::sql_export::{export_result, ExportOptions};
 use zql_core::{
     CellValue, DbType, ErrorCode, ExecutionGuard, ExportFormat, ZqlError, ZqlResult,
     ResultColumn, SortDirection, StatementKind, TablePage, TableQuery, TableSortRule,
 };
-use zql_dialects::{DialectRegistry, SqlClassifier, SqlResultPushdown};
+use zql_dialects::{DialectRegistry, SqlResultPushdown};
 use zql_store::{NewAuditEvent, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -182,7 +184,7 @@ impl DataEditService {
         }
         let qualified = dialect.qualified_name(req.schema_name.as_deref(), &req.table_name);
         let mut base_sql = format!("SELECT * FROM {qualified}");
-        let numbered = profile.db_type == DbType::PostgreSql;
+        let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
         let mut bind_vals = Vec::new();
         if let Some(cur) = seek {
             if !by_pk || cur.boundary_values.iter().map(|(name, _)| name).ne(detail.primary_keys.iter())
@@ -242,6 +244,8 @@ impl DataEditService {
 
         let (editable, edit_disabled_reason) = if profile.readonly {
             (false, Some("只读连接不允许编辑表数据。".into()))
+        } else if profile.db_type == DbType::ClickHouse {
+            (false, Some("ClickHouse 不支持事务性行内编辑，已禁用编辑。".into()))
         } else if detail.primary_keys.is_empty() {
             (false, Some("该表没有主键，无法安全定位行，已禁用编辑。".into()))
         } else {
@@ -428,7 +432,7 @@ impl DataEditService {
         }
 
         let qualified = dialect.qualified_name(schema_name, table_name);
-        let numbered = profile.db_type == DbType::PostgreSql;
+        let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
         let mut where_parts = Vec::new();
         let mut binds = Vec::new();
         for (k, v) in &loc.keys {
@@ -476,7 +480,7 @@ impl DataEditService {
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let qualified = dialect.qualified_name(batch.schema_name.as_deref(), &batch.table_name);
         let hmac_key = self.store.crypto().key_bytes();
-        let numbered = profile.db_type == DbType::PostgreSql;
+        let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
         let empty_is_null = profile.db_type.is_oracle_family();
         let started = Instant::now();
 
@@ -632,7 +636,7 @@ impl DataEditService {
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let qualified = dialect.qualified_name(req.schema_name.as_deref(), &req.table_name);
         let base_sql = format!("SELECT * FROM {qualified}");
-        let numbered = profile.db_type == DbType::PostgreSql;
+        let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
         let pushed = SqlResultPushdown::wrap(dialect.as_ref(), &base_sql, &req.query, numbered)?;
         let binds: Vec<CellValue> = pushed
             .bind_values
@@ -695,7 +699,8 @@ impl DataEditService {
     ) -> ZqlResult<ExportArtifact> {
         let profile = self.store.get_connection(req.connection_id)?;
         let sql_trimmed = req.sql.trim().trim_end_matches(';');
-        if !SqlClassifier::is_readonly_query(sql_trimmed, profile.db_type) {
+        let (classified, _, stmt_count) = classify_sql_batch(sql_trimmed, profile.db_type);
+        if stmt_count != 1 || !classified.readonly_safe {
             return Err(ZqlError::forbidden(
                 ErrorCode::ReadonlyQueryRequired,
                 "导出仅接受单条只读查询语句。",

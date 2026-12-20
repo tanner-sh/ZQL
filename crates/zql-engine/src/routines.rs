@@ -1,3 +1,4 @@
+use crate::drivers::uses_postgres_wire_protocol;
 use crate::pool::PoolRegistry;
 use crate::sql::SqlExecutionRegistry;
 use zql_core::{
@@ -85,7 +86,7 @@ impl RoutineInvocationService {
         )?;
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let qualified = dialect.qualified_name(req.schema_name.as_deref(), &req.name);
-        let numbered = profile.db_type == DbType::PostgreSql;
+        let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
         let is_mysql_family = profile.db_type.is_mysql_compatible();
 
         let mut bind_vals = Vec::new();
@@ -124,8 +125,8 @@ impl RoutineInvocationService {
                         let var = format!("@_zql_out_{idx}");
                         placeholders.push(var.clone());
                         mysql_out_vars.push((p.name.clone(), var, None));
-                    } else if profile.db_type == DbType::PostgreSql {
-                        // PostgreSQL CALL accepts NULL placeholder for OUT parameters
+                    } else if numbered {
+                        // PostgreSQL / H2-PG CALL accepts NULL placeholder for OUT parameters
                         placeholders.push("NULL".into());
                     } else {
                         bind_vals.push(CellValue::Null);

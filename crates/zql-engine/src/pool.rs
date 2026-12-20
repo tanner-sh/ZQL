@@ -61,7 +61,7 @@ pub struct PooledSession {
     idle: Arc<Mutex<VecDeque<Arc<dyn DbSession>>>>,
     active_count: Arc<AtomicUsize>,
     last_used_epoch_ms: Arc<AtomicU64>,
-    _permit: OwnedSemaphorePermit,
+    permit: Option<OwnedSemaphorePermit>,
     discard: bool,
 }
 
@@ -74,6 +74,10 @@ impl PooledSession {
     pub fn mark_broken(&mut self) {
         self.discard = true;
     }
+
+    pub fn is_broken(&self) -> bool {
+        self.discard || self.session.as_ref().is_some_and(|s| s.is_broken())
+    }
 }
 
 impl Drop for PooledSession {
@@ -81,18 +85,31 @@ impl Drop for PooledSession {
         self.active_count.fetch_sub(1, Ordering::Relaxed);
         self.last_used_epoch_ms
             .store(Utc::now().timestamp_millis() as u64, Ordering::Relaxed);
+        let permit = self.permit.take();
         if !self.discard
             && let Some(sess) = self.session.take()
-                && !sess.is_broken() {
-                    let idle = self.idle.clone();
-                    if let Ok(mut guard) = idle.try_lock() {
-                        guard.push_back(sess);
-                    } else {
-                        tokio::spawn(async move {
-                            idle.lock().await.push_back(sess);
-                        });
-                    }
-                }
+            && !sess.is_broken()
+        {
+            if let Ok(mut guard) = self.idle.try_lock() {
+                guard.push_back(sess);
+                drop(guard);
+                drop(permit);
+            } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let idle = self.idle.clone();
+                handle.spawn(async move {
+                    // Hold semaphore permit until session is back in idle queue so we never over-allocate
+                    idle.lock().await.push_back(sess);
+                    drop(permit);
+                });
+            } else {
+                // Outside Tokio runtime: safely drop session and permit without panicking
+                drop(sess);
+                drop(permit);
+            }
+        } else {
+            drop(self.session.take());
+            drop(permit);
+        }
     }
 }
 
@@ -171,7 +188,7 @@ impl PoolRegistry {
             idle: entry.idle.clone(),
             active_count: entry.active_count.clone(),
             last_used_epoch_ms: entry.last_used_epoch_ms.clone(),
-            _permit: permit,
+            permit: Some(permit),
             discard: false,
         })
     }

@@ -74,11 +74,31 @@ impl ClickHouseSession {
             req = req.header("X-ClickHouse-Key", &self.password);
         }
         let resp = tokio::select! {
-            res = req.send() => res.map_err(|e| ZqlError::new(502, ErrorCode::ConnectionTestFailed, format!("ClickHouse HTTP 请求失败：{e}")))?,
+            res = req.send() => res.map_err(|e| {
+                if e.is_timeout() {
+                    ZqlError::new(
+                        408,
+                        ErrorCode::SqlTimeout,
+                        format!("ClickHouse SQL 执行超时（超过 {timeout_secs} 秒）。"),
+                    )
+                } else {
+                    ZqlError::new(502, ErrorCode::ConnectionTestFailed, format!("ClickHouse HTTP 请求失败：{e}"))
+                }
+            })?,
             _ = cancel.cancelled() => return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。")),
         };
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = resp.text().await.map_err(|e| {
+            if e.is_timeout() {
+                ZqlError::new(
+                    408,
+                    ErrorCode::SqlTimeout,
+                    format!("ClickHouse 响应读取超时（超过 {timeout_secs} 秒）。"),
+                )
+            } else {
+                ZqlError::new(502, ErrorCode::ConnectionTestFailed, format!("读取 ClickHouse 响应失败：{e}"))
+            }
+        })?;
         if !status.is_success() {
             return Err(ZqlError::bad_request(format!("ClickHouse 返回 HTTP {status}：{body}")));
         }
@@ -208,6 +228,10 @@ pub fn inline_clickhouse_params(sql: &str, params: &[CellValue]) -> ZqlResult<St
     Ok(out)
 }
 
+fn escape_clickhouse_string(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
 fn format_clickhouse_literal(val: &CellValue) -> String {
     match val {
         CellValue::Null => "NULL".into(),
@@ -220,11 +244,105 @@ fn format_clickhouse_literal(val: &CellValue) -> String {
                 "NULL".into()
             }
         }
-        CellValue::String(s) => {
-            let escaped = s.replace('\\', "\\\\").replace('\'', "\\'");
-            format!("'{escaped}'")
-        }
+        CellValue::String(s) => format!("'{}'", escape_clickhouse_string(s)),
     }
+}
+
+/// Detect whether `sql` already specifies a top-level `FORMAT <name>` clause,
+/// ignoring occurrences inside string literals, quoted identifiers, comments, or parentheses.
+pub(crate) fn has_top_level_format_clause(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+
+    while i < len {
+        let ch = bytes[i];
+        // Single-quoted string literal ('...')
+        if ch == b'\'' {
+            i += 1;
+            while i < len {
+                let c = sql[i..].chars().next().unwrap();
+                i += c.len_utf8();
+                if c == '\\' && i < len {
+                    let next = sql[i..].chars().next().unwrap();
+                    i += next.len_utf8();
+                } else if c == '\'' {
+                    if i < len && bytes[i] == b'\'' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        // Double-quoted or backtick identifier
+        if ch == b'"' || ch == b'`' {
+            let q = ch;
+            i += 1;
+            while i < len {
+                let c = sql[i..].chars().next().unwrap();
+                i += c.len_utf8();
+                if c as u32 == q as u32 {
+                    if i < len && bytes[i] == q {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        // Line comment --
+        if ch == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment /* ... */
+        if ch == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        if ch == b'(' {
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if ch == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if paren_depth == 0
+            && (ch.is_ascii_alphabetic() || ch == b'_')
+        {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            if word.eq_ignore_ascii_case("FORMAT") {
+                let mut j = i;
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j > i && j < len && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                    return true;
+                }
+            }
+            continue;
+        }
+        let c = sql[i..].chars().next().unwrap();
+        i += c.len_utf8();
+    }
+    false
 }
 
 #[async_trait]
@@ -256,7 +374,7 @@ impl DbSession for ClickHouseSession {
     ) -> ZqlResult<RawQueryResult> {
         let bound = inline_clickhouse_params(sql, params)?;
         let trimmed = bound.trim().trim_end_matches(';');
-        let wrapped = if trimmed.to_ascii_uppercase().contains("FORMAT ") {
+        let wrapped = if has_top_level_format_clause(trimmed) {
             trimmed.to_string()
         } else {
             format!("{trimmed} FORMAT JSONCompact")
@@ -328,7 +446,7 @@ impl DbSession for ClickHouseSession {
     }
 
     async fn list_objects(&self, namespace: Option<&str>) -> ZqlResult<Vec<RawObjectSummary>> {
-        let db = namespace.unwrap_or(&self.current_db()).replace('\'', "''");
+        let db = escape_clickhouse_string(namespace.unwrap_or(&self.current_db()));
         let sql = format!(
             "SELECT database, name, IF(engine='View','VIEW',IF(engine='MaterializedView','MATERIALIZED_VIEW','TABLE')), comment \
              FROM system.tables WHERE database = '{db}' ORDER BY name"
@@ -349,8 +467,8 @@ impl DbSession for ClickHouseSession {
     }
 
     async fn inspect_columns(&self, namespace: Option<&str>, table: &str) -> ZqlResult<Vec<ColumnInfo>> {
-        let db = namespace.unwrap_or(&self.current_db()).replace('\'', "''");
-        let tbl = table.replace('\'', "''");
+        let db = escape_clickhouse_string(namespace.unwrap_or(&self.current_db()));
+        let tbl = escape_clickhouse_string(table);
         let sql = format!(
             "SELECT name, type, default_expression, is_in_primary_key, comment \
              FROM system.columns WHERE database = '{db}' AND table = '{tbl}' ORDER BY position"
@@ -409,6 +527,20 @@ mod tests {
         assert_eq!(
             out,
             "SELECT '?', `col?` FROM events WHERE id = 7 AND note = 'O\\'Reilly\\\\lab' AND active = true AND deleted_at IS NULL"
+        );
+    }
+
+    #[test]
+    fn clickhouse_format_detection_ignores_literals_and_comments_and_escapes_backslashes() {
+        assert!(!has_top_level_format_clause("SELECT 'FORMAT JSON' AS msg"));
+        assert!(!has_top_level_format_clause("SELECT 1 -- FORMAT CSV"));
+        assert!(!has_top_level_format_clause("SELECT /* FORMAT TSV */ 1"));
+        assert!(!has_top_level_format_clause("SELECT format('{}', 1)"));
+        assert!(has_top_level_format_clause("SELECT 1 FORMAT JSONCompact"));
+        assert!(has_top_level_format_clause("SELECT 'FORMAT X' FROM t FORMAT TabSeparated"));
+        assert_eq!(
+            escape_clickhouse_string("a\\' OR 1=1 -- "),
+            "a\\\\\\' OR 1=1 -- "
         );
     }
 }

@@ -455,6 +455,7 @@ impl MigrationEngine {
         let target_conn = self.store.get_connection(req.target_connection_id)?;
         enforce_target_write_policy(&target_conn, &req.options)?;
         let source_conn = self.store.get_connection(req.source_connection_id)?;
+        ExecutionGuard::check_production(&source_conn, req.options.production_confirmation.as_deref())?;
 
         let assessment = self
             .assess(&MigrationAssessRequest {
@@ -927,18 +928,33 @@ impl MigrationEngine {
         let manifest: PackageManifest = writer.finish()?;
         let (checksum,file_size)=artifacts::file_digest(&artifact_path)?;
 
-        let mut remote_path=None;
-        // Optional remote storage upload
+        // Optional remote storage upload (use flat filename compatible with Local/Mount/SFTP/FTP adapters)
+        let mut uploaded_remote_path = req
+            .remote_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         if let Some(profile_id) = req.storage_profile_id {
             let profile = self.store.get_storage_profile(profile_id)?;
             let secrets = self.store.get_storage_profile_secrets(profile_id)?;
+            let is_flat_storage = matches!(
+                profile.storage_type.to_ascii_uppercase().as_str(),
+                "LOCAL" | "SMB" | "NFS"
+            );
             let adapter = BackupStorageRegistry::for_profile(profile, secrets)?;
-            let remote_rel = req
+            let remote_rel = match req
                 .remote_path
-                .clone()
-                .unwrap_or_else(|| format!("migrations/{file_name}"));
-            adapter.upload_atomic(&artifact_path, &remote_rel).await?;
-            remote_path=Some(remote_rel);
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(custom) => custom.to_string(),
+                None if is_flat_storage => file_name.clone(),
+                None => file_name.clone(),
+            };
+            let stored = adapter.upload_atomic(&artifact_path, &remote_rel).await?;
+            uploaded_remote_path = Some(stored);
         }
 
         let artifact = self.store.insert_migration_artifact(&MigrationArtifactRecord {
@@ -946,7 +962,7 @@ impl MigrationEngine {
             name: file_name.clone(),
             file_path: artifact_path.to_string_lossy().to_string(),
             storage_profile_id: req.storage_profile_id,
-            remote_path,
+            remote_path: uploaded_remote_path,
             file_size,
             checksum,
             source_db_type: source_db_type.code().to_string(),

@@ -6,8 +6,9 @@ use zql_core::{
     CellValue, ColumnInfo, DbType, ErrorCode, ForeignKeyInfo, IndexInfo, ZqlError, ZqlResult,
     ResultColumn,
 };
+use mysql_async::consts::ColumnType;
 use mysql_async::prelude::Queryable;
-use mysql_async::{Conn, OptsBuilder, Params, Row, Value as MysqlValue};
+use mysql_async::{Column, Conn, OptsBuilder, Params, Row, Value as MysqlValue};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
@@ -69,7 +70,71 @@ fn to_mysql_params(params: &[CellValue]) -> Params {
     Params::Positional(vals)
 }
 
-fn from_mysql_value(val: MysqlValue) -> CellValue {
+fn from_mysql_bytes_typed(
+    bytes: Vec<u8>,
+    col_type: Option<ColumnType>,
+    col_len: Option<u32>,
+) -> CellValue {
+    match col_type {
+        Some(
+            ColumnType::MYSQL_TYPE_TINY
+            | ColumnType::MYSQL_TYPE_SHORT
+            | ColumnType::MYSQL_TYPE_INT24
+            | ColumnType::MYSQL_TYPE_LONG
+            | ColumnType::MYSQL_TYPE_LONGLONG
+            | ColumnType::MYSQL_TYPE_YEAR,
+        ) => {
+            if let Ok(s) = std::str::from_utf8(&bytes) {
+                let trimmed = s.trim();
+                if let Ok(n) = trimmed.parse::<i64>() {
+                    return CellValue::Int(n);
+                }
+                return CellValue::String(trimmed.to_string());
+            }
+        }
+        Some(ColumnType::MYSQL_TYPE_FLOAT | ColumnType::MYSQL_TYPE_DOUBLE) => {
+            if let Ok(s) = std::str::from_utf8(&bytes) {
+                let trimmed = s.trim();
+                if let Ok(f) = trimmed.parse::<f64>()
+                    && f.is_finite()
+                {
+                    return CellValue::Float(f);
+                }
+                return CellValue::String(trimmed.to_string());
+            }
+        }
+        Some(ColumnType::MYSQL_TYPE_BIT) => {
+            if bytes.len() == 1 && col_len == Some(1) {
+                return CellValue::Bool(bytes[0] != 0);
+            }
+            if !bytes.is_empty() && bytes.len() <= 8 {
+                let mut acc = 0u64;
+                for &b in &bytes {
+                    acc = (acc << 8) | u64::from(b);
+                }
+                return i64::try_from(acc)
+                    .map(CellValue::Int)
+                    .unwrap_or_else(|_| CellValue::String(acc.to_string()));
+            }
+        }
+        _ => {}
+    }
+
+    match String::from_utf8(bytes) {
+        Ok(s) => CellValue::String(s),
+        Err(err) => {
+            let raw = err.into_bytes();
+            let mut hex = String::with_capacity(2 + raw.len() * 2);
+            hex.push_str("0x");
+            for byte in raw {
+                hex.push_str(&format!("{byte:02x}"));
+            }
+            CellValue::String(hex)
+        }
+    }
+}
+
+fn from_mysql_value(val: MysqlValue, col: Option<&Column>) -> CellValue {
     match val {
         MysqlValue::NULL => CellValue::Null,
         MysqlValue::Int(n) => CellValue::Int(n),
@@ -82,18 +147,11 @@ fn from_mysql_value(val: MysqlValue) -> CellValue {
         }
         MysqlValue::Float(f) => CellValue::Float(f as f64),
         MysqlValue::Double(d) => CellValue::Float(d),
-        MysqlValue::Bytes(b) => match String::from_utf8(b) {
-            Ok(s) => CellValue::String(s),
-            Err(err) => {
-                let raw = err.into_bytes();
-                let mut hex = String::with_capacity(2 + raw.len() * 2);
-                hex.push_str("0x");
-                for byte in raw {
-                    hex.push_str(&format!("{byte:02x}"));
-                }
-                CellValue::String(hex)
-            }
-        },
+        MysqlValue::Bytes(b) => from_mysql_bytes_typed(
+            b,
+            col.map(Column::column_type),
+            col.map(Column::column_length),
+        ),
         MysqlValue::Date(y, m, d, h, mi, s, us) => {
             if h == 0 && mi == 0 && s == 0 && us == 0 {
                 CellValue::String(format!("{y:04}-{m:02}-{d:02}"))
@@ -107,6 +165,31 @@ fn from_mysql_value(val: MysqlValue) -> CellValue {
             CellValue::String(format!("{sign}{total_h:02}:{m:02}:{s:02}"))
         }
     }
+}
+
+fn build_mysql_columns(cols: &[Column]) -> Vec<ResultColumn> {
+    let mut columns = Vec::with_capacity(cols.len());
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for col in cols {
+        let label = col.name_str().into_owned();
+        let entry = seen.entry(label.clone()).or_insert(0);
+        *entry += 1;
+        let key = if *entry == 1 {
+            label.clone()
+        } else {
+            format!("{label}_{}", *entry)
+        };
+        columns.push(ResultColumn {
+            key,
+            label,
+            type_name: Some(format!("{:?}", col.column_type())),
+            nullable: true,
+            source_table: None,
+            source_column: None,
+            editable: false,
+        });
+    }
+    columns
 }
 
 #[async_trait]
@@ -145,13 +228,19 @@ impl DbSession for MySqlSession {
         let mp = to_mysql_params(params);
         let fut = async {
             if matches!(mp, Params::Empty) {
-                conn.query::<Row, _>(sql).await
+                let mut result = conn.query_iter(sql).await?;
+                let col_defs: Vec<Column> = result.columns_ref().to_vec();
+                let raw_rows: Vec<Row> = result.collect().await?;
+                Ok::<_, mysql_async::Error>((col_defs, raw_rows))
             } else {
-                conn.exec::<Row, _, _>(sql, mp).await
+                let mut result = conn.exec_iter(sql, mp).await?;
+                let col_defs: Vec<Column> = result.columns_ref().to_vec();
+                let raw_rows: Vec<Row> = result.collect().await?;
+                Ok::<_, mysql_async::Error>((col_defs, raw_rows))
             }
         };
         let timeout = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs.max(1)));
-        let raw_rows = tokio::select! {
+        let (col_defs, raw_rows) = tokio::select! {
             res = fut => res.map_err(mysql_err)?,
             _ = cancel.cancelled() => {
                 self.broken.store(true, Ordering::Release);
@@ -163,32 +252,26 @@ impl DbSession for MySqlSession {
             }
         };
 
-        let mut columns = Vec::new();
-        if let Some(first) = raw_rows.first() {
-            let mut seen: HashMap<String, usize> = HashMap::new();
-            for col in first.columns_ref() {
-                let label = col.name_str().into_owned();
-                let entry = seen.entry(label.clone()).or_insert(0);
-                *entry += 1;
-                let key = if *entry == 1 { label.clone() } else { format!("{label}_{}", *entry) };
-                columns.push(ResultColumn {
-                    key,
-                    label,
-                    type_name: Some(format!("{:?}", col.column_type())),
-                    nullable: true,
-                    source_table: None,
-                    source_column: None,
-                    editable: false,
-                });
-            }
-        }
+        let columns = if !col_defs.is_empty() {
+            build_mysql_columns(&col_defs)
+        } else if let Some(first) = raw_rows.first() {
+            build_mysql_columns(first.columns_ref())
+        } else {
+            Vec::new()
+        };
 
         let has_more = max_rows > 0 && raw_rows.len() > max_rows;
         let limit = if max_rows > 0 { raw_rows.len().min(max_rows) } else { raw_rows.len() };
         let mut rows = Vec::with_capacity(limit);
         for row in raw_rows.into_iter().take(limit) {
+            let row_cols = row.columns();
             let vals: Vec<MysqlValue> = row.unwrap();
-            rows.push(vals.into_iter().map(from_mysql_value).collect());
+            let decoded: Vec<CellValue> = vals
+                .into_iter()
+                .enumerate()
+                .map(|(idx, v)| from_mysql_value(v, row_cols.get(idx).or_else(|| col_defs.get(idx))))
+                .collect();
+            rows.push(decoded);
         }
 
         Ok(RawQueryResult {
@@ -380,5 +463,38 @@ impl DbSession for MySqlSession {
 
     fn is_broken(&self) -> bool {
         self.broken.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_protocol_restores_mysql_ints_floats_bits_and_keeps_decimals_exact() {
+        assert_eq!(
+            from_mysql_bytes_typed(b"42".to_vec(), Some(ColumnType::MYSQL_TYPE_LONG), None),
+            CellValue::Int(42)
+        );
+        assert_eq!(
+            from_mysql_bytes_typed(b"-9000000000".to_vec(), Some(ColumnType::MYSQL_TYPE_LONGLONG), None),
+            CellValue::Int(-9_000_000_000)
+        );
+        assert_eq!(
+            from_mysql_bytes_typed(b"3.5".to_vec(), Some(ColumnType::MYSQL_TYPE_DOUBLE), None),
+            CellValue::Float(3.5)
+        );
+        assert_eq!(
+            from_mysql_bytes_typed(vec![1u8], Some(ColumnType::MYSQL_TYPE_BIT), Some(1)),
+            CellValue::Bool(true)
+        );
+        assert_eq!(
+            from_mysql_bytes_typed(vec![0u8], Some(ColumnType::MYSQL_TYPE_BIT), Some(1)),
+            CellValue::Bool(false)
+        );
+        assert_eq!(
+            from_mysql_bytes_typed(b"123.45".to_vec(), Some(ColumnType::MYSQL_TYPE_NEWDECIMAL), None),
+            CellValue::String("123.45".into())
+        );
     }
 }

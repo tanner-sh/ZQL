@@ -1,7 +1,7 @@
 use crate::diff::is_binary_or_lob;
 use zql_core::{CellValue, DbType, ExecutionGuard, ZqlError, ZqlResult};
 use zql_dialects::{DialectRegistry, SqlResultPushdown};
-use zql_engine::EngineHub;
+use zql_engine::{uses_postgres_wire_protocol, EngineHub};
 use zql_store::{NewAuditEvent, Store};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -119,9 +119,9 @@ impl DataSearchService {
         let mut warnings = Vec::new();
         let mut hits = Vec::new();
 
-        let escaped = SqlResultPushdown::escape_like_value(&needle.to_lowercase());
-        let like_pat = if exact { escaped } else { format!("%{escaped}%") };
-        let numbered = profile.db_type == DbType::PostgreSql;
+        let (like_pat, escape_clause) =
+            build_search_like_pattern_mode(profile.db_type, &needle.to_lowercase(), exact);
+        let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
         let pooled = self.engine.pools.borrow(profile.id).await?;
 
         for table in base_tables {
@@ -177,15 +177,24 @@ impl DataSearchService {
             let mut predicates = Vec::with_capacity(searchable_cols.len());
             let mut drill_predicates = Vec::with_capacity(searchable_cols.len());
             let mut binds = Vec::with_capacity(searchable_cols.len());
-            let literal_pat = dialect.script_literal(&CellValue::String(like_pat.clone()));
+            let literal_pat = if profile.db_type == DbType::ClickHouse {
+                format!(
+                    "'{}'",
+                    like_pat.replace('\\', "\\\\").replace('\'', "\\'")
+                )
+            } else {
+                dialect.script_literal(&CellValue::String(like_pat.clone()))
+            };
 
             for col in &searchable_cols {
                 let qcol = dialect.quote_identifier(col);
                 let text_expr = SqlResultPushdown::text_expression(dialect.as_ref(), &qcol);
                 binds.push(CellValue::String(like_pat.clone()));
                 let p = if numbered { format!("${}", binds.len()) } else { "?".into() };
-                predicates.push(format!("LOWER({text_expr}) LIKE {p} ESCAPE '\\'"));
-                drill_predicates.push(format!("LOWER({text_expr}) LIKE {literal_pat} ESCAPE '\\'"));
+                predicates.push(format!("LOWER({text_expr}) LIKE {p}{escape_clause}"));
+                drill_predicates.push(format!(
+                    "LOWER({text_expr}) LIKE {literal_pat}{escape_clause}"
+                ));
             }
 
             let base_select = format!("SELECT * FROM {qualified} WHERE {}", predicates.join(" OR "));
@@ -275,5 +284,59 @@ impl DataSearchService {
             hits,
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
+    }
+}
+
+/// Construct a dialect-safe LIKE pattern and `ESCAPE` clause suffix.
+/// - ClickHouse does not support `ESCAPE '...'` and natively treats `\` as the LIKE escape char.
+/// - All other SQL dialects (including MySQL/MariaDB/PG/MSSQL/SQLite/Oracle) safely accept
+///   `ESCAPE '!'`, avoiding MySQL/MariaDB backslash string-literal parsing conflicts.
+pub(crate) fn build_search_like_pattern_mode(
+    db_type: DbType,
+    needle_lower: &str,
+    exact: bool,
+) -> (String, &'static str) {
+    if db_type == DbType::ClickHouse {
+        let escaped = needle_lower
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pat = if exact { escaped } else { format!("%{escaped}%") };
+        (pat, "")
+    } else {
+        let escaped = needle_lower
+            .replace('!', "!!")
+            .replace('%', "!%")
+            .replace('_', "!_");
+        let pat = if exact { escaped } else { format!("%{escaped}%") };
+        (pat, " ESCAPE '!'")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_dialect_safe_like_patterns_for_mysql_clickhouse_and_standard_sql() {
+        let (ch_pat, ch_esc) = build_search_like_pattern_mode(DbType::ClickHouse, "50%_a\\b", false);
+        assert_eq!(ch_pat, "%50\\%\\_a\\\\b%");
+        assert_eq!(ch_esc, "");
+        let (ch_exact, _) = build_search_like_pattern_mode(DbType::ClickHouse, "50%_a\\b", true);
+        assert_eq!(ch_exact, "50\\%\\_a\\\\b");
+
+        for db in [
+            DbType::MySql,
+            DbType::MariaDb,
+            DbType::PostgreSql,
+            DbType::SqlServer,
+            DbType::Sqlite,
+        ] {
+            let (pat, esc) = build_search_like_pattern_mode(db, "50%_!x", false);
+            assert_eq!(pat, "%50!%!_!!x%");
+            assert_eq!(esc, " ESCAPE '!'");
+            let (exact_pat, _) = build_search_like_pattern_mode(db, "50%_!x", true);
+            assert_eq!(exact_pat, "50!%!_!!x");
+        }
     }
 }

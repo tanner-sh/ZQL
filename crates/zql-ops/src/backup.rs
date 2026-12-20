@@ -5,7 +5,7 @@ use chrono::Utc;
 use zql_core::cron_eval::{parse_timezone, CronSchedule};
 use zql_core::{BackupTask, CellValue, ErrorCode, ZqlError, ZqlResult};
 use zql_dialects::DialectRegistry;
-use zql_engine::EngineHub;
+use zql_engine::{uses_postgres_wire_protocol, EngineHub};
 use zql_store::{BackupHistoryRecord, BackupTaskRequest, NewAuditEvent, Store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -359,6 +359,11 @@ impl BackupService {
 
             // DDL
             let ddl = self.engine.metadata.object_ddl(profile.id, schema, table).await?;
+            if uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url) {
+                for seq_sql in pg_sequence_create_statements(&ddl) {
+                    write_chunk(&format!("{seq_sql}{sep}\n"))?;
+                }
+            }
             write_chunk(&format!("-- Table: {}\n{}\n", table.replace(['\r','\n'], " "), ddl.trim_end_matches(';')))?;
             write_chunk(&format!("{sep}\n\n"))?;
 
@@ -722,4 +727,100 @@ async fn stream_file_sha256_and_tail(path: &Path) -> ZqlResult<(u64, String, Vec
         }
     }
     Ok((total_size, format!("{:x}", hasher.finalize()), tail))
+}
+
+/// Extract PostgreSQL `nextval('...seq'::regclass)` sequence references from table DDL
+/// and synthesize idempotent `CREATE SEQUENCE IF NOT EXISTS` statements so restores into
+/// clean databases never fail with `42P01`.
+pub(crate) fn pg_sequence_create_statements(ddl: &str) -> Vec<String> {
+    let mut seqs: Vec<String> = Vec::new();
+    let lower = ddl.to_ascii_lowercase();
+    let mut search_from = 0usize;
+
+    while let Some(rel_pos) = lower[search_from..].find("nextval(") {
+        let start = search_from + rel_pos + "nextval(".len();
+        let after = ddl[start..].trim_start();
+        if let Some(after_quote) = after.strip_prefix('\'') {
+            let mut seq_raw = String::new();
+            let mut chars = after_quote.chars().peekable();
+            let mut closed = false;
+            while let Some(c) = chars.next() {
+                if c == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        chars.next();
+                        seq_raw.push('\'');
+                    } else {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    seq_raw.push(c);
+                }
+            }
+            if closed {
+                let seq_trimmed = seq_raw.trim();
+                if !seq_trimmed.is_empty() {
+                    let formatted = format_pg_sequence_identifier(seq_trimmed);
+                    let stmt = format!("CREATE SEQUENCE IF NOT EXISTS {formatted}");
+                    if !seqs.contains(&stmt) {
+                        seqs.push(stmt);
+                    }
+                }
+            }
+        }
+        search_from = start;
+    }
+    seqs
+}
+
+fn format_pg_sequence_identifier(raw: &str) -> String {
+    // Split optional schema.seq while respecting quoted identifiers like `"my.schema"."my_seq"`
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            if in_quotes && chars.peek() == Some(&'"') {
+                chars.next();
+                cur.push('"');
+            } else {
+                in_quotes = !in_quotes;
+            }
+        } else if c == '.' && !in_quotes {
+            parts.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
+        .into_iter()
+        .map(|p| format!("\"{}\"", p.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_pg_nextval_sequences_for_clean_restore() {
+        let ddl = r#"CREATE TABLE "public"."orders" (
+    "id" integer NOT NULL DEFAULT nextval('orders_id_seq'::regclass),
+    "code" bigint NOT NULL DEFAULT nextval('"analytics"."order_code_seq"'::regclass),
+    "dup" integer DEFAULT nextval('orders_id_seq'::regclass)
+);"#;
+        let stmts = pg_sequence_create_statements(ddl);
+        assert_eq!(
+            stmts,
+            vec![
+                "CREATE SEQUENCE IF NOT EXISTS \"orders_id_seq\"",
+                "CREATE SEQUENCE IF NOT EXISTS \"analytics\".\"order_code_seq\"",
+            ]
+        );
+    }
 }

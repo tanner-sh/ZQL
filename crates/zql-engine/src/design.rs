@@ -220,19 +220,23 @@ impl TableDesignService {
         }
         let mut clauses = Vec::new();
         if let Some(eng) = change.engine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            validate_mysql_ident_token("存储引擎 (ENGINE)", eng)?;
             clauses.push(format!("ENGINE = {eng}"));
         }
         if let Some(cs) = change.charset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            validate_mysql_ident_token("字符集 (CHARSET)", cs)?;
             clauses.push(format!("DEFAULT CHARSET = {cs}"));
         }
         if let Some(col) = change.collation.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            validate_mysql_ident_token("排序规则 (COLLATE)", col)?;
             clauses.push(format!("COLLATE = {col}"));
         }
         if let Some(ai) = change.auto_increment {
             clauses.push(format!("AUTO_INCREMENT = {ai}"));
         }
         if let Some(comment) = change.table_comment.as_deref() {
-            clauses.push(format!("COMMENT = '{}'", comment.replace('\'', "''")));
+            let escaped = comment.replace('\\', "\\\\").replace('\'', "''");
+            clauses.push(format!("COMMENT = '{escaped}'"));
         }
         let statements = if clauses.is_empty() {
             vec![]
@@ -280,5 +284,35 @@ impl TableDesignService {
             statements: preview.statements,
             executed: true,
         })
+    }
+}
+
+fn validate_mysql_ident_token(label: &str, value: &str) -> ZqlResult<()> {
+    if value.is_empty()
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(ZqlError::bad_request(format!(
+            "无效的 MySQL {label} 值「{value}」：仅允许字母、数字和下划线。"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_mysql_property_sql_injection_tokens() {
+        assert!(validate_mysql_ident_token("ENGINE", "InnoDB").is_ok());
+        assert!(validate_mysql_ident_token("CHARSET", "utf8mb4").is_ok());
+        assert!(validate_mysql_ident_token("COLLATE", "utf8mb4_0900_ai_ci").is_ok());
+        assert!(
+            validate_mysql_ident_token("ENGINE", "InnoDB COMMENT='injected_via_engine'").is_err()
+        );
+        assert!(validate_mysql_ident_token("CHARSET", "utf8mb4; DROP TABLE users").is_err());
+        assert!(validate_mysql_ident_token("COLLATE", "utf8-bad").is_err());
     }
 }

@@ -365,52 +365,132 @@ pub(crate) fn parse_namespace_mapping(raw: Option<&str>) -> BTreeMap<String, Str
     map
 }
 
-/// Rewrite schema/namespace qualifiers in a SQL statement according to `ns_map` without altering string literals.
+/// Rewrite schema/namespace qualifiers in a SQL statement according to `ns_map` without altering
+/// string literals or SQL comments, and safely handling multi-byte UTF-8 characters.
 pub(crate) fn apply_namespace_mapping(sql: &str, ns_map: &BTreeMap<String, String>) -> String {
     if ns_map.is_empty() {
         return sql.to_string();
     }
     let mut out = sql.to_string();
     for (src, dst) in ns_map {
-        if src == dst {
+        if src == dst || src.is_empty() {
             continue;
         }
-        // Replace quoted and unquoted schema qualifiers `<schema>.`
-        out = out.replace(&format!("\"{src}\"."), &format!("\"{dst}\"."));
-        out = out.replace(&format!("`{src}`."), &format!("`{dst}`."));
-        out = out.replace(&format!("[{src}]."), &format!("[{dst}]."));
-        out = replace_unquoted_schema_prefix(&out, src, dst);
+        out = rewrite_schema_prefix_outside_literals(&out, src, dst);
     }
     out
 }
 
-fn replace_unquoted_schema_prefix(sql: &str, src: &str, dst: &str) -> String {
+fn rewrite_schema_prefix_outside_literals(sql: &str, src: &str, dst: &str) -> String {
     let mut out = String::with_capacity(sql.len());
     let bytes = sql.as_bytes();
-    let mut i = 0;
-    let mut in_single = false;
-    while i < bytes.len() {
-        let ch = sql[i..].chars().next().unwrap();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    let quoted_double = format!("\"{src}\".");
+    let quoted_backtick = format!("`{src}`.");
+    let quoted_bracket = format!("[{src}].");
+
+    while i < len {
+        let rest = &sql[i..];
+        let ch = rest.chars().next().unwrap();
+
+        // Single-quoted string literal ('...' with '' and \')
         if ch == '\'' {
-            in_single = !in_single;
-            out.push(ch);
+            out.push('\'');
             i += 1;
+            while i < len {
+                let c = sql[i..].chars().next().unwrap();
+                out.push(c);
+                i += c.len_utf8();
+                if c == '\\' && i < len {
+                    let next = sql[i..].chars().next().unwrap();
+                    out.push(next);
+                    i += next.len_utf8();
+                } else if c == '\'' {
+                    if i < len && bytes[i] == b'\'' {
+                        out.push('\'');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
             continue;
         }
-        if !in_single
-            && sql[i..].len() > src.len()
-            && sql[i..i + src.len()].eq_ignore_ascii_case(src)
-            && bytes[i + src.len()] == b'.'
+
+        // Line comment (-- ...\n)
+        if ch == '-' && i + 1 < len && bytes[i + 1] == b'-' {
+            while i < len {
+                let c = sql[i..].chars().next().unwrap();
+                out.push(c);
+                i += c.len_utf8();
+                if c == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // Block comment (/* ... */)
+        if ch == '/' && i + 1 < len && bytes[i + 1] == b'*' {
+            out.push_str("/*");
+            i += 2;
+            while i < len {
+                if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    out.push_str("*/");
+                    i += 2;
+                    break;
+                }
+                let c = sql[i..].chars().next().unwrap();
+                out.push(c);
+                i += c.len_utf8();
+            }
+            continue;
+        }
+
+        // Quoted schema qualifiers outside literals/comments
+        if rest.starts_with(&quoted_double) {
+            out.push('"');
+            out.push_str(dst);
+            out.push_str("\".");
+            i += quoted_double.len();
+            continue;
+        }
+        if rest.starts_with(&quoted_backtick) {
+            out.push('`');
+            out.push_str(dst);
+            out.push_str("`.");
+            i += quoted_backtick.len();
+            continue;
+        }
+        if rest.starts_with(&quoted_bracket) {
+            out.push('[');
+            out.push_str(dst);
+            out.push_str("].");
+            i += quoted_bracket.len();
+            continue;
+        }
+
+        // Unquoted schema qualifier `<src>.` with UTF-8 char-boundary safety
+        let end = i + src.len();
+        if end < len
+            && sql.is_char_boundary(end)
+            && sql[i..end].eq_ignore_ascii_case(src)
+            && bytes[end] == b'.'
         {
-            let prev_is_ident = i > 0
-                && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'.');
+            let prev_is_ident = sql[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|pc| pc.is_alphanumeric() || pc == '_' || pc == '.');
             if !prev_is_ident {
                 out.push_str(dst);
                 out.push('.');
-                i += src.len() + 1;
+                i = end + 1;
                 continue;
             }
         }
+
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -422,4 +502,29 @@ fn sanitize_name(name: &str) -> String {
         .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' { c } else { '_' })
         .take(64)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn namespace_mapping_handles_utf8_safely_and_preserves_string_literals() {
+        let mut map = BTreeMap::new();
+        map.insert("src".into(), "dst".into());
+        let sql = "INSERT INTO \"src\".用户表 (名称, 说明) VALUES ('中文\"src\".保留', 'src.不替换'); SELECT src.列 FROM `src`.表 WHERE 备注 = '你好世界';";
+        let out = apply_namespace_mapping(sql, &map);
+        assert_eq!(
+            out,
+            "INSERT INTO \"dst\".用户表 (名称, 说明) VALUES ('中文\"src\".保留', 'src.不替换'); SELECT dst.列 FROM `dst`.表 WHERE 备注 = '你好世界';"
+        );
+
+        let mut cn_map = BTreeMap::new();
+        cn_map.insert("旧库".into(), "新库".into());
+        let cn_sql = "SELECT * FROM 旧库.订单 WHERE 描述 = '旧库.原文'";
+        assert_eq!(
+            apply_namespace_mapping(cn_sql, &cn_map),
+            "SELECT * FROM 新库.订单 WHERE 描述 = '旧库.原文'"
+        );
+    }
 }

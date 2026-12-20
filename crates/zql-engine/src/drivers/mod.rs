@@ -222,6 +222,14 @@ pub trait DbSession: Send + Sync {
     async fn commit_transaction(&self) -> ZqlResult<()>;
     async fn rollback_transaction(&self) -> ZqlResult<()>;
 
+    /// Execute a session-level batch command directly on the connection (e.g. SQL Server
+    /// `SET SHOWPLAN_XML ON/OFF`, which must not be wrapped in `sp_executesql`).
+    async fn execute_session_batch(&self, sql: &str) -> ZqlResult<()> {
+        self.execute_update(sql, &[], 15, CancellationToken::new())
+            .await?;
+        Ok(())
+    }
+
     async fn current_namespace(&self) -> ZqlResult<Option<String>>;
     async fn activate_namespace(&self, namespace: &str) -> ZqlResult<()>;
 
@@ -258,6 +266,21 @@ pub trait DbSession: Send + Sync {
     }
 }
 
+/// Returns `true` when the connection speaks PostgreSQL wire protocol (`$1, $2, ...` placeholders),
+/// covering both `DbType::PostgreSql` and `DbType::H2` configured with a PostgreSQL URL.
+pub fn uses_postgres_wire_protocol(db_type: DbType, jdbc_url: &str) -> bool {
+    if db_type == DbType::PostgreSql {
+        return true;
+    }
+    if db_type == DbType::H2 {
+        let lower = jdbc_url.trim().to_ascii_lowercase();
+        return lower.starts_with("jdbc:postgresql:")
+            || lower.starts_with("postgres://")
+            || lower.starts_with("postgresql://");
+    }
+    false
+}
+
 /// Factory creating a live `DbSession` for the given `ConnectParams`.
 pub async fn open_session(params: &ConnectParams) -> ZqlResult<Arc<dyn DbSession>> {
     let session: Arc<dyn DbSession> = match params.db_type {
@@ -269,11 +292,7 @@ pub async fn open_session(params: &ConnectParams) -> ZqlResult<Arc<dyn DbSession
         DbType::SqlServer => Arc::new(mssql::MsSqlSession::connect(params).await?),
         DbType::ClickHouse => Arc::new(clickhouse::ClickHouseSession::connect(params).await?),
         DbType::H2 => {
-            let lower = params.jdbc_url.to_ascii_lowercase();
-            if lower.starts_with("jdbc:postgresql:")
-                || lower.starts_with("postgres://")
-                || lower.starts_with("postgresql://")
-            {
+            if uses_postgres_wire_protocol(params.db_type, &params.jdbc_url) {
                 Arc::new(postgres::PostgresSession::connect(params).await?)
             } else {
                 return Err(unsupported::h2_embedded_diagnostic(&params.jdbc_url));

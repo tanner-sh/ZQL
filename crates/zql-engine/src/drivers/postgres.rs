@@ -2,20 +2,28 @@ use super::{
     parse_endpoint, ConnectParams, DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult,
 };
 use async_trait::async_trait;
-use zql_core::{
-    CellValue, ColumnInfo, DbType, ErrorCode, ForeignKeyInfo, IndexInfo, ZqlError, ZqlResult,
-    ResultColumn,
-};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use std::collections::HashMap;
+use std::error::Error as StdError;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio_postgres::types::{ToSql, Type};
-use tokio_postgres::{AsyncMessage, Client, Config, NoTls, Row};
+use tokio_postgres::types::private::BytesMut;
+use tokio_postgres::types::{FromSql, IsNull, Kind, ToSql, Type, to_sql_checked};
+use tokio_postgres::{AsyncMessage, CancelToken, Client, Column, Config, NoTls, Row};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+use zql_core::{
+    CellValue, ColumnInfo, DbType, ErrorCode, ForeignKeyInfo, IndexInfo, ResultColumn, ZqlError,
+    ZqlResult,
+};
 
 pub struct PostgresSession {
     client: Client,
     notices: Arc<Mutex<Vec<String>>>,
     db_type: DbType,
+    tls_config: Option<rustls::ClientConfig>,
+    broken: AtomicBool,
 }
 
 impl PostgresSession {
@@ -35,7 +43,9 @@ impl PostgresSession {
         if !params.password.is_empty() {
             cfg.password(&params.password);
         }
-        cfg.connect_timeout(std::time::Duration::from_secs(params.connect_timeout_secs.max(1)));
+        cfg.connect_timeout(std::time::Duration::from_secs(
+            params.connect_timeout_secs.max(1),
+        ));
 
         let ssl_mode = ep
             .params
@@ -46,7 +56,10 @@ impl PostgresSession {
         let notices: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let notices_bg = notices.clone();
 
-        let client = if ssl_mode == "require" || ssl_mode == "verify-ca" || ssl_mode == "verify-full" {
+        let (client, tls_config) = if ssl_mode == "require"
+            || ssl_mode == "verify-ca"
+            || ssl_mode == "verify-full"
+        {
             let mut root_store = rustls::RootCertStore::empty();
             root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             #[allow(deprecated)]
@@ -56,38 +69,50 @@ impl PostgresSession {
                 .map_err(|e| ZqlError::internal(format!("初始化 TLS 配置失败：{e}")))?
                 .with_root_certificates(root_store)
                 .with_no_client_auth();
-            let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_cfg);
+            let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_cfg.clone());
             let (client, mut conn) = cfg.connect(tls).await.map_err(|e| {
-                ZqlError::new(502, ErrorCode::ConnectionTestFailed, format!("PostgreSQL TLS 连接失败：{e}"))
+                ZqlError::new(
+                    502,
+                    ErrorCode::ConnectionTestFailed,
+                    format!("PostgreSQL TLS 连接失败：{e}"),
+                )
             })?;
             tokio::spawn(async move {
                 while let Some(msg) = futures::future::poll_fn(|cx| conn.poll_message(cx)).await {
                     if let Ok(AsyncMessage::Notice(n)) = msg
-                        && let Ok(mut guard) = notices_bg.lock() {
-                            guard.push(n.message().to_string());
-                        }
+                        && let Ok(mut guard) = notices_bg.lock()
+                    {
+                        guard.push(n.message().to_string());
+                    }
                 }
             });
-            client
+            (client, Some(tls_cfg))
         } else {
             let (client, mut conn) = cfg.connect(NoTls).await.map_err(|e| {
-                ZqlError::new(502, ErrorCode::ConnectionTestFailed, format!("PostgreSQL 连接失败：{e}"))
+                ZqlError::new(
+                    502,
+                    ErrorCode::ConnectionTestFailed,
+                    format!("PostgreSQL 连接失败：{e}"),
+                )
             })?;
             tokio::spawn(async move {
                 while let Some(msg) = futures::future::poll_fn(|cx| conn.poll_message(cx)).await {
                     if let Ok(AsyncMessage::Notice(n)) = msg
-                        && let Ok(mut guard) = notices_bg.lock() {
-                            guard.push(n.message().to_string());
-                        }
+                        && let Ok(mut guard) = notices_bg.lock()
+                    {
+                        guard.push(n.message().to_string());
+                    }
                 }
             });
-            client
+            (client, None)
         };
 
         Ok(Self {
             client,
             notices,
             db_type: params.db_type,
+            tls_config,
+            broken: AtomicBool::new(false),
         })
     }
 
@@ -97,36 +122,835 @@ impl PostgresSession {
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default()
     }
+
+    async fn send_cancel(&self, cancel_tok: CancelToken) {
+        if let Some(ref tls_cfg) = self.tls_config {
+            let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_cfg.clone());
+            let _ = cancel_tok.cancel_query(tls).await;
+        } else {
+            let _ = cancel_tok.cancel_query(NoTls).await;
+        }
+    }
+
+    fn handle_pg_err(&self, err: tokio_postgres::Error) -> ZqlError {
+        let should_mark_broken = err.is_closed()
+            || err.as_db_error().is_none()
+            || err
+                .as_db_error()
+                .is_some_and(|d| matches!(d.code().code(), "25P02" | "57014" | "57P01" | "57P02" | "57P03"));
+        if should_mark_broken {
+            self.broken.store(true, Ordering::Release);
+        }
+        pg_err(err)
+    }
 }
 
 fn pg_err(err: tokio_postgres::Error) -> ZqlError {
     if let Some(db_err) = err.as_db_error() {
         if db_err.code().code() == "57014" {
-            return ZqlError::new(408, ErrorCode::SqlTimeout, format!("PostgreSQL 语句已取消或超时：{}", db_err.message()));
+            return ZqlError::new(
+                408,
+                ErrorCode::SqlTimeout,
+                format!("PostgreSQL 语句已取消或超时：{}", db_err.message()),
+            );
         }
-        return ZqlError::bad_request(format!("PostgreSQL 错误 [{}]：{}", db_err.code().code(), db_err.message()));
+        return ZqlError::bad_request(format!(
+            "PostgreSQL 错误 [{}]：{}",
+            db_err.code().code(),
+            db_err.message()
+        ));
     }
     ZqlError::bad_request(format!("PostgreSQL 执行失败：{err}"))
 }
 
+// ── PostgreSQL Binary Wire Codecs (zero extra external crates) ───────────────
+
+/// Universal SQL NULL parameter that `tokio-postgres` accepts for ANY column/parameter type.
+#[derive(Debug)]
+struct PgNull;
+
+impl ToSql for PgNull {
+    fn to_sql(
+        &self,
+        _ty: &Type,
+        _out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn StdError + Sync + Send>> {
+        Ok(IsNull::Yes)
+    }
+
+    fn accepts(_ty: &Type) -> bool {
+        true
+    }
+
+    to_sql_checked!();
+}
+
+/// Decodes PostgreSQL binary `NUMERIC` wire format into an exact decimal string without precision loss.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PgNumeric(String);
+
+impl PgNumeric {
+    fn decode_wire(raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> {
+        if raw.len() < 8 {
+            return Err("invalid PostgreSQL numeric header length".into());
+        }
+        let ndigits = u16::from_be_bytes([raw[0], raw[1]]) as usize;
+        let weight = i16::from_be_bytes([raw[2], raw[3]]) as i32;
+        let sign = u16::from_be_bytes([raw[4], raw[5]]);
+        let dscale = u16::from_be_bytes([raw[6], raw[7]]) as usize;
+
+        if raw.len() < 8 + ndigits * 2 {
+            return Err("truncated PostgreSQL numeric digits".into());
+        }
+
+        match sign {
+            0xC000 => return Ok("NaN".into()),
+            0xD000 => return Ok("Infinity".into()),
+            0xF000 => return Ok("-Infinity".into()),
+            0x0000 | 0x4000 => {}
+            other => return Err(format!("unknown PostgreSQL numeric sign 0x{other:04x}").into()),
+        }
+
+        // Guard against corrupt huge weights/dscales
+        if !(-10_000..=10_000).contains(&weight) || dscale > 20_000 {
+            return Err("PostgreSQL numeric weight/dscale out of safe display range".into());
+        }
+
+        let mut digits = Vec::with_capacity(ndigits);
+        for i in 0..ndigits {
+            let off = 8 + i * 2;
+            digits.push(u16::from_be_bytes([raw[off], raw[off + 1]]));
+        }
+
+        let mut out = String::new();
+        if sign == 0x4000 {
+            out.push('-');
+        }
+
+        if weight < 0 || ndigits == 0 {
+            out.push('0');
+        } else {
+            for idx in 0..=(weight as usize) {
+                let d = digits.get(idx).copied().unwrap_or(0);
+                if idx == 0 {
+                    out.push_str(&d.to_string());
+                } else {
+                    out.push_str(&format!("{d:04}"));
+                }
+            }
+        }
+
+        if dscale > 0 {
+            out.push('.');
+            let groups = dscale.div_ceil(4);
+            let mut frac = String::with_capacity(groups * 4);
+            for g in 0..groups {
+                let k = weight + 1 + g as i32;
+                let d = if k < 0 || (k as usize) >= ndigits {
+                    0u16
+                } else {
+                    digits[k as usize]
+                };
+                frac.push_str(&format!("{d:04}"));
+            }
+            out.push_str(&frac[..dscale]);
+        }
+
+        Ok(out)
+    }
+
+    fn encode_wire(s: &str) -> Result<Vec<u8>, String> {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("nan") {
+            let mut out = Vec::with_capacity(8);
+            out.extend_from_slice(&0u16.to_be_bytes());
+            out.extend_from_slice(&0i16.to_be_bytes());
+            out.extend_from_slice(&0xC000u16.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes());
+            return Ok(out);
+        }
+        if trimmed.eq_ignore_ascii_case("infinity") || trimmed.eq_ignore_ascii_case("+infinity") {
+            let mut out = Vec::with_capacity(8);
+            out.extend_from_slice(&0u16.to_be_bytes());
+            out.extend_from_slice(&0i16.to_be_bytes());
+            out.extend_from_slice(&0xD000u16.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes());
+            return Ok(out);
+        }
+        if trimmed.eq_ignore_ascii_case("-infinity") {
+            let mut out = Vec::with_capacity(8);
+            out.extend_from_slice(&0u16.to_be_bytes());
+            out.extend_from_slice(&0i16.to_be_bytes());
+            out.extend_from_slice(&0xF000u16.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes());
+            return Ok(out);
+        }
+
+        let (neg, body) = if let Some(rest) = trimmed.strip_prefix('-') {
+            (true, rest)
+        } else if let Some(rest) = trimmed.strip_prefix('+') {
+            (false, rest)
+        } else {
+            (false, trimmed)
+        };
+        if body.is_empty() {
+            return Err("空数值无法编码为 PostgreSQL NUMERIC".into());
+        }
+
+        // Expand scientific notation if present (e.g. "1.5e-3")
+        let (mantissa, exp10): (&str, i32) =
+            if let Some(pos) = body.find(['e', 'E']) {
+                let exp: i32 = body[pos + 1..]
+                    .parse()
+                    .map_err(|_| format!("无效的 NUMERIC 指数：{trimmed}"))?;
+                (&body[..pos], exp)
+            } else {
+                (body, 0)
+            };
+
+        let (int_raw, frac_raw) = match mantissa.split_once('.') {
+            Some((a, b)) => (a, b),
+            None => (mantissa, ""),
+        };
+        if !int_raw.bytes().all(|b| b.is_ascii_digit())
+            || !frac_raw.bytes().all(|b| b.is_ascii_digit())
+            || (int_raw.is_empty() && frac_raw.is_empty())
+        {
+            return Err(format!("无效的 NUMERIC 数值：{trimmed}"));
+        }
+
+        let mut all_digits = String::with_capacity(int_raw.len() + frac_raw.len());
+        all_digits.push_str(int_raw);
+        all_digits.push_str(frac_raw);
+        // Decimal point position measured from the left of all_digits
+        let dec_pos: i32 = int_raw.len() as i32 + exp10;
+
+        let (int_part, frac_part) = if dec_pos <= 0 {
+            let zeros = (-dec_pos) as usize;
+            let mut f = String::with_capacity(zeros + all_digits.len());
+            for _ in 0..zeros {
+                f.push('0');
+            }
+            f.push_str(&all_digits);
+            (String::new(), f)
+        } else if (dec_pos as usize) >= all_digits.len() {
+            let zeros = (dec_pos as usize) - all_digits.len();
+            let mut i_s = all_digits;
+            for _ in 0..zeros {
+                i_s.push('0');
+            }
+            (i_s, String::new())
+        } else {
+            let split = dec_pos as usize;
+            (all_digits[..split].to_string(), all_digits[split..].to_string())
+        };
+
+        let dscale = u16::try_from(frac_part.len())
+            .map_err(|_| "NUMERIC 小数位过长".to_string())?;
+        let int_trimmed = int_part.trim_start_matches('0');
+
+        // Build base-10000 groups for integer part (right-aligned) and fractional part (left-aligned)
+        let mut int_groups: Vec<u16> = Vec::new();
+        if !int_trimmed.is_empty() {
+            let rem = int_trimmed.len() % 4;
+            let mut idx = 0;
+            if rem > 0 {
+                int_groups.push(int_trimmed[..rem].parse::<u16>().unwrap());
+                idx = rem;
+            }
+            while idx < int_trimmed.len() {
+                int_groups.push(int_trimmed[idx..idx + 4].parse::<u16>().unwrap());
+                idx += 4;
+            }
+        }
+
+        let mut frac_groups: Vec<u16> = Vec::new();
+        if !frac_part.is_empty() {
+            let mut idx = 0;
+            while idx < frac_part.len() {
+                let end = (idx + 4).min(frac_part.len());
+                let chunk = &frac_part[idx..end];
+                let mut val = chunk.parse::<u16>().unwrap();
+                for _ in 0..(4 - chunk.len()) {
+                    val *= 10;
+                }
+                frac_groups.push(val);
+                idx += 4;
+            }
+        }
+
+        let mut combined: Vec<u16> = Vec::with_capacity(int_groups.len() + frac_groups.len());
+        let mut weight: i32 = int_groups.len() as i32 - 1;
+        combined.extend_from_slice(&int_groups);
+        combined.extend_from_slice(&frac_groups);
+
+        // Strip leading zero groups (adjusting weight) and trailing zero groups
+        let first_nz = combined.iter().position(|&d| d != 0);
+        let (final_digits, final_weight, sign) = match first_nz {
+            None => (Vec::new(), 0i16, 0x0000u16),
+            Some(start) => {
+                weight -= start as i32;
+                let mut slice = combined[start..].to_vec();
+                while slice.last() == Some(&0) {
+                    slice.pop();
+                }
+                let w = i16::try_from(weight).map_err(|_| "NUMERIC 权重越界".to_string())?;
+                (slice, w, if neg { 0x4000u16 } else { 0x0000u16 })
+            }
+        };
+
+        let ndigits = u16::try_from(final_digits.len())
+            .map_err(|_| "NUMERIC 位数过多".to_string())?;
+        let mut out = Vec::with_capacity(8 + final_digits.len() * 2);
+        out.extend_from_slice(&ndigits.to_be_bytes());
+        out.extend_from_slice(&final_weight.to_be_bytes());
+        out.extend_from_slice(&sign.to_be_bytes());
+        out.extend_from_slice(&dscale.to_be_bytes());
+        for d in final_digits {
+            out.extend_from_slice(&d.to_be_bytes());
+        }
+        Ok(out)
+    }
+}
+
+impl<'a> FromSql<'a> for PgNumeric {
+    fn from_sql(_ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn StdError + Sync + Send>> {
+        Ok(Self(Self::decode_wire(raw)?))
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::NUMERIC
+    }
+}
+
+impl ToSql for PgNumeric {
+    fn to_sql(
+        &self,
+        _ty: &Type,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn StdError + Sync + Send>> {
+        let encoded = Self::encode_wire(&self.0)?;
+        out.extend_from_slice(&encoded);
+        Ok(IsNull::No)
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::NUMERIC
+    }
+
+    to_sql_checked!();
+}
+
+/// Decodes PostgreSQL `INET` / `CIDR` binary wire format.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PgInet(String);
+
+impl PgInet {
+    fn decode_wire(raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> {
+        if raw.len() < 4 {
+            return Err("invalid PostgreSQL inet/cidr header".into());
+        }
+        let family = raw[0];
+        let bits = raw[1];
+        let is_cidr = raw[2];
+        let addr_len = raw[3] as usize;
+        if raw.len() < 4 + addr_len {
+            return Err("truncated PostgreSQL inet/cidr payload".into());
+        }
+        let (ip, max_bits) = match (family, addr_len) {
+            (2, 4) => (
+                IpAddr::V4(Ipv4Addr::new(raw[4], raw[5], raw[6], raw[7])),
+                32u8,
+            ),
+            (3, 16) => {
+                let mut oct = [0u8; 16];
+                oct.copy_from_slice(&raw[4..20]);
+                (IpAddr::V6(Ipv6Addr::from(oct)), 128u8)
+            }
+            _ => return Err(format!("unsupported PG inet family={family} len={addr_len}").into()),
+        };
+        if is_cidr != 0 || bits != max_bits {
+            Ok(format!("{ip}/{bits}"))
+        } else {
+            Ok(ip.to_string())
+        }
+    }
+}
+
+impl<'a> FromSql<'a> for PgInet {
+    fn from_sql(_ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn StdError + Sync + Send>> {
+        Ok(Self(Self::decode_wire(raw)?))
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        matches!(*ty, Type::INET | Type::CIDR)
+    }
+}
+
+/// Decodes PostgreSQL `TIMETZ` binary wire format (8-byte microsec + 4-byte tz offset).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PgTimeTz(String);
+
+impl PgTimeTz {
+    fn decode_wire(raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> {
+        if raw.len() < 12 {
+            return Err("invalid PostgreSQL timetz length".into());
+        }
+        let micros = i64::from_be_bytes(raw[0..8].try_into().unwrap());
+        let pg_tz_secs = i32::from_be_bytes(raw[8..12].try_into().unwrap());
+        let secs = (micros / 1_000_000).rem_euclid(86_400) as u32;
+        let nanos = ((micros % 1_000_000).unsigned_abs() as u32) * 1_000;
+        let time = NaiveTime::from_num_seconds_from_midnight_opt(secs, nanos)
+            .ok_or("invalid PostgreSQL timetz time")?;
+        // PG stores timezone offset as seconds WEST of UTC; ISO 8601 is EAST of UTC.
+        let iso_secs = -pg_tz_secs;
+        let sign = if iso_secs < 0 { '-' } else { '+' };
+        let abs = iso_secs.unsigned_abs();
+        let hh = abs / 3600;
+        let mm = (abs % 3600) / 60;
+        let ss = abs % 60;
+        if ss == 0 {
+            Ok(format!("{time}{sign}{hh:02}:{mm:02}"))
+        } else {
+            Ok(format!("{time}{sign}{hh:02}:{mm:02}:{ss:02}"))
+        }
+    }
+}
+
+impl<'a> FromSql<'a> for PgTimeTz {
+    fn from_sql(_ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn StdError + Sync + Send>> {
+        Ok(Self(Self::decode_wire(raw)?))
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::TIMETZ
+    }
+}
+
+/// Decodes PostgreSQL `INTERVAL` binary wire format (8-byte usec + 4-byte days + 4-byte months).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PgInterval(String);
+
+impl PgInterval {
+    fn decode_wire(raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> {
+        if raw.len() < 16 {
+            return Err("invalid PostgreSQL interval length".into());
+        }
+        let micros = i64::from_be_bytes(raw[0..8].try_into().unwrap());
+        let days = i32::from_be_bytes(raw[8..12].try_into().unwrap());
+        let months = i32::from_be_bytes(raw[12..16].try_into().unwrap());
+
+        let mut parts = Vec::new();
+        let years = months / 12;
+        let rem_months = months % 12;
+        if years != 0 {
+            parts.push(format!("{years} {}", if years.abs() == 1 { "year" } else { "years" }));
+        }
+        if rem_months != 0 {
+            parts.push(format!(
+                "{rem_months} {}",
+                if rem_months.abs() == 1 { "mon" } else { "mons" }
+            ));
+        }
+        if days != 0 {
+            parts.push(format!("{days} {}", if days.abs() == 1 { "day" } else { "days" }));
+        }
+        if micros != 0 || parts.is_empty() {
+            let sign = if micros < 0 { "-" } else { "" };
+            let abs = micros.unsigned_abs();
+            let total_secs = abs / 1_000_000;
+            let rem_us = abs % 1_000_000;
+            let hh = total_secs / 3600;
+            let mm = (total_secs % 3600) / 60;
+            let ss = total_secs % 60;
+            if rem_us > 0 {
+                parts.push(format!("{sign}{hh:02}:{mm:02}:{ss:02}.{rem_us:06}"));
+            } else {
+                parts.push(format!("{sign}{hh:02}:{mm:02}:{ss:02}"));
+            }
+        }
+        Ok(parts.join(" "))
+    }
+}
+
+impl<'a> FromSql<'a> for PgInterval {
+    fn from_sql(_ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn StdError + Sync + Send>> {
+        Ok(Self(Self::decode_wire(raw)?))
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::INTERVAL
+    }
+}
+
+/// Decodes PostgreSQL `MACADDR` / `MACADDR8` and `MONEY`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PgMacAddr(String);
+
+impl<'a> FromSql<'a> for PgMacAddr {
+    fn from_sql(_ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn StdError + Sync + Send>> {
+        let hex: Vec<String> = raw.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(Self(hex.join(":")))
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        matches!(*ty, Type::MACADDR | Type::MACADDR8)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PgMoney(String);
+
+impl<'a> FromSql<'a> for PgMoney {
+    fn from_sql(_ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn StdError + Sync + Send>> {
+        if raw.len() != 8 {
+            return Err("invalid PostgreSQL money length".into());
+        }
+        let cents = i64::from_be_bytes(raw.try_into().unwrap());
+        let sign = if cents < 0 { "-" } else { "" };
+        let abs = cents.unsigned_abs();
+        Ok(Self(format!("{sign}{}.{:02}", abs / 100, abs % 100)))
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::MONEY
+    }
+}
+
+/// Generic PostgreSQL binary array decoder supporting arbitrary element types (e.g. `_int4`, `_text`, `_numeric`, `_uuid`, `_inet`, etc.).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PgGenericArray(String);
+
+impl PgGenericArray {
+    fn decode_wire(elem_ty: &Type, raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> {
+        if raw.len() < 12 {
+            return Err("invalid PostgreSQL array header".into());
+        }
+        let ndim = i32::from_be_bytes(raw[0..4].try_into().unwrap());
+        if !(0..=64).contains(&ndim) {
+            return Err(format!("invalid PostgreSQL array ndim={ndim}").into());
+        }
+        let mut pos = 12usize;
+        let mut total_elems: usize = if ndim == 0 { 0 } else { 1 };
+        for _ in 0..ndim {
+            if pos + 8 > raw.len() {
+                return Err("truncated PostgreSQL array dimensions".into());
+            }
+            let dim = i32::from_be_bytes(raw[pos..pos + 4].try_into().unwrap());
+            if dim < 0 {
+                return Err("negative PostgreSQL array dimension".into());
+            }
+            total_elems = total_elems
+                .checked_mul(dim as usize)
+                .ok_or("PostgreSQL array element count overflow")?;
+            pos += 8;
+        }
+        let mut items = Vec::with_capacity(total_elems.min(1024));
+        for _ in 0..total_elems {
+            if pos + 4 > raw.len() {
+                return Err("truncated PostgreSQL array element length".into());
+            }
+            let len = i32::from_be_bytes(raw[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            if len < 0 {
+                items.push("NULL".to_string());
+                continue;
+            }
+            let ulen = len as usize;
+            if pos + ulen > raw.len() {
+                return Err("truncated PostgreSQL array element bytes".into());
+            }
+            let slice = &raw[pos..pos + ulen];
+            pos += ulen;
+            items.push(decode_single_wire_value(elem_ty, slice));
+        }
+        Ok(format!("{{{}}}", items.join(",")))
+    }
+}
+
+impl<'a> FromSql<'a> for PgGenericArray {
+    fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn StdError + Sync + Send>> {
+        if let Kind::Array(elem_ty) = ty.kind() {
+            Ok(Self(Self::decode_wire(elem_ty, raw)?))
+        } else {
+            Err("expected PostgreSQL array type".into())
+        }
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        matches!(ty.kind(), Kind::Array(_))
+    }
+}
+
+/// Universal non-null fallback decoder: accepts ANY PostgreSQL type so non-null values NEVER silently turn into `CellValue::Null`.
+#[derive(Debug, Clone)]
+struct PgFallbackValue(String);
+
+impl<'a> FromSql<'a> for PgFallbackValue {
+    fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn StdError + Sync + Send>> {
+        Ok(Self(decode_single_wire_value(ty, raw)))
+    }
+
+    fn accepts(_ty: &Type) -> bool {
+        true
+    }
+}
+
+fn decode_single_wire_value(ty: &Type, raw: &[u8]) -> String {
+    match *ty {
+        Type::BOOL => {
+            if raw.first().copied().unwrap_or(0) != 0 {
+                "true".into()
+            } else {
+                "false".into()
+            }
+        }
+        Type::INT2 if raw.len() == 2 => i16::from_be_bytes([raw[0], raw[1]]).to_string(),
+        Type::INT4 if raw.len() == 4 => i32::from_be_bytes(raw.try_into().unwrap()).to_string(),
+        Type::INT8 if raw.len() == 8 => i64::from_be_bytes(raw.try_into().unwrap()).to_string(),
+        Type::OID if raw.len() == 4 => u32::from_be_bytes(raw.try_into().unwrap()).to_string(),
+        Type::FLOAT4 if raw.len() == 4 => f32::from_be_bytes(raw.try_into().unwrap()).to_string(),
+        Type::FLOAT8 if raw.len() == 8 => f64::from_be_bytes(raw.try_into().unwrap()).to_string(),
+        Type::NUMERIC => PgNumeric::decode_wire(raw).unwrap_or_else(|_| format_pg_hex(raw)),
+        Type::UUID if raw.len() == 16 => Uuid::from_slice(raw)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| format_pg_hex(raw)),
+        Type::DATE => NaiveDate::from_sql(ty, raw)
+            .map(|d| d.format("%Y-%m-%d").to_string())
+            .unwrap_or_else(|_| format_pg_hex(raw)),
+        Type::TIME => NaiveTime::from_sql(ty, raw)
+            .map(|t| t.to_string())
+            .unwrap_or_else(|_| format_pg_hex(raw)),
+        Type::TIMETZ => PgTimeTz::decode_wire(raw).unwrap_or_else(|_| format_pg_hex(raw)),
+        Type::TIMESTAMP => NaiveDateTime::from_sql(ty, raw)
+            .map(|dt| dt.to_string())
+            .unwrap_or_else(|_| format_pg_hex(raw)),
+        Type::TIMESTAMPTZ => DateTime::<Utc>::from_sql(ty, raw)
+            .map(|dt| dt.to_rfc3339())
+            .unwrap_or_else(|_| format_pg_hex(raw)),
+        Type::INET | Type::CIDR => PgInet::decode_wire(raw).unwrap_or_else(|_| format_pg_hex(raw)),
+        Type::INTERVAL => PgInterval::decode_wire(raw).unwrap_or_else(|_| format_pg_hex(raw)),
+        Type::JSONB => {
+            // JSONB binary format starts with 1-byte version (0x01) followed by UTF-8 JSON
+            let json_bytes = if raw.first() == Some(&1) { &raw[1..] } else { raw };
+            String::from_utf8(json_bytes.to_vec()).unwrap_or_else(|_| format_pg_hex(raw))
+        }
+        Type::BYTEA => format_pg_hex(raw),
+        _ => {
+            if let Ok(s) = std::str::from_utf8(raw)
+                && !s.bytes().any(|b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
+            {
+                s.to_string()
+            } else {
+                format_pg_hex(raw)
+            }
+        }
+    }
+}
+
+fn format_pg_hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(2 + bytes.len() * 2);
+    hex.push_str("\\x");
+    for b in bytes {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex
+}
+
+// ── Type-aware Parameter Binding (BUG-06) ────────────────────────────────────
+
 enum PgBind {
-    Null,
+    Null(PgNull),
     Bool(bool),
-    Int(i64),
-    Float(f64),
+    Int2(i16),
+    Int4(i32),
+    Int8(i64),
+    Oid(u32),
+    Float4(f32),
+    Float8(f64),
+    Numeric(PgNumeric),
+    Date(NaiveDate),
+    Time(NaiveTime),
+    Timestamp(NaiveDateTime),
+    Timestamptz(DateTime<Utc>),
+    Uuid(Uuid),
+    Json(serde_json::Value),
+    Bytes(Vec<u8>),
     Text(String),
 }
 
-fn to_pg_binds(params: &[CellValue]) -> Vec<PgBind> {
+fn adapt_pg_param(val: &CellValue, target_ty: Option<&Type>, idx: usize) -> ZqlResult<PgBind> {
+    let bad = |msg: String| {
+        ZqlError::bad_request(format!("PostgreSQL 第 {} 个参数类型适配失败：{msg}", idx + 1))
+    };
+    match val {
+        CellValue::Null => Ok(PgBind::Null(PgNull)),
+        CellValue::Bool(b) => match target_ty {
+            Some(ty) if *ty == Type::INT2 => Ok(PgBind::Int2(i16::from(*b))),
+            Some(ty) if *ty == Type::INT4 => Ok(PgBind::Int4(i32::from(*b))),
+            Some(ty) if *ty == Type::INT8 => Ok(PgBind::Int8(i64::from(*b))),
+            Some(ty) if matches!(*ty, Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME) => {
+                Ok(PgBind::Text(if *b { "true" } else { "false" }.into()))
+            }
+            _ => Ok(PgBind::Bool(*b)),
+        },
+        CellValue::Int(n) => match target_ty {
+            Some(ty) if *ty == Type::INT2 => {
+                i16::try_from(*n).map(PgBind::Int2).map_err(|_| bad(format!("整数 {n} 超出 INT2 范围")))
+            }
+            Some(ty) if *ty == Type::INT4 => {
+                i32::try_from(*n).map(PgBind::Int4).map_err(|_| bad(format!("整数 {n} 超出 INT4 范围")))
+            }
+            Some(ty) if *ty == Type::INT8 => Ok(PgBind::Int8(*n)),
+            Some(ty) if *ty == Type::OID => {
+                u32::try_from(*n).map(PgBind::Oid).map_err(|_| bad(format!("整数 {n} 超出 OID 范围")))
+            }
+            Some(ty) if *ty == Type::FLOAT4 => Ok(PgBind::Float4(*n as f32)),
+            Some(ty) if *ty == Type::FLOAT8 => Ok(PgBind::Float8(*n as f64)),
+            Some(ty) if *ty == Type::NUMERIC => Ok(PgBind::Numeric(PgNumeric(n.to_string()))),
+            Some(ty) if *ty == Type::BOOL => Ok(PgBind::Bool(*n != 0)),
+            Some(ty) if matches!(*ty, Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME) => {
+                Ok(PgBind::Text(n.to_string()))
+            }
+            _ => Ok(PgBind::Int8(*n)),
+        },
+        CellValue::Float(f) => match target_ty {
+            Some(ty) if *ty == Type::FLOAT4 => Ok(PgBind::Float4(*f as f32)),
+            Some(ty) if *ty == Type::FLOAT8 => Ok(PgBind::Float8(*f)),
+            Some(ty) if *ty == Type::NUMERIC => Ok(PgBind::Numeric(PgNumeric(f.to_string()))),
+            Some(ty) if *ty == Type::INT2 => Ok(PgBind::Int2(*f as i16)),
+            Some(ty) if *ty == Type::INT4 => Ok(PgBind::Int4(*f as i32)),
+            Some(ty) if *ty == Type::INT8 => Ok(PgBind::Int8(*f as i64)),
+            Some(ty) if matches!(*ty, Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME) => {
+                Ok(PgBind::Text(f.to_string()))
+            }
+            _ => Ok(PgBind::Float8(*f)),
+        },
+        CellValue::String(s) => match target_ty {
+            Some(ty) if *ty == Type::INT2 => s
+                .trim()
+                .parse::<i16>()
+                .map(PgBind::Int2)
+                .map_err(|e| bad(format!("无法将 '{s}' 解析为 INT2：{e}"))),
+            Some(ty) if *ty == Type::INT4 => s
+                .trim()
+                .parse::<i32>()
+                .map(PgBind::Int4)
+                .map_err(|e| bad(format!("无法将 '{s}' 解析为 INT4：{e}"))),
+            Some(ty) if *ty == Type::INT8 => s
+                .trim()
+                .parse::<i64>()
+                .map(PgBind::Int8)
+                .map_err(|e| bad(format!("无法将 '{s}' 解析为 INT8：{e}"))),
+            Some(ty) if *ty == Type::OID => s
+                .trim()
+                .parse::<u32>()
+                .map(PgBind::Oid)
+                .map_err(|e| bad(format!("无法将 '{s}' 解析为 OID：{e}"))),
+            Some(ty) if *ty == Type::FLOAT4 => s
+                .trim()
+                .parse::<f32>()
+                .map(PgBind::Float4)
+                .map_err(|e| bad(format!("无法将 '{s}' 解析为 FLOAT4：{e}"))),
+            Some(ty) if *ty == Type::FLOAT8 => s
+                .trim()
+                .parse::<f64>()
+                .map(PgBind::Float8)
+                .map_err(|e| bad(format!("无法将 '{s}' 解析为 FLOAT8：{e}"))),
+            Some(ty) if *ty == Type::NUMERIC => {
+                PgNumeric::encode_wire(s).map_err(bad)?;
+                Ok(PgBind::Numeric(PgNumeric(s.trim().to_string())))
+            }
+            Some(ty) if *ty == Type::BOOL => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "t" | "1" | "yes" | "on" => Ok(PgBind::Bool(true)),
+                "false" | "f" | "0" | "no" | "off" => Ok(PgBind::Bool(false)),
+                _ => Err(bad(format!("无法将 '{s}' 解析为 BOOL"))),
+            },
+            Some(ty) if *ty == Type::UUID => Uuid::parse_str(s.trim())
+                .map(PgBind::Uuid)
+                .map_err(|e| bad(format!("无法将 '{s}' 解析为 UUID：{e}"))),
+            Some(ty) if *ty == Type::DATE => NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+                .map(PgBind::Date)
+                .map_err(|e| bad(format!("无法将 '{s}' 解析为 DATE：{e}"))),
+            Some(ty) if *ty == Type::TIME => parse_pg_time(s.trim())
+                .map(PgBind::Time)
+                .ok_or_else(|| bad(format!("无法将 '{s}' 解析为 TIME"))),
+            Some(ty) if *ty == Type::TIMESTAMP => parse_pg_timestamp(s.trim())
+                .map(PgBind::Timestamp)
+                .ok_or_else(|| bad(format!("无法将 '{s}' 解析为 TIMESTAMP"))),
+            Some(ty) if *ty == Type::TIMESTAMPTZ => parse_pg_timestamptz(s.trim())
+                .map(PgBind::Timestamptz)
+                .ok_or_else(|| bad(format!("无法将 '{s}' 解析为 TIMESTAMPTZ"))),
+            Some(ty) if matches!(*ty, Type::JSON | Type::JSONB) => serde_json::from_str(s)
+                .map(PgBind::Json)
+                .map_err(|e| bad(format!("无法将 '{s}' 解析为 JSON：{e}"))),
+            Some(ty) if *ty == Type::BYTEA => Ok(PgBind::Bytes(decode_pg_bytea_param(s))),
+            _ => Ok(PgBind::Text(s.clone())),
+        },
+    }
+}
+
+fn parse_pg_time(s: &str) -> Option<NaiveTime> {
+    for fmt in ["%H:%M:%S%.f", "%H:%M:%S", "%H:%M"] {
+        if let Ok(t) = NaiveTime::parse_from_str(s, fmt) {
+            return Some(t);
+        }
+    }
+    None
+}
+
+fn parse_pg_timestamp(s: &str) -> Option<NaiveDateTime> {
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+    ] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(dt);
+        }
+    }
+    if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return d.and_hms_opt(0, 0, 0);
+    }
+    None
+}
+
+fn parse_pg_timestamptz(s: &str) -> Option<DateTime<Utc>> {
+    if let Ok(dt) = DateTime::<FixedOffset>::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    for fmt in ["%Y-%m-%d %H:%M:%S%.f%#z", "%Y-%m-%d %H:%M:%S%#z"] {
+        if let Ok(dt) = DateTime::<FixedOffset>::parse_from_str(s, fmt) {
+            return Some(dt.with_timezone(&Utc));
+        }
+    }
+    parse_pg_timestamp(s).map(|dt| dt.and_utc())
+}
+
+fn decode_pg_bytea_param(s: &str) -> Vec<u8> {
+    if let Some(hex) = s.strip_prefix("\\x").or_else(|| s.strip_prefix("0x"))
+        && hex.len().is_multiple_of(2)
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        let mut out = Vec::with_capacity(hex.len() / 2);
+        for chunk in hex.as_bytes().as_chunks::<2>().0 {
+            if let Ok(hs) = std::str::from_utf8(chunk)
+                && let Ok(b) = u8::from_str_radix(hs, 16)
+            {
+                out.push(b);
+            }
+        }
+        return out;
+    }
+    s.as_bytes().to_vec()
+}
+
+fn to_pg_binds(params: &[CellValue], param_types: &[Type]) -> ZqlResult<Vec<PgBind>> {
     params
         .iter()
-        .map(|v| match v {
-            CellValue::Null => PgBind::Null,
-            CellValue::Bool(b) => PgBind::Bool(*b),
-            CellValue::Int(n) => PgBind::Int(*n),
-            CellValue::Float(f) => PgBind::Float(*f),
-            CellValue::String(s) => PgBind::Text(s.clone()),
-        })
+        .enumerate()
+        .map(|(idx, v)| adapt_pg_param(v, param_types.get(idx), idx))
         .collect()
 }
 
@@ -134,23 +958,162 @@ fn as_sql_refs(binds: &[PgBind]) -> Vec<&(dyn ToSql + Sync)> {
     binds
         .iter()
         .map(|b| match b {
-            PgBind::Null => &None::<String> as &(dyn ToSql + Sync),
+            PgBind::Null(v) => v as &(dyn ToSql + Sync),
             PgBind::Bool(v) => v as &(dyn ToSql + Sync),
-            PgBind::Int(v) => v as &(dyn ToSql + Sync),
-            PgBind::Float(v) => v as &(dyn ToSql + Sync),
+            PgBind::Int2(v) => v as &(dyn ToSql + Sync),
+            PgBind::Int4(v) => v as &(dyn ToSql + Sync),
+            PgBind::Int8(v) => v as &(dyn ToSql + Sync),
+            PgBind::Oid(v) => v as &(dyn ToSql + Sync),
+            PgBind::Float4(v) => v as &(dyn ToSql + Sync),
+            PgBind::Float8(v) => v as &(dyn ToSql + Sync),
+            PgBind::Numeric(v) => v as &(dyn ToSql + Sync),
+            PgBind::Date(v) => v as &(dyn ToSql + Sync),
+            PgBind::Time(v) => v as &(dyn ToSql + Sync),
+            PgBind::Timestamp(v) => v as &(dyn ToSql + Sync),
+            PgBind::Timestamptz(v) => v as &(dyn ToSql + Sync),
+            PgBind::Uuid(v) => v as &(dyn ToSql + Sync),
+            PgBind::Json(v) => v as &(dyn ToSql + Sync),
+            PgBind::Bytes(v) => v as &(dyn ToSql + Sync),
             PgBind::Text(v) => v as &(dyn ToSql + Sync),
         })
         .collect()
 }
 
+fn build_result_columns(pg_cols: &[Column]) -> Vec<ResultColumn> {
+    let mut columns = Vec::with_capacity(pg_cols.len());
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for col in pg_cols {
+        let label = col.name().to_string();
+        let entry = seen.entry(label.clone()).or_insert(0);
+        *entry += 1;
+        let key = if *entry == 1 {
+            label.clone()
+        } else {
+            format!("{label}_{}", *entry)
+        };
+        columns.push(ResultColumn {
+            key,
+            label,
+            type_name: Some(col.type_().name().to_string()),
+            nullable: true,
+            source_table: None,
+            source_column: None,
+            editable: false,
+        });
+    }
+    columns
+}
+
 fn extract_pg_cell(row: &Row, idx: usize, ty: &Type) -> CellValue {
     match *ty {
-        Type::BOOL => row.try_get::<_, Option<bool>>(idx).ok().flatten().map(CellValue::Bool).unwrap_or(CellValue::Null),
-        Type::INT2 => row.try_get::<_, Option<i16>>(idx).ok().flatten().map(|v| CellValue::Int(v as i64)).unwrap_or(CellValue::Null),
-        Type::INT4 => row.try_get::<_, Option<i32>>(idx).ok().flatten().map(|v| CellValue::Int(v as i64)).unwrap_or(CellValue::Null),
-        Type::INT8 => row.try_get::<_, Option<i64>>(idx).ok().flatten().map(CellValue::Int).unwrap_or(CellValue::Null),
-        Type::FLOAT4 => row.try_get::<_, Option<f32>>(idx).ok().flatten().map(|v| CellValue::Float(v as f64)).unwrap_or(CellValue::Null),
-        Type::FLOAT8 => row.try_get::<_, Option<f64>>(idx).ok().flatten().map(CellValue::Float).unwrap_or(CellValue::Null),
+        Type::BOOL => row
+            .try_get::<_, Option<bool>>(idx)
+            .ok()
+            .flatten()
+            .map(CellValue::Bool)
+            .unwrap_or(CellValue::Null),
+        Type::INT2 => row
+            .try_get::<_, Option<i16>>(idx)
+            .ok()
+            .flatten()
+            .map(|v| CellValue::Int(i64::from(v)))
+            .unwrap_or(CellValue::Null),
+        Type::INT4 => row
+            .try_get::<_, Option<i32>>(idx)
+            .ok()
+            .flatten()
+            .map(|v| CellValue::Int(i64::from(v)))
+            .unwrap_or(CellValue::Null),
+        Type::INT8 => row
+            .try_get::<_, Option<i64>>(idx)
+            .ok()
+            .flatten()
+            .map(CellValue::Int)
+            .unwrap_or(CellValue::Null),
+        Type::OID => row
+            .try_get::<_, Option<u32>>(idx)
+            .ok()
+            .flatten()
+            .map(|v| CellValue::Int(i64::from(v)))
+            .unwrap_or(CellValue::Null),
+        Type::FLOAT4 => row
+            .try_get::<_, Option<f32>>(idx)
+            .ok()
+            .flatten()
+            .map(|v| CellValue::Float(f64::from(v)))
+            .unwrap_or(CellValue::Null),
+        Type::FLOAT8 => row
+            .try_get::<_, Option<f64>>(idx)
+            .ok()
+            .flatten()
+            .map(CellValue::Float)
+            .unwrap_or(CellValue::Null),
+        Type::NUMERIC => row
+            .try_get::<_, Option<PgNumeric>>(idx)
+            .ok()
+            .flatten()
+            .map(|v| CellValue::String(v.0))
+            .unwrap_or(CellValue::Null),
+        Type::DATE => row
+            .try_get::<_, Option<NaiveDate>>(idx)
+            .ok()
+            .flatten()
+            .map(|d| CellValue::String(d.format("%Y-%m-%d").to_string()))
+            .unwrap_or(CellValue::Null),
+        Type::TIME => row
+            .try_get::<_, Option<NaiveTime>>(idx)
+            .ok()
+            .flatten()
+            .map(|t| CellValue::String(t.to_string()))
+            .unwrap_or(CellValue::Null),
+        Type::TIMETZ => row
+            .try_get::<_, Option<PgTimeTz>>(idx)
+            .ok()
+            .flatten()
+            .map(|t| CellValue::String(t.0))
+            .unwrap_or(CellValue::Null),
+        Type::TIMESTAMP => row
+            .try_get::<_, Option<NaiveDateTime>>(idx)
+            .ok()
+            .flatten()
+            .map(|dt| CellValue::String(dt.to_string()))
+            .unwrap_or(CellValue::Null),
+        Type::TIMESTAMPTZ => row
+            .try_get::<_, Option<DateTime<Utc>>>(idx)
+            .ok()
+            .flatten()
+            .map(|dt| CellValue::String(dt.to_rfc3339()))
+            .unwrap_or(CellValue::Null),
+        Type::UUID => row
+            .try_get::<_, Option<Uuid>>(idx)
+            .ok()
+            .flatten()
+            .map(|u| CellValue::String(u.to_string()))
+            .unwrap_or(CellValue::Null),
+        Type::INET | Type::CIDR => row
+            .try_get::<_, Option<PgInet>>(idx)
+            .ok()
+            .flatten()
+            .map(|v| CellValue::String(v.0))
+            .unwrap_or(CellValue::Null),
+        Type::INTERVAL => row
+            .try_get::<_, Option<PgInterval>>(idx)
+            .ok()
+            .flatten()
+            .map(|v| CellValue::String(v.0))
+            .unwrap_or(CellValue::Null),
+        Type::MACADDR | Type::MACADDR8 => row
+            .try_get::<_, Option<PgMacAddr>>(idx)
+            .ok()
+            .flatten()
+            .map(|v| CellValue::String(v.0))
+            .unwrap_or(CellValue::Null),
+        Type::MONEY => row
+            .try_get::<_, Option<PgMoney>>(idx)
+            .ok()
+            .flatten()
+            .map(|v| CellValue::String(v.0))
+            .unwrap_or(CellValue::Null),
         Type::JSON | Type::JSONB => row
             .try_get::<_, Option<serde_json::Value>>(idx)
             .ok()
@@ -161,28 +1124,33 @@ fn extract_pg_cell(row: &Row, idx: usize, ty: &Type) -> CellValue {
             .try_get::<_, Option<Vec<u8>>>(idx)
             .ok()
             .flatten()
-            .map(|bytes| {
-                let mut hex = String::with_capacity(2 + bytes.len() * 2);
-                hex.push_str("\\x");
-                for b in bytes {
-                    hex.push_str(&format!("{b:02x}"));
-                }
-                CellValue::String(hex)
-            })
+            .map(|bytes| CellValue::String(format_pg_hex(&bytes)))
             .unwrap_or(CellValue::Null),
-        _ => row
-            .try_get::<_, Option<String>>(idx)
+        _ if matches!(ty.kind(), Kind::Array(_)) => row
+            .try_get::<_, Option<PgGenericArray>>(idx)
             .ok()
             .flatten()
-            .map(CellValue::String)
+            .map(|arr| CellValue::String(arr.0))
             .unwrap_or(CellValue::Null),
+        _ => match row.try_get::<_, Option<String>>(idx) {
+            Ok(opt) => opt.map(CellValue::String).unwrap_or(CellValue::Null),
+            Err(_) => row
+                .try_get::<_, Option<PgFallbackValue>>(idx)
+                .ok()
+                .flatten()
+                .map(|v| CellValue::String(v.0))
+                .unwrap_or(CellValue::Null),
+        },
     }
 }
 
 #[async_trait]
 impl DbSession for PostgresSession {
     async fn ping(&self) -> ZqlResult<()> {
-        self.client.simple_query("SELECT 1").await.map_err(pg_err)?;
+        self.client
+            .simple_query("SELECT 1")
+            .await
+            .map_err(|e| self.handle_pg_err(e))?;
         Ok(())
     }
 
@@ -191,7 +1159,7 @@ impl DbSession for PostgresSession {
             .client
             .query_one("SELECT version(), current_schema(), current_user", &[])
             .await
-            .map_err(pg_err)?;
+            .map_err(|e| self.handle_pg_err(e))?;
         Ok(DatabaseServerInfo {
             db_type: self.db_type,
             product_name: "PostgreSQL".into(),
@@ -212,47 +1180,57 @@ impl DbSession for PostgresSession {
     ) -> ZqlResult<RawQueryResult> {
         let _ = self.drain_notices();
         let cancel_tok = self.client.cancel_token();
-        let binds = to_pg_binds(params);
-        let refs = as_sql_refs(&binds);
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(timeout_secs.max(1));
 
-        let fut = self.client.query(sql, &refs);
-        let timeout = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs.max(1)));
-
-        let pg_rows = tokio::select! {
-            res = fut => res.map_err(pg_err)?,
+        // Prepare statement first so we obtain exact parameter types (BUG-06) AND column metadata for 0-row results (BUG-23).
+        let stmt = tokio::select! {
+            res = self.client.prepare(sql) => res.map_err(|e| self.handle_pg_err(e))?,
             _ = cancel.cancelled() => {
-                let _ = cancel_tok.cancel_query(NoTls).await;
+                self.broken.store(true, Ordering::Release);
+                self.send_cancel(cancel_tok).await;
                 return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"));
             }
-            _ = timeout => {
-                let _ = cancel_tok.cancel_query(NoTls).await;
+            _ = tokio::time::sleep_until(deadline) => {
+                self.broken.store(true, Ordering::Release);
+                self.send_cancel(cancel_tok).await;
+                return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format!("SQL 执行超时（超过 {timeout_secs} 秒）。")));
+            }
+        };
+
+        let binds = to_pg_binds(params, stmt.params())?;
+        let refs = as_sql_refs(&binds);
+        let fut = self.client.query(&stmt, &refs);
+
+        let pg_rows = tokio::select! {
+            res = fut => res.map_err(|e| self.handle_pg_err(e))?,
+            _ = cancel.cancelled() => {
+                self.broken.store(true, Ordering::Release);
+                self.send_cancel(cancel_tok).await;
+                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"));
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                self.broken.store(true, Ordering::Release);
+                self.send_cancel(cancel_tok).await;
                 return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format!("SQL 执行超时（超过 {timeout_secs} 秒）。")));
             }
         };
 
         let warnings = self.drain_notices();
-        let mut columns = Vec::new();
-        if let Some(first) = pg_rows.first() {
-            let mut seen: HashMap<String, usize> = HashMap::new();
-            for col in first.columns() {
-                let label = col.name().to_string();
-                let entry = seen.entry(label.clone()).or_insert(0);
-                *entry += 1;
-                let key = if *entry == 1 { label.clone() } else { format!("{label}_{}", *entry) };
-                columns.push(ResultColumn {
-                    key,
-                    label,
-                    type_name: Some(col.type_().name().to_string()),
-                    nullable: true,
-                    source_table: None,
-                    source_column: None,
-                    editable: false,
-                });
-            }
-        }
+        let columns = if !stmt.columns().is_empty() {
+            build_result_columns(stmt.columns())
+        } else if let Some(first) = pg_rows.first() {
+            build_result_columns(first.columns())
+        } else {
+            Vec::new()
+        };
 
         let has_more = max_rows > 0 && pg_rows.len() > max_rows;
-        let limit = if max_rows > 0 { pg_rows.len().min(max_rows) } else { pg_rows.len() };
+        let limit = if max_rows > 0 {
+            pg_rows.len().min(max_rows)
+        } else {
+            pg_rows.len()
+        };
         let mut rows = Vec::with_capacity(limit);
         for row in pg_rows.iter().take(limit) {
             let mut vals = Vec::with_capacity(row.columns().len());
@@ -279,18 +1257,38 @@ impl DbSession for PostgresSession {
         cancel: CancellationToken,
     ) -> ZqlResult<i64> {
         let cancel_tok = self.client.cancel_token();
-        let binds = to_pg_binds(params);
-        let refs = as_sql_refs(&binds);
-        let fut = self.client.execute(sql, &refs);
-        let timeout = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs.max(1)));
-        let affected = tokio::select! {
-            res = fut => res.map_err(pg_err)?,
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(timeout_secs.max(1));
+
+        // When no parameters are passed and statement is a multi-statement or DDL utility script,
+        // still try prepare first so typed binds work; if prepare succeeds execute via prepared stmt.
+        let stmt = tokio::select! {
+            res = self.client.prepare(sql) => res.map_err(|e| self.handle_pg_err(e))?,
             _ = cancel.cancelled() => {
-                let _ = cancel_tok.cancel_query(NoTls).await;
+                self.broken.store(true, Ordering::Release);
+                self.send_cancel(cancel_tok).await;
                 return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"));
             }
-            _ = timeout => {
-                let _ = cancel_tok.cancel_query(NoTls).await;
+            _ = tokio::time::sleep_until(deadline) => {
+                self.broken.store(true, Ordering::Release);
+                self.send_cancel(cancel_tok).await;
+                return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format!("SQL 执行超时（超过 {timeout_secs} 秒）。")));
+            }
+        };
+
+        let binds = to_pg_binds(params, stmt.params())?;
+        let refs = as_sql_refs(&binds);
+        let fut = self.client.execute(&stmt, &refs);
+        let affected = tokio::select! {
+            res = fut => res.map_err(|e| self.handle_pg_err(e))?,
+            _ = cancel.cancelled() => {
+                self.broken.store(true, Ordering::Release);
+                self.send_cancel(cancel_tok).await;
+                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"));
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                self.broken.store(true, Ordering::Release);
+                self.send_cancel(cancel_tok).await;
                 return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format!("SQL 执行超时（超过 {timeout_secs} 秒）。")));
             }
         };
@@ -298,25 +1296,41 @@ impl DbSession for PostgresSession {
     }
 
     async fn begin_transaction(&self) -> ZqlResult<()> {
-        self.client.batch_execute("BEGIN").await.map_err(pg_err)
+        self.client
+            .batch_execute("BEGIN")
+            .await
+            .map_err(|e| self.handle_pg_err(e))
     }
 
     async fn commit_transaction(&self) -> ZqlResult<()> {
-        self.client.batch_execute("COMMIT").await.map_err(pg_err)
+        self.client
+            .batch_execute("COMMIT")
+            .await
+            .map_err(|e| self.handle_pg_err(e))
     }
 
     async fn rollback_transaction(&self) -> ZqlResult<()> {
-        self.client.batch_execute("ROLLBACK").await.map_err(pg_err)
+        self.client
+            .batch_execute("ROLLBACK")
+            .await
+            .map_err(|e| self.handle_pg_err(e))
     }
 
     async fn current_namespace(&self) -> ZqlResult<Option<String>> {
-        let row = self.client.query_one("SELECT current_schema()", &[]).await.map_err(pg_err)?;
+        let row = self
+            .client
+            .query_one("SELECT current_schema()", &[])
+            .await
+            .map_err(|e| self.handle_pg_err(e))?;
         Ok(row.get(0))
     }
 
     async fn activate_namespace(&self, namespace: &str) -> ZqlResult<()> {
         let q = format!("SET search_path TO \"{}\"", namespace.replace('"', "\"\""));
-        self.client.batch_execute(&q).await.map_err(pg_err)
+        self.client
+            .batch_execute(&q)
+            .await
+            .map_err(|e| self.handle_pg_err(e))
     }
 
     async fn list_namespaces(&self) -> ZqlResult<Vec<String>> {
@@ -328,7 +1342,7 @@ impl DbSession for PostgresSession {
                 &[],
             )
             .await
-            .map_err(pg_err)?;
+            .map_err(|e| self.handle_pg_err(e))?;
         Ok(rows.into_iter().map(|r| r.get(0)).collect())
     }
 
@@ -345,7 +1359,7 @@ impl DbSession for PostgresSession {
                 &[&namespace],
             )
             .await
-            .map_err(pg_err)?;
+            .map_err(|e| self.handle_pg_err(e))?;
         Ok(rows
             .into_iter()
             .map(|r| RawObjectSummary {
@@ -357,7 +1371,11 @@ impl DbSession for PostgresSession {
             .collect())
     }
 
-    async fn inspect_columns(&self, namespace: Option<&str>, table: &str) -> ZqlResult<Vec<ColumnInfo>> {
+    async fn inspect_columns(
+        &self,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> ZqlResult<Vec<ColumnInfo>> {
         let rows = self
             .client
             .query(
@@ -374,7 +1392,7 @@ impl DbSession for PostgresSession {
                 &[&namespace, &table],
             )
             .await
-            .map_err(pg_err)?;
+            .map_err(|e| self.handle_pg_err(e))?;
         Ok(rows
             .into_iter()
             .map(|r| {
@@ -396,7 +1414,11 @@ impl DbSession for PostgresSession {
             .collect())
     }
 
-    async fn inspect_indexes(&self, namespace: Option<&str>, table: &str) -> ZqlResult<Vec<IndexInfo>> {
+    async fn inspect_indexes(
+        &self,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> ZqlResult<Vec<IndexInfo>> {
         let rows = self
             .client
             .query(
@@ -411,7 +1433,7 @@ impl DbSession for PostgresSession {
                 &[&namespace, &table],
             )
             .await
-            .map_err(pg_err)?;
+            .map_err(|e| self.handle_pg_err(e))?;
         Ok(rows
             .into_iter()
             .map(|r| IndexInfo {
@@ -424,7 +1446,11 @@ impl DbSession for PostgresSession {
             .collect())
     }
 
-    async fn inspect_foreign_keys(&self, namespace: Option<&str>, table: &str) -> ZqlResult<Vec<ForeignKeyInfo>> {
+    async fn inspect_foreign_keys(
+        &self,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> ZqlResult<Vec<ForeignKeyInfo>> {
         let rows = self
             .client
             .query(
@@ -441,7 +1467,7 @@ impl DbSession for PostgresSession {
                 &[&namespace, &table],
             )
             .await
-            .map_err(pg_err)?;
+            .map_err(|e| self.handle_pg_err(e))?;
         Ok(rows
             .into_iter()
             .map(|r| ForeignKeyInfo {
@@ -454,7 +1480,11 @@ impl DbSession for PostgresSession {
             .collect())
     }
 
-    async fn inspect_ddl(&self, namespace: Option<&str>, object_name: &str) -> ZqlResult<Option<String>> {
+    async fn inspect_ddl(
+        &self,
+        namespace: Option<&str>,
+        object_name: &str,
+    ) -> ZqlResult<Option<String>> {
         let row = self
             .client
             .query_opt(
@@ -463,7 +1493,115 @@ impl DbSession for PostgresSession {
                 &[&namespace, &object_name],
             )
             .await
-            .map_err(pg_err)?;
-        Ok(row.map(|r| format!("CREATE OR REPLACE VIEW \"{object_name}\" AS\n{};", r.get::<_, String>(0))))
+            .map_err(|e| self.handle_pg_err(e))?;
+        Ok(row.map(|r| {
+            format!(
+                "CREATE OR REPLACE VIEW \"{object_name}\" AS\n{};",
+                r.get::<_, String>(0)
+            )
+        }))
+    }
+
+    fn is_broken(&self) -> bool {
+        self.broken.load(Ordering::Acquire) || self.client.is_closed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pg_numeric_wire_encode_decode_roundtrip() {
+        for sample in [
+            "0",
+            "0.00",
+            "12345.67",
+            "-0.00005",
+            "1000000",
+            "99999999999999999999.123456789",
+            "-42.50",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+        ] {
+            let encoded = PgNumeric::encode_wire(sample).expect(sample);
+            let decoded = PgNumeric::decode_wire(&encoded).expect(sample);
+            assert_eq!(decoded, sample);
+        }
+    }
+
+    #[test]
+    fn pg_inet_timetz_interval_and_array_wire_decoders() {
+        // IPv4 host 192.168.1.10/32 (inet) -> 192.168.1.10
+        assert_eq!(
+            PgInet::decode_wire(&[2, 32, 0, 4, 192, 168, 1, 10]).unwrap(),
+            "192.168.1.10"
+        );
+        // IPv4 CIDR 10.0.0.0/24 -> 10.0.0.0/24
+        assert_eq!(
+            PgInet::decode_wire(&[2, 24, 1, 4, 10, 0, 0, 0]).unwrap(),
+            "10.0.0.0/24"
+        );
+        // TIMETZ 08:30:00+08:00 (PG tz_secs = -28800)
+        let mut timetz = Vec::new();
+        timetz.extend_from_slice(&((8 * 3600 + 30 * 60) * 1_000_000i64).to_be_bytes());
+        timetz.extend_from_slice(&(-28800i32).to_be_bytes());
+        assert_eq!(PgTimeTz::decode_wire(&timetz).unwrap(), "08:30:00+08:00");
+
+        // INTERVAL 1 year 2 mons 3 days 04:05:06
+        let mut interval = Vec::new();
+        interval.extend_from_slice(&((4 * 3600 + 5 * 60 + 6) * 1_000_000i64).to_be_bytes());
+        interval.extend_from_slice(&3i32.to_be_bytes());
+        interval.extend_from_slice(&14i32.to_be_bytes());
+        assert_eq!(
+            PgInterval::decode_wire(&interval).unwrap(),
+            "1 year 2 mons 3 days 04:05:06"
+        );
+
+        // INT4 array {10,NULL,20}
+        let mut arr = Vec::new();
+        arr.extend_from_slice(&1i32.to_be_bytes()); // ndim
+        arr.extend_from_slice(&1i32.to_be_bytes()); // has_null
+        arr.extend_from_slice(&23u32.to_be_bytes()); // int4 oid
+        arr.extend_from_slice(&3i32.to_be_bytes()); // dim len
+        arr.extend_from_slice(&1i32.to_be_bytes()); // lbound
+        arr.extend_from_slice(&4i32.to_be_bytes());
+        arr.extend_from_slice(&10i32.to_be_bytes());
+        arr.extend_from_slice(&(-1i32).to_be_bytes());
+        arr.extend_from_slice(&4i32.to_be_bytes());
+        arr.extend_from_slice(&20i32.to_be_bytes());
+        assert_eq!(
+            PgGenericArray::decode_wire(&Type::INT4, &arr).unwrap(),
+            "{10,NULL,20}"
+        );
+    }
+
+    #[test]
+    fn pg_bind_adapts_int2_int4_int8_float4_numeric_and_null() {
+        assert!(matches!(
+            adapt_pg_param(&CellValue::Int(42), Some(&Type::INT2), 0).unwrap(),
+            PgBind::Int2(42)
+        ));
+        assert!(matches!(
+            adapt_pg_param(&CellValue::Int(42), Some(&Type::INT4), 0).unwrap(),
+            PgBind::Int4(42)
+        ));
+        assert!(matches!(
+            adapt_pg_param(&CellValue::Int(42), Some(&Type::INT8), 0).unwrap(),
+            PgBind::Int8(42)
+        ));
+        assert!(adapt_pg_param(&CellValue::Int(100_000), Some(&Type::INT2), 0).is_err());
+        assert!(matches!(
+            adapt_pg_param(&CellValue::Float(1.5), Some(&Type::FLOAT4), 0).unwrap(),
+            PgBind::Float4(_)
+        ));
+        assert!(matches!(
+            adapt_pg_param(&CellValue::String("12.34".into()), Some(&Type::NUMERIC), 0).unwrap(),
+            PgBind::Numeric(_)
+        ));
+        assert!(PgNull::accepts(&Type::INT4));
+        assert!(PgNull::accepts(&Type::DATE));
+        assert!(PgNull::accepts(&Type::NUMERIC));
     }
 }

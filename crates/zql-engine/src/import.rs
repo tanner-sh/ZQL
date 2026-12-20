@@ -1,10 +1,11 @@
 use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
+use crate::sql::classify_sql_batch;
 use zql_core::xlsx::read_xlsx;
 use zql_core::{
     CellValue, ExecutionGuard, ImportConflictMode, ZqlError, ZqlResult, StatementKind,
 };
-use zql_dialects::{DialectRegistry, SqlSplitter};
+use zql_dialects::{DetailedStatementKind, DialectRegistry, SqlSplitter};
 use zql_store::{NewAuditEvent, Store};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -155,15 +156,31 @@ impl DataImportService {
     /// Execute CSV/JSON/XLSX/SQL import inside a transaction with ExecutionGuard and audit.
     pub async fn execute_import(&self, req: &ImportRequest) -> ZqlResult<ImportResult> {
         let profile = self.store.get_connection(req.connection_id)?;
-        ExecutionGuard::check_execution(
-            &profile,
-            StatementKind::Mutation,
-            req.production_confirmation.as_deref(),
-            &[],
-            true,
-        )?;
+        ExecutionGuard::check_readonly(&profile, StatementKind::Mutation)?;
+        ExecutionGuard::check_production(&profile, req.production_confirmation.as_deref())?;
 
         let (statements, row_count) = self.generate_import_statements(req).await?;
+        let mut has_ddl = false;
+        if req.format == ImportFormat::Sql {
+            let mut unscoped = Vec::new();
+            let mut worst_kind = StatementKind::Mutation;
+            for stmt in &statements {
+                let (cls, stmt_unscoped, _) = classify_sql_batch(stmt, profile.db_type);
+                if cls.detailed_kind == DetailedStatementKind::Ddl {
+                    has_ddl = true;
+                    worst_kind = StatementKind::Ddl;
+                }
+                unscoped.extend(stmt_unscoped);
+            }
+            ExecutionGuard::check_execution(
+                &profile,
+                worst_kind,
+                req.production_confirmation.as_deref(),
+                &unscoped,
+                false,
+            )?;
+        }
+
         let preview: Vec<String> = statements.iter().take(5).cloned().collect();
         if statements.is_empty() {
             return Ok(ImportResult {
@@ -185,6 +202,10 @@ impl DataImportService {
             }
         }
         session.commit_transaction().await?;
+
+        if has_ddl {
+            self.metadata.invalidate_connection(profile.id).await;
+        }
 
         let actor = req.actor.as_deref().unwrap_or("desktop");
         let _ = self.store.append_audit_log(&NewAuditEvent {

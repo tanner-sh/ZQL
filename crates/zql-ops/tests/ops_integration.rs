@@ -929,10 +929,10 @@ async fn sql_file_streaming_splitter_unscoped_trailing_and_utf16le() {
     env.exec(conn_id, "INSERT INTO docs VALUES (1, 'keep_me')")
         .await;
 
-    // 1. Trailing unscoped DELETE without semicolon must be blocked when unscoped_mutation_confirmed=false
+    // 1. Trailing unscoped DELETE without semicolon must be blocked pre-flight with 409 UnscopedMutationConfirmationRequired
     let danger_path = env.root.join("danger_no_semi.sql");
     std::fs::write(&danger_path, "DELETE FROM docs").expect("write danger sql");
-    let danger_rec = env
+    let danger_err = env
         .services
         .ops
         .sql_file
@@ -948,8 +948,9 @@ async fn sql_file_streaming_splitter_unscoped_trailing_and_utf16le() {
             actor: Some("tester".into()),
         })
         .await
-        .expect("execute danger sql");
-    assert_eq!(danger_rec.status, "FAILED");
+        .expect_err("unscoped trailing DELETE must return 409 preflight error");
+    assert_eq!(danger_err.status, 409);
+    assert_eq!(danger_err.code, ErrorCode::UnscopedMutationConfirmationRequired);
     assert_eq!(
         env.query(conn_id, "SELECT COUNT(*) FROM docs").await[0][0],
         CellValue::Int(1),
@@ -1291,5 +1292,244 @@ async fn migration_exact_prod_confirm_decimal_injection_and_cross_dialect_l3_has
     assert_eq!(
         env.query(dev_dst_id, "SELECT COUNT(*) FROM t1").await[0][0],
         CellValue::Int(0)
+    );
+}
+
+#[tokio::test]
+async fn qa_regressions_bug11_bug15_bug25_sql_file_migration_and_zqlb_limits() {
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::{Cursor, Write};
+    use zql_core::{ConnectionRequest, ScriptTransactionMode};
+    use zql_ops::migration::package::{
+        CODEC_GZIP, MAX_ZQLB_CELL_BYTES, ROW_EOF, ROW_PRESENT, TAG_BYTES, ZQLB_FORMAT_VERSION,
+        ZQLB_MAGIC, ZqlbPartReader,
+    };
+    use zql_ops::{SqlFileSubmitRequest, StreamingSqlFileReader};
+    use zql_store::StorageProfileRequest;
+
+    let env = TestEnv::new("qa_ops_reg");
+    let (prod_src_id, _) = env.create_sqlite_conn("prod-src-db", Environment::Prod, false);
+    let (dev_dst_id, _) = env.create_sqlite_conn("dev-dst-db", Environment::Dev, false);
+
+    env.exec(prod_src_id, "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        .await;
+    env.exec(prod_src_id, "INSERT INTO items VALUES (1, 'alpha'), (2, 'beta')")
+        .await;
+
+    // BUG-11c: StreamingSqlFileReader handles Chinese comments without UTF-8 boundary panic
+    let utf8_sql_path = env.root.join("cn_comment.sql");
+    std::fs::write(&utf8_sql_path, "-- a中文注释测试\nSELECT 1;\n").unwrap();
+    let (mut reader, _) = StreamingSqlFileReader::open(&utf8_sql_path, DbType::MySql, None).unwrap();
+    let first = reader.next_statement().unwrap().unwrap();
+    assert_eq!(first.sql, "SELECT 1");
+
+    // BUG-15a: prod source connection requires confirmation in start_direct_migration AND export_to_artifact
+    let err_direct = env
+        .services
+        .ops
+        .migration
+        .start_direct_migration(DirectMigrationRequest {
+            source_connection_id: prod_src_id,
+            source_schema: Some("main".into()),
+            target_connection_id: dev_dst_id,
+            target_schema: Some("main".into()),
+            tables: vec![],
+            conflict_mode: MigrationConflictMode::Recreate,
+            options: MigrationOptions::default(),
+            actor: "tester".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_direct.code, ErrorCode::ProductionConfirmationRequired);
+
+    let err_export = env
+        .services
+        .ops
+        .migration
+        .export_to_artifact(ExportArtifactRequest {
+            source_connection_id: prod_src_id,
+            source_schema: Some("main".into()),
+            tables: vec![],
+            artifact_name: Some("prod_export".into()),
+            storage_profile_id: None,
+            remote_path: None,
+            options: MigrationOptions::default(),
+            actor: "tester".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_export.code, ErrorCode::ProductionConfirmationRequired);
+
+    // BUG-15b: export_to_artifact to LOCAL storage profile succeeds using flat filename
+    let local_dir = env.root.join("local_mig_store");
+    std::fs::create_dir_all(&local_dir).unwrap();
+    let sp = env
+        .services
+        .store
+        .create_storage_profile(&StorageProfileRequest {
+            name: "local-mig".into(),
+            storage_type: "LOCAL".into(),
+            host: "localhost".into(),
+            port: None,
+            base_path: Some(local_dir.to_string_lossy().to_string()),
+            username: None,
+            password: None,
+            smb_share: None,
+            smb_domain: None,
+            nfs_export_path: None,
+            nfs_uid: None,
+            nfs_gid: None,
+            nfs_groups: None,
+            ftp_tls_mode: None,
+            sftp_auth_mode: None,
+            private_key: None,
+            private_key_passphrase: None,
+            server_fingerprint: None,
+            skip_server_verification: false,
+            enabled: true,
+        })
+        .unwrap();
+    let exp_ok = env
+        .services
+        .ops
+        .migration
+        .export_to_artifact(ExportArtifactRequest {
+            source_connection_id: prod_src_id,
+            source_schema: Some("main".into()),
+            tables: vec![],
+            artifact_name: Some("prod_export".into()),
+            storage_profile_id: Some(sp.id),
+            remote_path: None,
+            options: MigrationOptions {
+                production_confirmation: Some("prod-src-db".into()),
+                ..Default::default()
+            },
+            actor: "tester".into(),
+        })
+        .await
+        .expect("export to LOCAL storage must succeed");
+    assert_eq!(exp_ok.job.status, "COMPLETED");
+    assert!(local_dir.join("prod_export.zqlpkg").exists());
+
+    // BUG-25: sql_file AUTOCOMMIT pre-checks unscoped mutations BEFORE running earlier statements
+    env.exec(dev_dst_id, "CREATE TABLE t_guard (id INTEGER PRIMARY KEY)")
+        .await;
+    let guard_sql_path = env.root.join("unscoped_autocommit.sql");
+    std::fs::write(
+        &guard_sql_path,
+        "INSERT INTO t_guard VALUES (1);\nDELETE FROM t_guard;\n",
+    )
+    .unwrap();
+    let err_unscoped = env
+        .services
+        .ops
+        .sql_file
+        .execute_file(&SqlFileSubmitRequest {
+            connection_id: dev_dst_id,
+            file_name: "unscoped_autocommit.sql".into(),
+            file_path: guard_sql_path.to_string_lossy().to_string(),
+            delimiter: None,
+            transaction_mode: ScriptTransactionMode::Autocommit,
+            end_of_file_action: Default::default(),
+            production_confirmation: None,
+            unscoped_mutation_confirmed: false,
+            actor: Some("tester".into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err_unscoped.code,
+        ErrorCode::UnscopedMutationConfirmationRequired
+    );
+    // Crucial: the earlier INSERT must NOT have executed!
+    assert_eq!(
+        env.query(dev_dst_id, "SELECT COUNT(*) FROM t_guard").await[0][0],
+        CellValue::Int(0)
+    );
+
+    // BUG-25: sql_file connection failure marks record FAILED with finished_at (not stuck RUNNING)
+    let bad_conn = env
+        .services
+        .store
+        .create_connection(&ConnectionRequest {
+            name: "unreachable-oracle".into(),
+            db_type: DbType::Oracle,
+            jdbc_url: "jdbc:oracle:thin:@//127.0.0.1:1521/ORCL".into(),
+            username: "u".into(),
+            password: None,
+            environment: Environment::Dev,
+            readonly: false,
+            group_name: None,
+            tags: None,
+            default_schema: None,
+            init_sql: None,
+            description: None,
+            ssh: None,
+        })
+        .unwrap();
+    let safe_sql_path = env.root.join("safe.sql");
+    std::fs::write(&safe_sql_path, "SELECT 1;\n").unwrap();
+    assert!(
+        env.services
+            .ops
+            .sql_file
+            .execute_file(&SqlFileSubmitRequest {
+                connection_id: bad_conn.id,
+                file_name: "safe.sql".into(),
+                file_path: safe_sql_path.to_string_lossy().to_string(),
+                delimiter: None,
+                transaction_mode: ScriptTransactionMode::Script,
+                end_of_file_action: Default::default(),
+                production_confirmation: None,
+                unscoped_mutation_confirmed: true,
+                actor: Some("tester".into()),
+            })
+            .await
+            .is_err()
+    );
+    let recs = env
+        .services
+        .store
+        .list_sql_file_executions(Some(bad_conn.id), 10)
+        .unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].status, "FAILED");
+    assert!(recs[0].finished_at.is_some());
+
+    // BUG-25: ZQLB rejects oversized length prefix without allocating and rejects GZIP bombs
+    let mut corrupt_len = Vec::new();
+    corrupt_len.extend_from_slice(ZQLB_MAGIC);
+    corrupt_len.push(ZQLB_FORMAT_VERSION);
+    corrupt_len.extend_from_slice(&1u32.to_be_bytes());
+    corrupt_len.push(ROW_PRESENT);
+    corrupt_len.push(TAG_BYTES);
+    corrupt_len.push(0u8); // CODEC_RAW
+    corrupt_len.extend_from_slice(&(256 * 1024 * 1024u32).to_be_bytes()); // 256 MiB fake frame
+    let mut r1 = ZqlbPartReader::new(Cursor::new(corrupt_len)).unwrap();
+    assert!(r1.next_row().is_err());
+
+    // GZIP bomb: small compressed payload expanding beyond MAX_ZQLB_CELL_BYTES (65 MiB of zeros -> ~65 KiB gzipped)
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    let zeros = vec![0u8; 1024 * 1024];
+    for _ in 0..((MAX_ZQLB_CELL_BYTES / (1024 * 1024)) + 2) {
+        enc.write_all(&zeros).unwrap();
+    }
+    let bomb_gz = enc.finish().unwrap();
+    let mut bomb_frame = Vec::new();
+    bomb_frame.extend_from_slice(ZQLB_MAGIC);
+    bomb_frame.push(ZQLB_FORMAT_VERSION);
+    bomb_frame.extend_from_slice(&1u32.to_be_bytes());
+    bomb_frame.push(ROW_PRESENT);
+    bomb_frame.push(TAG_BYTES);
+    bomb_frame.push(CODEC_GZIP);
+    bomb_frame.extend_from_slice(&(bomb_gz.len() as u32).to_be_bytes());
+    bomb_frame.extend_from_slice(&bomb_gz);
+    bomb_frame.push(ROW_EOF);
+    let mut r2 = ZqlbPartReader::new(Cursor::new(bomb_frame)).unwrap();
+    let bomb_err = r2.next_row().unwrap_err();
+    assert!(
+        bomb_err.message.contains("压缩炸弹") || bomb_err.message.contains("超过安全上限"),
+        "unexpected bomb error: {}",
+        bomb_err.message
     );
 }

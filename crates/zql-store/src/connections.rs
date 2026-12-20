@@ -1,5 +1,6 @@
 pub mod archive;
 use crate::{
+    audit::{NewAuditEvent, append_audit_log_in_tx},
     crypto::{ConfigArchiveCrypto, EncryptedConfigArchive},
     db::{Store, bool_to_int, int_to_bool, sqlite_err},
 };
@@ -501,7 +502,8 @@ impl Store {
         Ok(exported)
     }
 
-    /// Decrypt and import a config archive into `db_connection`.
+    /// Decrypt and import a config archive into `db_connection` atomically in a single SQLite transaction,
+    /// appending a tamper-evident `CONFIG_ARCHIVE_IMPORT` audit event.
     pub fn import_config_archive(
         &self,
         archive: &EncryptedConfigArchive,
@@ -513,41 +515,202 @@ impl Store {
             ZqlError::bad_request(format!("Invalid config archive payload JSON: {e}"))
         })?;
 
+        // Validate all entries before mutating database
+        for item in &payload.connections {
+            if item.name.trim().is_empty() {
+                return Err(ZqlError::bad_request("Connection name cannot be empty"));
+            }
+            if item.jdbc_url.trim().is_empty() {
+                return Err(ZqlError::bad_request("Connection URL cannot be empty"));
+            }
+        }
+
+        let now = Utc::now().to_rfc3339();
         let mut summary = ConfigArchiveImportSummary {
             imported: 0,
             updated: 0,
             skipped: 0,
         };
 
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(sqlite_err)?;
+
         for item in payload.connections {
-            let req = ConnectionRequest {
-                name: item.name.clone(),
-                db_type: item.db_type,
-                jdbc_url: item.jdbc_url,
-                username: item.username,
-                password: item.password,
-                environment: item.environment,
-                readonly: item.readonly,
-                group_name: item.group_name,
-                tags: item.tags,
-                default_schema: item.default_schema,
-                init_sql: item.init_sql,
-                description: item.description,
-                ssh: item.ssh,
-            };
-            if let Some(existing) = self.get_connection_by_name(&item.name)? {
+            let name = item.name.trim();
+            type ExistingRow = (
+                i64,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            );
+            let existing: Option<ExistingRow> = tx
+                .query_row(
+                    "SELECT id, encrypted_password, ssh_encrypted_password,
+                            ssh_encrypted_private_key, ssh_encrypted_passphrase
+                     FROM db_connection WHERE name = ?1",
+                    params![name],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+
+            if let Some((id, ex_pw, ex_ssh_pw, ex_ssh_pk, ex_ssh_pp)) = existing {
                 if overwrite {
-                    self.update_connection(existing.id, &req)?;
+                    let enc_pw = resolve_secret_update(self.crypto(), item.password.as_deref(), ex_pw)?;
+                    if let Some(ssh) = item.ssh.as_ref() {
+                        let ssh_enc_pw = resolve_secret_update(
+                            self.crypto(),
+                            ssh.password.as_deref(),
+                            ex_ssh_pw,
+                        )?;
+                        let ssh_enc_pk = resolve_secret_update(
+                            self.crypto(),
+                            ssh.private_key.as_deref(),
+                            ex_ssh_pk,
+                        )?;
+                        let ssh_enc_pp = resolve_secret_update(
+                            self.crypto(),
+                            ssh.passphrase.as_deref(),
+                            ex_ssh_pp,
+                        )?;
+                        tx.execute(
+                            "UPDATE db_connection SET
+                                name = ?1, db_type = ?2, jdbc_url = ?3, username = ?4, encrypted_password = ?5,
+                                environment = ?6, readonly = ?7, group_name = ?8, tags = ?9,
+                                default_schema = ?10, init_sql = ?11, description = ?12,
+                                ssh_enabled = ?13, ssh_host = ?14, ssh_port = ?15, ssh_username = ?16,
+                                ssh_auth_mode = ?17, ssh_encrypted_password = ?18, ssh_encrypted_private_key = ?19,
+                                ssh_encrypted_passphrase = ?20, ssh_server_fingerprint = ?21,
+                                ssh_skip_host_key_check = ?22, updated_at = ?23
+                             WHERE id = ?24",
+                            params![
+                                name,
+                                item.db_type.code(),
+                                item.jdbc_url.trim(),
+                                item.username.trim(),
+                                enc_pw,
+                                env_to_str(item.environment),
+                                bool_to_int(item.readonly),
+                                opt_trimmed(item.group_name.as_deref()),
+                                opt_trimmed(item.tags.as_deref()),
+                                opt_trimmed(item.default_schema.as_deref()),
+                                opt_trimmed(item.init_sql.as_deref()),
+                                opt_trimmed(item.description.as_deref()),
+                                bool_to_int(ssh.enabled),
+                                opt_trimmed(Some(ssh.host.as_str())),
+                                i64::from(if ssh.port == 0 { 22 } else { ssh.port }),
+                                opt_trimmed(Some(ssh.username.as_str())),
+                                ssh_auth_to_str(ssh.auth_mode),
+                                ssh_enc_pw,
+                                ssh_enc_pk,
+                                ssh_enc_pp,
+                                opt_trimmed(ssh.server_fingerprint.as_deref()),
+                                bool_to_int(ssh.skip_host_key_check),
+                                &now,
+                                id,
+                            ],
+                        )
+                        .map_err(|e| map_unique_conn_err(e, name))?;
+                    } else {
+                        tx.execute(
+                            "UPDATE db_connection SET
+                                name = ?1, db_type = ?2, jdbc_url = ?3, username = ?4, encrypted_password = ?5,
+                                environment = ?6, readonly = ?7, group_name = ?8, tags = ?9,
+                                default_schema = ?10, init_sql = ?11, description = ?12,
+                                updated_at = ?13
+                             WHERE id = ?14",
+                            params![
+                                name,
+                                item.db_type.code(),
+                                item.jdbc_url.trim(),
+                                item.username.trim(),
+                                enc_pw,
+                                env_to_str(item.environment),
+                                bool_to_int(item.readonly),
+                                opt_trimmed(item.group_name.as_deref()),
+                                opt_trimmed(item.tags.as_deref()),
+                                opt_trimmed(item.default_schema.as_deref()),
+                                opt_trimmed(item.init_sql.as_deref()),
+                                opt_trimmed(item.description.as_deref()),
+                                &now,
+                                id,
+                            ],
+                        )
+                        .map_err(|e| map_unique_conn_err(e, name))?;
+                    }
                     summary.updated += 1;
                 } else {
                     summary.skipped += 1;
                 }
             } else {
-                self.create_connection(&req)?;
+                let enc_pw = encrypt_new_secret(self.crypto(), item.password.as_deref())?;
+                let ssh = item.ssh.unwrap_or_default();
+                let ssh_enc_pw = encrypt_new_secret(self.crypto(), ssh.password.as_deref())?;
+                let ssh_enc_pk = encrypt_new_secret(self.crypto(), ssh.private_key.as_deref())?;
+                let ssh_enc_pp = encrypt_new_secret(self.crypto(), ssh.passphrase.as_deref())?;
+                tx.execute(
+                    "INSERT INTO db_connection (
+                        name, db_type, jdbc_url, username, encrypted_password,
+                        environment, readonly, group_name, tags, default_schema, init_sql, description,
+                        ssh_enabled, ssh_host, ssh_port, ssh_username, ssh_auth_mode,
+                        ssh_encrypted_password, ssh_encrypted_private_key, ssh_encrypted_passphrase,
+                        ssh_server_fingerprint, ssh_skip_host_key_check, created_at, updated_at
+                    ) VALUES (
+                        ?1, ?2, ?3, ?4, ?5,
+                        ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                        ?13, ?14, ?15, ?16, ?17,
+                        ?18, ?19, ?20,
+                        ?21, ?22, ?23, ?24
+                    )",
+                    params![
+                        name,
+                        item.db_type.code(),
+                        item.jdbc_url.trim(),
+                        item.username.trim(),
+                        enc_pw,
+                        env_to_str(item.environment),
+                        bool_to_int(item.readonly),
+                        opt_trimmed(item.group_name.as_deref()),
+                        opt_trimmed(item.tags.as_deref()),
+                        opt_trimmed(item.default_schema.as_deref()),
+                        opt_trimmed(item.init_sql.as_deref()),
+                        opt_trimmed(item.description.as_deref()),
+                        bool_to_int(ssh.enabled),
+                        opt_trimmed(Some(ssh.host.as_str())),
+                        i64::from(if ssh.port == 0 { 22 } else { ssh.port }),
+                        opt_trimmed(Some(ssh.username.as_str())),
+                        ssh_auth_to_str(ssh.auth_mode),
+                        ssh_enc_pw,
+                        ssh_enc_pk,
+                        ssh_enc_pp,
+                        opt_trimmed(ssh.server_fingerprint.as_deref()),
+                        bool_to_int(ssh.skip_host_key_check),
+                        &now,
+                        &now,
+                    ],
+                )
+                .map_err(|e| map_unique_conn_err(e, name))?;
                 summary.imported += 1;
             }
         }
 
+        append_audit_log_in_tx(
+            &tx,
+            &NewAuditEvent {
+                actor: "desktop".into(),
+                action: "CONFIG_ARCHIVE_IMPORT".into(),
+                connection_id: None,
+                target: Some("config_archive".into()),
+                detail: Some(format!(
+                    "imported={}, updated={}, skipped={}, overwrite={overwrite}",
+                    summary.imported, summary.updated, summary.skipped
+                )),
+                ..Default::default()
+            },
+        )?;
+
+        tx.commit().map_err(sqlite_err)?;
         Ok(summary)
     }
 }
@@ -741,5 +904,87 @@ mod regression_tests {
         let secrets = store.get_connection_secrets(created.id).unwrap();
         assert_eq!(secrets.password.as_deref(), Some("db-pass"));
         assert_eq!(secrets.ssh_password.as_deref(), Some("ssh-secret"));
+    }
+
+    #[test]
+    fn import_config_archive_is_atomic_and_writes_audit_log() {
+        let store = Store::open_in_memory("conn-archive-atomic-key").unwrap();
+        // Build an archive with 1 valid connection + 1 invalid (empty URL) connection
+        let bad_payload = ConfigArchivePayload {
+            exported_at: Utc::now().to_rfc3339(),
+            connections: vec![
+                ExportedConnectionPayload {
+                    name: "valid-first".into(),
+                    db_type: DbType::Sqlite,
+                    jdbc_url: "jdbc:sqlite::memory:".into(),
+                    username: String::new(),
+                    password: None,
+                    environment: Environment::Dev,
+                    readonly: false,
+                    group_name: None,
+                    tags: None,
+                    default_schema: None,
+                    init_sql: None,
+                    description: None,
+                    ssh: None,
+                },
+                ExportedConnectionPayload {
+                    name: "broken-second".into(),
+                    db_type: DbType::Sqlite,
+                    jdbc_url: "   ".into(),
+                    username: String::new(),
+                    password: None,
+                    environment: Environment::Dev,
+                    readonly: false,
+                    group_name: None,
+                    tags: None,
+                    default_schema: None,
+                    init_sql: None,
+                    description: None,
+                    ssh: None,
+                },
+            ],
+        };
+        let bad_archive = ConfigArchiveCrypto::encrypt(
+            &serde_json::to_string(&bad_payload).unwrap(),
+            "archive-passphrase-1234",
+            None,
+        )
+        .unwrap();
+        assert!(
+            store
+                .import_config_archive(&bad_archive, "archive-passphrase-1234", true)
+                .is_err()
+        );
+        // Zero connections committed on failure
+        assert!(store.list_connections().unwrap().is_empty());
+
+        // Valid archive commits and appends CONFIG_ARCHIVE_IMPORT audit event with valid hash chain
+        let good_payload = ConfigArchivePayload {
+            exported_at: Utc::now().to_rfc3339(),
+            connections: vec![bad_payload.connections[0].clone()],
+        };
+        let good_archive = ConfigArchiveCrypto::encrypt(
+            &serde_json::to_string(&good_payload).unwrap(),
+            "archive-passphrase-1234",
+            None,
+        )
+        .unwrap();
+        let summary = store
+            .import_config_archive(&good_archive, "archive-passphrase-1234", true)
+            .unwrap();
+        assert_eq!(summary.imported, 1);
+        assert_eq!(store.list_connections().unwrap().len(), 1);
+        let logs = store
+            .query_audit_logs(&crate::audit::AuditLogQuery {
+                action: Some("CONFIG_ARCHIVE_IMPORT".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(
+            store.verify_audit_chain().unwrap().status,
+            crate::audit::AuditChainStatus::Valid
+        );
     }
 }

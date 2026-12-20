@@ -52,6 +52,14 @@ pub const INLINE_LOB_CAP_BYTES: usize = 64 * 1024;
 pub const STREAM_CHUNK_SIZE: usize = 32 * 1024;
 pub const MAX_PART_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_PART_ROWS: u64 = 200_000;
+/// Maximum allowed column count in a single `.zqlb` part header.
+pub const MAX_ZQLB_COLUMNS: u32 = 10_000;
+/// Maximum raw or decompressed byte size of a single `.zqlb` cell/frame (64 MiB).
+pub const MAX_ZQLB_CELL_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum cumulative decompressed bytes decoded from a single `.zqlb` part (512 MiB).
+pub const MAX_ZQLB_TOTAL_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum bytes read from a single `.zqlpkg` ZIP entry (256 MiB).
+pub const MAX_ZIP_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
 
 pub const TAG_NULL: u8 = 0;
 pub const TAG_INT64: u8 = 1;
@@ -278,15 +286,26 @@ fn encode_smart_bytes(raw: &[u8]) -> ZqlResult<(u8, Vec<u8>)> {
     Ok((CODEC_RAW, raw.to_vec()))
 }
 
-fn decode_smart_bytes(codec: u8, payload: &[u8]) -> ZqlResult<Vec<u8>> {
+fn decode_smart_bytes(codec: u8, payload: &[u8], max_out_bytes: usize) -> ZqlResult<Vec<u8>> {
     match codec {
-        CODEC_RAW => Ok(payload.to_vec()),
+        CODEC_RAW => {
+            if payload.len() > max_out_bytes {
+                return Err(ZqlError::bad_request(format!(
+                    "ZQLB 单元格数据超过安全上限（{} 字节）。",
+                    max_out_bytes
+                )));
+            }
+            Ok(payload.to_vec())
+        }
         CODEC_GZIP => {
-            let mut dec = GzDecoder::new(payload).take(MAX_PART_BYTES + 1);
+            let mut dec = GzDecoder::new(payload).take((max_out_bytes as u64).saturating_add(1));
             let mut out = Vec::new();
             dec.read_to_end(&mut out).map_err(io_err)?;
-            if out.len() as u64 > MAX_PART_BYTES {
-                return Err(ZqlError::bad_request("解压后的单个字段超过 128 MiB。"));
+            if out.len() > max_out_bytes {
+                return Err(ZqlError::bad_request(format!(
+                    "ZQLB GZIP 解压后单列字节数超过安全上限（{} 字节），已拒绝（疑似压缩炸弹）。",
+                    max_out_bytes
+                )));
             }
             Ok(out)
         }
@@ -414,6 +433,7 @@ impl<W: Write> ZqlbPartWriter<W> {
 pub struct ZqlbPartReader<R: Read> {
     reader: R,
     column_count: u32,
+    total_decompressed_bytes: u64,
     eof: bool,
 }
 
@@ -435,18 +455,33 @@ impl<R: Read> ZqlbPartReader<R> {
         let mut col_buf = [0u8; 4];
         reader.read_exact(&mut col_buf).map_err(io_err)?;
         let column_count = u32::from_be_bytes(col_buf);
-        if !(1..=16384).contains(&column_count) {
-            return Err(ZqlError::bad_request("无效的迁移分片列数。"));
+        if column_count == 0 || column_count > MAX_ZQLB_COLUMNS {
+            return Err(ZqlError::bad_request(format!(
+                "无效的 ZQLB 列数 {column_count}（允许范围 1..={MAX_ZQLB_COLUMNS}）。"
+            )));
         }
         Ok(Self {
             reader,
             column_count,
+            total_decompressed_bytes: 0,
             eof: false,
         })
     }
 
     pub fn column_count(&self) -> u32 {
         self.column_count
+    }
+
+    fn account_decompressed(&mut self, bytes: usize) -> ZqlResult<()> {
+        self.total_decompressed_bytes = self
+            .total_decompressed_bytes
+            .saturating_add(bytes as u64);
+        if self.total_decompressed_bytes > MAX_ZQLB_TOTAL_DECOMPRESSED_BYTES {
+            return Err(ZqlError::bad_request(format!(
+                "ZQLB 分片累计解码字节数超过安全上限（{MAX_ZQLB_TOTAL_DECOMPRESSED_BYTES} 字节），已拒绝。"
+            )));
+        }
+        Ok(())
     }
 
     pub fn next_row(&mut self) -> ZqlResult<Option<Vec<ZqlbCell>>> {
@@ -461,7 +496,7 @@ impl<R: Read> ZqlbPartReader<R> {
                 Ok(None)
             }
             ROW_PRESENT => {
-                let mut row = Vec::with_capacity(self.column_count as usize);
+                let mut row = Vec::with_capacity((self.column_count as usize).min(256));
                 for _ in 0..self.column_count {
                     row.push(self.read_cell()?);
                 }
@@ -487,11 +522,24 @@ impl<R: Read> ZqlbPartReader<R> {
 
     fn read_len_prefixed(&mut self) -> ZqlResult<Vec<u8>> {
         let len = self.read_u32()? as usize;
-        if len as u64 > MAX_PART_BYTES {
-            return Err(ZqlError::bad_request("迁移字段过大。"));
+        if len > MAX_ZQLB_CELL_BYTES {
+            return Err(ZqlError::bad_request(format!(
+                "ZQLB 帧长度 {len} 字节超过单列安全上限 {MAX_ZQLB_CELL_BYTES} 字节"
+            )));
         }
-        let mut buf = vec![0u8; len];
-        self.reader.read_exact(&mut buf).map_err(io_err)?;
+        // Read incrementally via `.take()` so a corrupt length header never pre-allocates huge RAM.
+        let mut buf = Vec::with_capacity(len.min(64 * 1024));
+        self.reader
+            .by_ref()
+            .take(len as u64)
+            .read_to_end(&mut buf)
+            .map_err(io_err)?;
+        if buf.len() != len {
+            return Err(ZqlError::bad_request(format!(
+                "ZQLB 帧数据意外截断：声明 {len} 字节，实际仅读取 {} 字节",
+                buf.len()
+            )));
+        }
         Ok(buf)
     }
 
@@ -503,16 +551,26 @@ impl<R: Read> ZqlbPartReader<R> {
             if chunk_len == 0 {
                 break;
             }
-            let start = compressed.len();
-            if start.saturating_add(chunk_len) as u64 > MAX_PART_BYTES {
-                return Err(ZqlError::bad_request("迁移字段分块过大。"));
+            if chunk_len > MAX_ZQLB_CELL_BYTES
+                || compressed.len().saturating_add(chunk_len) > MAX_ZQLB_CELL_BYTES
+            {
+                return Err(ZqlError::bad_request(format!(
+                    "ZQLB 流式分块总长度超过单列安全上限 {MAX_ZQLB_CELL_BYTES} 字节"
+                )));
             }
-            compressed.resize(start + chunk_len, 0);
+            let before = compressed.len();
             self.reader
-                .read_exact(&mut compressed[start..])
+                .by_ref()
+                .take(chunk_len as u64)
+                .read_to_end(&mut compressed)
                 .map_err(io_err)?;
+            if compressed.len() - before != chunk_len {
+                return Err(ZqlError::bad_request("ZQLB 流式分块意外截断"));
+            }
         }
-        decode_smart_bytes(codec, &compressed)
+        let raw = decode_smart_bytes(codec, &compressed, MAX_ZQLB_CELL_BYTES)?;
+        self.account_decompressed(raw.len())?;
+        Ok(raw)
     }
 
     fn read_cell(&mut self) -> ZqlResult<ZqlbCell> {
@@ -522,37 +580,58 @@ impl<R: Read> ZqlbPartReader<R> {
             TAG_INT64 => {
                 let mut buf = [0u8; 8];
                 self.reader.read_exact(&mut buf).map_err(io_err)?;
+                self.account_decompressed(8)?;
                 Ok(ZqlbCell::Int64(i64::from_be_bytes(buf)))
             }
             TAG_DOUBLE => {
                 let mut buf = [0u8; 8];
                 self.reader.read_exact(&mut buf).map_err(io_err)?;
+                self.account_decompressed(8)?;
                 Ok(ZqlbCell::Double(f64::from_be_bytes(buf)))
             }
-            TAG_DECIMAL => Ok(ZqlbCell::Decimal(utf8_from_bytes(
-                self.read_len_prefixed()?,
-            )?)),
-            TAG_BOOL => Ok(ZqlbCell::Bool(self.read_u8()? != 0)),
+            TAG_DECIMAL => {
+                let b = self.read_len_prefixed()?;
+                self.account_decompressed(b.len())?;
+                Ok(ZqlbCell::Decimal(utf8_from_bytes(b)?))
+            }
+            TAG_BOOL => {
+                self.account_decompressed(1)?;
+                Ok(ZqlbCell::Bool(self.read_u8()? != 0))
+            }
             TAG_STRING => {
                 let codec = self.read_u8()?;
                 let payload = self.read_len_prefixed()?;
-                let raw = decode_smart_bytes(codec, &payload)?;
+                let raw = decode_smart_bytes(codec, &payload, MAX_ZQLB_CELL_BYTES)?;
+                self.account_decompressed(raw.len())?;
                 Ok(ZqlbCell::String(utf8_from_bytes(raw)?))
             }
             TAG_BYTES => {
                 let codec = self.read_u8()?;
                 let payload = self.read_len_prefixed()?;
-                Ok(ZqlbCell::Bytes(decode_smart_bytes(codec, &payload)?))
+                let raw = decode_smart_bytes(codec, &payload, MAX_ZQLB_CELL_BYTES)?;
+                self.account_decompressed(raw.len())?;
+                Ok(ZqlbCell::Bytes(raw))
             }
-            TAG_DATE => Ok(ZqlbCell::Date(utf8_from_bytes(self.read_len_prefixed()?)?)),
-            TAG_TIME => Ok(ZqlbCell::Time(utf8_from_bytes(self.read_len_prefixed()?)?)),
-            TAG_DATETIME => Ok(ZqlbCell::DateTime(utf8_from_bytes(
-                self.read_len_prefixed()?,
-            )?)),
+            TAG_DATE => {
+                let b = self.read_len_prefixed()?;
+                self.account_decompressed(b.len())?;
+                Ok(ZqlbCell::Date(utf8_from_bytes(b)?))
+            }
+            TAG_TIME => {
+                let b = self.read_len_prefixed()?;
+                self.account_decompressed(b.len())?;
+                Ok(ZqlbCell::Time(utf8_from_bytes(b)?))
+            }
+            TAG_DATETIME => {
+                let b = self.read_len_prefixed()?;
+                self.account_decompressed(b.len())?;
+                Ok(ZqlbCell::DateTime(utf8_from_bytes(b)?))
+            }
             TAG_JSON => {
                 let codec = self.read_u8()?;
                 let payload = self.read_len_prefixed()?;
-                let raw = decode_smart_bytes(codec, &payload)?;
+                let raw = decode_smart_bytes(codec, &payload, MAX_ZQLB_CELL_BYTES)?;
+                self.account_decompressed(raw.len())?;
                 Ok(ZqlbCell::Json(utf8_from_bytes(raw)?))
             }
             TAG_STREAM_BLOB => Ok(ZqlbCell::StreamBlob(self.read_chunked_stream()?)),
@@ -990,10 +1069,25 @@ fn read_zip_entry(archive: &mut ZipArchive<File>, name: &str) -> ZqlResult<Vec<u
         .by_name(name)
         .map_err(|e| ZqlError::bad_request(format!(".zqlpkg 缺少条目 {name}: {e}")))?;
     let mut buf = Vec::new();
-    let limit = if name.starts_with("data/") { MAX_PART_BYTES * 2 } else { 32 * 1024 * 1024 };
-    if entry.size()>limit { return Err(ZqlError::bad_request("迁移包条目过大。")); }
-    entry.take(limit+1).read_to_end(&mut buf).map_err(io_err)?;
-    if buf.len() as u64>limit { return Err(ZqlError::bad_request("迁移包展开后条目过大。")); }
+    let limit = if name.starts_with("data/") {
+        MAX_ZIP_ENTRY_BYTES
+    } else {
+        32 * 1024 * 1024
+    };
+    if entry.size() > limit {
+        return Err(ZqlError::bad_request(format!(
+            ".zqlpkg 条目 {name} 声明体积超过安全上限（{limit} 字节），已拒绝。"
+        )));
+    }
+    entry
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(io_err)?;
+    if buf.len() as u64 > limit {
+        return Err(ZqlError::bad_request(format!(
+            ".zqlpkg 条目 {name} 解压体积超过安全上限（{limit} 字节），已拒绝。"
+        )));
+    }
     Ok(buf)
 }
 

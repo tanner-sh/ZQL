@@ -3,12 +3,13 @@ use crate::{
     db::{Store, sqlite_err},
 };
 use chrono::{DateTime, Utc};
-use zql_core::{AuditLogEntry, ZqlResult};
-use rusqlite::{OptionalExtension, params};
+use zql_core::{AuditLogEntry, ZqlError, ZqlResult};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
+    net::IpAddr,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -112,32 +113,49 @@ pub struct AuditChainVerification {
     pub message: String,
 }
 
-impl Store {
-    /// Atomically append an audit event, linking `prev_hash` to `audit_chain_state.anchor_hash`.
-    pub fn append_audit_log(&self, event: &NewAuditEvent) -> ZqlResult<AuditLogEntry> {
-        let now: DateTime<Utc> = Utc::now();
-        let created_at_ms = now.timestamp_millis();
-        let created_at = now.to_rfc3339();
-        let actor = if event.actor.trim().is_empty() {
-            "desktop"
-        } else {
-            event.actor.trim()
-        };
+pub(crate) fn append_audit_log_in_tx(
+    tx: &Transaction<'_>,
+    event: &NewAuditEvent,
+) -> ZqlResult<AuditLogEntry> {
+    let now: DateTime<Utc> = Utc::now();
+    let created_at_ms = now.timestamp_millis();
+    let created_at = now.to_rfc3339();
+    let actor = if event.actor.trim().is_empty() {
+        "desktop"
+    } else {
+        event.actor.trim()
+    };
 
-        let mut conn = self.lock_conn()?;
-        let tx = conn.transaction().map_err(sqlite_err)?;
+    let prev_hash: Option<String> = tx
+        .query_row(
+            "SELECT anchor_hash FROM audit_chain_state WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
 
-        let prev_hash: Option<String> = tx
-            .query_row(
-                "SELECT anchor_hash FROM audit_chain_state WHERE id = 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(sqlite_err)?;
+    let event_hash = AuditChain::compute_event_hash(
+        prev_hash.as_deref(),
+        actor,
+        &event.action,
+        event.connection_id,
+        event.target.as_deref(),
+        event.detail.as_deref(),
+        event.remote_address.as_deref(),
+        event.forwarded_for.as_deref(),
+        event.user_agent.as_deref(),
+        event.request_id.as_deref(),
+        created_at_ms,
+    );
 
-        let event_hash = AuditChain::compute_event_hash(
-            prev_hash.as_deref(),
+    tx.execute(
+        "INSERT INTO audit_log (
+            actor, action, connection_id, target, detail,
+            remote_address, forwarded_for, user_agent, request_id,
+            prev_hash, event_hash, created_at_ms, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
             actor,
             &event.action,
             event.connection_id,
@@ -147,61 +165,49 @@ impl Store {
             event.forwarded_for.as_deref(),
             event.user_agent.as_deref(),
             event.request_id.as_deref(),
+            prev_hash.as_deref(),
+            &event_hash,
             created_at_ms,
-        );
+            &created_at,
+        ],
+    )
+    .map_err(sqlite_err)?;
+    let id = tx.last_insert_rowid();
 
-        tx.execute(
-            "INSERT INTO audit_log (
-                actor, action, connection_id, target, detail,
-                remote_address, forwarded_for, user_agent, request_id,
-                prev_hash, event_hash, created_at_ms, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![
-                actor,
-                &event.action,
-                event.connection_id,
-                event.target.as_deref(),
-                event.detail.as_deref(),
-                event.remote_address.as_deref(),
-                event.forwarded_for.as_deref(),
-                event.user_agent.as_deref(),
-                event.request_id.as_deref(),
-                prev_hash.as_deref(),
-                &event_hash,
-                created_at_ms,
-                &created_at,
-            ],
-        )
-        .map_err(sqlite_err)?;
-        let id = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT INTO audit_chain_state (id, anchor_hash, updated_at) VALUES (1, ?1, ?2)
+         ON CONFLICT(id) DO UPDATE SET anchor_hash = excluded.anchor_hash, updated_at = excluded.updated_at",
+        params![&event_hash, &created_at],
+    )
+    .map_err(sqlite_err)?;
 
-        tx.execute(
-            "INSERT INTO audit_chain_state (id, anchor_hash, updated_at) VALUES (1, ?1, ?2)
-             ON CONFLICT(id) DO UPDATE SET anchor_hash = excluded.anchor_hash, updated_at = excluded.updated_at",
-            params![&event_hash, &created_at],
-        )
-        .map_err(sqlite_err)?;
+    Ok(AuditLogEntry {
+        id,
+        actor: actor.to_string(),
+        action: event.action.clone(),
+        connection_id: event.connection_id,
+        target: event.target.clone(),
+        detail: event.detail.clone(),
+        remote_address: event.remote_address.clone(),
+        forwarded_for: event.forwarded_for.clone(),
+        user_agent: event.user_agent.clone(),
+        request_id: event.request_id.clone(),
+        prev_hash,
+        event_hash: Some(event_hash),
+        created_at,
+    })
+}
 
+impl Store {
+    /// Atomically append an audit event, linking `prev_hash` to `audit_chain_state.anchor_hash`.
+    pub fn append_audit_log(&self, event: &NewAuditEvent) -> ZqlResult<AuditLogEntry> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(sqlite_err)?;
+        let entry = append_audit_log_in_tx(&tx, event)?;
         tx.commit().map_err(sqlite_err)?;
-
-        let entry=AuditLogEntry {
-            id,
-            actor: actor.to_string(),
-            action: event.action.clone(),
-            connection_id: event.connection_id,
-            target: event.target.clone(),
-            detail: event.detail.clone(),
-            remote_address: event.remote_address.clone(),
-            forwarded_for: event.forwarded_for.clone(),
-            user_agent: event.user_agent.clone(),
-            request_id: event.request_id.clone(),
-            prev_hash,
-            event_hash: Some(event_hash),
-            created_at,
-        };
         drop(conn);
-        if let Some(settings)=self.alerts.get()
-            && let Some(service)=settings.service.as_ref()
+        if let Some(settings) = self.alerts.get()
+            && let Some(service) = settings.service.as_ref()
             && settings.status.actions.contains(&entry.action)
         {
             service.try_enqueue(entry.clone());
@@ -532,58 +538,235 @@ struct RateLimiterState {
 }
 
 /// Asynchronous audit alert webhook dispatcher with bounded queue, HMAC-SHA256 signing,
-/// per-action 30-second cooldown, and 60/minute sliding-window rate limit.
+/// SSRF protection, no-redirect HTTP delivery, per-action 30-second cooldown, and 60/minute rate limit.
 pub struct AuditWebhookService {
     config: AuditWebhookConfig,
     limiter: Mutex<RateLimiterState>,
     tx: mpsc::Sender<AuditLogEntry>,
+    enabled: bool,
 }
 
 /// Alias matching `docs/ARCHITECTURE.md` naming.
 pub type AuditAlertDispatcher = AuditWebhookService;
 
+const MAX_COOLDOWN_KEYS_BEFORE_PRUNE: usize = 128;
+
+fn allow_private_webhook_from_env() -> bool {
+    std::env::var("ZQL_ALLOW_PRIVATE_WEBHOOK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            // AWS/GCP/Azure link-local metadata 169.254.0.0/16 or Alibaba Cloud 100.100.100.200
+            v4.is_link_local() || (oct[0] == 100 && oct[1] == 100 && oct[2] == 100 && oct[3] == 200)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_cloud_metadata_ip(IpAddr::V4(v4));
+            }
+            // fe80::/10 link-local or fd00:ec2::254 (AWS IMDSv2 IPv6)
+            (v6.segments()[0] & 0xffc0) == 0xfe80 || v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+        }
+    }
+}
+
+fn is_forbidden_ssrf_ip(ip: IpAddr, allow_private: bool) -> bool {
+    if is_cloud_metadata_ip(ip) {
+        return true;
+    }
+    if allow_private {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 64;
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || is_cgnat
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_ssrf_ip(IpAddr::V4(v4), allow_private);
+            }
+            let seg0 = v6.segments()[0];
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_unique_local
+                || is_link_local
+        }
+    }
+}
+
+fn is_forbidden_ssrf_hostname(host: &str, allow_private: bool) -> bool {
+    let norm = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if norm.is_empty() {
+        return true;
+    }
+    if matches!(
+        norm.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
+    ) {
+        return true;
+    }
+    if !allow_private && (norm == "localhost" || norm.ends_with(".localhost")) {
+        return true;
+    }
+    false
+}
+
 impl AuditWebhookService {
+    /// Validate a webhook URL against scheme and SSRF rules (blocks non-http/https, loopback,
+    /// private networks, and cloud metadata endpoints by default).
+    pub fn validate_webhook_url(raw_url: &str) -> ZqlResult<()> {
+        Self::validate_webhook_url_with_options(raw_url, false)
+    }
+
+    /// Validate a webhook URL with explicit control over whether private/loopback targets are permitted.
+    /// Non-HTTP(S) schemes and cloud metadata targets are always blocked.
+    pub fn validate_webhook_url_with_options(raw_url: &str, allow_private: bool) -> ZqlResult<()> {
+        let trimmed = raw_url.trim();
+        let parsed = reqwest::Url::parse(trimmed)
+            .map_err(|e| ZqlError::bad_request(format!("无效的审计 Webhook URL：{e}")))?;
+        match parsed.scheme() {
+            "http" | "https" => {}
+            other => {
+                return Err(ZqlError::bad_request(format!(
+                    "审计 Webhook 仅允许 http/https 协议，已拒绝协议：{other}"
+                )));
+            }
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(ZqlError::bad_request(
+                "审计 Webhook URL 不允许包含内嵌凭据。",
+            ));
+        }
+        let Some(host) = parsed.host_str() else {
+            return Err(ZqlError::bad_request("审计 Webhook URL 缺少主机名。"));
+        };
+        let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = clean_host.parse::<IpAddr>() {
+            if is_forbidden_ssrf_ip(ip, allow_private) {
+                return Err(ZqlError::bad_request(format!(
+                    "审计 Webhook 目标地址被安全策略拒绝（禁止访问环回/内网/云元数据地址：{clean_host}）。"
+                )));
+            }
+        } else if is_forbidden_ssrf_hostname(clean_host, allow_private) {
+            return Err(ZqlError::bad_request(format!(
+                "审计 Webhook 目标主机名被安全策略拒绝：{clean_host}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Start a background tokio worker dispatching webhooks via `reqwest` (pure-Rust `rustls`).
+    /// Enforces SSRF validation and disables HTTP redirects so `X-ZQL-Signature` is never leaked cross-origin.
     pub fn start(config: AuditWebhookConfig) -> Self {
+        Self::start_with_private_policy(config, allow_private_webhook_from_env())
+    }
+
+    /// Start a background webhook worker allowing private/loopback endpoints (e.g., for controlled local tests).
+    /// Non-HTTP(S) schemes and cloud metadata endpoints remain blocked, and redirects remain disabled.
+    pub fn start_allow_private(config: AuditWebhookConfig) -> Self {
+        Self::start_with_private_policy(config, true)
+    }
+
+    fn start_with_private_policy(config: AuditWebhookConfig, allow_private: bool) -> Self {
         let cap = config.queue_capacity.max(1);
         let (tx, mut rx) = mpsc::channel::<AuditLogEntry>(cap);
         let worker_cfg = config.clone();
+        let trimmed_url = worker_cfg.url.trim().to_string();
 
-        if !worker_cfg.url.trim().is_empty()
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            handle.spawn(async move {
-                let client = reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(Duration::from_secs(10))
-                    .build()
-                    .ok();
-                while let Some(entry) = rx.recv().await {
-                    let Some(ref client) = client else { continue };
-                    let Ok(body) = serde_json::to_vec(&serde_json::json!({
-                        "type":"mydatadev.audit","occurredAt":entry.created_at,"actor":entry.actor,
-                        "action":entry.action,"target":entry.target,"detail":entry.detail,"requestId":entry.request_id,
-                        "remoteAddress":entry.remote_address,"eventHash":entry.event_hash
-                    })) else {
-                        continue;
-                    };
-                    let mut req = client
-                        .post(&worker_cfg.url)
-                        .header("Content-Type", "application/json")
-                        .header("User-Agent", "ZQL-AuditWebhook/1.0")
-                        .body(body.clone());
-                    if let Some(ref secret) = worker_cfg.hmac_secret
-                        && !secret.is_empty()
-                    {
-                        let sig = Self::sign_payload(secret, &body);
-                        req = req.header("X-ZQL-Signature", &sig)
-                            .header("X-MyDataDev-Signature-256",sig);
+        let mut enabled = false;
+        if !trimmed_url.is_empty() {
+            if let Err(err) = Self::validate_webhook_url_with_options(&trimmed_url, allow_private) {
+                tracing::warn!(
+                    target: "zql_store::audit",
+                    "Audit webhook disabled due to URL policy rejection: {}",
+                    err.message
+                );
+            } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                enabled = true;
+                handle.spawn(async move {
+                    let client = reqwest::Client::builder()
+                        .timeout(Duration::from_secs(10))
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build()
+                        .ok();
+                    while let Some(entry) = rx.recv().await {
+                        let Some(ref client) = client else { continue };
+                        let Ok(parsed) = reqwest::Url::parse(&trimmed_url) else {
+                            continue;
+                        };
+                        if let (Some(host), Some(port)) =
+                            (parsed.host_str(), parsed.port_or_known_default())
+                        {
+                            let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+                            if let Ok(addrs) = tokio::net::lookup_host((clean_host, port)).await
+                                && addrs
+                                    .into_iter()
+                                    .any(|a| is_forbidden_ssrf_ip(a.ip(), allow_private))
+                            {
+                                tracing::warn!(
+                                    target: "zql_store::audit",
+                                    "Audit webhook delivery blocked: resolved IP for {clean_host} violates SSRF policy"
+                                );
+                                continue;
+                            }
+                        }
+                        let Ok(body) = serde_json::to_vec(&serde_json::json!({
+                            "type": "mydatadev.audit",
+                            "occurredAt": entry.created_at,
+                            "actor": entry.actor,
+                            "action": entry.action,
+                            "target": entry.target,
+                            "detail": entry.detail,
+                            "requestId": entry.request_id,
+                            "remoteAddress": entry.remote_address,
+                            "eventHash": entry.event_hash
+                        })) else {
+                            continue;
+                        };
+                        let mut req = client
+                            .post(&trimmed_url)
+                            .header("Content-Type", "application/json")
+                            .header("User-Agent", "ZQL-AuditWebhook/1.0")
+                            .body(body.clone());
+                        if let Some(ref secret) = worker_cfg.hmac_secret
+                            && !secret.is_empty()
+                        {
+                            let sig = Self::sign_payload(secret, &body);
+                            req = req
+                                .header("X-ZQL-Signature", &sig)
+                                .header("X-MyDataDev-Signature-256", sig);
+                        }
+                        if let Err(err) = req.send().await.and_then(|r| r.error_for_status()) {
+                            tracing::warn!(
+                                target: "zql_store::audit",
+                                "审计告警发送失败：{}",
+                                err.without_url()
+                            );
+                        }
                     }
-                    if let Err(err) = req.send().await.and_then(|r|r.error_for_status()) {
-                        tracing::warn!(target: "zql_store::audit", "审计告警发送失败：{}",err.without_url());
-                    }
-                }
-            });
+                });
+            } else {
+                tracing::warn!(
+                    target: "zql_store::audit",
+                    "Audit webhook disabled: no active Tokio runtime when starting dispatcher"
+                );
+            }
         }
 
         Self {
@@ -593,6 +776,7 @@ impl AuditWebhookService {
                 recent_window: VecDeque::new(),
             }),
             tx,
+            enabled,
         }
     }
 
@@ -608,6 +792,7 @@ impl AuditWebhookService {
                     recent_window: VecDeque::new(),
                 }),
                 tx,
+                enabled: true,
             },
             rx,
         )
@@ -625,38 +810,62 @@ impl AuditWebhookService {
     }
 
     pub fn try_enqueue_at(&self, entry: AuditLogEntry, now: Instant) -> bool {
+        if !self.enabled {
+            return false;
+        }
         let key = format!(
             "{}:{}",
             entry.action,
             entry.connection_id.map(|c| c.to_string()).unwrap_or_default()
         );
+        let Ok(mut state) = self.limiter.lock() else {
+            return false;
+        };
+        // Drop timestamps older than 60s
+        while let Some(&front) = state.recent_window.front() {
+            if now.saturating_duration_since(front) >= Duration::from_secs(60) {
+                state.recent_window.pop_front();
+            } else {
+                break;
+            }
+        }
+        // Periodically prune expired cooldown keys to prevent unbounded growth
+        if state.last_by_key.len() >= MAX_COOLDOWN_KEYS_BEFORE_PRUNE {
+            let cooldown = self.config.cooldown;
+            state
+                .last_by_key
+                .retain(|_, ts| now.saturating_duration_since(*ts) < cooldown);
+        }
+        if state.recent_window.len() >= self.config.max_per_minute {
+            return false;
+        }
+        if let Some(&last) = state.last_by_key.get(&key)
+            && now.saturating_duration_since(last) < self.config.cooldown
         {
-            let Ok(mut state) = self.limiter.lock() else {
-                return false;
-            };
-            // Drop timestamps older than 60s
-            while let Some(&front) = state.recent_window.front() {
-                if now.saturating_duration_since(front) >= Duration::from_secs(60) {
-                    state.recent_window.pop_front();
-                } else {
-                    break;
-                }
-            }
-            if state.recent_window.len() >= self.config.max_per_minute {
+            return false;
+        }
+        if state.last_by_key.len() >= 2000 {
+            let cooldown = self.config.cooldown;
+            state
+                .last_by_key
+                .retain(|_, last| now.saturating_duration_since(*last) < cooldown);
+            if state.last_by_key.len() >= 2000 {
                 return false;
             }
-            if let Some(&last) = state.last_by_key.get(&key)
-                && now.saturating_duration_since(last) < self.config.cooldown
-            {
-                return false;
-            }
-            state.last_by_key.retain(|_,last| now.saturating_duration_since(*last)<self.config.cooldown);
-            if state.last_by_key.len() >= 2000 { return false; }
+        }
+        // Only record cooldown & rate-limit timestamps AFTER channel send succeeds
+        if self.tx.try_send(entry).is_ok() {
             state.last_by_key.insert(key, now);
             state.recent_window.push_back(now);
+            true
+        } else {
+            false
         }
+    }
 
-        self.tx.try_send(entry).is_ok()
+    #[cfg(test)]
+    fn cooldown_key_count(&self) -> usize {
+        self.limiter.lock().map(|g| g.last_by_key.len()).unwrap_or(0)
     }
 }
 
@@ -709,6 +918,75 @@ mod regression_tests {
         // 1 header line + 120 data lines
         assert_eq!(csv.lines().count(), 121);
     }
+
+    #[test]
+    fn webhook_validates_ssrf_and_avoids_queue_full_cooldown_pollution() {
+        // Non-http/https, loopback, private, and cloud metadata endpoints must be rejected by default
+        assert!(AuditWebhookService::validate_webhook_url("file:///etc/passwd").is_err());
+        assert!(AuditWebhookService::validate_webhook_url("ftp://example.com/hook").is_err());
+        assert!(AuditWebhookService::validate_webhook_url("http://127.0.0.1:8080/hook").is_err());
+        assert!(AuditWebhookService::validate_webhook_url("http://localhost:8080/hook").is_err());
+        assert!(AuditWebhookService::validate_webhook_url("http://[::1]:8080/hook").is_err());
+        assert!(AuditWebhookService::validate_webhook_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(AuditWebhookService::validate_webhook_url("http://100.100.100.200/latest/meta-data/").is_err());
+        assert!(AuditWebhookService::validate_webhook_url("http://metadata.google.internal/computeMetadata/v1/").is_err());
+        assert!(AuditWebhookService::validate_webhook_url("http://10.0.0.1/internal").is_err());
+        // Cloud metadata remains blocked even with allow_private=true
+        assert!(AuditWebhookService::validate_webhook_url_with_options("http://169.254.169.254/latest/meta-data/", true).is_err());
+        assert!(AuditWebhookService::validate_webhook_url_with_options("http://127.0.0.1:9999/hook", true).is_ok());
+        // Public HTTPS endpoint passes
+        assert!(AuditWebhookService::validate_webhook_url("https://hooks.example.com/zql-audit").is_ok());
+
+        // Queue full must NOT pollute cooldown or rate limit window
+        let (svc, mut rx) = AuditWebhookService::with_channel(AuditWebhookConfig {
+            url: "https://hooks.example.com/zql".into(),
+            hmac_secret: None,
+            queue_capacity: 1,
+            cooldown: Duration::from_secs(30),
+            max_per_minute: 60,
+        });
+        let base_ev = |action: &str| AuditLogEntry {
+            id: 1,
+            actor: "admin".into(),
+            action: action.into(),
+            connection_id: Some(1),
+            target: None,
+            detail: None,
+            remote_address: None,
+            forwarded_for: None,
+            user_agent: None,
+            request_id: None,
+            prev_hash: None,
+            event_hash: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+        };
+        let t0 = Instant::now();
+        assert!(svc.try_enqueue_at(base_ev("A"), t0));
+        // Queue is now full (cap=1); event B fails to enqueue and MUST NOT record cooldown
+        assert!(!svc.try_enqueue_at(base_ev("B"), t0 + Duration::from_secs(1)));
+        // Drain queue
+        assert!(rx.try_recv().is_ok());
+        // Event B must succeed immediately (within 30s!) because previous failure did not pollute cooldown
+        assert!(svc.try_enqueue_at(base_ev("B"), t0 + Duration::from_secs(2)));
+        assert!(rx.try_recv().is_ok());
+
+        // Expired cooldown keys are periodically pruned so map never grows unbounded
+        let (svc2, mut rx2) = AuditWebhookService::with_channel(AuditWebhookConfig {
+            url: "https://hooks.example.com/zql".into(),
+            hmac_secret: None,
+            queue_capacity: 256,
+            cooldown: Duration::from_secs(10),
+            max_per_minute: 500,
+        });
+        for i in 0..150 {
+            assert!(svc2.try_enqueue_at(base_ev(&format!("ACT_{i}")), t0));
+            let _ = rx2.try_recv();
+        }
+        assert!(svc2.cooldown_key_count() >= 128);
+        // After cooldown expires, next enqueue triggers pruning
+        assert!(svc2.try_enqueue_at(base_ev("FRESH"), t0 + Duration::from_secs(20)));
+        assert_eq!(svc2.cooldown_key_count(), 1);
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -750,6 +1028,24 @@ impl Store {
     }
 
     pub fn configure_alerts(&self, enabled: bool, config: AuditWebhookConfig) {
+        self.configure_alerts_with_private_policy(
+            enabled,
+            config,
+            allow_private_webhook_from_env(),
+        );
+    }
+
+    /// Configure audit alerts allowing private/loopback webhook endpoints (for controlled local tests).
+    pub fn configure_alerts_allow_private(&self, enabled: bool, config: AuditWebhookConfig) {
+        self.configure_alerts_with_private_policy(enabled, config, true);
+    }
+
+    fn configure_alerts_with_private_policy(
+        &self,
+        enabled: bool,
+        config: AuditWebhookConfig,
+        allow_private: bool,
+    ) {
         self.alerts.get_or_init(|| {
             let mut status = Self::default_alert_status();
             status.webhook_configured = !config.url.trim().is_empty();
@@ -760,13 +1056,14 @@ impl Store {
             status.cooldown_seconds = config.cooldown.as_secs();
             status.enabled = enabled
                 && tokio::runtime::Handle::try_current().is_ok()
-                && reqwest::Url::parse(&config.url).is_ok_and(|u| {
-                    matches!(u.scheme(), "http" | "https")
-                        && u.has_host()
-                        && u.username().is_empty()
-                        && u.password().is_none()
-                });
-            let service = status.enabled.then(|| AuditWebhookService::start(config));
+                && AuditWebhookService::validate_webhook_url_with_options(
+                    &config.url,
+                    allow_private,
+                )
+                .is_ok();
+            let service = status
+                .enabled
+                .then(|| AuditWebhookService::start_with_private_policy(config, allow_private));
             AlertSettings { status, service }
         });
     }
