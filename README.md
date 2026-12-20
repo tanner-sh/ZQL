@@ -1,99 +1,160 @@
-<p align="left">
-  <img src="assets/icons/zql-mark.svg" width="56" height="56" alt="ZQL 产品图标" />
+<p align="center">
+  <img src="assets/icons/zql-mark-128.png" width="88" height="88" alt="ZQL 图标" />
 </p>
 
-# ZQL
+<h1 align="center">ZQL</h1>
 
-纯 Rust + GPUI 构建的原生桌面数据库工作台、命令行工具（`zql`）与嵌入式 Streamable HTTP MCP 服务端。基于 **Rust（Edition 2024）+ GPUI（`gpui-kit 1.0.0`）** 从零实现，无 JVM、无 Electron/Node.js、无系统 OpenSSL 依赖。
+<p align="center">
+  用 Rust 和 GPUI 构建的原生桌面数据库工作台<br />
+  在桌面写 SQL、编辑数据和迁移数据库，用命令行和 MCP 复用同一套连接与权限。
+</p>
 
-- **产品原则与安全边界**：[PRODUCT.md](PRODUCT.md)
-- **开发与协作规范（含 Agent 指南）**：[AGENTS.md](AGENTS.md)
-- **文档总索引**：[docs/README.md](docs/README.md)
-- **当前待办**：[TODO.md](TODO.md)
+<p align="center">
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#数据库支持">数据库支持</a> ·
+  <a href="#命令行">命令行</a> ·
+  <a href="#接入-mcp">接入 MCP</a> ·
+  <a href="docs/README.md">文档</a> ·
+  <a href="LICENSE">Apache-2.0</a>
+</p>
 
----
+## 快速开始
 
-## 核心能力
-
-- **多数据库引擎与 11 种 SQL 方言**：
-  - **内置纯 Rust 原生驱动**：SQLite（内嵌 `rusqlite`）、PostgreSQL（`tokio-postgres`）、MySQL / MariaDB / OceanBase MySQL 模式（`mysql_async`）、SQL Server（`tiberius`）、ClickHouse（HTTP `reqwest`），全链路基于 `rustls` + `ring`；H2 支持通过 PostgreSQL 兼容协议连接。
-  - **方言支持（未内置专有客户端库）**：Oracle、OceanBase Oracle 模式、达梦（DM8）具备完整方言解析与 SQL 生成能力，连接时返回 `501` 明确诊断说明所需外部驱动或兼容网关。
-  - 内置 `russh` SSH 隧道、连接池管理与统一安全门禁 `ExecutionGuard`（只读阻断、生产环境连接名精确确认、无顶层 `WHERE` 的 `UPDATE`/`DELETE` 二次确认）。
-- **SQL 工作台**：Tree-sitter SQL 语法高亮与元数据补全、4 级智能 `JOIN` 推断、未知表诊断、`:param` 参数绑定、手动事务（`BEGIN` / `COMMIT` / `ROLLBACK` 含 Schema 锁）、多结果集网格、下推分页/排序/筛选、单元格行内编辑、8 色色盲友好柱状/折线/饼图、`EXPLAIN` 视图、命令窗口、SQL 历史与片段库、流式大 SQL 文件执行。
-- **表数据、可视化设计与可编程对象**：Keyset 分页可编辑表网格（显式区分 `NULL` 与空串、乐观并发冲突解决弹窗、批量编辑、撤销/重做、6 种格式导出、流式导入）、对象详情与可视化表设计器、可编程对象管理（视图、物化视图、序列、触发器、存储过程、函数）及 GPUI Canvas ER 图（支持导出 SVG）。
-- **运维、数据流转与安全治理（统一管理抽屉 18 个分区）**：
-  - **运维管理**：连接管理与 PBKDF2/AES-256-GCM 加密配置归档（`zql-config-archive`）、备份（逻辑 SQL + 原生 CLI、本地 / SFTP / FTP / FTPS 以及支持直连和系统挂载的 SMB 2/3 / NFSv3、SHA-256 校验）、流式恢复中心、会话与阻塞/死锁链分析、服务端信息与能力矩阵、连接池监控。
-  - **数据与结构**：结构对比、去重结构快照与漂移检测、主键哈希数据对比、外键拓扑导出、Cron 定时导出、跨连接数据迁移、全 Schema 数据检索、表关系管理、异构数据库迁移（在线直连 + `.zqlpkg` v1 二进制包 + `L1`/`L2`/`L3_FULL_HASH` 校验）。
-  - **外部集成与治理**：嵌入式 Streamable HTTP MCP 服务端（`/mcp`，20 个工具，支持按 Agent 分配权限与配额）、防篡改 SHA-256 审计哈希链与 Webhook 告警、本地用户（Argon2id + 锁定策略）、用户组、连接访问策略与个人访问令牌（`zql_pat_*`）。
-
----
-
-## 工程结构（12 个 Crate）
-
-| Crate | 职责 |
-| --- | --- |
-| [`crates/zql-core`](crates/zql-core) | 零 I/O 领域模型、93 个 `ErrorCode`、`ExecutionGuard`、HMAC 行定位与游标编解码、外键拓扑排序、JOIN 推断、ER 布局、图表模型、6 格式导出 |
-| [`crates/zql-dialects`](crates/zql-dialects) | 11 种数据库方言 + `DefaultDialect`、词法/AST 分类器、语句拆分、格式化、`:param` 绑定、结果下推改写、跨方言类型映射 |
-| [`crates/zql-store`](crates/zql-store) | 内嵌 SQLite WAL 元数据库（`data/zql.db`，34 张业务表 + 1 张迁移表）、AES-256-GCM + 系统钥匙串（`ZQL`）主密钥、加密配置归档、SHA-256 审计哈希链、RBAC/PAT/MCP 与偏好存储 |
-| [`crates/zql-engine`](crates/zql-engine) | 异步数据库驱动、`russh` SSH 隧道、连接池、`moka` 元数据缓存，以及 SQL、事务、数据编辑、导入、表设计、可编程对象、会话服务 |
-| [`crates/zql-ops`](crates/zql-ops) | `AppServices` 与 `OpsHub`、后台任务协调器、存储适配器、备份/恢复、流式 SQL 文件执行、结构/数据对比、快照、检索、传输与 `.zqlpkg` 迁移引擎 |
-| [`crates/zql-server`](crates/zql-server) | 嵌入式 Axum HTTP REST（`/api/*`）与 Streamable HTTP MCP 服务端（`/mcp`，20 个工具）、会话/PAT/MCP 鉴权与 `cli-endpoint.json` 本地发现 |
-| [`crates/zql-cli`](crates/zql-cli) | 独立 `zql` 命令行与交互式 REPL（`repl`、`status`、`login`、`logout`、`profile`、`conn`、`sql`、`meta`、`export`、`api`） |
-| [`crates/zql-ui-shell`](crates/zql-ui-shell) | 浅/深色 `ThemeTokens`、`AppState`、顶栏、资源管理器、文档标签栏、状态栏、命令面板（`⌘K`）、对象检索（`⌘P`）与通用弹窗 |
-| [`crates/zql-ui-sql`](crates/zql-ui-sql) | SQL 工作台、Tree-sitter 编辑器、虚拟化结果网格、GPUI Canvas 图表、执行计划面板、命令控制台及历史/片段/文件抽屉 |
-| [`crates/zql-ui-table`](crates/zql-ui-table) | 可编辑表数据网格、查询构造器、并发冲突弹窗、对象详情与表设计器、可编程对象管理、存储过程调用弹窗、GPUI Canvas ER 图 |
-| [`crates/zql-ui-mgmt`](crates/zql-ui-mgmt) | 1100px 统一管理抽屉，覆盖全部 18 个运维、数据、MCP 与安全治理面板及访问令牌弹窗 |
-| [`crates/zql-app`](crates/zql-app) | 原生桌面入口：GPUI 启动、系统菜单、单实例锁、退出保护、嵌入式 `ZqlServer` 与 30 秒 Cron 调度器 |
-
----
-
-## 环境要求与常用命令
-
-- **Rust 工具链**：Rust 稳定版（Edition 2024；当前基线验证于 macOS arm64 / `rustc 1.100.1`，仅需 Command Line Tools，无需完整 Xcode、CMake 或 OpenSSL）。
+从源码运行需要 Git 和支持 Edition 2024 的 Rust 稳定版。当前验证环境为 **macOS Apple Silicon**，安装 Command Line Tools 即可构建，无需完整 Xcode、JVM、Node.js 或系统 OpenSSL。
 
 ```sh
-# 运行全仓 12 个 crate 的单元与集成测试
-cargo test --workspace
-
-# 运行严格 Clippy 静态检查（零告警）
-cargo clippy --workspace --all-targets -- -D warnings
-
-# 启动原生 GPUI 桌面工作台
-cargo run -p zql-app
-
-# 运行独立命令行工具 zql
-cargo run -p zql-cli -- --help
-cargo run -p zql-cli -- status
+git clone https://github.com/tanner-sh/ZQL.git
+cd ZQL
+cargo run --locked -p zql-app
 ```
 
----
+### 用 SQLite 跑第一条查询
 
-## 嵌入式服务、CLI 与环境变量
+SQLite 已随应用内置。下面的示例使用内存数据库，无需安装数据库服务或准备数据文件。
 
-`zql-app` 启动后默认在回环地址 `127.0.0.1:15173` 拉起嵌入式 HTTP + MCP 服务端，并原子写入 `<ZQL_HOME>/runtime/cli-endpoint.json`（权限 `0600`），供 `zql` CLI 自动发现；MCP Streamable HTTP 端点位于 `http://127.0.0.1:<port>/mcp`（在「管理 → 外部集成 → MCP Server」中管理 Agent 密钥、允许来源与连接权限）。
+1. 打开「连接管理 → 新建连接」，选择 **SQLite**，连接名称填 `demo`。
+2. 在「原始连接 URL」中填入 `jdbc:sqlite::memory:`，用户名和密码留空。选择开发环境，启用只读，点击「保存连接」。
+3. 切换到 `demo`，在 SQL 标签页粘贴下面的语句，按 `⌘ Enter` 执行。
 
-| 环境变量 | 默认值 | 说明 |
-| --- | --- | --- |
-| `ZQL_HOME` | 系统应用数据目录（macOS `~/Library/Application Support/ZQL`，Windows `%LOCALAPPDATA%\ZQL`，Linux `$XDG_DATA_HOME/zql` 或 `~/.local/share/zql`） | 覆盖数据根目录（含 `data/zql.db`、`backups/`、`exports/`、`migrations/`、`logs/zql.log`、`runtime/`） |
-| `ZQL_AUDIT_ALERT_ENABLED` | `false` | 开启服务端审计告警，配置后重启生效 |
-| `ZQL_AUDIT_ALERT_WEBHOOK_URL` | 空 | 告警接收地址，生产环境请使用 HTTPS，禁止重定向 |
-| `ZQL_AUDIT_ALERT_SIGNING_SECRET` | 空 | 可选签名密钥，签名以 `X-ZQL-Signature` 和 `X-MyDataDev-Signature-256` 两个请求头发送 |
-| `ZQL_AUDIT_ALERT_COOLDOWN_SECONDS` / `MAX_EVENTS_PER_MINUTE` / `QUEUE_CAPACITY` | 30 / 60 / 100 | 后两项同样带 `ZQL_AUDIT_ALERT_` 前缀。上述告警配置兼容 `APP_AUDIT_ALERT_` 前缀 |
-| `ZQL_MASTER_KEY` | 系统钥匙串（`ZQL`）或 `<home>/secrets/zql-master.key` | 显式指定主加密密钥材料（适合无头测试或隔离环境，避免触发系统钥匙串弹窗） |
-| `ZQL_PORT` | `15173`（冲突时回退随机端口） | 嵌入式 HTTP/MCP 服务监听端口（设为 `0` 使用临时回环端口） |
-| `ZQL_LOG` | *(未设置)* | Tracing 日志过滤规则（如 `debug,zql_app=trace`） |
-| `ZQL_TRAY` | macOS / Windows 开启 | 设为 `0` 禁用。托盘可用时关闭窗口会隐藏应用（Windows 最小化），通过菜单退出可停止后台任务 |
-| `ZQL_UPDATE_URL` | 未设置，不联网检查 | GitHub Releases 格式的 HTTPS 发布接口，需返回 `tag_name`、`html_url`。发行构建启动时自动检查，也可在菜单手动检查，确认后打开下载页 |
-| `ZQL_THEME` | 持久化用户偏好 | 强制初始主题（`light` 或 `dark`） |
-| `ZQL_OPEN_MGMT` | *(未设置)* | 启动时自动打开指定管理分区（如 `connections`、`mcp`、`audit`） |
-| `ZQL_ALLOW_MULTI_INSTANCE` | `0` | 设为 `1` 跳过同目录单实例锁 |
-| `ZQL_QUIT_AFTER_MS` | *(未设置)* | 启动 N 毫秒后自动退出（用于桌面启动冒烟验证） |
-| `ZQL_SERVER` | 自动发现桌面端或当前 Profile | 覆盖 `zql` CLI 的目标服务地址（不继承 Profile 凭据） |
-| `ZQL_TOKEN` | 当前 Profile 的 PAT | 覆盖 `zql` CLI 的个人访问令牌（`zql_pat_*`） |
-| `ZQL_CONFIG` | `~/.config/zql/profiles.json` | 覆盖 `zql` CLI 配置文件路径 |
+```sql
+SELECT 'ZQL' AS app, sqlite_version() AS version;
+```
 
----
+结果应有一行，`app` 为 `ZQL`，`version` 为内置 SQLite 版本。内存数据库的数据随连接关闭而消失。要持久保存数据，请改用 SQLite 文件。
+
+## 数据库支持
+
+ZQL 提供 **11 种数据库方言**。下表区分当前构建可用的连接方式，具体驱动见[驱动矩阵](docs/architecture.md#41-数据库驱动实现矩阵)。
+
+| 数据库 | 连接方式 |
+| --- | --- |
+| SQLite | 内置 SQLite，支持文件和内存数据库 |
+| PostgreSQL | 内置 PostgreSQL 驱动 |
+| MySQL、MariaDB、OceanBase MySQL 模式 | 内置 MySQL 协议驱动 |
+| SQL Server | 内置 TDS 驱动 |
+| ClickHouse | 通过 HTTP 接口连接 |
+| H2 | 需在服务端启用 PostgreSQL 兼容协议，使用 `postgresql://` 或 `jdbc:postgresql:` 连接。嵌入式 H2 返回 `501` |
+| Oracle、OceanBase Oracle 模式、达梦 DM8 | 支持方言解析与 SQL 生成，尚未内置直连驱动，连接时返回 `501` |
+
+## 桌面工作台
+
+| 任务 | 可以做什么 |
+| --- | --- |
+| 编写与分析 SQL | 使用语法高亮、元数据补全、JOIN 推断、命名参数和手动事务，查看多结果集、图表与执行计划 |
+| 浏览与编辑数据 | 筛选、排序、分页和批量编辑，区分 `NULL` 与空串。遇到并发修改时，对照最新数据处理冲突 |
+| 设计与对比结构 | 可视化设计表、管理视图与存储过程、导出 ER 图，对比结构快照并追踪变更 |
+| 迁移与校验 | 按主键对比数据，跨连接迁移或通过 `.zqlpkg` 离线传输，选择行数或完整哈希等校验方式 |
+| 运维与备份 | 管理 SSH 隧道和连接池，排查阻塞会话，定时导出，执行备份、校验与恢复 |
+
+### 备份到文件服务
+
+在「备份与恢复 → 文件服务」中配置本地目录、SFTP、FTP、FTPS、SMB 或 NFS。
+
+- **SMB 2/3** 填写共享名 `smbShare` 即可直连，默认端口为 `445`。
+- **NFSv3** 填写绝对导出路径 `nfsExportPath` 即可直连，默认端口为 `2049`。使用 AUTH_SYS 和非特权源端口，适合可信网络。
+- **已有系统挂载** 请将对应的共享名或导出路径留空，把本机已挂载目录填入 `basePath`。
+
+> [!IMPORTANT]
+> 升级前请检查旧的 SMB/NFS 配置。填了共享名或导出路径就会走直连，此时 `basePath` 表示远端子目录。直连失败时不会改写到本地。详见[备份存储配置](docs/architecture.md#43-备份存储适配器矩阵)。
+
+## 命令行
+
+保持桌面应用运行，在仓库根目录另开终端。首次使用时，`zql` 会自动发现本机的桌面服务。先用 `status` 确认目标实例，再查询上面创建的 `demo` 连接。
+
+```sh
+cargo run --locked -p zql-cli -- status
+cargo run --locked -p zql-cli -- conn ls
+cargo run --locked -p zql-cli -- --format table sql query demo -c "SELECT 'ZQL' AS app, sqlite_version() AS version;"
+```
+
+示例输出（SQLite 版本可能不同）
+
+```text
+┌─────┬─────────┐
+│ app │ version │
+├─────┼─────────┤
+│ ZQL │ 3.49.1  │
+└─────┴─────────┘
+```
+
+常用命令可以通过 Cargo 安装到本机。交互式终端支持 SQL 和元数据查询，脚本可以用 `--format` 选择 JSON、NDJSON 或 CSV。
+
+```sh
+cargo install --locked --path crates/zql-cli
+zql --help
+zql repl
+```
+
+如果 CLI 连到了其他实例，请检查 `--profile`、`--server`、`ZQL_SERVER` 和默认配置。它们的优先级都高于桌面自动发现。自定义 `ZQL_HOME` 时，两个终端需指向同一目录。
+
+## 接入 MCP
+
+桌面应用内置 Streamable HTTP MCP 服务，提供 20 个工具，覆盖元数据检索、查询、导出和受控写入等操作。
+
+1. 在「管理 → 外部集成 → MCP Server」中为客户端创建 Agent，限定可用连接、权限、来源与配额。首次试用建议只授予只读权限。
+2. 将 MCP 客户端的服务地址设为 `http://127.0.0.1:15173/mcp`，使用该 Agent 的密钥进行身份验证。
+3. 若默认端口被占用，应用会改用可用端口。查看 `<ZQL_HOME>/runtime/cli-endpoint.json` 的 `url` 字段，在其后加上 `/mcp`。
+
+完整工具清单与授权方式见[嵌入式服务端、MCP 与 CLI 契约](docs/architecture.md#5-嵌入式服务端mcp-与-cli-契约)。
+
+## 数据与操作安全
+
+- Rust 核心层统一检查写入、结构变更、导入、恢复与迁移。只读连接拒绝变更，生产环境（`prod`）要求精确输入连接名，缺少顶层 `WHERE` 的 `UPDATE` 和 `DELETE` 需要额外确认。
+- 本地元数据库保存连接配置、SQL 历史、片段、审计和任务记录。连接密码使用 AES-256-GCM 加密。查询结果不会自动缓存到元数据库。
+- HTTP 和 MCP 服务仅监听本机回环地址。个人访问令牌（PAT）无法访问管理员或令牌管理接口。请勿将密钥、连接凭据或包含业务数据的日志提交到仓库。
+
+<details>
+<summary><strong>运行配置与环境变量</strong></summary>
+
+| 变量 | 说明 |
+| --- | --- |
+| `ZQL_HOME` | 应用数据根目录，包含元数据库、备份、导出、迁移、日志与运行时文件。macOS 默认为 `~/Library/Application Support/ZQL`，Windows 为 `%LOCALAPPDATA%\ZQL`，Linux 为 `$XDG_DATA_HOME/zql` 或 `~/.local/share/zql` |
+| `ZQL_MASTER_KEY` | 显式指定主密钥，适用于隔离测试。默认使用系统钥匙串或应用数据目录下的密钥文件 |
+| `ZQL_PORT` | 默认 `15173`，设为 `0` 让系统分配端口 |
+| `ZQL_SERVER`、`ZQL_TOKEN` | 显式指定目标服务与 PAT。显式地址不继承配置文件中的凭据，单独设置令牌需配合 `--server` |
+| `ZQL_CONFIG` | CLI 配置文件路径，默认使用 `$XDG_CONFIG_HOME/zql/profiles.json` 或 `~/.config/zql/profiles.json` |
+| `ZQL_LOG` | 日志过滤规则，例如 `debug,zql_app=trace` |
+| `ZQL_THEME`、`ZQL_TRAY` | 启动主题选 `light` 或 `dark`。设 `ZQL_TRAY=0` 可关闭托盘功能 |
+| `ZQL_UPDATE_URL` | 可选的 HTTPS 更新源，使用 GitHub Releases 响应格式。默认不联网检查更新 |
+| `ZQL_OPEN_MGMT`、`ZQL_QUIT_AFTER_MS` | 启动时打开指定管理分区，或在指定毫秒数后自动退出，便于桌面冒烟测试 |
+| `ZQL_ALLOW_MULTI_INSTANCE` | 设为 `1` 可跳过同一数据目录的单实例锁 |
+| `ZQL_AUDIT_ALERT_ENABLED` | 设为 `true` 并重启以启用审计告警，默认关闭 |
+| `ZQL_AUDIT_ALERT_WEBHOOK_URL`、`ZQL_AUDIT_ALERT_SIGNING_SECRET` | 告警接收地址与可选签名密钥。建议使用 HTTPS，接收地址不能重定向 |
+| `ZQL_AUDIT_ALERT_COOLDOWN_SECONDS`、`ZQL_AUDIT_ALERT_MAX_EVENTS_PER_MINUTE`、`ZQL_AUDIT_ALERT_QUEUE_CAPACITY` | 告警冷却秒数、每分钟上限和队列容量，默认分别为 `30`、`60`、`100` |
+
+</details>
+
+## 参与开发
+
+工作区由 12 个 Rust crate 组成。先阅读[产品原则](PRODUCT.md)和[协作指南](AGENTS.md)，再按[架构与契约](docs/architecture.md)定位代码。可从[当前待办](TODO.md)挑选任务。
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+桌面冒烟、外部数据库和文件服务需要单独验证。请参考[验证矩阵](docs/agents/verification.md)和[文档索引](docs/README.md)。提交问题时请附上系统与工具链版本、复现步骤、预期和实际结果，并对日志及截图脱敏。
 
 ## 许可证
 
-本项目采用 [Apache-2.0](Cargo.toml) 许可证。
+ZQL 采用 [Apache License 2.0](LICENSE)。
