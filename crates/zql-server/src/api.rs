@@ -358,7 +358,7 @@ async fn get_auth_status(
         "role": ctx.user.as_ref().map(|u| u.role.as_str()),
         "provider": if state.auth_mode == AuthMode::Disabled { "DISABLED" } else { "LOCAL" },
         "passwordLogin": state.auth_mode != AuthMode::Disabled,
-        "loginUrl": if state.auth_mode == AuthMode::Disabled { None::<&str> } else { None::<&str> },
+        "loginUrl": None::<&str>,
         "csrfToken": ctx.csrf_token.as_deref(),
         "csrfHeaderName": if ctx.csrf_token.is_some() { Some(CSRF_HEADER_NAME) } else { None::<&str> },
         "redirectLoopbackHost": state.mode == ServerMode::Web,
