@@ -29,9 +29,9 @@ use mdd_engine::{
     TableExportRequest,
 };
 use mdd_ui_shell::{
-    AppState, DocumentTab, DocumentTabId, ErrorBanner, FONT_LG, FONT_MD, FONT_SM, FONT_XS,
-    MODAL_FORM_WIDTH, PanelLoading, ThemeTokens, WorkbenchEvent, pill_badge,
-    shortcuts::SaveActiveTab,
+    AppState, DocumentTab, DocumentTabId, ErrorBanner, FONT_LG, FONT_SM, FONT_XS,
+    HeaderDockAction, HeaderDockState, MODAL_FORM_WIDTH, PanelLoading, ThemeTokens,
+    WIDE_DOCK_BREAKPOINT, WorkbenchEvent, pill_badge, shortcuts::SaveActiveTab,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -263,6 +263,7 @@ impl TableWorkspaceView {
             |this, _, ev: &EditableTableEvent, window, cx| match ev {
                 EditableTableEvent::StagedChanged => {
                     this.sync_dirty_flag(cx);
+                    this.sync_header_dock(cx);
                     cx.notify();
                 }
                 EditableTableEvent::SortChanged(sorts) => {
@@ -308,17 +309,47 @@ impl TableWorkspaceView {
         let sub_app = cx.subscribe_in(
             &app_state,
             window,
-            |this, _, ev: &WorkbenchEvent, window, cx| {
-                if let WorkbenchEvent::ActivateTab(id) = ev
-                    && *id == this.tab_id()
-                    && let Some(q) = take_pending_table_query(
+            |this, _, ev: &WorkbenchEvent, window, cx| match ev {
+                WorkbenchEvent::ActivateTab(id) if *id == this.tab_id() => {
+                    this.sync_header_dock(cx);
+                    if let Some(q) = take_pending_table_query(
                         this.connection_id,
                         this.schema_name.as_deref(),
                         &this.table_name,
-                    )
-                {
-                    this.apply_query(q, window, cx);
+                    ) {
+                        this.apply_query(q, window, cx);
+                    }
                 }
+                WorkbenchEvent::HeaderDockActionClicked(action_id)
+                    if this.app_state.read(cx).active_tab_id.as_ref() == Some(&this.tab_id()) =>
+                {
+                    match action_id.as_str() {
+                        "table.filter" => this.open_query_builder(window, cx),
+                        "table.export" => this.open_export_modal(window, cx),
+                        "table.refresh" => {
+                            let cur = this.current_cursor.clone();
+                            let idx = this.page_index;
+                            this.load_page(cur, idx, window, cx);
+                        }
+                        "table.insert" => {
+                            this.editable_table.update(cx, |et, cx| et.insert_blank_row(cx));
+                        }
+                        "table.import" => this.open_import_modal(window, cx),
+                        "table.structure" => this.open_object_detail_tab(cx),
+                        "table.undo" => {
+                            this.editable_table.update(cx, |et, cx| et.undo(cx));
+                        }
+                        "table.redo" => {
+                            this.editable_table.update(cx, |et, cx| et.redo(cx));
+                        }
+                        "table.rollback" => {
+                            this.editable_table.update(cx, |et, cx| et.discard_all(cx));
+                        }
+                        "table.commit" => this.open_commit_preview(window, cx),
+                        _ => {}
+                    }
+                }
+                _ => {}
             },
         );
 
@@ -352,6 +383,7 @@ impl TableWorkspaceView {
             import_modal: None,
             _subs: vec![sub_table, sub_app, sub_app_state],
         };
+        view.sync_header_dock(cx);
         view.load_page(None, 1, window, cx);
         view
     }
@@ -362,6 +394,127 @@ impl TableWorkspaceView {
             schema: self.schema_name.clone(),
             table: self.table_name.clone(),
         }
+    }
+
+    fn sync_header_dock(&self, cx: &mut Context<Self>) {
+        if self.app_state.read(cx).active_tab_id.as_ref() != Some(&self.tab_id()) {
+            return;
+        }
+        let (editable, (ins_cnt, upd_cnt, del_cnt), can_undo, can_redo) =
+            self.editable_table.read(cx).with_store(cx, |s| {
+                (s.editable, s.pending_counts(), s.can_undo(), s.can_redo())
+            });
+        let total_changes = ins_cnt + upd_cnt + del_cnt;
+        let query_rules = self.query.rule_count();
+
+        let mut actions = vec![
+            HeaderDockAction {
+                id: "table.filter".into(),
+                label: if query_rules > 0 {
+                    format!("筛选与排序 ({query_rules})")
+                } else {
+                    "筛选与排序".into()
+                },
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: false,
+            },
+            HeaderDockAction {
+                id: "table.export".into(),
+                label: "导出".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: false,
+            },
+            HeaderDockAction {
+                id: "table.refresh".into(),
+                label: "刷新数据".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: self.loading,
+            },
+        ];
+        if editable {
+            actions.push(HeaderDockAction {
+                id: "table.insert".into(),
+                label: "新增行".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: false,
+            });
+            actions.push(HeaderDockAction {
+                id: "table.import".into(),
+                label: "导入".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: false,
+            });
+        }
+        actions.push(HeaderDockAction {
+            id: "table.structure".into(),
+            label: "表结构".into(),
+            shortcut: None,
+            primary: false,
+            danger: false,
+            disabled: false,
+        });
+        if can_undo || can_redo {
+            actions.push(HeaderDockAction {
+                id: "table.undo".into(),
+                label: "撤销".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: !can_undo,
+            });
+            actions.push(HeaderDockAction {
+                id: "table.redo".into(),
+                label: "重做".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: !can_redo,
+            });
+        }
+        if total_changes > 0 {
+            actions.push(HeaderDockAction {
+                id: "table.rollback".into(),
+                label: "撤销全部".into(),
+                shortcut: None,
+                primary: false,
+                danger: true,
+                disabled: false,
+            });
+            actions.push(HeaderDockAction {
+                id: "table.commit".into(),
+                label: format!("提交 ({total_changes})"),
+                shortcut: Some("⌘S".into()),
+                primary: true,
+                danger: false,
+                disabled: !editable,
+            });
+        }
+
+        let badge_text = if !editable && !self.loading {
+            Some("不可编辑".into())
+        } else {
+            None
+        };
+
+        self.app_state.update(cx, |s, cx| {
+            s.set_header_dock(
+                HeaderDockState {
+                    actions,
+                    badge_text,
+                },
+                cx,
+            );
+        });
     }
 
     fn sync_dirty_flag(&self, cx: &mut Context<Self>) {
@@ -399,6 +552,7 @@ impl TableWorkspaceView {
         self.query = query;
         self.exact_row_count = None;
         self.row_count_error = None;
+        self.sync_header_dock(cx);
         self.load_page(None, 1, window, cx);
     }
 
@@ -413,6 +567,7 @@ impl TableWorkspaceView {
         self.load_error = None;
         self.current_cursor = cursor.clone();
         self.page_index = page_index;
+        self.sync_header_dock(cx);
         cx.notify();
 
         let engine = self.engine.clone();
@@ -482,6 +637,7 @@ impl TableWorkspaceView {
                         });
                     }
                 }
+                this.sync_header_dock(cx);
                 cx.notify();
             });
         })
@@ -1871,7 +2027,7 @@ impl TableWorkspaceView {
 }
 
 impl Render for TableWorkspaceView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
         let (
             editable,
@@ -1893,171 +2049,168 @@ impl Render for TableWorkspaceView {
         let has_changes = ins_cnt + upd_cnt + del_cnt > 0;
         let query_rules = self.query.rule_count();
         let entity = cx.entity().clone();
+        let is_docked = window.viewport_size().width >= px(WIDE_DOCK_BREAKPOINT);
+        let total_changes = ins_cnt + upd_cnt + del_cnt;
 
-        // Top toolbar
-        let toolbar = div()
-            .w_full()
-            .px(px(12.0))
-            .py(px(7.0))
-            .bg(ThemeTokens::color(tokens.surface))
-            .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border_subtle))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            // Left: table title + badges + edit actions
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .flex_wrap()
-                    .child(
-                        Icon::new(IconName::Table2)
-                            .size(px(15.0))
-                            .text_color(ThemeTokens::color(tokens.primary)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(FONT_MD))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(ThemeTokens::color(tokens.text))
-                            .child(self.table_name.clone()),
-                    )
-                    .when(!editable && !self.loading, |d| {
-                        d.child(pill_badge(
-                            edit_disabled_reason
-                                .clone()
-                                .unwrap_or_else(|| "不可编辑（缺少主键或只读）".into()),
-                            tokens.warning,
-                            tokens.surface_subtle,
-                        ))
-                    })
-                    .child(
-                        Button::new("tw-add-row")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Plus)
-                            .label("新增行")
-                            .disabled(!editable)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.editable_table.update(cx, |et, cx| et.insert_blank_row(cx));
-                            })),
-                    )
-                    .child(
-                        Button::new("tw-undo")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Undo)
-                            .tooltip("撤销")
-                            .disabled(!can_undo)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.editable_table.update(cx, |et, cx| et.undo(cx));
-                            })),
-                    )
-                    .child(
-                        Button::new("tw-redo")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Redo)
-                            .tooltip("重做")
-                            .disabled(!can_redo)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.editable_table.update(cx, |et, cx| et.redo(cx));
-                            })),
-                    )
-                    .child(
-                        Button::new("tw-commit")
-                            .primary()
-                            .xsmall()
-                            .icon(IconName::Save)
-                            .label(if has_changes {
-                                format!("提交 (+{ins_cnt} ~{upd_cnt} -{del_cnt})")
-                            } else {
-                                "提交 (⌘S)".to_string()
-                            })
-                            .disabled(!editable || !has_changes)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_commit_preview(window, cx);
-                            })),
-                    )
-                    .when(has_changes, |d| {
-                        d.child(
-                            Button::new("tw-discard")
+        // Top toolbar (hidden on wide screens >= 1200px because actions dock into AppHeader)
+        let toolbar = (!is_docked).then(|| {
+            div()
+                .w_full()
+                .min_w_0()
+                .h(px(40.0))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .px(px(12.0))
+                .bg(ThemeTokens::color(tokens.surface))
+                .border_b_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                // Left: primary browse/edit actions matching original MyDataDev order
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            Button::new("tw-query-builder")
                                 .ghost()
                                 .xsmall()
-                                .label("放弃")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.editable_table.update(cx, |et, cx| et.discard_all(cx));
+                                .icon(IconName::ListFilter)
+                                .label(if query_rules > 0 {
+                                    format!("筛选与排序 ({query_rules})")
+                                } else {
+                                    "筛选与排序".to_string()
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_query_builder(window, cx);
                                 })),
                         )
-                    }),
-            )
-            // Right: query builder, export/import, structure, refresh
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        Button::new("tw-query-builder")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::ListFilter)
-                            .label(if query_rules > 0 {
-                                format!("筛选与排序 ({query_rules})")
-                            } else {
-                                "筛选与排序".to_string()
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_query_builder(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("tw-export")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Download)
-                            .label("导出")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_export_modal(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("tw-import")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Upload)
-                            .label("导入")
-                            .disabled(!editable)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_import_modal(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("tw-structure")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Settings)
-                            .label("表结构")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_object_detail_tab(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("tw-refresh")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::RefreshCw)
-                            .tooltip("刷新当前页")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let cur = this.current_cursor.clone();
-                                let idx = this.page_index;
-                                this.load_page(cur, idx, window, cx);
-                            })),
-                    ),
-            );
+                        .child(
+                            Button::new("tw-export")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Download)
+                                .label("导出")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_export_modal(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("tw-refresh")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::RefreshCw)
+                                .label("刷新数据")
+                                .disabled(self.loading)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let cur = this.current_cursor.clone();
+                                    let idx = this.page_index;
+                                    this.load_page(cur, idx, window, cx);
+                                })),
+                        )
+                        .when(editable, |d| {
+                            d.child(
+                                Button::new("tw-add-row")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .label("新增行")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.editable_table
+                                            .update(cx, |et, cx| et.insert_blank_row(cx));
+                                    })),
+                            )
+                            .child(
+                                Button::new("tw-import")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Upload)
+                                    .label("导入")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_import_modal(window, cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("tw-structure")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Settings)
+                                .label("表结构")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_object_detail_tab(cx);
+                                })),
+                        )
+                        .when(!editable && !self.loading, |d| {
+                            d.child(pill_badge(
+                                edit_disabled_reason
+                                    .clone()
+                                    .unwrap_or_else(|| "不可编辑（缺少主键或只读）".into()),
+                                tokens.warning,
+                                tokens.surface_subtle,
+                            ))
+                        }),
+                )
+                // Right: staged edit actions (only visible when undo/redo or pending changes exist)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .when(can_undo || can_redo, |d| {
+                            d.child(
+                                Button::new("tw-undo")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Undo)
+                                    .tooltip("撤销")
+                                    .disabled(!can_undo)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.editable_table.update(cx, |et, cx| et.undo(cx));
+                                    })),
+                            )
+                            .child(
+                                Button::new("tw-redo")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Redo)
+                                    .tooltip("重做")
+                                    .disabled(!can_redo)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.editable_table.update(cx, |et, cx| et.redo(cx));
+                                    })),
+                            )
+                        })
+                        .when(has_changes, |d| {
+                            d.child(
+                                Button::new("tw-discard")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("撤销全部")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.editable_table
+                                            .update(cx, |et, cx| et.discard_all(cx));
+                                    })),
+                            )
+                            .child(
+                                Button::new("tw-commit")
+                                    .primary()
+                                    .xsmall()
+                                    .icon(IconName::Save)
+                                    .label(format!("提交 {total_changes} (⌘S)"))
+                                    .disabled(!editable)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_commit_preview(window, cx);
+                                    })),
+                            )
+                        }),
+                )
+        });
 
         // Pagination + on-demand COUNT(*) footer bar
         let count_label: SharedString = if self.counting_rows {
@@ -2070,8 +2223,11 @@ impl Render for TableWorkspaceView {
 
         let footer = div()
             .w_full()
-            .px(px(12.0))
-            .py(px(6.0))
+            .min_w_0()
+            .h(px(40.0))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .px(px(10.0))
             .bg(ThemeTokens::color(tokens.surface_subtle))
             .border_t_1()
             .border_color(ThemeTokens::color(tokens.border_subtle))
@@ -2227,6 +2383,9 @@ impl Render for TableWorkspaceView {
             .id("table-workspace-root")
             .relative()
             .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &SaveActiveTab, window, cx| {
                 this.open_commit_preview(window, cx);
@@ -2234,7 +2393,7 @@ impl Render for TableWorkspaceView {
             .flex()
             .flex_col()
             .bg(ThemeTokens::color(tokens.surface))
-            .child(toolbar)
+            .when_some(toolbar, |d, tb| d.child(tb))
             .child(body)
             .child(footer)
             .child(self.query_builder.clone())

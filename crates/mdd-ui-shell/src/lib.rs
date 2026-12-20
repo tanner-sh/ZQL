@@ -14,7 +14,7 @@ pub mod status_bar;
 pub mod tab_strip;
 pub mod theme;
 
-pub use explorer::{ExplorerFilterTab, ResourceExplorerView};
+pub use explorer::{ExplorerFilterTab, ExplorerObjectKind, ResourceExplorerView};
 pub use gpui_kit;
 pub use header::AppHeaderView;
 pub use mdd_core;

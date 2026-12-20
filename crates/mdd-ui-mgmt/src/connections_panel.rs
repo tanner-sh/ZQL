@@ -7,8 +7,8 @@ use gpui_kit::{
         Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, Input, InputEvent, InputState},
+        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
-        tab::{Tab, TabBar},
     },
     div, px,
 };
@@ -20,7 +20,7 @@ use mdd_engine::TestConnectionRequest;
 use mdd_ops::AppServices;
 use mdd_store::EncryptedConfigArchive;
 use mdd_ui_shell::{
-    AppState, ConfirmationPrompt, FONT_MD, FONT_SM, FONT_XS, PanelEmpty, ThemeTokens,
+    AppState, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, FONT_XS, PanelEmpty, ThemeTokens,
     db_type_badge, env_badge, pill_badge, readonly_badge,
 };
 use std::collections::HashSet;
@@ -138,6 +138,7 @@ pub struct ConnectionsPanelView {
     search_input: Entity<InputState>,
     group_filter_input: Entity<InputState>,
     env_filter: Option<Environment>,
+    favorites_only: bool,
 
     // Add / Edit connection form
     editing_id: Option<i64>,
@@ -221,6 +222,7 @@ impl ConnectionsPanelView {
             search_input,
             group_filter_input,
             env_filter: None,
+            favorites_only: false,
             editing_id: None,
             db_type: DbType::PostgreSql,
             environment: Environment::Dev,
@@ -802,8 +804,16 @@ impl ConnectionsPanelView {
         let filtered: Vec<ConnectionProfile> =
             filter_connections(&connections, &kw, self.env_filter, &gf)
                 .into_iter()
+                .filter(|c| !self.favorites_only || favs.contains(&c.id))
                 .cloned()
                 .collect();
+        let entity = cx.entity().clone();
+        let env_label = match self.env_filter {
+            None => "全部环境",
+            Some(Environment::Dev) => "开发环境",
+            Some(Environment::Test) => "测试环境",
+            Some(Environment::Prod) => "生产环境",
+        };
 
         let cards = filtered.into_iter().map(|conn| {
             let cid = conn.id;
@@ -814,12 +824,14 @@ impl ConnectionsPanelView {
             let c_del_name = conn.name.clone();
 
             div()
+                .relative()
                 .p(px(12.0))
+                .pl(if is_active { px(15.0) } else { px(12.0) })
                 .rounded(ThemeTokens::radius_md())
                 .bg(ThemeTokens::color(if is_active {
                     tokens.primary_soft
                 } else {
-                    tokens.surface_subtle
+                    tokens.surface
                 }))
                 .border_1()
                 .border_color(ThemeTokens::color(if is_active {
@@ -831,6 +843,19 @@ impl ConnectionsPanelView {
                 .items_center()
                 .justify_between()
                 .gap(px(10.0))
+                // 3px primary left accent indicator on active/selected connection card
+                .when(is_active, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(8.0))
+                            .bottom(px(8.0))
+                            .w(px(3.0))
+                            .rounded_r(px(2.0))
+                            .bg(ThemeTokens::color(tokens.primary)),
+                    )
+                })
                 .child(
                     div()
                         .flex()
@@ -942,54 +967,82 @@ impl ConnectionsPanelView {
 
         div()
             .size_full()
+            .min_w_0()
+            .min_h_0()
             .flex()
             .flex_col()
             .gap(px(10.0))
+            // Single-row 5-column filter bar matching original ConnectionList.tsx
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .flex_wrap()
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(div().w(px(210.0)).child(Input::new(&self.search_input).xsmall().cleanable(true)))
-                            .child(div().w(px(150.0)).child(Input::new(&self.group_filter_input).xsmall().cleanable(true)))
-                            .children(
-                                [
-                                    (None, "全部环境"),
-                                    (Some(Environment::Dev), "开发"),
-                                    (Some(Environment::Test), "测试"),
-                                    (Some(Environment::Prod), "生产"),
-                                ]
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, (ef, lbl))| {
-                                    let active = self.env_filter == ef;
-                                    Button::new(("conn-ef", i))
-                                        .xsmall()
-                                        .label(lbl)
-                                        .when(active, |b| b.primary())
-                                        .when(!active, |b| b.ghost())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.env_filter = ef;
-                                            cx.notify();
-                                        }))
-                                }),
-                            ),
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.search_input).xsmall().cleanable(true)),
                     )
                     .child(
-                        Button::new("conn-new-btn")
-                            .primary()
+                        div().w(px(112.0)).flex_shrink_0().child(
+                            Button::new("conn-env-filter")
+                                .outline()
+                                .xsmall()
+                                .w_full()
+                                .label(env_label)
+                                .dropdown_caret(true)
+                                .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                                    for (ef, lbl) in [
+                                        (None, "全部环境"),
+                                        (Some(Environment::Dev), "开发环境"),
+                                        (Some(Environment::Test), "测试环境"),
+                                        (Some(Environment::Prod), "生产环境"),
+                                    ] {
+                                        let e = entity.clone();
+                                        menu = menu.item(PopupMenuItem::new(lbl).on_click(
+                                            move |_, _, cx| {
+                                                e.update(cx, |this, cx| {
+                                                    this.env_filter = ef;
+                                                    cx.notify();
+                                                });
+                                            },
+                                        ));
+                                    }
+                                    menu
+                                }),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .w(px(136.0))
+                            .flex_shrink_0()
+                            .child(Input::new(&self.group_filter_input).xsmall().cleanable(true)),
+                    )
+                    .child(
+                        Button::new("conn-fav-only")
                             .xsmall()
-                            .icon(IconName::Plus)
-                            .label("新建连接")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.start_new_connection(window, cx);
+                            .icon(IconName::Star)
+                            .label("收藏")
+                            .when(self.favorites_only, |b| b.primary())
+                            .when(!self.favorites_only, |b| b.outline())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.favorites_only = !this.favorites_only;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("conn-refresh-list")
+                            .outline()
+                            .xsmall()
+                            .icon(IconName::RefreshCw)
+                            .tooltip("刷新连接列表")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_connections_in_state(cx);
+                                cx.notify();
                             })),
                     ),
             )
@@ -1005,6 +1058,8 @@ impl ConnectionsPanelView {
                 div()
                     .id("conn-list-scroll")
                     .flex_1()
+                    .min_w_0()
+                    .min_h_0()
                     .overflow_y_scrollbar()
                     .child(div().flex().flex_col().gap(px(8.0)).children(cards))
                     .into_any_element()
@@ -1468,29 +1523,118 @@ impl ConnectionsPanelView {
 impl Render for ConnectionsPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
-        let tab_idx = match self.sub_tab {
-            ConnPanelTab::List => 0,
-            ConnPanelTab::Form => 1,
-            ConnPanelTab::Archive => 2,
+
+        // Exact `.management-section-header` replacing the extra 3-tab bar
+        let section_header = match self.sub_tab {
+            ConnPanelTab::List => div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(FONT_LG))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(ThemeTokens::color(tokens.text))
+                        .child("连接管理"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            Button::new("conn-open-archive")
+                                .outline()
+                                .small()
+                                .icon(IconName::Download)
+                                .label("导出 / 导入")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sub_tab = ConnPanelTab::Archive;
+                                    this.status_msg = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("conn-header-new")
+                                .primary()
+                                .small()
+                                .icon(IconName::Plus)
+                                .label("新建连接")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_new_connection(window, cx);
+                                })),
+                        ),
+                ),
+            ConnPanelTab::Form => div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            Button::new("conn-back-list-form")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ChevronLeft)
+                                .label("返回连接列表")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sub_tab = ConnPanelTab::List;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(FONT_MD))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(tokens.text))
+                                .child(if self.editing_id.is_some() {
+                                    "编辑连接"
+                                } else {
+                                    "新建连接"
+                                }),
+                        ),
+                ),
+            ConnPanelTab::Archive => div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            Button::new("conn-back-list-arch")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ChevronLeft)
+                                .label("返回连接列表")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sub_tab = ConnPanelTab::List;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(FONT_MD))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(tokens.text))
+                                .child("导出 / 导入加密配置归档"),
+                        ),
+                ),
         };
-        let sub_tabs = TabBar::new("conn-sub-tabs")
-            .underline()
-            .selected_index(tab_idx)
-            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                this.sub_tab = match *ix {
-                    1 => ConnPanelTab::Form,
-                    2 => ConnPanelTab::Archive,
-                    _ => ConnPanelTab::List,
-                };
-                cx.notify();
-            }))
-            .child(Tab::new().label("连接列表"))
-            .child(Tab::new().label(if self.editing_id.is_some() {
-                "编辑连接"
-            } else {
-                "新建连接"
-            }))
-            .child(Tab::new().label("加密配置归档"));
 
         let content = match self.sub_tab {
             ConnPanelTab::List => self.render_list(&tokens, cx).into_any_element(),
@@ -1500,14 +1644,18 @@ impl Render for ConnectionsPanelView {
 
         div()
             .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .child(sub_tabs)
+            .child(section_header)
             .when_some(self.status_msg.clone(), |d, (ok, msg)| {
                 let color = if ok { tokens.success } else { tokens.danger };
                 d.child(
                     div()
+                        .flex_shrink_0()
                         .px(px(10.0))
                         .py(px(6.0))
                         .rounded(ThemeTokens::radius_sm())
@@ -1532,7 +1680,7 @@ impl Render for ConnectionsPanelView {
                         ),
                 )
             })
-            .child(div().flex_1().min_h_0().child(content))
+            .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().child(content))
     }
 }
 

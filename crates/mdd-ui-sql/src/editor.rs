@@ -6,7 +6,6 @@ use gpui_kit::{
         Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, InputEvent},
-        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     },
     div, px,
 };
@@ -325,6 +324,11 @@ impl SqlEditorView {
         view
     }
 
+    pub fn set_delimiter(&mut self, delimiter: Option<String>, cx: &mut Context<Self>) {
+        self.delimiter = delimiter;
+        cx.notify();
+    }
+
     pub fn set_execution_schema(
         &mut self,
         schema: Option<String>,
@@ -611,108 +615,81 @@ impl SqlEditorView {
 impl Render for SqlEditorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
-        let delimiter_label = self.delimiter.clone().unwrap_or_else(|| "自动".to_string());
-        let entity_for_delim = cx.entity().clone();
 
-        let footer_bar = div()
-            .w_full()
-            .px(px(8.0))
-            .py(px(3.0))
-            .bg(ThemeTokens::color(tokens.surface_subtle))
-            .border_t_1()
-            .border_color(ThemeTokens::color(tokens.border_subtle))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .children((!self.diagnostics.is_empty()).then(|| {
-                        let first = &self.diagnostics[0];
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .text_size(px(FONT_XS))
-                            .text_color(ThemeTokens::color(tokens.warning))
-                            .child(
-                                Icon::new(IconName::TriangleAlert)
-                                    .size(px(12.0))
-                                    .text_color(ThemeTokens::color(tokens.warning)),
-                            )
-                            .child(format!(
-                                "未知对象: {} (共 {} 处)",
-                                first.name,
-                                self.diagnostics.len()
-                            ))
-                    })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        Button::new("sql-ed-completions-toggle")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Sparkles)
-                            .label(if self.show_completions {
-                                "隐藏补全"
-                            } else {
-                                "智能补全"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_completions = !this.show_completions;
-                                this.recompute_intelligence(cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("sql-ed-goto-def")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::ExternalLink)
-                            .label("跳转定义")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.goto_definition_under_cursor(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("sql-ed-delim")
-                            .ghost()
-                            .xsmall()
-                            .label(format!("分隔符: {delimiter_label}"))
-                            .dropdown_caret(true)
-                            .dropdown_menu(move |menu: PopupMenu, _, _| {
-                                let opts: [(&str, Option<&str>); 4] = [
-                                    ("自动识别", None),
-                                    ("分号 (;)", Some(";")),
-                                    ("T-SQL (GO)", Some("GO")),
-                                    ("PL/SQL (/)", Some("/")),
-                                ];
-                                let mut m = menu.min_w(px(140.0));
-                                for (lbl, val) in opts {
-                                    let ent = entity_for_delim.clone();
-                                    let v = val.map(ToString::to_string);
-                                    m = m.item(PopupMenuItem::new(lbl).on_click(move |_, _, cx| {
-                                        ent.update(cx, |this, cx| {
-                                            this.delimiter = v.clone();
-                                            cx.notify();
-                                        });
-                                    }));
-                                }
-                                m
-                            }),
-                    ),
-            );
+        // Only show compact status/diagnostics strip when there are actual warnings or a custom delimiter
+        let show_status_strip = !self.diagnostics.is_empty() || self.delimiter.is_some();
+        let status_strip = show_status_strip.then(|| {
+            let mut bar = div()
+                .w_full()
+                .h(px(26.0))
+                .flex_shrink_0()
+                .px(px(10.0))
+                .bg(ThemeTokens::color(tokens.surface_subtle))
+                .border_t_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0));
+
+            let mut left = div().flex().items_center().gap(px(8.0)).min_w_0();
+            if let Some(first) = self.diagnostics.first() {
+                left = left.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(FONT_XS))
+                        .text_color(ThemeTokens::color(tokens.warning))
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .size(px(12.0))
+                                .text_color(ThemeTokens::color(tokens.warning)),
+                        )
+                        .child(format!(
+                            "未知对象: {} (共 {} 处)",
+                            first.name,
+                            self.diagnostics.len()
+                        )),
+                );
+            }
+            if let Some(ref delim) = self.delimiter {
+                left = left.child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(ThemeTokens::color(tokens.primary_soft))
+                        .text_size(px(FONT_XS))
+                        .text_color(ThemeTokens::color(tokens.primary))
+                        .child(format!("分隔符: {delim}")),
+                );
+            }
+
+            let right = div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .flex_shrink_0()
+                .child(
+                    Button::new("sql-ed-goto-def")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ExternalLink)
+                        .label("跳转定义")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.goto_definition_under_cursor(cx);
+                        })),
+                );
+
+            bar = bar.child(left).child(right);
+            bar
+        });
 
         let completion_strip = (self.show_completions && !self.completions.is_empty()).then(|| {
             div()
                 .w_full()
+                .flex_shrink_0()
                 .px(px(8.0))
                 .py(px(4.0))
                 .bg(ThemeTokens::color(tokens.surface_raised))
@@ -761,6 +738,9 @@ impl Render for SqlEditorView {
 
         div()
             .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .bg(ThemeTokens::color(tokens.surface))
@@ -772,6 +752,6 @@ impl Render for SqlEditorView {
                     .child(Editor::new(&self.editor_state).h_full().bordered(false)),
             )
             .children(completion_strip)
-            .child(footer_bar)
+            .children(status_strip)
     }
 }

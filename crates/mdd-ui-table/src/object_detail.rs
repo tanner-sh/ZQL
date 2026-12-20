@@ -23,8 +23,9 @@ use mdd_engine::{
     EngineHub, MySqlTableProperties, MySqlTablePropertiesChange, OracleTableStorage,
 };
 use mdd_ui_shell::{
-    AppState, DocumentTab, DocumentTabId, ErrorBanner, FONT_MD, FONT_SM, FONT_XS, PanelEmpty,
-    PanelLoading, ThemeTokens, WorkbenchEvent, pill_badge,
+    AppState, DocumentTab, DocumentTabId, ErrorBanner, FONT_MD, FONT_SM, FONT_XS,
+    HeaderDockAction, HeaderDockState, PanelEmpty, PanelLoading, ThemeTokens, WIDE_DOCK_BREAKPOINT,
+    WorkbenchEvent, pill_badge,
 };
 use std::sync::Arc;
 
@@ -55,6 +56,30 @@ impl ObjectDetailTab {
                     "表设计器".into()
                 }
             }
+        }
+    }
+
+    pub fn label_with_counts(
+        self,
+        col_count: Option<usize>,
+        idx_count: Option<usize>,
+        rel_count: Option<usize>,
+        designer_dirty: bool,
+    ) -> String {
+        match self {
+            Self::Columns => match col_count {
+                Some(n) => format!("字段 ({n})"),
+                None => "字段".into(),
+            },
+            Self::Indexes => match idx_count {
+                Some(n) => format!("索引 ({n})"),
+                None => "索引".into(),
+            },
+            Self::Relations => match rel_count {
+                Some(n) => format!("外键关系 ({n})"),
+                None => "外键关系".into(),
+            },
+            other => other.label(designer_dirty),
         }
     }
 }
@@ -126,6 +151,30 @@ impl ObjectDetailWorkspaceView {
         cx: &mut Context<Self>,
     ) -> Self {
         let sub_app_state = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let sub_events = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| match ev {
+                WorkbenchEvent::ActivateTab(id) if this.matches_tab_id(id) => {
+                    this.sync_header_dock(cx);
+                }
+                WorkbenchEvent::HeaderDockActionClicked(action_id) if this.is_active_tab(cx) => {
+                    match action_id.as_str() {
+                        "obj.open_data" => {
+                            let sc = this.schema_name.clone();
+                            let name = this.object_name.clone();
+                            this.open_table_data(sc, name, cx);
+                        }
+                        "obj.script" => this.open_ddl_in_sql(cx),
+                        "obj.rename" => this.open_lifecycle(TableLifecycleMode::Rename, window, cx),
+                        "obj.drop" => this.open_lifecycle(TableLifecycleMode::Drop, window, cx),
+                        "obj.refresh" => this.reload(window, cx),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            },
+        );
         let mut view = Self {
             engine,
             app_state,
@@ -144,10 +193,90 @@ impl ObjectDetailWorkspaceView {
             designer: None,
             designer_dirty: false,
             lifecycle_panel: None,
-            _subs: vec![sub_app_state],
+            _subs: vec![sub_app_state, sub_events],
         };
+        view.sync_header_dock(cx);
         view.reload(window, cx);
         view
+    }
+
+    fn matches_tab_id(&self, id: &DocumentTabId) -> bool {
+        matches!(
+            id,
+            DocumentTabId::ObjectDetail {
+                connection_id,
+                schema,
+                name,
+                ..
+            } if *connection_id == self.connection_id
+                && *schema == self.schema_name
+                && *name == self.object_name
+        )
+    }
+
+    fn is_active_tab(&self, cx: &Context<Self>) -> bool {
+        self.app_state
+            .read(cx)
+            .active_tab_id
+            .as_ref()
+            .is_some_and(|id| self.matches_tab_id(id))
+    }
+
+    fn sync_header_dock(&self, cx: &mut Context<Self>) {
+        if !self.is_active_tab(cx) {
+            return;
+        }
+        let actions = vec![
+            HeaderDockAction {
+                id: "obj.open_data".into(),
+                label: "打开数据".into(),
+                shortcut: None,
+                primary: true,
+                danger: false,
+                disabled: false,
+            },
+            HeaderDockAction {
+                id: "obj.script".into(),
+                label: "SQL 打开 DDL".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: self.ddl_text.is_empty(),
+            },
+            HeaderDockAction {
+                id: "obj.rename".into(),
+                label: "重命名".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: false,
+            },
+            HeaderDockAction {
+                id: "obj.drop".into(),
+                label: "删除表".into(),
+                shortcut: None,
+                primary: false,
+                danger: true,
+                disabled: false,
+            },
+            HeaderDockAction {
+                id: "obj.refresh".into(),
+                label: "刷新".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: self.loading,
+            },
+        ];
+        self.app_state.update(cx, |s, cx| {
+            s.set_header_dock(
+                HeaderDockState {
+                    actions,
+                    badge_text: None,
+                },
+                cx,
+            );
+        });
     }
 
     fn db_type(&self, cx: &Context<Self>) -> DbType {
@@ -175,6 +304,7 @@ impl ObjectDetailWorkspaceView {
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.loading = true;
         self.error = None;
+        self.sync_header_dock(cx);
         cx.notify();
 
         let engine = self.engine.clone();
@@ -316,6 +446,7 @@ impl ObjectDetailWorkspaceView {
                         this.error = Some(err.message);
                     }
                 }
+                this.sync_header_dock(cx);
                 cx.notify();
             });
         })
@@ -1159,7 +1290,7 @@ impl ObjectDetailWorkspaceView {
 }
 
 impl Render for ObjectDetailWorkspaceView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
         let db_type = self.db_type(cx);
         let tabs = visible_detail_tabs(db_type);
@@ -1169,96 +1300,189 @@ impl Render for ObjectDetailWorkspaceView {
             .unwrap_or(0);
         let tabs_for_click = tabs.clone();
         let designer_dirty = self.designer_dirty;
+        let is_docked = window.viewport_size().width >= px(WIDE_DOCK_BREAKPOINT);
 
-        let header = div()
-            .w_full()
-            .px(px(12.0))
-            .py(px(8.0))
-            .bg(ThemeTokens::color(tokens.surface))
-            .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border_subtle))
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        Icon::new(IconName::Table)
-                            .size(px(15.0))
-                            .text_color(ThemeTokens::color(tokens.primary)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(FONT_MD))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(ThemeTokens::color(tokens.text))
-                            .child(self.object_name.clone()),
-                    )
-                    .when_some(self.schema_name.clone(), |d, sc| {
-                        d.child(pill_badge(sc, tokens.text_secondary, tokens.surface_subtle))
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        Button::new("od-open-data")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Table2)
-                            .label("浏览数据")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let sc = this.schema_name.clone();
-                                let name = this.object_name.clone();
-                                this.open_table_data(sc, name, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("od-create-tbl")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Plus)
-                            .label("新建表")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_lifecycle(TableLifecycleMode::Create, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("od-rename-tbl")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Pencil)
-                            .label("重命名")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_lifecycle(TableLifecycleMode::Rename, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("od-drop-tbl")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Trash)
-                            .label("删除表")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_lifecycle(TableLifecycleMode::Drop, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("od-refresh")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::RefreshCw)
-                            .tooltip("刷新结构")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.reload(window, cx);
-                            })),
-                    ),
-            );
+        let col_count = self.detail.as_ref().map(|d| d.columns.len());
+        let idx_count = self.detail.as_ref().map(|d| d.indexes.len());
+        let rel_count = self
+            .detail
+            .as_ref()
+            .map(|d| d.foreign_keys.len() + self.incoming_fks.len());
+
+        // Inline toolbar (hidden on wide screens >= 1200px when docked in AppHeader)
+        let header = (!is_docked).then(|| {
+            div()
+                .w_full()
+                .min_w_0()
+                .h(px(40.0))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .px(px(12.0))
+                .bg(ThemeTokens::color(tokens.surface))
+                .border_b_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            Icon::new(IconName::Table)
+                                .size(px(15.0))
+                                .text_color(ThemeTokens::color(tokens.primary)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(FONT_MD))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(tokens.text))
+                                .child(self.object_name.clone()),
+                        )
+                        .when_some(self.schema_name.clone(), |d, sc| {
+                            d.child(pill_badge(sc, tokens.text_secondary, tokens.surface_subtle))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            Button::new("od-open-data")
+                                .primary()
+                                .xsmall()
+                                .icon(IconName::Table2)
+                                .label("打开数据")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let sc = this.schema_name.clone();
+                                    let name = this.object_name.clone();
+                                    this.open_table_data(sc, name, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("od-rename-tbl")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Pencil)
+                                .label("重命名")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_lifecycle(TableLifecycleMode::Rename, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("od-drop-tbl")
+                                .danger()
+                                .xsmall()
+                                .icon(IconName::Trash)
+                                .label("删除表")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_lifecycle(TableLifecycleMode::Drop, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("od-refresh")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::RefreshCw)
+                                .tooltip("刷新结构")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.reload(window, cx);
+                                })),
+                        ),
+                )
+        });
+
+        // Compact ObjectSummary header strip matching original ObjectDetailWorkspace.tsx
+        let summary_card = self.detail.as_ref().map(|d| {
+            let pk_label = if d.primary_keys.is_empty() {
+                None
+            } else {
+                Some(format!("PK: {}", d.primary_keys.join(", ")))
+            };
+            let fk_total = d.foreign_keys.len() + self.incoming_fks.len();
+            let obj_type = if d.object_type.is_empty() {
+                "TABLE".to_string()
+            } else {
+                d.object_type.clone()
+            };
+            div()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .px(px(12.0))
+                .py(px(8.0))
+                .bg(ThemeTokens::color(tokens.surface_subtle))
+                .border_b_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            Icon::new(IconName::Table)
+                                .size(px(15.0))
+                                .text_color(ThemeTokens::color(tokens.warning)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(FONT_MD))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(tokens.text))
+                                .child(d.name.clone()),
+                        )
+                        .child(pill_badge(obj_type, tokens.primary, tokens.primary_soft))
+                        .when_some(
+                            d.schema_name.clone().or_else(|| self.schema_name.clone()),
+                            |el, sc| {
+                                el.child(pill_badge(sc, tokens.text_secondary, tokens.surface))
+                            },
+                        )
+                        .when_some(pk_label, |el, pk| {
+                            el.child(pill_badge(pk, tokens.success, tokens.surface))
+                        })
+                        .when_some(
+                            d.remarks
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|r| !r.is_empty())
+                                .map(ToString::to_string),
+                            |el, remarks| {
+                                el.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(FONT_XS))
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .child(remarks),
+                                )
+                            },
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .text_size(px(FONT_XS))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(format!("{} 字段", d.columns.len()))
+                        .child(format!("{} 索引", d.indexes.len()))
+                        .child(format!("{fk_total} 外键")),
+                )
+        });
 
         let tab_bar = TabBar::new("object-detail-tabs")
             .underline()
@@ -1269,7 +1493,9 @@ impl Render for ObjectDetailWorkspaceView {
                     cx.notify();
                 }
             }))
-            .children(tabs.iter().map(|&t| Tab::new().label(t.label(designer_dirty))));
+            .children(tabs.iter().map(|&t| {
+                Tab::new().label(t.label_with_counts(col_count, idx_count, rel_count, designer_dirty))
+            }));
 
         let content = if self.loading {
             PanelLoading::render("正在加载对象结构...", &tokens).into_any_element()
@@ -1313,18 +1539,23 @@ impl Render for ObjectDetailWorkspaceView {
         div()
             .relative()
             .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .bg(ThemeTokens::color(tokens.surface))
-            .child(header)
+            .when_some(header, |d, h| d.child(h))
+            .when_some(summary_card, |d, s| d.child(s))
             .child(
                 div()
+                    .flex_shrink_0()
                     .px(px(12.0))
                     .border_b_1()
                     .border_color(ThemeTokens::color(tokens.border_subtle))
                     .child(tab_bar),
             )
-            .child(div().flex_1().min_h_0().child(content))
+            .child(div().flex_1().min_w_0().min_h_0().child(content))
             .when_some(self.lifecycle_panel.clone(), |d, panel| d.child(panel))
     }
 }

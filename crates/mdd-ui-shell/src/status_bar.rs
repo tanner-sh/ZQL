@@ -1,5 +1,4 @@
 use crate::{
-    primitives::status_dot,
     state::AppState,
     theme::{FONT_XS, STATUS_BAR_HEIGHT, ThemeTokens},
 };
@@ -9,9 +8,10 @@ use gpui_kit::{
     component::{Icon, IconName as ComponentIconName},
     div, px,
 };
-use mdd_core::{Environment, StatusKind};
+use mdd_core::StatusKind;
 
-/// Bottom 26px workspace status bar with status icon/text on the left and active connection/schema/trailing context on the right.
+/// Bottom `28px` workspace status bar living inside the right `.app-content` pane only
+/// (`--surface-subtle` background, subtle error tint on error, concise trailing context).
 pub struct WorkspaceStatusBarView {
     app_state: Entity<AppState>,
     _subscriptions: Vec<Subscription>,
@@ -29,7 +29,7 @@ impl WorkspaceStatusBarView {
 
 impl Render for WorkspaceStatusBarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, status, trailing, conn, active_schema, active_ops_count) = {
+        let (tokens, status, trailing, tab_count, active_schema, active_ops_count) = {
             let state = self.app_state.read(cx);
             let active_schema = state
                 .active_tab()
@@ -39,12 +39,13 @@ impl Render for WorkspaceStatusBarView {
                 state.tokens(),
                 state.status.clone(),
                 state.trailing_status.clone(),
-                state.active_connection().cloned(),
+                state.tabs.len(),
                 active_schema,
                 state.active_operations.count(),
             )
         };
 
+        let is_error = status.kind == StatusKind::Error;
         let (status_color, status_icon): (u32, Icon) = match status.kind {
             StatusKind::Info => (tokens.primary, Icon::new(IconName::Info)),
             StatusKind::Success => (tokens.success, Icon::new(IconName::CircleCheck)),
@@ -57,6 +58,8 @@ impl Render for WorkspaceStatusBarView {
             .items_center()
             .gap(px(6.0))
             .min_w_0()
+            .flex_1()
+            .overflow_hidden()
             .child(
                 status_icon
                     .size(px(12.0))
@@ -64,8 +67,9 @@ impl Render for WorkspaceStatusBarView {
             )
             .child(
                 div()
+                    .truncate()
                     .text_size(px(FONT_XS))
-                    .text_color(ThemeTokens::color(if status.kind == StatusKind::Error {
+                    .text_color(ThemeTokens::color(if is_error {
                         tokens.danger
                     } else {
                         tokens.text
@@ -75,6 +79,7 @@ impl Render for WorkspaceStatusBarView {
         if let Some(detail) = status.detail {
             left = left.child(
                 div()
+                    .truncate()
                     .text_size(px(FONT_XS))
                     .text_color(ThemeTokens::color(tokens.text_secondary))
                     .child(detail),
@@ -89,42 +94,35 @@ impl Render for WorkspaceStatusBarView {
             .text_size(px(FONT_XS))
             .text_color(ThemeTokens::color(tokens.text_secondary));
 
-        if let Some(t) = trailing {
-            right = right.child(div().child(t));
-        }
         if active_ops_count > 0 {
             right = right.child(
                 div()
                     .text_color(ThemeTokens::color(tokens.primary))
-                    .child(format!("后台任务: {active_ops_count}")),
+                    .child(format!("后台任务 {active_ops_count}")),
             );
         }
         if let Some(schema) = active_schema {
             right = right.child(div().child(format!("Schema: {schema}")));
         }
-        if let Some(c) = conn {
-            let dot = if c.environment == Environment::Prod {
-                tokens.danger
-            } else {
-                tokens.success
-            };
-            let suffix = if c.readonly { " · 只读" } else { "" };
-            right = right.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .child(status_dot(dot))
-                    .child(format!("{} ({}){suffix}", c.name, c.db_type.label())),
-            );
+        if tab_count > 0 {
+            right = right.child(div().child(format!("{tab_count} 个标签")));
         }
+        if let Some(t) = trailing {
+            right = right.child(div().child(t));
+        }
+
+        let bar_bg = if is_error {
+            ThemeTokens::color_alpha(tokens.danger, 0.06)
+        } else {
+            ThemeTokens::color(tokens.surface_subtle)
+        };
 
         div()
             .w_full()
             .h(px(STATUS_BAR_HEIGHT))
             .flex_shrink_0()
-            .px(px(12.0))
-            .bg(ThemeTokens::color(tokens.surface))
+            .px(px(10.0))
+            .bg(bar_bg)
             .border_t_1()
             .border_color(ThemeTokens::color(tokens.border))
             .flex()

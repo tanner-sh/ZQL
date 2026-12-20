@@ -262,7 +262,7 @@ impl SectionHeader {
     }
 }
 
-/// Draggable split-pane divider handle (vertical or horizontal).
+/// Draggable split-pane divider handle (vertical or horizontal) matching original `.pane-resizer`.
 pub struct PaneResizer;
 
 impl PaneResizer {
@@ -271,24 +271,29 @@ impl PaneResizer {
         tokens: &ThemeTokens,
         on_drag_start: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) -> impl IntoElement {
-        let border = ThemeTokens::color(tokens.border_subtle);
-        let hover_color = ThemeTokens::color(tokens.primary);
+        let track_bg = ThemeTokens::color(tokens.border_subtle);
+        let hover_bg = ThemeTokens::color_alpha(tokens.primary, 0.16);
+        let grip = ThemeTokens::color(tokens.border);
+        let grip_hover = ThemeTokens::color(tokens.primary);
         div()
             .id(id)
             .w(px(5.0))
             .h_full()
             .flex_shrink_0()
+            .bg(track_bg)
             .cursor(CursorStyle::ResizeLeftRight)
             .flex()
+            .items_center()
             .justify_center()
             .on_mouse_down(MouseButton::Left, on_drag_start)
-            .hover(move |s| s.bg(ThemeTokens::color_alpha(0x2769d3, 0.14)))
+            .hover(move |s| s.bg(hover_bg))
             .child(
                 div()
-                    .w(px(1.0))
-                    .h_full()
-                    .bg(border)
-                    .hover(move |s| s.w(px(2.0)).bg(hover_color)),
+                    .w(px(2.0))
+                    .h(px(28.0))
+                    .rounded(px(99.0))
+                    .bg(grip)
+                    .hover(move |s| s.bg(grip_hover)),
             )
     }
 
@@ -297,25 +302,29 @@ impl PaneResizer {
         tokens: &ThemeTokens,
         on_drag_start: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) -> impl IntoElement {
-        let border = ThemeTokens::color(tokens.border_subtle);
-        let hover_color = ThemeTokens::color(tokens.primary);
+        let track_bg = ThemeTokens::color(tokens.border_subtle);
+        let hover_bg = ThemeTokens::color_alpha(tokens.primary, 0.16);
+        let grip = ThemeTokens::color(tokens.border);
+        let grip_hover = ThemeTokens::color(tokens.primary);
         div()
             .id(id)
             .h(px(5.0))
             .w_full()
             .flex_shrink_0()
+            .bg(track_bg)
             .cursor(CursorStyle::ResizeUpDown)
             .flex()
-            .flex_col()
+            .items_center()
             .justify_center()
             .on_mouse_down(MouseButton::Left, on_drag_start)
-            .hover(move |s| s.bg(ThemeTokens::color_alpha(0x2769d3, 0.14)))
+            .hover(move |s| s.bg(hover_bg))
             .child(
                 div()
-                    .h(px(1.0))
-                    .w_full()
-                    .bg(border)
-                    .hover(move |s| s.h(px(2.0)).bg(hover_color)),
+                    .h(px(2.0))
+                    .w(px(28.0))
+                    .rounded(px(99.0))
+                    .bg(grip)
+                    .hover(move |s| s.bg(grip_hover)),
             )
     }
 }

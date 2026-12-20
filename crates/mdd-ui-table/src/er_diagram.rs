@@ -19,8 +19,9 @@ use mdd_core::{
 };
 use mdd_engine::EngineHub;
 use mdd_ui_shell::{
-    AppState, DocumentTab, DocumentTabId, ErrorBanner, FONT_MD, FONT_SM, FONT_XS, PanelEmpty,
-    PanelLoading, ThemeTokens, pill_badge,
+    AppState, DocumentTab, DocumentTabId, ErrorBanner, FONT_MD, FONT_SM, FONT_XS,
+    HeaderDockAction, HeaderDockState, PanelEmpty, PanelLoading, ThemeTokens, WIDE_DOCK_BREAKPOINT,
+    WorkbenchEvent, pill_badge,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -284,6 +285,27 @@ impl ErDiagramView {
             }
         });
         let sub_app_state = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let sub_events = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| match ev {
+                WorkbenchEvent::ActivateTab(id) if *id == this.tab_id() => {
+                    this.sync_header_dock(cx);
+                }
+                WorkbenchEvent::HeaderDockActionClicked(action_id)
+                    if this.app_state.read(cx).active_tab_id.as_ref() == Some(&this.tab_id()) =>
+                {
+                    match action_id.as_str() {
+                        "er.back_sql" => this.return_to_sql_workbench(cx),
+                        "er.fit" => this.fit_canvas(cx),
+                        "er.export_svg" => this.export_svg(cx),
+                        "er.refresh" => this.reload(window, cx),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            },
+        );
 
         let mut view = Self {
             engine,
@@ -301,15 +323,91 @@ impl ErDiagramView {
             search_input,
             selected_table: None,
             hovered_table: None,
-            _subs: vec![sub_search, sub_app_state],
+            _subs: vec![sub_search, sub_app_state, sub_events],
         };
+        view.sync_header_dock(cx);
         view.reload(window, cx);
         view
+    }
+
+    fn tab_id(&self) -> DocumentTabId {
+        DocumentTabId::ErDiagram {
+            connection_id: self.connection_id,
+            schema: self.schema_name.clone(),
+        }
+    }
+
+    fn return_to_sql_workbench(&self, cx: &mut Context<Self>) {
+        let conn_id = self.connection_id;
+        let schema = self.schema_name.clone();
+        self.app_state.update(cx, |state, cx| {
+            if let Some(existing) = state
+                .tabs
+                .iter()
+                .find(|t| t.connection_id == conn_id && matches!(t.id, DocumentTabId::Sql(_)))
+                .map(|t| t.id.clone())
+            {
+                state.activate_tab(&existing, cx);
+            } else {
+                state.open_new_sql_tab(conn_id, schema, None, None, cx);
+            }
+        });
+    }
+
+    fn sync_header_dock(&self, cx: &mut Context<Self>) {
+        if self.app_state.read(cx).active_tab_id.as_ref() != Some(&self.tab_id()) {
+            return;
+        }
+        let schema_label = self.schema_name.as_deref().unwrap_or("默认 Schema");
+        let actions = vec![
+            HeaderDockAction {
+                id: "er.back_sql".into(),
+                label: "返回 SQL 工作台".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: false,
+            },
+            HeaderDockAction {
+                id: "er.fit".into(),
+                label: "适应画布".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: self.model.is_none(),
+            },
+            HeaderDockAction {
+                id: "er.export_svg".into(),
+                label: "导出 SVG".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: self.model.is_none(),
+            },
+            HeaderDockAction {
+                id: "er.refresh".into(),
+                label: "刷新".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: self.loading,
+            },
+        ];
+        self.app_state.update(cx, |s, cx| {
+            s.set_header_dock(
+                HeaderDockState {
+                    actions,
+                    badge_text: Some(format!("ER 图 · {schema_label}")),
+                },
+                cx,
+            );
+        });
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.loading = true;
         self.error = None;
+        self.sync_header_dock(cx);
         cx.notify();
 
         let engine = self.engine.clone();
@@ -339,6 +437,7 @@ impl ErDiagramView {
                         this.error = Some(err.message);
                     }
                 }
+                this.sync_header_dock(cx);
                 cx.notify();
             });
         })
@@ -557,16 +656,20 @@ impl ErDiagramView {
 }
 
 impl Render for ErDiagramView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
+        let is_docked = window.viewport_size().width >= px(WIDE_DOCK_BREAKPOINT);
         let zoom_pct = (self.viewport.zoom * 100.0).round() as i32;
         let table_count = self.model.as_ref().map(|m| m.nodes.len()).unwrap_or(0);
         let edge_count = self.model.as_ref().map(|m| m.edges.len()).unwrap_or(0);
 
         let toolbar = div()
             .w_full()
+            .min_w_0()
+            .h(px(40.0))
+            .flex_shrink_0()
+            .overflow_hidden()
             .px(px(12.0))
-            .py(px(7.0))
             .bg(ThemeTokens::color(tokens.surface))
             .border_b_1()
             .border_color(ThemeTokens::color(tokens.border_subtle))
@@ -576,30 +679,50 @@ impl Render for ErDiagramView {
             .gap(px(8.0))
             .child(
                 div()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(
-                        Icon::new(IconName::Layers)
-                            .size(px(15.0))
-                            .text_color(ThemeTokens::color(tokens.primary)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(FONT_MD))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(ThemeTokens::color(tokens.text))
-                            .child(format!(
-                                "ER 关系图 — {}",
-                                self.schema_name.as_deref().unwrap_or("默认 Schema")
-                            )),
-                    )
+                    .when(!is_docked, |d| {
+                        d.child(
+                            Button::new("er-back-sql")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ChevronLeft)
+                                .label("返回 SQL 工作台")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.return_to_sql_workbench(cx);
+                                })),
+                        )
+                        .child(
+                            Icon::new(IconName::Layers)
+                                .size(px(15.0))
+                                .text_color(ThemeTokens::color(tokens.primary)),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(FONT_MD))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(tokens.text))
+                                .child(format!(
+                                    "ER 图 · {}",
+                                    self.schema_name.as_deref().unwrap_or("默认 Schema")
+                                )),
+                        )
+                    })
                     .child(pill_badge(
                         format!("{table_count} 表 · {edge_count} 外键"),
                         tokens.text_secondary,
                         tokens.surface_subtle,
                     ))
-                    .child(div().w(px(200.0)).child(Input::new(&self.search_input).xsmall().cleanable(true)))
+                    .child(
+                        div()
+                            .w(px(160.0))
+                            .flex_shrink_0()
+                            .child(Input::new(&self.search_input).xsmall().cleanable(true)),
+                    )
                     .child(
                         Button::new("er-focus-btn")
                             .ghost()
@@ -656,30 +779,34 @@ impl Render for ErDiagramView {
                             .tooltip("放大")
                             .on_click(cx.listener(|this, _, _, cx| this.zoom_step(1.18, cx))),
                     )
-                    .child(
-                        Button::new("er-fit")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Maximize2)
-                            .label("适应画布")
-                            .on_click(cx.listener(|this, _, _, cx| this.fit_canvas(cx))),
-                    )
-                    .child(
-                        Button::new("er-export-svg")
-                            .secondary()
-                            .xsmall()
-                            .icon(IconName::Download)
-                            .label("导出 SVG")
-                            .on_click(cx.listener(|this, _, _, cx| this.export_svg(cx))),
-                    )
-                    .child(
-                        Button::new("er-refresh")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::RefreshCw)
-                            .tooltip("重新加载 ER 图")
-                            .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
-                    ),
+                    .when(!is_docked, |d| {
+                        d.child(
+                            Button::new("er-fit")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Maximize2)
+                                .label("适应画布")
+                                .on_click(cx.listener(|this, _, _, cx| this.fit_canvas(cx))),
+                        )
+                        .child(
+                            Button::new("er-export-svg")
+                                .secondary()
+                                .xsmall()
+                                .icon(IconName::Download)
+                                .label("导出 SVG")
+                                .on_click(cx.listener(|this, _, _, cx| this.export_svg(cx))),
+                        )
+                        .child(
+                            Button::new("er-refresh")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::RefreshCw)
+                                .tooltip("重新加载 ER 图")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.reload(window, cx)
+                                })),
+                        )
+                    }),
             );
 
         let body = if self.loading {
@@ -1025,11 +1152,14 @@ impl Render for ErDiagramView {
 
         div()
             .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .bg(ThemeTokens::color(tokens.surface))
             .child(toolbar)
-            .child(body)
+            .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().child(body))
     }
 }
 

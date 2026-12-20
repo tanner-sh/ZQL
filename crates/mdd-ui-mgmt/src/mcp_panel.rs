@@ -902,21 +902,26 @@ impl Render for McpPanelView {
 
         div()
             .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .gap(px(10.0))
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_size(px(FONT_MD))
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(ThemeTokens::color(tokens.text))
                     .child("嵌入式 MCP Server（Streamable HTTP）"),
             )
-            .child(sub_bar)
+            .child(div().flex_shrink_0().child(sub_bar))
             .when_some(self.status_msg.clone(), |d, (ok, msg)| {
                 let c = if ok { tokens.success } else { tokens.danger };
                 d.child(
                     div()
+                        .flex_shrink_0()
                         .px(px(10.0))
                         .py(px(6.0))
                         .rounded(ThemeTokens::radius_sm())
@@ -926,7 +931,7 @@ impl Render for McpPanelView {
                         .child(msg),
                 )
             })
-            .child(div().flex_1().min_h_0().child(content))
+            .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().child(content))
     }
 }
 

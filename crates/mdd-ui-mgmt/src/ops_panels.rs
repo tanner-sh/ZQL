@@ -466,6 +466,9 @@ impl Render for SessionsPanelView {
 
         div()
             .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -474,6 +477,7 @@ impl Render for SessionsPanelView {
                 let c = if ok { tokens.success } else { tokens.danger };
                 d.child(
                     div()
+                        .flex_shrink_0()
                         .px(px(10.0))
                         .py(px(6.0))
                         .rounded(ThemeTokens::radius_sm())
@@ -483,7 +487,7 @@ impl Render for SessionsPanelView {
                         .child(msg),
                 )
             })
-            .child(div().flex_1().min_h_0().flex().flex_col().child(body))
+            .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().flex().flex_col().child(body))
     }
 }
 
@@ -659,11 +663,15 @@ impl Render for ServerInfoPanelView {
 
         div()
             .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .gap(px(10.0))
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -683,7 +691,7 @@ impl Render for ServerInfoPanelView {
                             .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
                     ),
             )
-            .child(div().flex_1().min_h_0().flex().flex_col().child(body))
+            .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().flex().flex_col().child(body))
     }
 }
 

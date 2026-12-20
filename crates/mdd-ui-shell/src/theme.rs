@@ -22,9 +22,9 @@ pub const MODAL_FORM_WIDTH: f32 = 640.0;
 pub const MODAL_WIDE_WIDTH: f32 = 880.0;
 
 /// Workbench layout dimensions (px).
-pub const HEADER_HEIGHT: f32 = 46.0;
-pub const TAB_STRIP_HEIGHT: f32 = 34.0;
-pub const STATUS_BAR_HEIGHT: f32 = 26.0;
+pub const HEADER_HEIGHT: f32 = 48.0;
+pub const TAB_STRIP_HEIGHT: f32 = 36.0;
+pub const STATUS_BAR_HEIGHT: f32 = 28.0;
 pub const WIDE_DOCK_BREAKPOINT: f32 = 1200.0;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]

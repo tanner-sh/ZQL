@@ -1,4 +1,4 @@
-use crate::{chart::ResultChartView, explain::ExplainInsightsView};
+use crate::{chart::ResultChartView, explain::ExplainInsightsView, workspace::ResultsPaneMode};
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
@@ -34,6 +34,7 @@ pub type PageCallback = Arc<dyn Fn(usize, TableQuery, &mut Window, &mut App) + S
 pub type ExportCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
 pub type EditCellCallback = Rc<dyn Fn(usize, usize, &mut Window, &mut App)>;
 pub type PushdownChangeCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+pub type PaneModeCallback = Rc<dyn Fn(ResultsPaneMode, &mut Window, &mut App)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResultSubTab {
@@ -555,6 +556,8 @@ pub struct ResultGridView {
     pub on_retry: Option<RetryCallback>,
     pub on_page: Option<PageCallback>,
     pub on_export: Option<ExportCallback>,
+    pub pane_mode: ResultsPaneMode,
+    pub on_pane_mode: Option<PaneModeCallback>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -693,6 +696,8 @@ impl ResultGridView {
             on_retry: None,
             on_page: None,
             on_export: None,
+            pane_mode: ResultsPaneMode::Normal,
+            on_pane_mode: None,
             _subscriptions: vec![filter_sub, table_sub, cell_edit_sub, app_obs],
         }
     }
@@ -1040,108 +1045,206 @@ impl Render for ResultGridView {
             (del.can_pushdown(), del.pending_edits.len(), sel_edit)
         };
         let is_local_fallback = active_res.is_some() && !can_pushdown;
+        let is_empty_idle = self.results.is_empty()
+            && self.script_log.is_empty()
+            && self.sub_tab == ResultSubTab::Grid
+            && !self.loading
+            && self.stale_error.is_none();
 
-        // Top result sub-tab bar
+        // 3 explicit pane-mode buttons (`折叠` / `还原` / `最大化`) on results header right edge
+        let on_mode_1 = self.on_pane_mode.clone();
+        let on_mode_2 = self.on_pane_mode.clone();
+        let on_mode_3 = self.on_pane_mode.clone();
+        let cur_mode = self.pane_mode;
+        let pane_mode_controls = div()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .pl(px(6.0))
+            .border_l_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .flex_shrink_0()
+            .child(
+                Button::new("res-pane-collapse")
+                    .ghost()
+                    .xsmall()
+                    .compact()
+                    .icon(IconName::ChevronDown)
+                    .tooltip("折叠结果区")
+                    .on_click(move |_, window, cx| {
+                        if let Some(ref cb) = on_mode_1 {
+                            cb(ResultsPaneMode::Collapsed, window, cx);
+                        }
+                    }),
+            )
+            .child(
+                Button::new("res-pane-normal")
+                    .ghost()
+                    .xsmall()
+                    .compact()
+                    .icon(IconName::PanelBottom)
+                    .tooltip("标准分屏")
+                    .bg(if cur_mode == ResultsPaneMode::Normal {
+                        ThemeTokens::color(tokens.primary_soft)
+                    } else {
+                        ThemeTokens::color_alpha(0x000000, 0.0)
+                    })
+                    .on_click(move |_, window, cx| {
+                        if let Some(ref cb) = on_mode_2 {
+                            cb(ResultsPaneMode::Normal, window, cx);
+                        }
+                    }),
+            )
+            .child(
+                Button::new("res-pane-maximize")
+                    .ghost()
+                    .xsmall()
+                    .compact()
+                    .icon(if cur_mode == ResultsPaneMode::Maximized {
+                        IconName::Minimize2
+                    } else {
+                        IconName::Maximize2
+                    })
+                    .tooltip(if cur_mode == ResultsPaneMode::Maximized {
+                        "还原分屏"
+                    } else {
+                        "最大化结果区"
+                    })
+                    .bg(if cur_mode == ResultsPaneMode::Maximized {
+                        ThemeTokens::color(tokens.primary_soft)
+                    } else {
+                        ThemeTokens::color_alpha(0x000000, 0.0)
+                    })
+                    .on_click(move |_, window, cx| {
+                        if let Some(ref cb) = on_mode_3 {
+                            let next = if cur_mode == ResultsPaneMode::Maximized {
+                                ResultsPaneMode::Normal
+                            } else {
+                                ResultsPaneMode::Maximized
+                            };
+                            cb(next, window, cx);
+                        }
+                    }),
+            );
+
+        // Top 34px result header bar
         let mut tab_row = div()
             .w_full()
-            .px(px(8.0))
-            .py(px(4.0))
+            .h(px(34.0))
+            .flex_shrink_0()
+            .px(px(10.0))
             .bg(ThemeTokens::color(tokens.surface_subtle))
             .border_b_1()
             .border_color(ThemeTokens::color(tokens.border_subtle))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0));
+            .gap(px(8.0))
+            .overflow_hidden();
 
-        let mut left_tabs = div().flex().items_center().gap(px(4.0));
-        for idx in 0..self.results.len() {
-            let active = self.sub_tab == ResultSubTab::Grid && self.active_result_idx == idx;
+        let mut left_tabs = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .min_w_0()
+            .overflow_hidden();
+
+        if is_empty_idle {
             left_tabs = left_tabs.child(
-                Button::new(SharedString::from(format!("res-tab-{idx}")))
-                    .ghost()
-                    .xsmall()
-                    .label(format!("结果 {}", idx + 1))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active_result_idx = idx;
-                        this.sub_tab = ResultSubTab::Grid;
-                        this.editing_cell = None;
-                        this.sync_active_result_to_views(false, cx);
-                        cx.notify();
-                    }))
-                    .bg(if active {
-                        ThemeTokens::color(tokens.primary_soft)
-                    } else {
-                        ThemeTokens::color(tokens.surface_subtle)
-                    }),
+                div()
+                    .text_size(px(FONT_SM))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child("执行结果"),
             );
+        } else {
+            for idx in 0..self.results.len() {
+                let active = self.sub_tab == ResultSubTab::Grid && self.active_result_idx == idx;
+                left_tabs = left_tabs.child(
+                    Button::new(SharedString::from(format!("res-tab-{idx}")))
+                        .ghost()
+                        .xsmall()
+                        .label(format!("结果 {}", idx + 1))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.active_result_idx = idx;
+                            this.sub_tab = ResultSubTab::Grid;
+                            this.editing_cell = None;
+                            this.sync_active_result_to_views(false, cx);
+                            cx.notify();
+                        }))
+                        .bg(if active {
+                            ThemeTokens::color(tokens.primary_soft)
+                        } else {
+                            ThemeTokens::color(tokens.surface_subtle)
+                        }),
+                );
+            }
+
+            left_tabs = left_tabs
+                .child(
+                    Button::new("res-sub-chart")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Layers)
+                        .label("图表")
+                        .bg(if self.sub_tab == ResultSubTab::Chart {
+                            ThemeTokens::color(tokens.primary_soft)
+                        } else {
+                            ThemeTokens::color(tokens.surface_subtle)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sub_tab = ResultSubTab::Chart;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("res-sub-explain")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Zap)
+                        .label("执行计划")
+                        .bg(if self.sub_tab == ResultSubTab::Explain {
+                            ThemeTokens::color(tokens.primary_soft)
+                        } else {
+                            ThemeTokens::color(tokens.surface_subtle)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sub_tab = ResultSubTab::Explain;
+                            cx.notify();
+                        })),
+                )
+                .children((!self.script_log.is_empty()).then(|| {
+                    Button::new("res-sub-log")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Terminal)
+                        .label(format!("执行日志 ({})", self.script_log.len()))
+                        .bg(if self.sub_tab == ResultSubTab::ScriptLog {
+                            ThemeTokens::color(tokens.primary_soft)
+                        } else {
+                            ThemeTokens::color(tokens.surface_subtle)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sub_tab = ResultSubTab::ScriptLog;
+                            cx.notify();
+                        }))
+                }));
         }
 
-        left_tabs = left_tabs
-            .child(
-                Button::new("res-sub-chart")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Layers)
-                    .label("图表")
-                    .bg(if self.sub_tab == ResultSubTab::Chart {
-                        ThemeTokens::color(tokens.primary_soft)
-                    } else {
-                        ThemeTokens::color(tokens.surface_subtle)
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sub_tab = ResultSubTab::Chart;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("res-sub-explain")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Zap)
-                    .label("执行计划")
-                    .bg(if self.sub_tab == ResultSubTab::Explain {
-                        ThemeTokens::color(tokens.primary_soft)
-                    } else {
-                        ThemeTokens::color(tokens.surface_subtle)
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sub_tab = ResultSubTab::Explain;
-                        cx.notify();
-                    })),
-            )
-            .children((!self.script_log.is_empty()).then(|| {
-                Button::new("res-sub-log")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Terminal)
-                    .label(format!("执行日志 ({})", self.script_log.len()))
-                    .bg(if self.sub_tab == ResultSubTab::ScriptLog {
-                        ThemeTokens::color(tokens.primary_soft)
-                    } else {
-                        ThemeTokens::color(tokens.surface_subtle)
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sub_tab = ResultSubTab::ScriptLog;
-                        cx.notify();
-                    }))
-            }));
+        // Right toolbar: filter input, inline edit/commit, export, + 3 pane-mode icons (hidden when empty)
+        let mut right_tools = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .flex_shrink_0();
 
-        // Right toolbar: local fallback badge, filter input, paging, inline edit/commit, export
-        let mut right_tools = div().flex().items_center().gap(px(6.0));
-        if is_local_fallback && self.sub_tab == ResultSubTab::Grid {
-            right_tools = right_tools.child(pill_badge(
-                "本地筛选/排序",
-                tokens.warning,
-                tokens.surface_raised,
-            ));
-        }
         if let Some(ref res) = active_res
             && self.sub_tab == ResultSubTab::Grid
+            && !res.columns.is_empty()
         {
             right_tools = right_tools.child(
                 div()
-                    .w(px(165.0))
+                    .w(px(160.0))
                     .child(Input::new(&self.filter_input).xsmall().cleanable(true)),
             );
             if can_pushdown {
@@ -1156,55 +1259,6 @@ impl Render for ResultGridView {
                         })),
                 );
             }
-            right_tools = right_tools.child(
-                div()
-                    .text_size(px(FONT_XS))
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(format!("{} 行 · {} ms", res.rows.len(), res.elapsed_ms)),
-            );
-
-            // Paging controls with disabled bounds
-            if res.offset > 0 || res.has_more {
-                let page_size = res.page_size.max(1);
-                let prev_off = res.offset.saturating_sub(page_size);
-                let next_off = res.offset + page_size;
-                let page_num = res.offset / page_size + 1;
-                let disable_prev = res.offset == 0;
-                let disable_next = !res.has_more;
-                right_tools = right_tools
-                    .child(
-                        Button::new("res-page-prev")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::ChevronLeft)
-                            .disabled(disable_prev)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if let Some(cb) = this.on_page.clone() {
-                                    let q = this.current_pushdown_query(cx);
-                                    cb(prev_off, q, window, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(FONT_XS))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child(format!("第 {page_num} 页")),
-                    )
-                    .child(
-                        Button::new("res-page-next")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::ChevronRight)
-                            .disabled(disable_next)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if let Some(cb) = this.on_page.clone() {
-                                    let q = this.current_pushdown_query(cx);
-                                    cb(next_off, q, window, cx);
-                                }
-                            })),
-                    );
-            }
 
             if let Some((raw_row, data_col)) = selected_editable_cell {
                 right_tools = right_tools.child(
@@ -1212,7 +1266,7 @@ impl Render for ResultGridView {
                         .ghost()
                         .xsmall()
                         .icon(IconName::Pencil)
-                        .label("编辑单元格")
+                        .label("编辑")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.begin_cell_edit(raw_row, data_col, window, cx);
                         })),
@@ -1225,7 +1279,7 @@ impl Render for ResultGridView {
                         Button::new("res-inline-discard")
                             .ghost()
                             .xsmall()
-                            .label("放弃修改")
+                            .label("放弃")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.editing_cell = None;
                                 this.table_state.update(cx, |st, cx| {
@@ -1240,7 +1294,7 @@ impl Render for ResultGridView {
                             .primary()
                             .xsmall()
                             .icon(IconName::Save)
-                            .label(format!("提交修改 ({pending_edit_count})"))
+                            .label(format!("提交 ({pending_edit_count})"))
                             .on_click(cx.listener(|this, _, _, cx| this.commit_inline_edits(cx))),
                     );
             }
@@ -1260,7 +1314,105 @@ impl Render for ResultGridView {
             );
         }
 
+        right_tools = right_tools.child(pane_mode_controls);
         tab_row = tab_row.child(left_tabs).child(right_tools);
+
+        // Dedicated 34px bottom `.result-grid-pagination` bar when a tabular result is active
+        let pagination_bar = active_res.as_ref().and_then(|res| {
+            if self.sub_tab != ResultSubTab::Grid || res.columns.is_empty() {
+                return None;
+            }
+            let page_size = res.page_size.max(1);
+            let prev_off = res.offset.saturating_sub(page_size);
+            let next_off = res.offset + page_size;
+            let page_num = res.offset / page_size + 1;
+            let disable_prev = res.offset == 0;
+            let disable_next = !res.has_more;
+            let range_text = if res.rows.is_empty() {
+                format!("0 行 · 耗时 {} ms", res.elapsed_ms)
+            } else {
+                format!(
+                    "第 {}–{} 行（本页 {} 行）· 耗时 {} ms",
+                    res.offset + 1,
+                    res.offset + res.rows.len(),
+                    res.rows.len(),
+                    res.elapsed_ms
+                )
+            };
+
+            let mut left_meta = div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .min_w_0()
+                .text_size(px(FONT_XS))
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child(range_text);
+            if is_local_fallback {
+                left_meta = left_meta.child(pill_badge(
+                    "本地筛选/排序",
+                    tokens.warning,
+                    tokens.surface_raised,
+                ));
+            }
+
+            let right_pager = div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .flex_shrink_0()
+                .child(
+                    Button::new("res-page-prev")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ChevronLeft)
+                        .label("上一页")
+                        .disabled(disable_prev)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(cb) = this.on_page.clone() {
+                                let q = this.current_pushdown_query(cx);
+                                cb(prev_off, q, window, cx);
+                            }
+                        })),
+                )
+                .child(
+                    div()
+                        .text_size(px(FONT_XS))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(format!("第 {page_num} 页")),
+                )
+                .child(
+                    Button::new("res-page-next")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ChevronRight)
+                        .label("下一页")
+                        .disabled(disable_next)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(cb) = this.on_page.clone() {
+                                let q = this.current_pushdown_query(cx);
+                                cb(next_off, q, window, cx);
+                            }
+                        })),
+                );
+
+            Some(
+                div()
+                    .w_full()
+                    .h(px(34.0))
+                    .flex_shrink_0()
+                    .px(px(10.0))
+                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                    .border_t_1()
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(left_meta)
+                    .child(right_pager),
+            )
+        });
 
         // Inline cell editor strip when user double-clicks or clicks "编辑单元格"
         let edit_strip = self.editing_cell.map(|(raw_row, data_col)| {
@@ -1448,8 +1600,8 @@ impl Render for ResultGridView {
                     } else {
                         PanelEmpty::render(
                             IconName::Table2,
-                            "暂无查询结果",
-                            Some("输入 SQL 后按 ⌘↵ / Ctrl+Enter 执行".into()),
+                            "尚无执行结果",
+                            Some("选中 SQL 后按 ⌘↵ / Ctrl+Enter，或直接执行光标所在语句。".into()),
                             &tokens,
                         )
                         .into_any_element()
@@ -1460,12 +1612,16 @@ impl Render for ResultGridView {
 
         div()
             .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .bg(ThemeTokens::color(tokens.surface))
             .flex()
             .flex_col()
             .child(tab_row)
             .children(edit_strip)
             .children(error_strip)
-            .child(div().flex_1().min_h_0().w_full().child(content))
+            .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(content))
+            .children(pagination_bar)
     }
 }

@@ -16,8 +16,10 @@ use gpui_kit::{
 };
 use mdd_core::Environment;
 
-/// Flat multi-connection horizontal scrollable document tab strip with left/right overflow buttons,
-/// dirty markers, multi-connection prod badges, `+` new SQL tab button, and tab-list/closed-tab recovery menu.
+/// Flat multi-connection horizontal scrollable document tab strip (`36px`) matching original
+/// MyDataDev `.document-tab-bar`: raised folder tabs, `primary_soft` + `2px` bottom accent active
+/// state, semantic icon colors, `数据`/`结构` kind pill badges, conditional overflow arrows, and
+/// closed-tab recovery menu.
 pub struct DocumentTabStripView {
     app_state: Entity<AppState>,
     scroll_handle: ScrollHandle,
@@ -42,6 +44,28 @@ impl DocumentTabStripView {
             DocumentTabId::ObjectDetail { .. } => IconName::Layers,
             DocumentTabId::SchemaObject { .. } => IconName::Code,
             DocumentTabId::ErDiagram { .. } => IconName::Sparkles,
+        }
+    }
+
+    fn tab_icon_color(id: &DocumentTabId, tokens: &ThemeTokens) -> u32 {
+        match id {
+            DocumentTabId::Sql(_) | DocumentTabId::CommandWindow(_) => tokens.primary,
+            DocumentTabId::TableData { .. } => tokens.success,
+            DocumentTabId::ObjectDetail { .. } | DocumentTabId::SchemaObject { .. } => {
+                tokens.warning
+            }
+            DocumentTabId::ErDiagram { .. } => tokens.primary,
+        }
+    }
+
+    fn tab_kind_badge(id: &DocumentTabId) -> Option<&'static str> {
+        match id {
+            DocumentTabId::TableData { .. } => Some("数据"),
+            DocumentTabId::ObjectDetail { .. } => Some("结构"),
+            DocumentTabId::SchemaObject { .. } => Some("对象"),
+            DocumentTabId::CommandWindow(_) => Some("命令"),
+            DocumentTabId::ErDiagram { .. } => Some("ER"),
+            DocumentTabId::Sql(_) => None,
         }
     }
 
@@ -72,6 +96,13 @@ impl Render for DocumentTabStripView {
             )
         };
 
+        let sql_tab_count = tabs
+            .iter()
+            .filter(|t| matches!(t.id, DocumentTabId::Sql(_)))
+            .count();
+        let show_overflow_arrows =
+            tabs.len() > 6 || f32::from(self.scroll_handle.max_offset().x) > 1.0;
+
         let tabs_for_menu = tabs.clone();
         let closed_for_menu = closed_tabs.clone();
         let state_for_menu = self.app_state.clone();
@@ -80,27 +111,47 @@ impl Render for DocumentTabStripView {
             let is_active = active_id.as_ref() == Some(&tab.id);
             let tid_activate = tab.id.clone();
             let tid_close = tab.id.clone();
+            let can_close = !(matches!(tab.id, DocumentTabId::Sql(_)) && sql_tab_count <= 1);
+
             let bg = if is_active {
+                ThemeTokens::color(tokens.primary_soft)
+            } else {
                 ThemeTokens::color(tokens.surface)
-            } else {
-                ThemeTokens::color(tokens.surface_subtle)
             };
-            let hover_bg = ThemeTokens::color(tokens.surface_hover);
+            let border_color = if is_active {
+                ThemeTokens::color_alpha(tokens.primary, 0.35)
+            } else {
+                ThemeTokens::color(tokens.border_subtle)
+            };
+            let hover_bg = if is_active {
+                ThemeTokens::color(tokens.primary_soft)
+            } else {
+                ThemeTokens::color(tokens.surface_hover)
+            };
             let text_color = if is_active {
-                ThemeTokens::color(tokens.text)
+                ThemeTokens::color(tokens.primary)
             } else {
-                ThemeTokens::color(tokens.text_secondary)
+                ThemeTokens::color(tokens.text)
             };
+            let icon_color = Self::tab_icon_color(&tab.id, &tokens);
+            let kind_badge = Self::tab_kind_badge(&tab.id);
+            let display_title = tab
+                .title
+                .strip_suffix(" · 结构")
+                .unwrap_or(&tab.title)
+                .to_string();
 
             let mut item = div()
                 .id(("doc-tab", ix))
                 .relative()
                 .h(px(TAB_STRIP_HEIGHT - 4.0))
                 .px(px(10.0))
-                .rounded_t(ThemeTokens::radius_sm())
+                .rounded_t(px(5.0))
                 .bg(bg)
+                .border_t_1()
+                .border_l_1()
                 .border_r_1()
-                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .border_color(border_color)
                 .flex()
                 .items_center()
                 .gap(px(6.0))
@@ -117,18 +168,15 @@ impl Render for DocumentTabStripView {
                 .child(
                     Icon::new(Self::tab_icon(&tab.id))
                         .size(px(13.0))
-                        .text_color(if is_active {
-                            ThemeTokens::color(tokens.primary)
-                        } else {
-                            ThemeTokens::color(tokens.text_secondary)
-                        }),
+                        .text_color(ThemeTokens::color(icon_color)),
                 );
 
+            // 2px BOTTOM primary accent bar matching original `.document-tab-item.is-active`
             if is_active {
                 item = item.child(
                     div()
                         .absolute()
-                        .top_0()
+                        .bottom_0()
                         .left_0()
                         .right_0()
                         .h(px(2.0))
@@ -147,7 +195,7 @@ impl Render for DocumentTabStripView {
                 let badge_bg = if is_prod {
                     ThemeTokens::color_alpha(tokens.danger, 0.14)
                 } else {
-                    ThemeTokens::color(tokens.app_bg)
+                    ThemeTokens::color(tokens.surface_subtle)
                 };
                 item = item.child(
                     div()
@@ -163,125 +211,174 @@ impl Render for DocumentTabStripView {
 
             item = item.child(
                 div()
+                    .max_w(px(160.0))
+                    .truncate()
                     .text_size(px(FONT_SM))
                     .text_color(text_color)
                     .font_weight(if is_active {
-                        gpui_kit::FontWeight::MEDIUM
+                        gpui_kit::FontWeight::SEMIBOLD
                     } else {
                         gpui_kit::FontWeight::NORMAL
                     })
-                    .child(tab.title),
+                    .child(display_title),
             );
+
+            if let Some(kind_lbl) = kind_badge {
+                item = item.child(
+                    div()
+                        .px(px(4.0))
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .bg(if is_active {
+                            ThemeTokens::color_alpha(tokens.primary, 0.12)
+                        } else {
+                            ThemeTokens::color(tokens.surface_subtle)
+                        })
+                        .text_size(px(10.0))
+                        .text_color(ThemeTokens::color(if is_active {
+                            tokens.primary
+                        } else {
+                            tokens.text_secondary
+                        }))
+                        .child(kind_lbl),
+                );
+            }
 
             if tab.dirty {
                 item = item.child(status_dot(tokens.warning));
             }
 
-            item.child(
-                Button::new(("doc-tab-close", ix))
-                    .ghost()
-                    .xsmall()
-                    .compact()
-                    .icon(ComponentIconName::Close)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.app_state
-                            .update(cx, |s, cx| s.close_tab(&tid_close, cx));
-                    })),
-            )
+            if can_close {
+                item = item.child(
+                    Button::new(("doc-tab-close", ix))
+                        .ghost()
+                        .xsmall()
+                        .compact()
+                        .icon(ComponentIconName::Close)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.app_state
+                                .update(cx, |s, cx| s.close_tab(&tid_close, cx));
+                        })),
+                );
+            }
+
+            item
         });
 
-        div()
+        let mut bar = div()
             .w_full()
             .h(px(TAB_STRIP_HEIGHT))
             .flex_shrink_0()
             .bg(ThemeTokens::color(tokens.surface_subtle))
             .border_b_1()
             .border_color(ThemeTokens::color(tokens.border))
-            .px(px(4.0))
+            .pt(px(3.0))
+            .px(px(8.0))
             .flex()
             .items_end()
-            .gap(px(2.0))
-            .child(
-                Button::new("tab-scroll-left")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::ChevronLeft)
-                    .on_click(cx.listener(|this, _, _, _| this.scroll_by(160.0))),
-            )
-            .child(
-                div()
-                    .id("doc-tabs-scroll")
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .overflow_x_scroll()
-                    .track_scroll(&self.scroll_handle)
-                    .flex()
-                    .items_end()
-                    .gap(px(2.0))
-                    .children(tab_elements),
-            )
-            .child(
-                Button::new("tab-scroll-right")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::ChevronRight)
-                    .on_click(cx.listener(|this, _, _, _| this.scroll_by(-160.0))),
-            )
-            .child(
-                Button::new("tab-new-sql")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Plus)
-                    .tooltip("新建 SQL 标签页 (Alt+N)")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(cid) = active_conn_id {
-                            this.app_state.update(cx, |s, cx| {
-                                s.open_new_sql_tab(cid, None, None, None, cx);
-                            });
-                        }
-                    })),
-            )
-            .child(
-                Button::new("tab-list-menu")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::ChevronDown)
-                    .tooltip("全部标签页 / 恢复已关闭标签")
-                    .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
-                        menu = menu.min_w(px(240.0)).max_h(px(360.0)).scrollable(true);
-                        if tabs_for_menu.is_empty() {
-                            menu = menu.item(PopupMenuItem::new("暂无打开的标签页").disabled(true));
-                        } else {
-                            menu = menu.label("已打开标签页");
-                            for t in &tabs_for_menu {
-                                let tid = t.id.clone();
-                                let st = state_for_menu.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(t.title.clone())
-                                        .checked(active_id.as_ref() == Some(&t.id))
-                                        .on_click(move |_, _, cx| {
-                                            st.update(cx, |s, cx| s.activate_tab(&tid, cx));
-                                        }),
-                                );
+            .gap(px(4.0));
+
+        if show_overflow_arrows {
+            bar = bar.child(
+                div().pb(px(3.0)).child(
+                    Button::new("tab-scroll-left")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ChevronLeft)
+                        .on_click(cx.listener(|this, _, _, _| this.scroll_by(160.0))),
+                ),
+            );
+        }
+
+        bar = bar.child(
+            div()
+                .id("doc-tabs-scroll")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_x_scroll()
+                .track_scroll(&self.scroll_handle)
+                .flex()
+                .items_end()
+                .gap(px(4.0))
+                .children(tab_elements),
+        );
+
+        if show_overflow_arrows {
+            bar = bar.child(
+                div().pb(px(3.0)).child(
+                    Button::new("tab-scroll-right")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ChevronRight)
+                        .on_click(cx.listener(|this, _, _, _| this.scroll_by(-160.0))),
+                ),
+            );
+        }
+
+        bar.child(
+            div()
+                .pb(px(3.0))
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .flex_shrink_0()
+                .child(
+                    Button::new("tab-new-sql")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Plus)
+                        .tooltip("新建 SQL 标签页 (Alt+N)")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(cid) = active_conn_id {
+                                this.app_state.update(cx, |s, cx| {
+                                    s.open_new_sql_tab(cid, None, None, None, cx);
+                                });
                             }
-                        }
-                        if !closed_for_menu.is_empty() {
-                            menu = menu.separator().label("最近关闭（点击恢复）");
-                            for (idx, ct) in closed_for_menu.iter().take(10).enumerate() {
-                                let st = state_for_menu.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(ct.title.clone())
-                                        .icon(IconName::Clock)
-                                        .on_click(move |_, _, cx| {
-                                            st.update(cx, |s, cx| s.reopen_closed_tab(idx, cx));
-                                        }),
-                                );
+                        })),
+                )
+                .child(
+                    Button::new("tab-list-menu")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ChevronDown)
+                        .tooltip("全部标签页 / 恢复已关闭标签")
+                        .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
+                            menu = menu.min_w(px(240.0)).max_h(px(360.0)).scrollable(true);
+                            if tabs_for_menu.is_empty() {
+                                menu =
+                                    menu.item(PopupMenuItem::new("暂无打开的标签页").disabled(true));
+                            } else {
+                                menu = menu.label("已打开标签页");
+                                for t in &tabs_for_menu {
+                                    let tid = t.id.clone();
+                                    let st = state_for_menu.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(t.title.clone())
+                                            .checked(active_id.as_ref() == Some(&t.id))
+                                            .on_click(move |_, _, cx| {
+                                                st.update(cx, |s, cx| s.activate_tab(&tid, cx));
+                                            }),
+                                    );
+                                }
                             }
-                        }
-                        menu
-                    }),
-            )
+                            if !closed_for_menu.is_empty() {
+                                menu = menu.separator().label("最近关闭（点击恢复）");
+                                for (idx, ct) in closed_for_menu.iter().take(10).enumerate() {
+                                    let st = state_for_menu.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(ct.title.clone())
+                                            .icon(IconName::Clock)
+                                            .on_click(move |_, _, cx| {
+                                                st.update(cx, |s, cx| s.reopen_closed_tab(idx, cx));
+                                            }),
+                                    );
+                                }
+                            }
+                            menu
+                        }),
+                ),
+        )
     }
 }

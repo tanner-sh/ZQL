@@ -33,8 +33,8 @@ pub use mdd_store;
 pub use mdd_ui_shell;
 pub use params_modal::{ParamSubmitCallback, ParamValueType, SqlParameterModal};
 pub use result_grid::{
-    EditCellCallback, ExportCallback, PageCallback, PushdownChangeCallback, ResultGridView,
-    ResultSubTab, RetryCallback, SqlResultTableDelegate, parse_edited_cell_value,
+    EditCellCallback, ExportCallback, PageCallback, PaneModeCallback, PushdownChangeCallback,
+    ResultGridView, ResultSubTab, RetryCallback, SqlResultTableDelegate, parse_edited_cell_value,
 };
 pub use workspace::{ResultsPaneMode, SqlWorkspaceView};
 

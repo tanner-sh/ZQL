@@ -1419,14 +1419,18 @@ impl Render for BackupPanelView {
 
         div()
             .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .child(sub_bar)
+            .child(div().flex_shrink_0().child(sub_bar))
             .when_some(self.status_msg.clone(), |d, (ok, msg)| {
                 let c = if ok { tokens.success } else { tokens.danger };
                 d.child(
                     div()
+                        .flex_shrink_0()
                         .px(px(10.0))
                         .py(px(6.0))
                         .rounded(ThemeTokens::radius_sm())
@@ -1436,7 +1440,7 @@ impl Render for BackupPanelView {
                         .child(msg),
                 )
             })
-            .child(div().flex_1().min_h_0().child(content))
+            .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().child(content))
     }
 }
 

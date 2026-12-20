@@ -22,8 +22,9 @@ use mdd_engine::{
     CapabilityReport, EngineHub, SchemaObjectLifecycleRequest, SchemaObjectSummary,
 };
 use mdd_ui_shell::{
-    AppState, ConfirmationPrompt, ErrorBanner, FONT_LG, FONT_MD, FONT_SM, FONT_XS,
-    MODAL_FORM_WIDTH, PanelEmpty, PanelLoading, ThemeTokens, WorkbenchEvent, pill_badge,
+    AppState, ConfirmationPrompt, DocumentTabId, ErrorBanner, FONT_LG, FONT_MD, FONT_SM, FONT_XS,
+    HeaderDockAction, HeaderDockState, MODAL_FORM_WIDTH, PanelEmpty, PanelLoading, ThemeTokens,
+    WIDE_DOCK_BREAKPOINT, WorkbenchEvent, pill_badge,
 };
 use std::sync::Arc;
 
@@ -117,6 +118,7 @@ pub fn supported_schema_object_kinds(report: Option<&CapabilityReport>) -> Vec<S
 pub struct SchemaObjectManagerView {
     engine: Arc<EngineHub>,
     app_state: Entity<AppState>,
+    tab_id: DocumentTabId,
     connection_id: i64,
     schema_name: Option<String>,
 
@@ -188,10 +190,67 @@ impl SchemaObjectManagerView {
             }
         });
         let sub_app_state = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let tab_id = DocumentTabId::SchemaObject {
+            connection_id,
+            schema: schema_name.clone(),
+            kind: initial_kind,
+            name: initial_name.clone(),
+        };
+        let sub_events = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| match ev {
+                WorkbenchEvent::ActivateTab(id) if *id == this.tab_id => {
+                    this.sync_header_dock(cx);
+                }
+                WorkbenchEvent::HeaderDockActionClicked(action_id)
+                    if this.app_state.read(cx).active_tab_id.as_ref() == Some(&this.tab_id) =>
+                {
+                    match action_id.as_str() {
+                        "so.template" => this.load_starter_template(window, cx),
+                        "so.run" => this.open_invoke_modal(window, cx),
+                        "so.refresh_mv" => this.open_lifecycle_preview(
+                            SchemaObjectOperation::Refresh,
+                            "刷新物化视图",
+                            window,
+                            cx,
+                        ),
+                        "so.enable" => this.open_lifecycle_preview(
+                            SchemaObjectOperation::Enable,
+                            "启用触发器",
+                            window,
+                            cx,
+                        ),
+                        "so.disable" => this.open_lifecycle_preview(
+                            SchemaObjectOperation::Disable,
+                            "禁用触发器",
+                            window,
+                            cx,
+                        ),
+                        "so.save" => this.open_lifecycle_preview(
+                            SchemaObjectOperation::Replace,
+                            format!("创建 / 替换{}", this.active_kind.label()),
+                            window,
+                            cx,
+                        ),
+                        "so.drop" => this.open_lifecycle_preview(
+                            SchemaObjectOperation::Drop,
+                            format!("删除{}", this.active_kind.label()),
+                            window,
+                            cx,
+                        ),
+                        "so.refresh_list" => this.load_list(window, cx),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            },
+        );
 
         let mut view = Self {
             engine,
             app_state,
+            tab_id,
             connection_id,
             schema_name,
             capabilities: None,
@@ -210,13 +269,122 @@ impl SchemaObjectManagerView {
             error: None,
             preview_modal: None,
             invoke_modal,
-            _subs: vec![sub_kw, sub_app_state],
+            _subs: vec![sub_kw, sub_app_state, sub_events],
         };
+        view.sync_header_dock(cx);
         view.load_capabilities_and_list(window, cx);
         if !initial_name.is_empty() {
             view.load_detail(initial_name, window, cx);
         }
         view
+    }
+
+    fn sync_header_dock(&self, cx: &mut Context<Self>) {
+        if self.app_state.read(cx).active_tab_id.as_ref() != Some(&self.tab_id) {
+            return;
+        }
+        let active_kind = self.active_kind;
+        let cap = self.capabilities.as_ref();
+        let can_create = supports_schema_object_op(cap, active_kind, SchemaObjectOperation::Create)
+            || supports_schema_object_op(cap, active_kind, SchemaObjectOperation::Replace);
+        let can_drop = supports_schema_object_op(cap, active_kind, SchemaObjectOperation::Drop);
+        let can_refresh = active_kind == SchemaObjectKind::MaterializedView
+            && supports_schema_object_op(cap, active_kind, SchemaObjectOperation::Refresh);
+        let can_toggle = active_kind == SchemaObjectKind::Trigger
+            && (supports_schema_object_op(cap, active_kind, SchemaObjectOperation::Enable)
+                || supports_schema_object_op(cap, active_kind, SchemaObjectOperation::Disable));
+        let can_invoke = matches!(
+            active_kind,
+            SchemaObjectKind::Procedure | SchemaObjectKind::Function
+        ) && supports_schema_object_op(cap, active_kind, SchemaObjectOperation::Invoke);
+
+        let mut actions = Vec::new();
+        if can_create {
+            actions.push(HeaderDockAction {
+                id: "so.template".into(),
+                label: "载入模板".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: false,
+            });
+        }
+        if can_invoke {
+            actions.push(HeaderDockAction {
+                id: "so.run".into(),
+                label: "调用".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: false,
+            });
+        }
+        if can_refresh {
+            actions.push(HeaderDockAction {
+                id: "so.refresh_mv".into(),
+                label: "刷新物化视图".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: false,
+            });
+        }
+        if can_toggle {
+            actions.push(HeaderDockAction {
+                id: "so.enable".into(),
+                label: "启用".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: false,
+            });
+            actions.push(HeaderDockAction {
+                id: "so.disable".into(),
+                label: "禁用".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: false,
+            });
+        }
+        if can_create {
+            actions.push(HeaderDockAction {
+                id: "so.save".into(),
+                label: "创建 / 替换".into(),
+                shortcut: None,
+                primary: true,
+                danger: false,
+                disabled: false,
+            });
+        }
+        if can_drop {
+            actions.push(HeaderDockAction {
+                id: "so.drop".into(),
+                label: "删除".into(),
+                shortcut: None,
+                primary: false,
+                danger: true,
+                disabled: false,
+            });
+        }
+        actions.push(HeaderDockAction {
+            id: "so.refresh_list".into(),
+            label: "刷新".into(),
+            shortcut: None,
+            primary: false,
+            danger: false,
+            disabled: self.loading_list,
+        });
+
+        self.app_state.update(cx, |s, cx| {
+            s.set_header_dock(
+                HeaderDockState {
+                    actions,
+                    badge_text: None,
+                },
+                cx,
+            );
+        });
     }
 
     fn load_capabilities_and_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -242,6 +410,7 @@ impl SchemaObjectManagerView {
     pub fn load_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.loading_list = true;
         self.error = None;
+        self.sync_header_dock(cx);
         cx.notify();
 
         let engine = self.engine.clone();
@@ -279,6 +448,7 @@ impl SchemaObjectManagerView {
                         this.error = Some(err.message);
                     }
                 }
+                this.sync_header_dock(cx);
                 cx.notify();
             });
         })
@@ -691,8 +861,9 @@ impl SchemaObjectManagerView {
 }
 
 impl Render for SchemaObjectManagerView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
+        let is_docked = window.viewport_size().width >= px(WIDE_DOCK_BREAKPOINT);
         let kinds = supported_schema_object_kinds(self.capabilities.as_ref());
         let active_kind = self.active_kind;
         let cap = self.capabilities.as_ref();
@@ -1037,14 +1208,19 @@ impl Render for SchemaObjectManagerView {
         let right_pane = div()
             .flex_1()
             .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .h_full()
             .flex()
             .flex_col()
-            // Action bar
+            // Action bar (when docked >= 1200px, lifecycle action buttons live in AppHeader)
             .child(
                 div()
+                    .flex_shrink_0()
+                    .min_w_0()
+                    .overflow_hidden()
                     .px(px(12.0))
-                    .py(px(8.0))
+                    .py(px(6.0))
                     .border_b_1()
                     .border_color(ThemeTokens::color(tokens.border_subtle))
                     .flex()
@@ -1053,121 +1229,127 @@ impl Render for SchemaObjectManagerView {
                     .gap(px(8.0))
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(6.0))
                             .child(div().w(px(200.0)).child(Input::new(&self.name_input).xsmall()))
-                            .child(
-                                Button::new("so-load-template")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::FileCode)
-                                    .label("载入模板")
-                                    .disabled(!can_create)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.load_starter_template(window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .when(can_invoke, |d| {
+                            .when(!is_docked, |d| {
                                 d.child(
-                                    Button::new("so-invoke-btn")
-                                        .secondary()
-                                        .xsmall()
-                                        .icon(IconName::Play)
-                                        .label("调用")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_invoke_modal(window, cx);
-                                        })),
-                                )
-                            })
-                            .when(can_refresh, |d| {
-                                d.child(
-                                    Button::new("so-refresh-mv")
+                                    Button::new("so-load-template")
                                         .ghost()
                                         .xsmall()
-                                        .icon(IconName::RefreshCw)
-                                        .label("刷新物化视图")
+                                        .icon(IconName::FileCode)
+                                        .label("载入模板")
+                                        .disabled(!can_create)
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_lifecycle_preview(
-                                                SchemaObjectOperation::Refresh,
-                                                "刷新物化视图",
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                            })
-                            .when(can_toggle, |d| {
-                                d.child(
-                                    Button::new("so-enable-trg")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("启用")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_lifecycle_preview(
-                                                SchemaObjectOperation::Enable,
-                                                "启用触发器",
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .child(
-                                    Button::new("so-disable-trg")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("禁用")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_lifecycle_preview(
-                                                SchemaObjectOperation::Disable,
-                                                "禁用触发器",
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                            })
-                            .when(can_create, |d| {
-                                d.child(
-                                    Button::new("so-create-replace")
-                                        .primary()
-                                        .xsmall()
-                                        .icon(IconName::Save)
-                                        .label("创建 / 替换")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_lifecycle_preview(
-                                                SchemaObjectOperation::Replace,
-                                                format!("创建 / 替换{}", this.active_kind.label()),
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                            })
-                            .when(can_drop, |d| {
-                                d.child(
-                                    Button::new("so-drop")
-                                        .danger()
-                                        .xsmall()
-                                        .icon(IconName::Trash)
-                                        .label("删除")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_lifecycle_preview(
-                                                SchemaObjectOperation::Drop,
-                                                format!("删除{}", this.active_kind.label()),
-                                                window,
-                                                cx,
-                                            );
+                                            this.load_starter_template(window, cx);
                                         })),
                                 )
                             }),
-                    ),
+                    )
+                    .when(!is_docked, |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .when(can_invoke, |d| {
+                                    d.child(
+                                        Button::new("so-invoke-btn")
+                                            .secondary()
+                                            .xsmall()
+                                            .icon(IconName::Play)
+                                            .label("调用")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_invoke_modal(window, cx);
+                                            })),
+                                    )
+                                })
+                                .when(can_refresh, |d| {
+                                    d.child(
+                                        Button::new("so-refresh-mv")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::RefreshCw)
+                                            .label("刷新物化视图")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_lifecycle_preview(
+                                                    SchemaObjectOperation::Refresh,
+                                                    "刷新物化视图",
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                })
+                                .when(can_toggle, |d| {
+                                    d.child(
+                                        Button::new("so-enable-trg")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("启用")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_lifecycle_preview(
+                                                    SchemaObjectOperation::Enable,
+                                                    "启用触发器",
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("so-disable-trg")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("禁用")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_lifecycle_preview(
+                                                    SchemaObjectOperation::Disable,
+                                                    "禁用触发器",
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                })
+                                .when(can_create, |d| {
+                                    d.child(
+                                        Button::new("so-create-replace")
+                                            .primary()
+                                            .xsmall()
+                                            .icon(IconName::Save)
+                                            .label("创建 / 替换")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_lifecycle_preview(
+                                                    SchemaObjectOperation::Replace,
+                                                    format!("创建 / 替换{}", this.active_kind.label()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                })
+                                .when(can_drop, |d| {
+                                    d.child(
+                                        Button::new("so-drop")
+                                            .danger()
+                                            .xsmall()
+                                            .icon(IconName::Trash)
+                                            .label("删除")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_lifecycle_preview(
+                                                    SchemaObjectOperation::Drop,
+                                                    format!("删除{}", this.active_kind.label()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                }),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -1198,11 +1380,16 @@ impl Render for SchemaObjectManagerView {
         div()
             .relative()
             .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .bg(ThemeTokens::color(tokens.surface))
             .child(
                 div()
+                    .flex_shrink_0()
+                    .min_w_0()
                     .px(px(12.0))
                     .border_b_1()
                     .border_color(ThemeTokens::color(tokens.border_subtle))
@@ -1212,6 +1399,7 @@ impl Render for SchemaObjectManagerView {
                     .child(kind_bar)
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(px(FONT_MD))
                             .text_color(ThemeTokens::color(tokens.text_secondary))
                             .child(
@@ -1224,7 +1412,9 @@ impl Render for SchemaObjectManagerView {
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
+                    .overflow_hidden()
                     .flex()
                     .child(object_list)
                     .child(right_pane),

@@ -484,7 +484,7 @@ impl AppState {
     }
 
     pub fn set_explorer_width(&mut self, width: f32, cx: &mut Context<Self>) {
-        self.explorer_width = width.clamp(180.0, 560.0);
+        self.explorer_width = width.clamp(200.0, 480.0);
         self.persist_preferences();
         cx.notify();
     }
@@ -674,6 +674,11 @@ impl AppState {
 
     pub fn clear_errors(&mut self, cx: &mut Context<Self>) {
         self.error_logs.clear();
+        cx.notify();
+    }
+
+    pub fn set_header_dock(&mut self, dock: HeaderDockState, cx: &mut Context<Self>) {
+        self.header_dock = dock;
         cx.notify();
     }
 

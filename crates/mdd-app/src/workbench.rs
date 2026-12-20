@@ -22,7 +22,7 @@ use mdd_ui_mgmt::{AccessTokenModal, ManagementDrawerView};
 use mdd_ui_shell::{
     ActiveOperations, AppHeaderView, AppState, BackgroundTaskSummary, CatalogObjectItem,
     CommandPaletteModal, ConfirmationPrompt, DocumentTab, DocumentTabId, DocumentTabStripView,
-    ErrorCenterModal, FONT_MD, FONT_SM, FONT_XL, FONT_XS, HeaderDockState,
+    ErrorCenterModal, FONT_MD, FONT_SM, FONT_XL, HeaderDockState,
     ObjectSearchModal, PaneResizer, ResourceExplorerView, SchemaCatalog, ThemeTokens,
     TypedConfirmationModal, WorkbenchEvent, WorkspaceStatusBarView,
     shortcuts::{
@@ -171,7 +171,17 @@ impl WorkbenchRootView {
         // Load connections from Store
         view.reload_connections_from_store(cx);
 
-        // Instantiate any restored session tabs from PreferencesStore
+        // Auto-open default `SQL 1` tab when a connection is selected and no session tabs exist
+        if let Some(cid) = app_state.read(cx).active_connection_id
+            && app_state.read(cx).tabs.is_empty()
+        {
+            let sc = app_state.read(cx).explorer_schema.clone();
+            app_state.update(cx, |s, cx| {
+                s.open_new_sql_tab(cid, sc, Some("SQL 1".to_string()), None, cx);
+            });
+        }
+
+        // Instantiate any restored or default session tabs
         let restored_tabs = app_state.read(cx).tabs.clone();
         for tab in &restored_tabs {
             view.ensure_tab_view(tab, window, cx);
@@ -693,7 +703,22 @@ impl WorkbenchRootView {
     ) {
         match ev {
             WorkbenchEvent::SelectConnection(cid) => {
-                let sc = self.app_state.read(cx).explorer_schema.clone();
+                let (sc, has_tabs) = {
+                    let s = self.app_state.read(cx);
+                    (s.explorer_schema.clone(), !s.tabs.is_empty())
+                };
+                if !has_tabs {
+                    let sc_for_tab = sc.clone();
+                    self.app_state.update(cx, |s, cx| {
+                        s.open_new_sql_tab(
+                            *cid,
+                            sc_for_tab,
+                            Some("SQL 1".to_string()),
+                            None,
+                            cx,
+                        );
+                    });
+                }
                 self.refresh_catalog(*cid, sc, cx);
             }
             WorkbenchEvent::SelectExplorerSchema {
@@ -704,11 +729,6 @@ impl WorkbenchRootView {
             }
             WorkbenchEvent::OpenTab(tab) => {
                 self.ensure_tab_view(tab, window, cx);
-                if !matches!(tab.id, DocumentTabId::Sql(_)) {
-                    self.app_state.update(cx, |s, _| {
-                        s.header_dock = HeaderDockState::default();
-                    });
-                }
                 cx.notify();
             }
             WorkbenchEvent::ActivateTab(id) => {
@@ -721,11 +741,6 @@ impl WorkbenchRootView {
                     .cloned();
                 if let Some(tab) = tab_opt {
                     self.ensure_tab_view(&tab, window, cx);
-                }
-                if !matches!(id, DocumentTabId::Sql(_)) {
-                    self.app_state.update(cx, |s, _| {
-                        s.header_dock = HeaderDockState::default();
-                    });
                 }
                 cx.notify();
             }
@@ -875,7 +890,6 @@ impl WorkbenchRootView {
     }
 
     fn render_welcome_empty(&self, tokens: &ThemeTokens, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_conns = !self.app_state.read(cx).connections.is_empty();
         div()
             .size_full()
             .bg(ThemeTokens::color(tokens.surface))
@@ -883,12 +897,12 @@ impl WorkbenchRootView {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(16.0))
+            .gap(px(14.0))
             .p(px(24.0))
             .child(
                 div()
-                    .w(px(52.0))
-                    .h(px(52.0))
+                    .w(px(48.0))
+                    .h(px(48.0))
                     .rounded(ThemeTokens::radius_lg())
                     .bg(ThemeTokens::color(tokens.primary_soft))
                     .flex()
@@ -896,7 +910,7 @@ impl WorkbenchRootView {
                     .justify_center()
                     .child(
                         Icon::new(IconName::Database)
-                            .size(px(26.0))
+                            .size(px(24.0))
                             .text_color(ThemeTokens::color(tokens.primary)),
                     ),
             )
@@ -911,82 +925,25 @@ impl WorkbenchRootView {
                             .text_size(px(FONT_XL))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(ThemeTokens::color(tokens.text))
-                            .child("MyDataDev 数据库工作台"),
+                            .child("选择数据库连接后加载 SQL 工作台"),
                     )
                     .child(
                         div()
                             .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child(if has_conns {
-                                "在左侧资源浏览器选择表/对象，或点击下方快捷操作开始工作"
-                            } else {
-                                "尚未配置数据库连接，点击「新建连接」开始管理 11 种数据库方言"
-                            }),
+                            .child("编辑器和数据库元数据会在连接确定后按需加载。"),
                     ),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(10.0))
-                    .child(
-                        Button::new("welcome-new-conn")
-                            .primary()
-                            .icon(IconName::Plus)
-                            .label("新建连接")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.app_state.update(cx, |s, cx| {
-                                    s.open_management(ManagementSection::Connections, cx);
-                                });
-                            })),
-                    )
-                    .child(
-                        Button::new("welcome-new-sql")
-                            .ghost()
-                            .icon(IconName::Terminal)
-                            .label("新建 SQL 查询")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_new_sql_tab_action(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("welcome-open-mgmt")
-                            .ghost()
-                            .icon(IconName::Settings)
-                            .label("打开管理中心")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.app_state.update(cx, |s, cx| {
-                                    s.open_management(ManagementSection::Connections, cx);
-                                });
-                            })),
-                    )
-                    .child(
-                        Button::new("welcome-cmd-palette")
-                            .ghost()
-                            .icon(IconName::Command)
-                            .label("命令面板 ⌘K")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.app_state.update(cx, |s, cx| s.open_command_palette(cx));
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .mt(px(8.0))
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded(ThemeTokens::radius_md())
-                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                    .border_1()
-                    .border_color(ThemeTokens::color(tokens.border_subtle))
-                    .text_size(px(FONT_XS))
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(format!(
-                        "本地 MCP / CLI 端点已就绪 · {} · 快捷键 ⌘P 对象搜索 · ⌘B 切换侧栏",
-                        self.server_base_url
-                    )),
+                Button::new("welcome-open-conn-mgmt")
+                    .primary()
+                    .icon(IconName::Settings)
+                    .label("打开连接管理")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.app_state.update(cx, |s, cx| {
+                            s.open_management(ManagementSection::Connections, cx);
+                        });
+                    })),
             )
     }
 }
@@ -1006,12 +963,13 @@ impl Clone for TabView {
 
 impl Render for WorkbenchRootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, explorer_collapsed, explorer_width, active_tab_id, active_tab_opt) = {
+        let (tokens, explorer_collapsed, explorer_width, has_tabs, active_tab_id, active_tab_opt) = {
             let s = self.app_state.read(cx);
             (
                 s.tokens(),
                 s.explorer_collapsed,
                 s.explorer_width,
+                !s.tabs.is_empty(),
                 s.active_tab_id.clone(),
                 s.active_tab().cloned(),
             )
@@ -1060,10 +1018,11 @@ impl Render for WorkbenchRootView {
             .flex_1()
             .min_w_0()
             .h_full()
+            .bg(ThemeTokens::color(tokens.surface))
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(self.tab_strip.clone())
+            .children(has_tabs.then(|| self.tab_strip.clone()))
             .child(
                 div()
                     .flex_1()
@@ -1071,7 +1030,8 @@ impl Render for WorkbenchRootView {
                     .w_full()
                     .overflow_hidden()
                     .child(workspace_content),
-            );
+            )
+            .child(self.status_bar.clone());
 
         body_row = body_row.child(main_pane);
 
@@ -1271,10 +1231,9 @@ impl Render for WorkbenchRootView {
             .on_action(cx.listener(|this, _: &OpenAccessTokens, _, cx| {
                 this.access_token_modal.update(cx, |m, cx| m.open(cx));
             }))
-            // Main workbench layout
+            // Main workbench layout (2 rows: 48px Header + flex_1 Body; StatusBar lives inside right main_pane)
             .child(self.header.clone())
             .child(body_row)
-            .child(self.status_bar.clone())
             // Overlay stack: Management Drawer, Lifecycle Panel, Palettes, Error Center, PAT Modal, Confirmation Modal (topmost)
             .child(self.management_drawer.clone())
             .children(self.lifecycle_panel.clone())

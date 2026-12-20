@@ -6,8 +6,8 @@ use crate::{
     result_grid::ResultGridView,
 };
 use gpui_kit::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, Styled as _, Subscription, Window,
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Render, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Disableable as _, Sizable as _,
@@ -24,8 +24,9 @@ use mdd_engine::{
     EngineHub, SqlExecuteRequest, SqlPageRequest, SqlScriptRequest, SqlTransactionInfo,
 };
 use mdd_ui_shell::{
-    AppState, ConfirmationPrompt, DocumentTabId, FONT_XS, HeaderDockAction, HeaderDockState,
-    PaneResizer, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent,
+    AppState, ConfirmationPrompt, DocumentTab, DocumentTabId, FONT_SM, FONT_XS, HEADER_HEIGHT,
+    HeaderDockAction, HeaderDockState, PaneResizer, STATUS_BAR_HEIGHT, TAB_STRIP_HEIGHT,
+    ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent,
     shortcuts::{ExecuteSql, FormatSql},
 };
 use std::collections::HashMap;
@@ -60,7 +61,8 @@ pub struct SqlWorkspaceView {
     pub file_drawer: Entity<SqlFileExecutionDrawer>,
 
     pub results_mode: ResultsPaneMode,
-    pub editor_height: f32,
+    pub editor_split_ratio: f32,
+    resizing_split: bool,
     pub running: bool,
     pub active_exec_id: Option<String>,
     pub started_at: Option<Instant>,
@@ -134,6 +136,10 @@ impl SqlWorkspaceView {
             r.on_export = Some(Arc::new(move |window, cx| {
                 let _ = w3.update(cx, |this, cx| this.open_export_modal(window, cx));
             }));
+            let w4 = this_weak.clone();
+            r.on_pane_mode = Some(Rc::new(move |mode, _window, cx| {
+                let _ = w4.update(cx, |this, cx| this.set_results_mode(mode, cx));
+            }));
         });
 
         let tid_for_sub = tab_id.clone();
@@ -181,6 +187,54 @@ impl SqlWorkspaceView {
                         "sql.explain" => this.trigger_explain(cx),
                         "sql.format" => this.format_sql(window, cx),
                         "sql.cancel" => this.cancel_execution(cx),
+                        "sql.history" => {
+                            let cid = Some(this.connection_id);
+                            this.history_drawer.update(cx, |d, cx| d.open(cid, cx));
+                        }
+                        "sql.snippets" => {
+                            this.snippet_drawer.update(cx, |d, cx| d.open(cx));
+                        }
+                        "sql.files" => {
+                            let cid = this.connection_id;
+                            let sc = this.execution_schema.clone();
+                            this.file_drawer.update(cx, |d, cx| d.open(cid, sc, cx));
+                        }
+                        "sql.cmd_window" => {
+                            let cid = this.connection_id;
+                            let sc = this.execution_schema.clone();
+                            let sql = this.editor.read(cx).selected_or_all_sql(cx);
+                            let tab = DocumentTab {
+                                id: DocumentTabId::CommandWindow(format!(
+                                    "cmd-{}",
+                                    uuid::Uuid::new_v4().simple()
+                                )),
+                                title: "命令窗口".to_string(),
+                                connection_id: cid,
+                                execution_schema: sc,
+                                dirty: false,
+                                initial_sql: (!sql.trim().is_empty()).then_some(sql),
+                            };
+                            this.app_state
+                                .update(cx, |s, cx| s.open_or_activate_tab(tab, cx));
+                        }
+                        "sql.tx.begin" => this.begin_tx(cx),
+                        "sql.tx.commit" => this.finish_tx(true, cx),
+                        "sql.tx.rollback" => this.finish_tx(false, cx),
+                        "sql.delim.auto" => {
+                            this.editor.update(cx, |ed, cx| ed.set_delimiter(None, cx));
+                        }
+                        "sql.delim.semicolon" => {
+                            this.editor
+                                .update(cx, |ed, cx| ed.set_delimiter(Some(";".into()), cx));
+                        }
+                        "sql.delim.go" => {
+                            this.editor
+                                .update(cx, |ed, cx| ed.set_delimiter(Some("GO".into()), cx));
+                        }
+                        "sql.delim.slash" => {
+                            this.editor
+                                .update(cx, |ed, cx| ed.set_delimiter(Some("/".into()), cx));
+                        }
                         _ => {}
                     }
                 }
@@ -204,7 +258,8 @@ impl SqlWorkspaceView {
             snippet_drawer,
             file_drawer,
             results_mode: ResultsPaneMode::Normal,
-            editor_height: 260.0,
+            editor_split_ratio: 0.48,
+            resizing_split: false,
             running: false,
             active_exec_id: None,
             started_at: None,
@@ -215,6 +270,15 @@ impl SqlWorkspaceView {
         };
         view.sync_header_dock(cx);
         view
+    }
+
+    pub fn set_results_mode(&mut self, mode: ResultsPaneMode, cx: &mut Context<Self>) {
+        self.results_mode = mode;
+        self.results.update(cx, |r, cx| {
+            r.pane_mode = mode;
+            cx.notify();
+        });
+        cx.notify();
     }
 
     fn db_type(&self, cx: &gpui_kit::App) -> DbType {
@@ -229,31 +293,9 @@ impl SqlWorkspaceView {
         if self.app_state.read(cx).active_tab_id.as_ref() != Some(&self.tab_id) {
             return;
         }
+        // Exact original MyDataDev docked SQL action order:
+        // `格式化 ⌘⇧F` | `历史` | `更多 ▾` | `手动事务` (or `回滚` / `提交`) | `[取消]` | `[▶ 执行 ⌘↵ | ▾]`
         let mut actions = vec![
-            HeaderDockAction {
-                id: "sql.run".into(),
-                label: "执行".into(),
-                shortcut: Some("⌘↵".into()),
-                primary: true,
-                danger: false,
-                disabled: self.running,
-            },
-            HeaderDockAction {
-                id: "sql.script".into(),
-                label: "执行脚本".into(),
-                shortcut: None,
-                primary: false,
-                danger: false,
-                disabled: self.running,
-            },
-            HeaderDockAction {
-                id: "sql.explain".into(),
-                label: "执行计划".into(),
-                shortcut: None,
-                primary: false,
-                danger: false,
-                disabled: self.running,
-            },
             HeaderDockAction {
                 id: "sql.format".into(),
                 label: "格式化".into(),
@@ -262,7 +304,52 @@ impl SqlWorkspaceView {
                 danger: false,
                 disabled: false,
             },
+            HeaderDockAction {
+                id: "sql.history".into(),
+                label: "历史".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: false,
+            },
+            HeaderDockAction {
+                id: "sql.more".into(),
+                label: "更多".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: false,
+            },
         ];
+
+        if self.active_tx.is_some() {
+            actions.push(HeaderDockAction {
+                id: "sql.tx.rollback".into(),
+                label: "回滚".into(),
+                shortcut: None,
+                primary: false,
+                danger: true,
+                disabled: self.running,
+            });
+            actions.push(HeaderDockAction {
+                id: "sql.tx.commit".into(),
+                label: "提交".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: self.running,
+            });
+        } else {
+            actions.push(HeaderDockAction {
+                id: "sql.tx.begin".into(),
+                label: "手动事务".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: self.running,
+            });
+        }
+
         if self.running {
             actions.push(HeaderDockAction {
                 id: "sql.cancel".into(),
@@ -273,16 +360,29 @@ impl SqlWorkspaceView {
                 disabled: false,
             });
         }
+
+        actions.push(HeaderDockAction {
+            id: "sql.run".into(),
+            label: "执行".into(),
+            shortcut: Some("⌘↵".into()),
+            primary: true,
+            danger: false,
+            disabled: self.running,
+        });
+
         let badge_text = self
             .active_tx
             .as_ref()
             .map(|tx| format!("事务中 ({} 条)", tx.statement_count));
 
-        self.app_state.update(cx, |s, _| {
-            s.header_dock = HeaderDockState {
-                actions,
-                badge_text,
-            };
+        self.app_state.update(cx, |s, cx| {
+            s.set_header_dock(
+                HeaderDockState {
+                    actions,
+                    badge_text,
+                },
+                cx,
+            );
         });
     }
 
@@ -944,25 +1044,23 @@ impl SqlWorkspaceView {
 impl Render for SqlWorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
-        let viewport_w: f32 = window.viewport_size().width.into();
+        let viewport = window.viewport_size();
+        let viewport_w: f32 = viewport.width.into();
+        let viewport_h: f32 = viewport.height.into();
         let is_wide = viewport_w >= WIDE_DOCK_BREAKPOINT;
+        let inline_toolbar_h = if is_wide { 0.0 } else { 42.0 };
+        let top_chrome_h = HEADER_HEIGHT + TAB_STRIP_HEIGHT + inline_toolbar_h;
+        let available_h = (viewport_h - top_chrome_h - STATUS_BAR_HEIGHT).max(240.0);
+        let editor_px = (available_h * self.editor_split_ratio)
+            .clamp(120.0, (available_h - 120.0).max(120.0));
 
-        let mut toolbar = div()
-            .w_full()
-            .px(px(10.0))
-            .py(px(5.0))
-            .bg(ThemeTokens::color(tokens.surface_subtle))
-            .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0));
-
-        // Left action cluster (inline primary actions shown when < 1200px, tx controls always accessible)
-        let mut left = div().flex().items_center().gap(px(6.0));
-        if !is_wide {
-            left = left
+        // On wide screens (>= 1200px), ALL SQL actions dock into AppHeader -> ZERO inline toolbar!
+        let inline_toolbar = (!is_wide).then(|| {
+            let mut left = div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .min_w_0()
                 .child(
                     Button::new("sql-tb-run")
                         .primary()
@@ -998,6 +1096,7 @@ impl Render for SqlWorkspaceView {
                     Button::new("sql-tb-format")
                         .ghost()
                         .xsmall()
+                        .icon(IconName::Sparkles)
                         .label("格式化")
                         .on_click(cx.listener(|this, _, window, cx| this.format_sql(window, cx))),
                 );
@@ -1011,121 +1110,196 @@ impl Render for SqlWorkspaceView {
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_execution(cx))),
                 );
             }
-        }
 
-        // Manual transaction controls
-        if let Some(ref tx) = self.active_tx {
-            let lock_schema = tx
-                .schema_name
-                .as_deref()
-                .map(|s| format!(" · 锁定 {s}"))
-                .unwrap_or_default();
-            left = left
-                .child(
-                    div()
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded(ThemeTokens::radius_sm())
-                        .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
-                        .text_size(px(FONT_XS))
-                        .text_color(ThemeTokens::color(tokens.warning))
-                        .child(format!("事务中 ({} 条{lock_schema})", tx.statement_count)),
-                )
-                .child(
-                    Button::new("sql-tx-commit")
-                        .primary()
+            if let Some(ref tx) = self.active_tx {
+                let lock_schema = tx
+                    .schema_name
+                    .as_deref()
+                    .map(|s| format!(" · 锁定 {s}"))
+                    .unwrap_or_default();
+                left = left
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(ThemeTokens::radius_sm())
+                            .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
+                            .text_size(px(FONT_XS))
+                            .text_color(ThemeTokens::color(tokens.warning))
+                            .child(format!("事务中 ({} 条{lock_schema})", tx.statement_count)),
+                    )
+                    .child(
+                        Button::new("sql-tx-commit")
+                            .primary()
+                            .xsmall()
+                            .label("提交")
+                            .on_click(cx.listener(|this, _, _, cx| this.finish_tx(true, cx))),
+                    )
+                    .child(
+                        Button::new("sql-tx-rollback")
+                            .danger()
+                            .xsmall()
+                            .label("回滚")
+                            .on_click(cx.listener(|this, _, _, cx| this.finish_tx(false, cx))),
+                    );
+            } else {
+                left = left.child(
+                    Button::new("sql-tx-begin")
+                        .ghost()
                         .xsmall()
-                        .label("提交")
-                        .on_click(cx.listener(|this, _, _, cx| this.finish_tx(true, cx))),
-                )
-                .child(
-                    Button::new("sql-tx-rollback")
-                        .danger()
-                        .xsmall()
-                        .label("回滚")
-                        .on_click(cx.listener(|this, _, _, cx| this.finish_tx(false, cx))),
+                        .icon(IconName::Lock)
+                        .label("手动事务")
+                        .on_click(cx.listener(|this, _, _, cx| this.begin_tx(cx))),
                 );
-        } else {
-            left = left.child(
-                Button::new("sql-tx-begin")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Lock)
-                    .label("开启事务")
-                    .on_click(cx.listener(|this, _, _, cx| this.begin_tx(cx))),
-            );
-        }
+            }
 
-        // Right cluster: Drawers + Results layout mode
-        let right = div()
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .child(
-                Button::new("sql-open-history")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Clock)
-                    .label("历史")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let cid = Some(this.connection_id);
-                        this.history_drawer.update(cx, |d, cx| d.open(cid, cx));
-                    })),
-            )
-            .child(
-                Button::new("sql-open-snippets")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::BookOpen)
-                    .label("片段")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.snippet_drawer.update(cx, |d, cx| d.open(cx));
-                    })),
-            )
-            .child(
-                Button::new("sql-open-files")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::FileCode)
-                    .label("大文件")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let cid = this.connection_id;
-                        let sc = this.execution_schema.clone();
-                        this.file_drawer.update(cx, |d, cx| d.open(cid, sc, cx));
-                    })),
-            )
-            .child(
-                Button::new("sql-res-mode")
-                    .ghost()
-                    .xsmall()
-                    .icon(match self.results_mode {
-                        ResultsPaneMode::Maximized => IconName::Minimize2,
-                        _ => IconName::Maximize2,
-                    })
-                    .tooltip("切换结果区布局 (标准 / 折叠 / 最大化)")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.results_mode = match this.results_mode {
-                            ResultsPaneMode::Normal => ResultsPaneMode::Maximized,
-                            ResultsPaneMode::Maximized => ResultsPaneMode::Collapsed,
-                            ResultsPaneMode::Collapsed => ResultsPaneMode::Normal,
-                        };
-                        cx.notify();
-                    })),
-            );
+            let right = div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .flex_shrink_0()
+                .child(
+                    Button::new("sql-open-history")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Clock)
+                        .label("历史")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let cid = Some(this.connection_id);
+                            this.history_drawer.update(cx, |d, cx| d.open(cid, cx));
+                        })),
+                )
+                .child(
+                    Button::new("sql-open-snippets")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::BookOpen)
+                        .label("片段")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.snippet_drawer.update(cx, |d, cx| d.open(cx));
+                        })),
+                )
+                .child(
+                    Button::new("sql-open-files")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::FileCode)
+                        .label("大文件")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let cid = this.connection_id;
+                            let sc = this.execution_schema.clone();
+                            this.file_drawer.update(cx, |d, cx| d.open(cid, sc, cx));
+                        })),
+                );
 
-        toolbar = toolbar.child(left).child(right);
+            div()
+                .w_full()
+                .h(px(42.0))
+                .flex_shrink_0()
+                .px(px(10.0))
+                .bg(ThemeTokens::color(tokens.surface_subtle))
+                .border_b_1()
+                .border_color(ThemeTokens::color(tokens.border))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .overflow_hidden()
+                .child(left)
+                .child(right)
+        });
 
         let split_body = match self.results_mode {
-            ResultsPaneMode::Collapsed => div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .child(self.editor.clone())
-                .into_any_element(),
+            ResultsPaneMode::Collapsed => {
+                let res_summary = self
+                    .results
+                    .read(cx)
+                    .active_result()
+                    .map(|r| format!("{} 行 · {} ms", r.rows.len(), r.elapsed_ms))
+                    .unwrap_or_else(|| "结果区已折叠".to_string());
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_hidden()
+                            .child(self.editor.clone()),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(36.0))
+                            .flex_shrink_0()
+                            .px(px(10.0))
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .border_t_1()
+                            .border_color(ThemeTokens::color(tokens.border))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child("执行结果"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_XS))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child(res_summary),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        Button::new("sql-res-expand")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::ChevronUp)
+                                            .label("展开")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_results_mode(ResultsPaneMode::Normal, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("sql-res-max-from-col")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Maximize2)
+                                            .tooltip("最大化结果区")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_results_mode(
+                                                    ResultsPaneMode::Maximized,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            }
             ResultsPaneMode::Maximized => div()
                 .flex_1()
                 .min_h_0()
                 .w_full()
+                .overflow_hidden()
                 .child(self.results.clone())
                 .into_any_element(),
             ResultsPaneMode::Normal => div()
@@ -1134,23 +1308,20 @@ impl Render for SqlWorkspaceView {
                 .w_full()
                 .flex()
                 .flex_col()
+                .overflow_hidden()
                 .child(
                     div()
-                        .h(px(self.editor_height))
+                        .h(px(editor_px))
                         .w_full()
                         .flex_shrink_0()
+                        .overflow_hidden()
                         .child(self.editor.clone()),
                 )
                 .child(PaneResizer::horizontal(
                     "sql-split-resizer",
                     &tokens,
                     cx.listener(|this, _, _, cx| {
-                        // Quick step adjust on click; drag handled at workbench level if desired
-                        this.editor_height = if this.editor_height > 280.0 {
-                            220.0
-                        } else {
-                            320.0
-                        };
+                        this.resizing_split = true;
                         cx.notify();
                     }),
                 ))
@@ -1159,23 +1330,45 @@ impl Render for SqlWorkspaceView {
                         .flex_1()
                         .min_h_0()
                         .w_full()
+                        .overflow_hidden()
                         .child(self.results.clone()),
                 )
                 .into_any_element(),
         };
 
         div()
+            .id("sql-workspace-root")
             .relative()
             .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                if this.resizing_split {
+                    let y: f32 = ev.position.y.into();
+                    let rel = (y - top_chrome_h) / available_h;
+                    this.editor_split_ratio = rel.clamp(0.20, 0.80);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.resizing_split {
+                        this.resizing_split = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &ExecuteSql, window, cx| {
                 this.trigger_execute(false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FormatSql, window, cx| {
                 this.format_sql(window, cx);
             }))
-            .child(toolbar)
+            .children(inline_toolbar)
             .child(split_body)
             .child(self.param_modal.clone())
             .child(self.export_modal.clone())
