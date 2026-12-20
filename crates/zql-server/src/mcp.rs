@@ -1,11 +1,14 @@
 use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use std::convert::Infallible;
+use std::path::{Path, PathBuf};
 use zql_core::{
     CellValue, ConnectionRequest, DbType, DriverMode, Environment, ErrorCode, ExecutionGuard,
     McpAccessLevel, ZqlError, ZqlResult, SchemaObjectKind, ScriptEofAction, ScriptTransactionMode,
@@ -15,7 +18,7 @@ use zql_dialects::{SqlClassifier, SqlSplitter};
 use zql_engine::{
     QueryExportRequest, SqlExecuteRequest, SqlPageRequest, TableDataRequest, TestConnectionRequest,
 };
-use zql_store::{McpAgentRecord, McpSettings, SqlFileExecutionRecord};
+use zql_store::{McpAgentRecord, McpSettings, NewAuditEvent, SqlFileExecutionRecord};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -26,14 +29,18 @@ use tokio_util::sync::CancellationToken;
 use crate::api::{BackgroundScriptSpec, parse_export_format, spawn_background_script};
 use crate::auth::{ServerState, extract_bearer_token};
 use crate::lifecycle::SERVER_VERSION;
+use crate::security::append_audit_with_context;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub const MCP_SESSION_HEADER: &str = "mcp-session-id";
+const MCP_EXPORT_MAX_ROWS: usize = 100_000;
 
 pub fn mcp_router() -> Router<ServerState> {
     Router::new().route(
         "/mcp",
-        post(handle_mcp_post).delete(handle_mcp_delete),
+        post(handle_mcp_post)
+            .get(handle_mcp_get)
+            .delete(handle_mcp_delete),
     )
 }
 
@@ -152,6 +159,81 @@ fn require_mcp_session<'a>(
         .mcp_sessions
         .touch(sid, &agent.agent_id, settings.session_ttl_minutes)?;
     Ok(sid)
+}
+
+async fn handle_mcp_get(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Response {
+    let (agent, settings) = match authenticate_mcp(&state, &headers) {
+        Ok(pair) => pair,
+        Err(err) => return mcp_http_error(err),
+    };
+    let accept = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !accept.to_ascii_lowercase().contains("text/event-stream") {
+        let mut resp = (
+            StatusCode::METHOD_NOT_ALLOWED,
+            Json(json!({
+                "code": "METHOD_NOT_ALLOWED",
+                "message": "GET /mcp 仅支持 Accept: text/event-stream 的 SSE 会话流协商，普通 JSON-RPC 请求请使用 POST /mcp。",
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+            })),
+        )
+            .into_response();
+        resp.headers_mut().insert(
+            header::ALLOW,
+            HeaderValue::from_static("GET, POST, DELETE"),
+        );
+        return resp;
+    }
+
+    let session_hdr = headers
+        .get(MCP_SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Err(err) = require_mcp_session(&state, &agent, &settings, &session_hdr) {
+        return mcp_http_error(err);
+    }
+
+    let shutdown = state.shutdown_token.clone();
+    let deadline = tokio::time::Instant::now() + state.sse_max_duration;
+    let init_data = json!({
+        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "agentId": agent.agent_id,
+        "sessionId": session_hdr,
+    })
+    .to_string();
+
+    let first = futures::stream::once(async move {
+        Ok::<Event, Infallible>(Event::default().event("ready").data(init_data))
+    });
+    let rest = futures::stream::unfold((shutdown, deadline, false), |(shutdown, deadline, done)| async move {
+        if done {
+            return None;
+        }
+        tokio::select! {
+            _ = shutdown.cancelled() => None,
+            _ = tokio::time::sleep_until(deadline) => {
+                let ev = Event::default().event("timeout").data(
+                    json!({"reason":"stream_timeout","reconnect":true}).to_string()
+                );
+                Some((Ok::<Event, Infallible>(ev), (shutdown, deadline, true)))
+            }
+        }
+    });
+    let stream = futures::StreamExt::chain(first, rest);
+    Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keep-alive"),
+        )
+        .into_response()
 }
 
 async fn handle_mcp_delete(
@@ -281,6 +363,7 @@ async fn handle_mcp_post(
                 .await
                 .insert(req_key.clone(), cancel.clone());
 
+            let started = Instant::now();
             let outcome = dispatch_mcp_tool(
                 &state,
                 &agent,
@@ -292,6 +375,33 @@ async fn handle_mcp_post(
             )
             .await;
             state.mcp_inflight.lock().await.remove(&req_key);
+
+            let elapsed_ms = started.elapsed().as_millis();
+            let audit_conn_id = args.get("connectionId").and_then(Value::as_i64).or_else(|| {
+                outcome
+                    .as_ref()
+                    .ok()
+                    .and_then(|v| v.get("connectionId"))
+                    .and_then(Value::as_i64)
+            });
+            let detail = match &outcome {
+                Ok(_) => format!("tool={tool_name}, status=OK, elapsedMs={elapsed_ms}"),
+                Err(err) => format!(
+                    "tool={tool_name}, status=ERROR, code={}, elapsedMs={elapsed_ms}",
+                    err.code.as_str()
+                ),
+            };
+            let _ = append_audit_with_context(
+                &state.services.store,
+                NewAuditEvent {
+                    actor: format!("mcp:{}", agent.agent_id),
+                    action: "MCP_TOOL_CALL".into(),
+                    connection_id: audit_conn_id,
+                    target: Some(format!("mcp:{tool_name}")),
+                    detail: Some(detail),
+                    ..Default::default()
+                },
+            );
 
             let tool_result = match outcome {
                 Ok(structured) => {
@@ -392,6 +502,62 @@ fn require_connection_management(agent: &McpAgentRecord) -> ZqlResult<()> {
         return Err(ZqlError::forbidden(
             ErrorCode::ConnectionManagementDenied,
             format!("MCP 代理「{}」未开启连接管理权限。", agent.agent_id),
+        ));
+    }
+    Ok(())
+}
+
+/// Prevent MCP agents from creating, updating, or probing connections pointing at ZQL's own
+/// internal SQLite metadata database (`<ZQL_HOME>/data/zql.db`) or secrets directory.
+fn reject_self_metadata_url(state: &ServerState, jdbc_url: &str) -> ZqlResult<()> {
+    let trimmed = jdbc_url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let raw_path = if let Some(rest) = lower.strip_prefix("jdbc:sqlite:") {
+        &trimmed[trimmed.len() - rest.len()..]
+    } else if let Some(rest) = lower.strip_prefix("sqlite://") {
+        &trimmed[trimmed.len() - rest.len()..]
+    } else if let Some(rest) = lower.strip_prefix("sqlite:") {
+        &trimmed[trimmed.len() - rest.len()..]
+    } else {
+        return Ok(());
+    };
+    let path_without_scheme = raw_path
+        .strip_prefix("file:")
+        .unwrap_or(raw_path)
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if path_without_scheme.is_empty() || path_without_scheme.eq_ignore_ascii_case(":memory:") {
+        return Ok(());
+    }
+    let home = state.services.store.home();
+    let db_path = home.db_path();
+    let data_dir = db_path.parent().map(Path::to_path_buf);
+    let secrets_dir = home.root().join("secrets");
+
+    let candidate = PathBuf::from(path_without_scheme);
+    let resolved = std::fs::canonicalize(&candidate).unwrap_or_else(|_| {
+        if let Some(parent) = candidate.parent()
+            && let Some(file_name) = candidate.file_name()
+            && let Ok(canon_parent) = std::fs::canonicalize(parent)
+        {
+            return canon_parent.join(file_name);
+        }
+        candidate.clone()
+    });
+
+    let canon_db = std::fs::canonicalize(&db_path).unwrap_or(db_path);
+    let canon_data = data_dir.map(|d| std::fs::canonicalize(&d).unwrap_or(d));
+    let canon_secrets = std::fs::canonicalize(&secrets_dir).unwrap_or(secrets_dir);
+
+    if resolved == canon_db
+        || canon_data.as_ref().is_some_and(|d| resolved.starts_with(d))
+        || resolved.starts_with(&canon_secrets)
+    {
+        return Err(ZqlError::forbidden(
+            ErrorCode::AccessDenied,
+            "禁止通过 MCP 连接 ZQL 应用自身的内部元数据库或密钥目录。",
         ));
     }
     Ok(())
@@ -862,8 +1028,8 @@ async fn dispatch_mcp_tool(
             let format = parse_export_format(fmt_raw)?;
             let profile = require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
             let max_rows = opt_usize(args, "maxRows")
-                .unwrap_or(settings.default_query_rows.max(1) as usize)
-                .clamp(1, settings.max_query_rows.max(1) as usize);
+                .unwrap_or(MCP_EXPORT_MAX_ROWS)
+                .clamp(1, MCP_EXPORT_MAX_ROWS);
             let prod_confirm = if profile.environment == Environment::Prod && agent.allow_production {
                 Some(profile.name.clone())
             } else {
@@ -1085,10 +1251,10 @@ async fn dispatch_mcp_tool(
 
             let tx_mode = match tx_mode_raw.to_ascii_uppercase().as_str() {
                 "SCRIPT" => ScriptTransactionMode::Script,
-                "AUTOCOMMIT" => ScriptTransactionMode::Autocommit,
+                "AUTOCOMMIT" | "BATCH" => ScriptTransactionMode::Autocommit,
                 other => {
                     return Err(ZqlError::bad_request(format!(
-                        "无效的 transactionMode「{other}」（支持 AUTOCOMMIT | SCRIPT）。"
+                        "无效的 transactionMode「{other}」（支持 AUTOCOMMIT | BATCH | SCRIPT）。"
                     )));
                 }
             };
@@ -1126,7 +1292,7 @@ async fn dispatch_mcp_tool(
         "db_list_script_tasks" => {
             let conn_id = arg_i64(args, "connectionId")?;
             require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
-            let active_only = opt_bool(args, "activeOnly").unwrap_or(false);
+            let active_only = opt_bool(args, "activeOnly").unwrap_or(true);
             let page = opt_usize(args, "page").unwrap_or(0);
             let page_size = opt_usize(args, "pageSize")
                 .unwrap_or(settings.metadata_page_size.max(1) as usize)
@@ -1136,6 +1302,8 @@ async fn dispatch_mcp_tool(
                 .services
                 .store
                 .list_sql_file_executions(Some(conn_id), 1000)?;
+            // 严格归属隔离：仅返回当前 MCP 代理提交的脚本任务
+            all.retain(|r| r.owner_agent_id.as_deref() == Some(agent.agent_id.as_str()));
             if active_only {
                 all.retain(|r| r.status.eq_ignore_ascii_case("RUNNING") || r.status.eq_ignore_ascii_case("QUEUED"));
             }
@@ -1169,6 +1337,15 @@ async fn dispatch_mcp_tool(
 
             let mut rec = state.services.store.get_sql_file_execution(task_id)?;
             require_connection_level(state, agent, rec.connection_id, McpAccessLevel::ReadOnly)?;
+            if rec.owner_agent_id.as_deref() != Some(agent.agent_id.as_str()) {
+                return Err(ZqlError::forbidden(
+                    ErrorCode::AccessDenied,
+                    format!(
+                        "MCP 代理「{}」无权查询非本代理提交的脚本任务 #{task_id}。",
+                        agent.agent_id
+                    ),
+                ));
+            }
 
             if wait_secs > 0 && !is_script_terminal(&rec.status) {
                 let deadline = Instant::now() + Duration::from_secs(wait_secs);
@@ -1231,16 +1408,12 @@ async fn dispatch_mcp_tool(
         "db_test_connection" => {
             require_connection_management(agent)?;
             let resp = if let Some(conn_id) = args.get("connectionId").and_then(Value::as_i64) {
-                let profile = state.services.engine.get_connection(conn_id)?;
-                if profile.environment == Environment::Prod && !agent.allow_production {
-                    return Err(ZqlError::forbidden(
-                        ErrorCode::ProductionAccessDenied,
-                        "禁止测试未授权的生产连接。",
-                    ));
-                }
+                let _profile =
+                    require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
                 state.services.engine.test_saved_connection(conn_id).await?
             } else {
                 let jdbc_url = arg_str(args, "jdbcUrl")?;
+                reject_self_metadata_url(state, jdbc_url)?;
                 let db_type = match opt_str(args, "dbType") {
                     Some(raw) => DbType::from_str(raw)
                         .map_err(|_| ZqlError::bad_request(format!("不支持的 dbType「{raw}」。")))?,
@@ -1289,6 +1462,7 @@ async fn dispatch_mcp_tool(
             let name = arg_str(args, "name")?;
             let db_type_raw = arg_str(args, "dbType")?;
             let jdbc_url = arg_str(args, "jdbcUrl")?;
+            reject_self_metadata_url(state, jdbc_url)?;
             let db_type = DbType::from_str(db_type_raw)
                 .map_err(|_| ZqlError::bad_request(format!("不支持的 dbType「{db_type_raw}」。")))?;
             let environment = opt_str(args, "environment")
@@ -1345,12 +1519,8 @@ async fn dispatch_mcp_tool(
                     .iter()
                     .map(|g| (g.connection_id, g.access_level))
                     .collect();
-                let level = if readonly {
-                    McpAccessLevel::ReadOnly
-                } else {
-                    McpAccessLevel::Full
-                };
-                grants.push((created.id, level));
+                // 安全红线：autoGrant 无论 readonly 如何均仅授予 READ_ONLY，绝不自动提权 FULL
+                grants.push((created.id, McpAccessLevel::ReadOnly));
                 let _ = state
                     .services
                     .store
@@ -1376,11 +1546,44 @@ async fn dispatch_mcp_tool(
         "db_update_connection" => {
             require_connection_management(agent)?;
             let conn_id = arg_i64(args, "connectionId")?;
-            let existing = state.services.engine.get_connection(conn_id)?;
+            let existing =
+                require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
             let next_env = opt_str(args, "environment")
                 .map(parse_env)
                 .transpose()?
                 .unwrap_or(existing.environment);
+            let next_readonly = opt_bool(args, "readonly").unwrap_or(existing.readonly);
+
+            // 禁止通过 MCP 降级只读或生产环境保护
+            if existing.readonly && !next_readonly {
+                return Err(ZqlError::forbidden(
+                    ErrorCode::AccessDenied,
+                    "MCP 禁止将只读连接修改为可写连接。",
+                ));
+            }
+            if existing.environment == Environment::Prod && next_env != Environment::Prod {
+                return Err(ZqlError::forbidden(
+                    ErrorCode::AccessDenied,
+                    "MCP 禁止将生产环境连接降级为非生产环境。",
+                ));
+            }
+
+            let next_url = opt_str(args, "jdbcUrl")
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| existing.jdbc_url.clone());
+            let next_username = opt_str(args, "username")
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| existing.username.clone());
+            reject_self_metadata_url(state, &next_url)?;
+
+            let url_changed = next_url != existing.jdbc_url;
+            let user_changed = next_username != existing.username;
+            if (url_changed || user_changed) && args.get("password").and_then(Value::as_str).is_none() {
+                return Err(ZqlError::bad_request(
+                    "通过 MCP 修改 jdbcUrl 或 username 时必须重新提供 password。",
+                ));
+            }
+
             let next_name = opt_str(args, "name")
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| existing.name.clone());
@@ -1426,15 +1629,11 @@ async fn dispatch_mcp_tool(
             let req = ConnectionRequest {
                 name: next_name,
                 db_type: next_db_type,
-                jdbc_url: opt_str(args, "jdbcUrl")
-                    .map(ToOwned::to_owned)
-                    .unwrap_or(existing.jdbc_url),
-                username: opt_str(args, "username")
-                    .map(ToOwned::to_owned)
-                    .unwrap_or(existing.username),
+                jdbc_url: next_url,
+                username: next_username,
                 password: opt_str(args, "password").map(ToOwned::to_owned),
                 environment: next_env,
-                readonly: opt_bool(args, "readonly").unwrap_or(existing.readonly),
+                readonly: next_readonly,
                 driver_mode: next_driver_mode,
                 group_name: opt_str(args, "groupName")
                     .map(ToOwned::to_owned)
@@ -1476,13 +1675,8 @@ async fn dispatch_mcp_tool(
             require_connection_management(agent)?;
             let conn_id = arg_i64(args, "connectionId")?;
             let confirm_name = arg_str(args, "confirmName")?;
-            let existing = state.services.engine.get_connection(conn_id)?;
-            if existing.environment == Environment::Prod && !agent.allow_production {
-                return Err(ZqlError::forbidden(
-                    ErrorCode::ProductionAccessDenied,
-                    "当前 MCP 代理禁止删除生产环境连接。",
-                ));
-            }
+            let existing =
+                require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
             if confirm_name != existing.name {
                 return Err(ZqlError::conflict(
                     ErrorCode::DeleteConfirmationRequired,
@@ -1513,6 +1707,10 @@ async fn dispatch_mcp_tool(
 }
 
 fn serialize_mcp_script_task(r: &SqlFileExecutionRecord) -> Value {
+    let compilation_errors = match r.compilation_errors.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => Value::Null,
+        Some(raw) => serde_json::from_str::<Value>(raw).unwrap_or_else(|_| Value::String(raw.to_string())),
+    };
     json!({
         "taskId": r.id,
         "connectionId": r.connection_id,
@@ -1526,6 +1724,7 @@ fn serialize_mcp_script_task(r: &SqlFileExecutionRecord) -> Value {
         "failedStartLine": r.failed_start_line,
         "failedEndLine": r.failed_end_line,
         "failedSql": r.failed_sql,
+        "compilationErrors": compilation_errors,
         "message": r.message,
         "cancelRequested": r.cancel_requested,
         "startedAt": r.started_at,
@@ -1612,7 +1811,21 @@ fn infer_db_type_from_url(url: &str) -> DbType {
 // Exact 20 MCP Tool Definitions (`tools/list`)
 // ---------------------------------------------------------------------------
 
-fn tool_def(name: &str, description: &str, required: &[&str], props: Value) -> Value {
+struct ToolHints {
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+    open_world: bool,
+}
+
+fn tool_def(
+    name: &str,
+    description: &str,
+    required: &[&str],
+    props: Value,
+    hints: ToolHints,
+    output_props: Value,
+) -> Value {
     let mut schema = Map::new();
     schema.insert("type".into(), json!("object"));
     schema.insert("properties".into(), props);
@@ -1621,10 +1834,70 @@ fn tool_def(name: &str, description: &str, required: &[&str], props: Value) -> V
         "name": name,
         "description": description,
         "inputSchema": Value::Object(schema),
+        "annotations": {
+            "readOnlyHint": hints.read_only,
+            "destructiveHint": hints.destructive,
+            "idempotentHint": hints.idempotent,
+            "openWorldHint": hints.open_world,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": output_props,
+        },
     })
 }
 
-/// Complete catalog of all 20 ZQL MCP tools matching `docs/ARCHITECTURE.md` §6.2.
+const RO_HINTS: ToolHints = ToolHints {
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    open_world: false,
+};
+
+const WRITE_HINTS: ToolHints = ToolHints {
+    read_only: false,
+    destructive: true,
+    idempotent: false,
+    open_world: false,
+};
+
+const MUTATE_IDEM_HINTS: ToolHints = ToolHints {
+    read_only: false,
+    destructive: false,
+    idempotent: true,
+    open_world: false,
+};
+
+const DESTRUCTIVE_IDEM_HINTS: ToolHints = ToolHints {
+    read_only: false,
+    destructive: true,
+    idempotent: true,
+    open_world: false,
+};
+
+fn script_task_output_props() -> Value {
+    json!({
+        "taskId": { "type": "integer" },
+        "connectionId": { "type": "integer" },
+        "connectionName": { "type": "string" },
+        "status": { "type": "string" },
+        "phase": { "type": ["string", "null"] },
+        "transactionMode": { "type": "string" },
+        "endOfFileAction": { "type": "string" },
+        "statementTotal": { "type": "integer" },
+        "statementDone": { "type": "integer" },
+        "failedStartLine": { "type": ["integer", "null"] },
+        "failedEndLine": { "type": ["integer", "null"] },
+        "failedSql": { "type": ["string", "null"] },
+        "compilationErrors": {},
+        "message": { "type": ["string", "null"] },
+        "cancelRequested": { "type": "boolean" },
+        "startedAt": { "type": ["string", "null"] },
+        "finishedAt": { "type": ["string", "null"] }
+    })
+}
+
+/// Complete catalog of all 20 ZQL MCP tools matching `docs/architecture.md` §5.3.
 pub fn mcp_tool_definitions() -> Vec<Value> {
     vec![
         tool_def(
@@ -1632,6 +1905,14 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
             "List database connections accessible to the authenticated MCP agent.",
             &[],
             json!({}),
+            RO_HINTS,
+            json!({
+                "agentId": { "type": "string" },
+                "allowProduction": { "type": "boolean" },
+                "allowConnectionManagement": { "type": "boolean" },
+                "connections": { "type": "array" },
+                "total": { "type": "integer" }
+            }),
         ),
         tool_def(
             "db_list_namespaces",
@@ -1642,6 +1923,16 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "keyword": { "type": "string" },
                 "page": { "type": "integer" },
                 "pageSize": { "type": "integer" }
+            }),
+            RO_HINTS,
+            json!({
+                "connectionId": { "type": "integer" },
+                "currentSchema": { "type": ["string", "null"] },
+                "namespaces": { "type": "array" },
+                "total": { "type": "integer" },
+                "page": { "type": "integer" },
+                "pageSize": { "type": "integer" },
+                "hasMore": { "type": "boolean" }
             }),
         ),
         tool_def(
@@ -1655,6 +1946,17 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "page": { "type": "integer" },
                 "pageSize": { "type": "integer" }
             }),
+            RO_HINTS,
+            json!({
+                "connectionId": { "type": "integer" },
+                "schemaName": { "type": ["string", "null"] },
+                "keyword": { "type": ["string", "null"] },
+                "objects": { "type": "array" },
+                "total": { "type": "integer" },
+                "page": { "type": "integer" },
+                "pageSize": { "type": "integer" },
+                "hasMore": { "type": "boolean" }
+            }),
         ),
         tool_def(
             "db_describe_object",
@@ -1665,6 +1967,20 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "objectName": { "type": "string" },
                 "schemaName": { "type": "string" }
             }),
+            RO_HINTS,
+            json!({
+                "connectionId": { "type": "integer" },
+                "schemaName": { "type": ["string", "null"] },
+                "name": { "type": "string" },
+                "objectType": { "type": "string" },
+                "remarks": { "type": ["string", "null"] },
+                "primaryKeys": { "type": "array" },
+                "columns": { "type": "array" },
+                "indexes": { "type": "array" },
+                "foreignKeys": { "type": "array" },
+                "incomingForeignKeys": { "type": "array" },
+                "structureVersion": { "type": "string" }
+            }),
         ),
         tool_def(
             "db_get_object_ddl",
@@ -1674,6 +1990,13 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "connectionId": { "type": "integer" },
                 "objectName": { "type": "string" },
                 "schemaName": { "type": "string" }
+            }),
+            RO_HINTS,
+            json!({
+                "connectionId": { "type": "integer" },
+                "schemaName": { "type": ["string", "null"] },
+                "objectName": { "type": "string" },
+                "ddl": { "type": "string" }
             }),
         ),
         tool_def(
@@ -1689,6 +2012,21 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "filters": { "type": "array" },
                 "sorts": { "type": "array" }
             }),
+            RO_HINTS,
+            json!({
+                "connectionId": { "type": "integer" },
+                "schemaName": { "type": ["string", "null"] },
+                "tableName": { "type": "string" },
+                "columns": { "type": "array" },
+                "rows": { "type": "array" },
+                "primaryKeys": { "type": "array" },
+                "nextCursor": { "type": ["string", "null"] },
+                "prevCursor": { "type": ["string", "null"] },
+                "hasMore": { "type": "boolean" },
+                "truncated": { "type": "boolean" },
+                "truncationReason": { "type": ["string", "null"] },
+                "elapsedMs": { "type": "integer" }
+            }),
         ),
         tool_def(
             "db_query",
@@ -1701,6 +2039,20 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "maxRows": { "type": "integer" },
                 "offset": { "type": "integer" }
             }),
+            RO_HINTS,
+            json!({
+                "connectionId": { "type": "integer" },
+                "columns": { "type": "array" },
+                "rows": { "type": "array" },
+                "rowCount": { "type": "integer" },
+                "offset": { "type": "integer" },
+                "maxRows": { "type": "integer" },
+                "hasMore": { "type": "boolean" },
+                "truncated": { "type": "boolean" },
+                "truncationReason": { "type": ["string", "null"] },
+                "elapsedMs": { "type": "integer" },
+                "warnings": { "type": "array" }
+            }),
         ),
         tool_def(
             "db_explain",
@@ -1710,6 +2062,16 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "connectionId": { "type": "integer" },
                 "query": { "type": "string" },
                 "schemaName": { "type": "string" }
+            }),
+            RO_HINTS,
+            json!({
+                "connectionId": { "type": "integer" },
+                "columns": { "type": "array" },
+                "rows": { "type": "array" },
+                "insights": { "type": "array" },
+                "truncated": { "type": "boolean" },
+                "truncationReason": { "type": ["string", "null"] },
+                "elapsedMs": { "type": "integer" }
             }),
         ),
         tool_def(
@@ -1723,6 +2085,17 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "schemaName": { "type": "string" },
                 "maxRows": { "type": "integer" },
                 "targetTableName": { "type": "string" }
+            }),
+            RO_HINTS,
+            json!({
+                "connectionId": { "type": "integer" },
+                "format": { "type": "string" },
+                "fileName": { "type": "string" },
+                "contentType": { "type": "string" },
+                "encoding": { "type": "string" },
+                "byteLength": { "type": "integer" },
+                "rowCount": { "type": "integer" },
+                "content": { "type": "string" }
             }),
         ),
         tool_def(
@@ -1738,6 +2111,17 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "page": { "type": "integer" },
                 "pageSize": { "type": "integer" }
             }),
+            RO_HINTS,
+            json!({
+                "connectionId": { "type": "integer" },
+                "kind": { "type": "string" },
+                "schemaName": { "type": ["string", "null"] },
+                "items": { "type": "array" },
+                "total": { "type": "integer" },
+                "page": { "type": "integer" },
+                "pageSize": { "type": "integer" },
+                "hasMore": { "type": "boolean" }
+            }),
         ),
         tool_def(
             "db_get_schema_object",
@@ -1749,6 +2133,21 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "sourceOffset": { "type": "integer" },
                 "sourceMaxChars": { "type": "integer" },
                 "expectedSourceVersion": { "type": "string" }
+            }),
+            RO_HINTS,
+            json!({
+                "connectionId": { "type": "integer" },
+                "objectKey": { "type": "string" },
+                "kind": { "type": "string" },
+                "schemaName": { "type": ["string", "null"] },
+                "name": { "type": "string" },
+                "source": { "type": "string" },
+                "sourceOffset": { "type": "integer" },
+                "sourceTotalChars": { "type": "integer" },
+                "sourceHasMore": { "type": "boolean" },
+                "sourceVersion": { "type": "string" },
+                "compilationErrors": { "type": "array" },
+                "dependencies": { "type": "array" }
             }),
         ),
         tool_def(
@@ -1762,23 +2161,37 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "productionConfirmation": { "type": "string" },
                 "unscopedMutationConfirmed": { "type": "boolean" }
             }),
+            WRITE_HINTS,
+            json!({
+                "connectionId": { "type": "integer" },
+                "columns": { "type": "array" },
+                "rows": { "type": "array" },
+                "affectedRows": { "type": "integer" },
+                "elapsedMs": { "type": "integer" },
+                "truncated": { "type": "boolean" },
+                "truncationReason": { "type": ["string", "null"] },
+                "warnings": { "type": "array" },
+                "compilationErrors": { "type": "array" }
+            }),
         ),
         tool_def(
             "db_execute_script",
-            "Submit a multi-statement background SQL script with AUTOCOMMIT or SCRIPT transaction mode.",
+            "Submit a multi-statement background SQL script with AUTOCOMMIT, BATCH, or SCRIPT transaction mode.",
             &["connectionId", "script", "transactionMode", "endOfFileAction"],
             json!({
                 "connectionId": { "type": "integer" },
                 "script": { "type": "string" },
-                "transactionMode": { "type": "string" },
-                "endOfFileAction": { "type": "string" },
+                "transactionMode": { "type": "string", "enum": ["AUTOCOMMIT", "BATCH", "SCRIPT"] },
+                "endOfFileAction": { "type": "string", "enum": ["COMMIT", "ROLLBACK"] },
                 "productionConfirmation": { "type": "string" },
                 "unscopedMutationConfirmed": { "type": "boolean" }
             }),
+            WRITE_HINTS,
+            script_task_output_props(),
         ),
         tool_def(
             "db_list_script_tasks",
-            "List background SQL script tasks for a connection.",
+            "List background SQL script tasks owned by the current MCP agent for a connection.",
             &["connectionId"],
             json!({
                 "connectionId": { "type": "integer" },
@@ -1786,27 +2199,40 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "page": { "type": "integer" },
                 "pageSize": { "type": "integer" }
             }),
+            RO_HINTS,
+            json!({
+                "connectionId": { "type": "integer" },
+                "tasks": { "type": "array" },
+                "total": { "type": "integer" },
+                "page": { "type": "integer" },
+                "pageSize": { "type": "integer" },
+                "hasMore": { "type": "boolean" }
+            }),
         ),
         tool_def(
             "db_script_status",
-            "Inspect background SQL script status with optional long-polling (waitSeconds <= 60).",
+            "Inspect background SQL script status owned by the current MCP agent with optional long-polling (waitSeconds <= 60).",
             &["taskId"],
             json!({
                 "taskId": { "type": "integer" },
                 "waitSeconds": { "type": "integer" }
             }),
+            RO_HINTS,
+            script_task_output_props(),
         ),
         tool_def(
             "db_cancel_script",
-            "Request cancellation of a running background SQL script task.",
+            "Request cancellation of a running background SQL script task owned by the current MCP agent.",
             &["taskId"],
             json!({
                 "taskId": { "type": "integer" }
             }),
+            MUTATE_IDEM_HINTS,
+            script_task_output_props(),
         ),
         tool_def(
             "db_test_connection",
-            "Test a saved connection by connectionId or a draft connection by jdbcUrl.",
+            "Test an authorized saved connection by connectionId or a draft connection by jdbcUrl.",
             &[],
             json!({
                 "connectionId": { "type": "integer" },
@@ -1817,10 +2243,22 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "password": { "type": "string" },
                 "environment": { "type": "string" }
             }),
+            ToolHints {
+                read_only: true,
+                destructive: false,
+                idempotent: true,
+                open_world: true,
+            },
+            json!({
+                "ok": { "type": "boolean" },
+                "elapsedMs": { "type": "integer" },
+                "message": { "type": "string" },
+                "serverInfo": {}
+            }),
         ),
         tool_def(
             "db_create_connection",
-            "Create a new database connection (requires allowConnectionManagement).",
+            "Create a new database connection (requires allowConnectionManagement; autoGrant grants READ_ONLY).",
             &["name", "dbType", "jdbcUrl"],
             json!({
                 "name": { "type": "string" },
@@ -1838,10 +2276,29 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "autoGrant": { "type": "boolean" },
                 "productionConfirmation": { "type": "string" }
             }),
+            ToolHints {
+                read_only: false,
+                destructive: false,
+                idempotent: false,
+                open_world: false,
+            },
+            json!({
+                "connectionId": { "type": "integer" },
+                "name": { "type": "string" },
+                "dbType": { "type": "string" },
+                "driverMode": { "type": "string" },
+                "jdbcUrl": { "type": "string" },
+                "environment": { "type": "string" },
+                "readonly": { "type": "boolean" },
+                "defaultSchema": { "type": ["string", "null"] },
+                "groupName": { "type": ["string", "null"] },
+                "description": { "type": ["string", "null"] },
+                "autoGranted": { "type": "boolean" }
+            }),
         ),
         tool_def(
             "db_update_connection",
-            "Update an existing database connection (requires allowConnectionManagement).",
+            "Update an authorized existing database connection (requires allowConnectionManagement).",
             &["connectionId"],
             json!({
                 "connectionId": { "type": "integer" },
@@ -1859,14 +2316,33 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "description": { "type": "string" },
                 "productionConfirmation": { "type": "string" }
             }),
+            MUTATE_IDEM_HINTS,
+            json!({
+                "connectionId": { "type": "integer" },
+                "name": { "type": "string" },
+                "dbType": { "type": "string" },
+                "driverMode": { "type": "string" },
+                "jdbcUrl": { "type": "string" },
+                "environment": { "type": "string" },
+                "readonly": { "type": "boolean" },
+                "defaultSchema": { "type": ["string", "null"] },
+                "groupName": { "type": ["string", "null"] },
+                "description": { "type": ["string", "null"] }
+            }),
         ),
         tool_def(
             "db_delete_connection",
-            "Delete a database connection with exact confirmName confirmation.",
+            "Delete an authorized database connection with exact confirmName confirmation.",
             &["connectionId", "confirmName"],
             json!({
                 "connectionId": { "type": "integer" },
                 "confirmName": { "type": "string" }
+            }),
+            DESTRUCTIVE_IDEM_HINTS,
+            json!({
+                "deleted": { "type": "boolean" },
+                "connectionId": { "type": "integer" },
+                "name": { "type": "string" }
             }),
         ),
     ]

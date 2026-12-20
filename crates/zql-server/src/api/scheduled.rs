@@ -21,12 +21,11 @@ pub(super) async fn get_scheduled_queries(
     let records: Vec<_> = records
         .into_iter()
         .filter(|record| {
-            ctx.require_permissions(
+            ctx.has_permissions(
                 &state.services.store,
                 record.connection_id,
                 &[Perm::Query, Perm::Export],
             )
-            .is_ok()
         })
         .map(|task| task_response(&task))
         .collect();
@@ -68,7 +67,11 @@ pub(super) async fn delete_scheduled_query(
         record.connection_id,
         &[Perm::Query, Perm::Export],
     )?;
-    state.services.store.delete_scheduled_query(id)?;
+    state
+        .services
+        .ops
+        .scheduled_query
+        .delete(id, &ctx.actor)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -281,7 +284,7 @@ fn exports_for(
     snap.items.into_iter().filter_map(|item|{
         let id=item.connection_id?;
         if item.kind!=OperationKind::ScheduledQuery || filter.is_some_and(|f| f!=id) ||
-            ctx.require_permissions(&state.services.store,id,&[Perm::Query,Perm::Export]).is_err(){return None}
+            !ctx.has_permissions(&state.services.store,id,&[Perm::Query,Perm::Export]){return None}
         let task_id=item.id.strip_prefix("sched_query:")?.parse::<i64>().ok()?;
         Some(json!({"taskId":task_id,"connectionId":id,"taskName":item.title,"startedAt":item.started_at,"status":item.status}))
     }).collect()

@@ -9,12 +9,15 @@ fn admin(state: &ServerState, headers: &HeaderMap, write: bool) -> ApiResult<Str
 }
 
 fn audit(state: &ServerState, actor: String, action: &str, agent: Option<&str>) {
-    let _ = state.services.store.append_audit_log(&NewAuditEvent {
-        actor,
-        action: action.into(),
-        target: agent.map(str::to_string),
-        ..Default::default()
-    });
+    let _ = crate::security::append_audit_with_context(
+        &state.services.store,
+        NewAuditEvent {
+            actor,
+            action: action.into(),
+            target: agent.map(str::to_string),
+            ..Default::default()
+        },
+    );
 }
 
 fn agent_view(agent: &McpAgentRecord) -> Value {

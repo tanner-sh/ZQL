@@ -2,19 +2,28 @@ use axum::Json;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
-use zql_core::{ConnectionPermission, ErrorCode, ZqlError, ZqlResult};
-use zql_ops::AppServices;
-use zql_store::{AppAccessTokenRecord, AppUserRecord, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use zql_core::{ConnectionPermission, ErrorCode, ZqlError, ZqlResult};
+use zql_ops::AppServices;
+use zql_store::{AppAccessTokenRecord, AppUserRecord, NewAuditEvent, Store};
+
+use crate::security::{
+    LoginRateLimiter, TrustedProxies, append_audit_with_context, cookie_secure_from_env,
+    current_audit_context,
+};
+use crate::web_static::static_dir_from_env;
 
 pub const SESSION_COOKIE_NAME: &str = "zql_session";
 pub const CSRF_HEADER_NAME: &str = "x-csrf-token";
 const DEFAULT_SESSION_TTL_HOURS: i64 = 12;
+pub const DEFAULT_MAX_SESSIONS: usize = 10_000;
+pub const DEFAULT_SSE_MAX_DURATION_SECS: u64 = 30 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -57,21 +66,47 @@ pub struct WebSession {
     pub expires_at: DateTime<Utc>,
 }
 
-#[derive(Default)]
 pub struct SessionStore {
     sessions: RwLock<HashMap<String, WebSession>>,
+    max_sessions: usize,
+}
+
+impl Default for SessionStore {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_MAX_SESSIONS)
+    }
 }
 
 impl SessionStore {
+    pub fn with_capacity(max_sessions: usize) -> Self {
+        Self {
+            sessions: RwLock::new(HashMap::new()),
+            max_sessions: max_sessions.max(1),
+        }
+    }
+
     pub fn create(&self, user: &AppUserRecord) -> WebSession {
+        let now = Utc::now();
         let session = WebSession {
             session_id: Uuid::new_v4().to_string(),
             user_id: user.id,
             issued_auth_version: user.auth_version,
             csrf_token: Uuid::new_v4().to_string(),
-            expires_at: Utc::now() + Duration::hours(DEFAULT_SESSION_TTL_HOURS),
+            expires_at: now + Duration::hours(DEFAULT_SESSION_TTL_HOURS),
         };
         if let Ok(mut guard) = self.sessions.write() {
+            guard.retain(|_, s| s.expires_at > now);
+            while guard.len() >= self.max_sessions {
+                if let Some(oldest_id) = guard
+                    .iter()
+                    .min_by_key(|(_, s)| s.expires_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_id);
+                } else {
+                    break;
+                }
+            }
             guard.insert(session.session_id.clone(), session.clone());
         }
         session
@@ -85,6 +120,12 @@ impl SessionStore {
         {
             return Some(sess.clone());
         }
+        // Lazy cleanup if expired
+        if let Ok(mut guard) = self.sessions.write()
+            && guard.get(session_id).is_some_and(|s| s.expires_at <= now)
+        {
+            guard.remove(session_id);
+        }
         None
     }
 
@@ -92,6 +133,25 @@ impl SessionStore {
         if let Ok(mut guard) = self.sessions.write() {
             guard.remove(session_id);
         }
+    }
+
+    pub fn prune_expired(&self) -> usize {
+        let now = Utc::now();
+        if let Ok(mut guard) = self.sessions.write() {
+            let before = guard.len();
+            guard.retain(|_, s| s.expires_at > now);
+            before.saturating_sub(guard.len())
+        } else {
+            0
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.sessions.read().map(|g| g.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -131,9 +191,10 @@ impl McpSessionStore {
     pub fn touch(&self, session_id: &str, agent_id: &str, ttl_minutes: i32) -> ZqlResult<()> {
         let ttl = Duration::minutes(i64::from(ttl_minutes.max(1)));
         let now = Utc::now();
-        let mut guard = self.sessions.write().map_err(|_| {
-            ZqlError::internal("MCP session store lock poisoned")
-        })?;
+        let mut guard = self
+            .sessions
+            .write()
+            .map_err(|_| ZqlError::internal("MCP session store lock poisoned"))?;
         guard.retain(|_, s| now - s.last_used_at <= ttl);
         let Some(sess) = guard.get_mut(session_id) else {
             return Err(ZqlError::new(
@@ -201,6 +262,22 @@ pub struct ServerState {
     pub script_op_ids: Arc<RwLock<HashMap<i64, String>>>,
     /// Maps in-flight server SQL `execution_id` -> owning `(connection_id, actor)` for cancel checks.
     pub execution_connections: Arc<RwLock<HashMap<String, TrackedExecution>>>,
+    /// Trusted proxy IP/CIDR list (`ZQL_TRUSTED_PROXIES`).
+    pub trusted_proxies: Arc<TrustedProxies>,
+    /// Dual-dimension login brute-force limiter.
+    pub login_limiter: Arc<LoginRateLimiter>,
+    /// Whether `Set-Cookie` includes the `Secure` attribute (`ZQL_COOKIE_SECURE`).
+    pub cookie_secure: bool,
+    /// Optional custom static frontend directory for `ServerMode::Web`.
+    pub static_dir: Option<PathBuf>,
+    /// Global server shutdown cancellation token (closes all active SSE streams).
+    pub shutdown_token: CancellationToken,
+    /// Max lifetime of a single SSE stream before sending reconnect hint (default 30 min).
+    pub sse_max_duration: std::time::Duration,
+    /// In-flight SQL file IDs currently being claimed/started (prevents concurrent double-start).
+    pub(crate) claiming_sql_files: Arc<StdMutex<HashSet<i64>>>,
+    /// SQL file IDs currently synchronizing `sql_command_log` right after `execute_existing`.
+    pub(crate) finalizing_sql_files: Arc<StdMutex<HashSet<i64>>>,
 }
 
 impl ServerState {
@@ -217,6 +294,14 @@ impl ServerState {
             restore_plans: Default::default(),
             script_op_ids: Arc::new(RwLock::new(HashMap::new())),
             execution_connections: Arc::new(RwLock::new(HashMap::new())),
+            trusted_proxies: Arc::new(TrustedProxies::from_env()),
+            login_limiter: Arc::new(LoginRateLimiter::default()),
+            cookie_secure: cookie_secure_from_env(),
+            static_dir: static_dir_from_env(),
+            shutdown_token: CancellationToken::new(),
+            sse_max_duration: std::time::Duration::from_secs(DEFAULT_SSE_MAX_DURATION_SECS),
+            claiming_sql_files: Arc::new(StdMutex::new(HashSet::new())),
+            finalizing_sql_files: Arc::new(StdMutex::new(HashSet::new())),
         }
     }
 
@@ -250,7 +335,7 @@ impl ServerState {
 }
 
 /// Authenticated caller context resolved from request headers/cookies.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AuthContext {
     pub authenticated: bool,
     pub auth_type: String,
@@ -259,25 +344,125 @@ pub struct AuthContext {
     pub pat: Option<AppAccessTokenRecord>,
     pub session_id: Option<String>,
     pub csrf_token: Option<String>,
+    pub(crate) store: Option<Arc<Store>>,
+}
+
+impl std::fmt::Debug for AuthContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthContext")
+            .field("authenticated", &self.authenticated)
+            .field("auth_type", &self.auth_type)
+            .field("actor", &self.actor)
+            .field("user", &self.user)
+            .field("pat", &self.pat)
+            .field("session_id", &self.session_id)
+            .field("has_csrf", &self.csrf_token.is_some())
+            .finish()
+    }
 }
 
 impl AuthContext {
     /// 客户端可复用执行编号，取消范围限定到原会话或原令牌。
     pub(crate) fn execution_key(&self, id: &str) -> String {
         let scope = serde_json::json!([
-            self.auth_type, self.actor, self.session_id,
-            self.user.as_ref().map(|u|u.id), self.pat.as_ref().map(|p|&p.id), id,
+            self.auth_type,
+            self.actor,
+            self.session_id,
+            self.user.as_ref().map(|u| u.id),
+            self.pat.as_ref().map(|p| &p.id),
+            id,
         ]);
-        format!("http:{}",zql_store::CryptoService::sha256_hex(scope.to_string().as_bytes()))
+        format!(
+            "http:{}",
+            zql_store::CryptoService::sha256_hex(scope.to_string().as_bytes())
+        )
     }
 
+    fn audit_auth_denied(&self, store: Option<&Store>, target: &str, detail: &str) {
+        if let Some(store) = store.or(self.store.as_deref()) {
+            let _ = append_audit_with_context(
+                store,
+                NewAuditEvent {
+                    actor: self.actor.clone(),
+                    action: "AUTHORIZATION_DENIED".into(),
+                    connection_id: None,
+                    target: Some(target.to_string()),
+                    detail: Some(detail.to_string()),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    fn audit_conn_denied(&self, store: Option<&Store>, connection_id: i64, detail: &str) {
+        if let Some(store) = store.or(self.store.as_deref()) {
+            let _ = append_audit_with_context(
+                store,
+                NewAuditEvent {
+                    actor: self.actor.clone(),
+                    action: "CONNECTION_ACCESS_DENIED".into(),
+                    connection_id: Some(connection_id),
+                    target: Some(format!("connection:{connection_id}")),
+                    detail: Some(detail.to_string()),
+                    ..Default::default()
+                },
+            );
+        }
+    }
 
     pub fn is_pat(&self) -> bool {
         self.pat.is_some()
     }
 
+    /// Silent check for whether the caller is an unrestricted global admin (does NOT emit audit logs).
+    pub fn is_admin(&self) -> bool {
+        if !self.authenticated || self.is_pat() {
+            return false;
+        }
+        if self.auth_type == "DISABLED" {
+            return true;
+        }
+        self.user
+            .as_ref()
+            .is_some_and(|u| u.role.eq_ignore_ascii_case("ADMIN"))
+    }
+
+    /// Silent check for whether PAT scope allows `connection_id` (does NOT emit audit logs).
+    pub fn has_connection_scope(&self, connection_id: i64) -> bool {
+        if !self.authenticated {
+            return false;
+        }
+        if let Some(ref token) = self.pat {
+            return Store::token_allows_connection(token, connection_id);
+        }
+        true
+    }
+
+    /// Silent RBAC + PAT permission check for list filtering (does NOT emit audit logs).
+    pub fn has_permissions(
+        &self,
+        store: &Store,
+        connection_id: i64,
+        required: &[ConnectionPermission],
+    ) -> bool {
+        if !self.has_connection_scope(connection_id) {
+            return false;
+        }
+        if self.auth_type == "DISABLED" {
+            return true;
+        }
+        let Some(ref user) = self.user else {
+            return false;
+        };
+        store
+            .evaluate_connection_permissions(user.id, connection_id)
+            .map(|granted| required.iter().all(|p| granted.contains(p)))
+            .unwrap_or(false)
+    }
+
     pub fn require_authenticated(&self) -> ZqlResult<()> {
         if !self.authenticated {
+            self.audit_auth_denied(None, "auth:authenticated", "未认证请求被拒绝");
             return Err(ZqlError::new(
                 401,
                 ErrorCode::AuthRequired,
@@ -291,6 +476,7 @@ impl AuthContext {
     pub fn require_non_pat(&self) -> ZqlResult<()> {
         self.require_authenticated()?;
         if self.is_pat() {
+            self.audit_auth_denied(None, "auth:non_pat", "PAT 禁止访问管理员或令牌管理接口");
             return Err(ZqlError::forbidden(
                 ErrorCode::AccessDenied,
                 "个人访问令牌（PAT）禁止访问管理员或令牌管理接口。",
@@ -309,6 +495,7 @@ impl AuthContext {
             .as_ref()
             .is_some_and(|u| u.role.eq_ignore_ascii_case("ADMIN"));
         if !is_admin {
+            self.audit_auth_denied(None, "auth:admin", "缺少管理员角色权限");
             return Err(ZqlError::forbidden(
                 ErrorCode::AdminRequired,
                 "该操作需要管理员权限。",
@@ -317,13 +504,51 @@ impl AuthContext {
         Ok(())
     }
 
-    /// Require `ADMIN` (or `AuthMode::Disabled`) for connection mutation & pool management endpoints.
+    /// Verify connection administration rights:
+    /// - PAT is always blocked;
+    /// - Global `ADMIN` (or `AuthMode::Disabled`) is allowed on all connections;
+    /// - When `connection_id` is `Some(cid)`, a non-global-ADMIN user who holds
+    ///   `ConnectionPermission::ConnectionAdmin` on that `RESTRICTED` connection (via owner or
+    ///   explicit grant, evaluated by `Store::evaluate_connection_permissions`) is also allowed;
+    /// - Creating/testing draft connections (`connection_id == None`) requires global `ADMIN`.
     pub fn require_connection_admin(
         &self,
-        _store: &Store,
-        _connection_id: Option<i64>,
+        store: &Store,
+        connection_id: Option<i64>,
     ) -> ZqlResult<()> {
-        self.require_admin()
+        self.require_non_pat()?;
+        if self.auth_type == "DISABLED" {
+            return Ok(());
+        }
+        if self.is_admin() {
+            return Ok(());
+        }
+        let Some(cid) = connection_id else {
+            self.audit_auth_denied(Some(store), "connection:admin", "创建或测试草稿连接需要管理员权限");
+            return Err(ZqlError::forbidden(
+                ErrorCode::AdminRequired,
+                "该操作需要管理员权限。",
+            ));
+        };
+        if let Some(ref user) = self.user {
+            let perms = store.evaluate_connection_permissions(user.id, cid)?;
+            let is_restricted = store
+                .access_policy(cid)
+                .map(|p| p.access_mode.eq_ignore_ascii_case("RESTRICTED"))
+                .unwrap_or(false);
+            if is_restricted && perms.contains(&ConnectionPermission::ConnectionAdmin) {
+                return Ok(());
+            }
+        }
+        self.audit_conn_denied(
+            Some(store),
+            cid,
+            "缺少该连接的 ConnectionAdmin 管理权限",
+        );
+        Err(ZqlError::forbidden(
+            ErrorCode::ConnectionAccessDenied,
+            format!("当前账号无权管理连接 #{cid}。"),
+        ))
     }
 
     pub fn check_connection_scope(&self, connection_id: i64) -> ZqlResult<()> {
@@ -331,6 +556,11 @@ impl AuthContext {
         if let Some(ref token) = self.pat
             && !Store::token_allows_connection(token, connection_id)
         {
+            self.audit_conn_denied(
+                None,
+                connection_id,
+                &format!("PAT {} 超出允许连接范围", token.id),
+            );
             return Err(ZqlError::forbidden(
                 ErrorCode::ConnectionAccessDenied,
                 format!("当前访问令牌无权访问连接 #{connection_id}。"),
@@ -343,7 +573,7 @@ impl AuthContext {
         &self,
         store: &Store,
         connection_id: i64,
-        required: &[zql_core::ConnectionPermission],
+        required: &[ConnectionPermission],
     ) -> ZqlResult<()> {
         self.check_connection_scope(connection_id)?;
         if self.auth_type == "DISABLED" {
@@ -355,6 +585,11 @@ impl AuthContext {
                 return Ok(());
             }
         }
+        self.audit_conn_denied(
+            Some(store),
+            connection_id,
+            &format!("缺少连接权限 {required:?}"),
+        );
         Err(ZqlError::forbidden(
             ErrorCode::ConnectionAccessDenied,
             format!("当前账号无权对连接 #{connection_id} 执行此操作。"),
@@ -392,6 +627,7 @@ impl AuthContext {
         if let Some(perms) = self.evaluate_connection_permissions(store, connection_id)?
             && perms.is_empty()
         {
+            self.audit_conn_denied(Some(store), connection_id, "无权访问该连接");
             return Err(ZqlError::forbidden(
                 ErrorCode::ConnectionAccessDenied,
                 format!("当前用户无权访问连接 #{connection_id}。"),
@@ -410,6 +646,11 @@ impl AuthContext {
         if let Some(perms) = self.evaluate_connection_permissions(store, connection_id)?
             && !perms.contains(&required)
         {
+            self.audit_conn_denied(
+                Some(store),
+                connection_id,
+                &format!("缺少连接权限 {required:?}"),
+            );
             return Err(ZqlError::forbidden(
                 ErrorCode::ConnectionAccessDenied,
                 format!("当前用户对连接 #{connection_id} 缺少所需权限 {required:?}。"),
@@ -428,6 +669,11 @@ impl AuthContext {
         if let Some(perms) = self.evaluate_connection_permissions(store, connection_id)?
             && !required.iter().any(|p| perms.contains(p))
         {
+            self.audit_conn_denied(
+                Some(store),
+                connection_id,
+                &format!("缺少任一连接权限 {required:?}"),
+            );
             return Err(ZqlError::forbidden(
                 ErrorCode::ConnectionAccessDenied,
                 format!("当前用户对连接 #{connection_id} 缺少所需访问权限。"),
@@ -436,10 +682,10 @@ impl AuthContext {
         Ok(())
     }
 
-    /// Check whether the caller has at least one effective RBAC permission on `connection_id`
-    /// while also honoring PAT scope.
+    /// Silent check: whether the caller has at least one effective RBAC permission on `connection_id`
+    /// while also honoring PAT scope (does NOT emit audit logs).
     pub fn allows_connection_with_store(&self, store: &Store, connection_id: i64) -> bool {
-        if self.check_connection_scope(connection_id).is_err() {
+        if !self.has_connection_scope(connection_id) {
             return false;
         }
         if self.auth_type == "DISABLED" {
@@ -454,27 +700,15 @@ impl AuthContext {
             .unwrap_or(false)
     }
 
-    /// Check whether the caller holds a specific `ConnectionPermission` on `connection_id`
-    /// while also honoring PAT scope.
+    /// Silent check: whether the caller holds a specific `ConnectionPermission` on `connection_id`
+    /// while also honoring PAT scope (does NOT emit audit logs).
     pub fn has_connection_permission(
         &self,
         store: &Store,
         connection_id: i64,
         required: ConnectionPermission,
     ) -> bool {
-        if self.check_connection_scope(connection_id).is_err() {
-            return false;
-        }
-        if self.auth_type == "DISABLED" {
-            return true;
-        }
-        let Some(ref user) = self.user else {
-            return false;
-        };
-        store
-            .evaluate_connection_permissions(user.id, connection_id)
-            .map(|perms| perms.contains(&required))
-            .unwrap_or(false)
+        self.has_permissions(store, connection_id, &[required])
     }
 }
 
@@ -484,6 +718,7 @@ pub fn resolve_auth_context(
     headers: &HeaderMap,
     require_csrf_on_session: bool,
 ) -> ZqlResult<AuthContext> {
+    let store = state.services.store.clone();
     if state.auth_mode == AuthMode::Disabled {
         let actor = headers
             .get("x-user")
@@ -500,16 +735,26 @@ pub fn resolve_auth_context(
             pat: None,
             session_id: None,
             csrf_token: None,
+            store: Some(store),
         });
     }
 
     // 1. Bearer PAT (`Authorization: Bearer zql_pat_*`)
     if let Some(bearer) = extract_bearer_token(headers) {
-        let verified = state
-            .services
-            .store
-            .verify_access_token(bearer, None)?
+        let client_ip = current_audit_context().and_then(|c| c.remote_address);
+        let verified = store
+            .verify_access_token(bearer, client_ip.as_deref())?
             .ok_or_else(|| {
+                let _ = append_audit_with_context(
+                    &store,
+                    NewAuditEvent {
+                        actor: "anonymous".into(),
+                        action: "AUTHORIZATION_DENIED".into(),
+                        target: Some("auth:pat".into()),
+                        detail: Some("访问令牌无效、已过期或已吊销".into()),
+                        ..Default::default()
+                    },
+                );
                 ZqlError::new(
                     401,
                     ErrorCode::AuthRequired,
@@ -524,13 +769,14 @@ pub fn resolve_auth_context(
             pat: Some(verified.token),
             session_id: None,
             csrf_token: None,
+            store: Some(store),
         });
     }
 
     // 2. Session Cookie (`Cookie: zql_session=<id>`)
     if let Some(session_id) = extract_cookie(headers, SESSION_COOKIE_NAME)
         && let Some(sess) = state.sessions.get(&session_id)
-        && let Ok(user) = state.services.store.get_user(sess.user_id)
+        && let Ok(user) = store.get_user(sess.user_id)
         && user.enabled
         && user.auth_version == sess.issued_auth_version
     {
@@ -540,6 +786,16 @@ pub fn resolve_auth_context(
                 .and_then(|v| v.to_str().ok())
                 .map(str::trim);
             if provided_csrf != Some(sess.csrf_token.as_str()) {
+                let _ = append_audit_with_context(
+                    &store,
+                    NewAuditEvent {
+                        actor: user.username.clone(),
+                        action: "AUTHORIZATION_DENIED".into(),
+                        target: Some("auth:csrf".into()),
+                        detail: Some("缺少或无效的 CSRF 令牌".into()),
+                        ..Default::default()
+                    },
+                );
                 return Err(ZqlError::forbidden(
                     ErrorCode::AccessDenied,
                     "缺少或无效的 CSRF 令牌。",
@@ -554,6 +810,7 @@ pub fn resolve_auth_context(
             pat: None,
             session_id: Some(sess.session_id),
             csrf_token: Some(sess.csrf_token),
+            store: Some(store),
         });
     }
 
@@ -565,6 +822,7 @@ pub fn resolve_auth_context(
         pat: None,
         session_id: None,
         csrf_token: None,
+        store: Some(store),
     })
 }
 
@@ -656,12 +914,44 @@ mod cancellation_scope_tests {
             actor: "employee".into(),
             auth_type: "SESSION".into(),
             session_id: Some("one".into()),
-            user: None, csrf_token: None, authenticated: true, pat: None,
+            user: None,
+            csrf_token: None,
+            authenticated: true,
+            pat: None,
+            store: None,
         };
         let key = caller.execution_key("sql-1");
         assert_eq!(key, caller.execution_key("sql-1"));
         caller.session_id = Some("two".into());
         assert_ne!(key, caller.execution_key("sql-1"));
         assert_ne!(key, caller.execution_key(&key));
+    }
+
+    #[test]
+    fn session_store_enforces_capacity_and_prunes_expired() {
+        let store = SessionStore::with_capacity(2);
+        let mk_user = |id: i64| AppUserRecord {
+            id,
+            provider: "LOCAL".into(),
+            subject: None,
+            username: format!("u{id}"),
+            display_name: format!("User {id}"),
+            role: "VIEWER".into(),
+            enabled: true,
+            auth_version: 1,
+            failed_login_attempts: 0,
+            locked_until: None,
+            last_login_at: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let s1 = store.create(&mk_user(1));
+        let s2 = store.create(&mk_user(2));
+        assert_eq!(store.len(), 2);
+        let s3 = store.create(&mk_user(3));
+        assert_eq!(store.len(), 2);
+        assert!(store.get(&s1.session_id).is_none());
+        assert!(store.get(&s2.session_id).is_some());
+        assert!(store.get(&s3.session_id).is_some());
     }
 }

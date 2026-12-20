@@ -44,7 +44,7 @@ use zql_engine::{
 use zql_ops::{
     BackendEvent, BackupStorageRegistry, OperationKind,
     DirectMigrationRequest, ExportArtifactRequest, ImportArtifactRequest, MigrationAssessRequest,
-    SchemaDiffRequest, ScheduledQueryCreateRequest, VerificationLevel,
+    ScheduledQueryCreateRequest, VerificationLevel,
 };
 use zql_store::{AuditLogQuery, BackupTaskRequest, SqlFileExecutionRecord, StorageProfileRequest};
 use serde::{Deserialize, Serialize};
@@ -111,6 +111,9 @@ pub fn api_router() -> Router<ServerState> {
         )
         .route("/api/storage-profiles/test", post(test_storage_draft))
         .route("/api/admin/connection-pool-settings", get(pool_settings).put(update_pool_settings))
+        .route("/api/settings/remote-pool", get(pool_settings).put(update_pool_settings))
+        .route("/api/admin/connections/archive/export", post(post_connections_archive_export))
+        .route("/api/admin/connections/archive/import", post(post_connections_archive_import))
         .route("/api/storage-profiles/{id}/test", post(test_storage_profile))
         .route("/api/restores/uploads", post(post_restore_upload).layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)))
         .route("/api/restores/preflight", post(post_restore_preflight))
@@ -180,6 +183,7 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/scheduled-queries/{id}/runs", get(get_scheduled_query_runs))
         .route("/api/data/search", post(search_data))
         .route("/api/data/transfer", post(transfer_data))
+        .route("/api/data/transfer/prepare", post(prepare_transfer_data))
         .route("/api/schema-diff/data", post(compare_data))
         .route("/api/schema-snapshots/capture", post(capture_snapshot))
         .route("/api/schema-snapshots/{id}/drift", get(snapshot_drift))
@@ -232,9 +236,10 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/sql-file-executions", get(list_files))
         .route("/api/sql-file-executions/{id}/command-log", get(command_log))
         .route("/api/sql-file-executions/{id}/start", post(start_file))
-        .route("/api/sql-file-executions/uploads", post(upload_file::<0>).layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)))
-        .route("/api/sql-file-executions/csv-imports", post(upload_file::<1>).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)))
-        .route("/api/sql-file-executions/xlsx-imports", post(upload_file::<2>).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)))
+        .route("/api/sql-file-executions/uploads", post(upload_sql_file).layer(axum::extract::DefaultBodyLimit::max(512 * 1024 * 1024)))
+        .route("/api/sql-file-executions/csv-imports", post(upload_import_file::<1>).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)))
+        .route("/api/sql-file-executions/xlsx-imports", post(upload_import_file::<2>).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)))
+        .route("/api/sql-file-executions/commands", post(post_command_window))
         .route("/api/sql-file-executions/scripts", post(post_script_submit))
         .route("/api/sql-file-executions/{id}", get(get_script_status))
         .route("/api/sql-file-executions/{id}/cancel", post(post_script_cancel))
@@ -243,6 +248,9 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/metadata/{conn_id}/namespaces", get(get_metadata_namespaces))
         .route("/api/metadata/{conn_id}/objects", get(get_metadata_objects))
         .route("/api/metadata/{conn_id}/objects/detail", get(get_metadata_detail))
+        .route("/api/metadata/{conn_id}/objects/structure", get(get_metadata_structure))
+        .route("/api/metadata/{conn_id}/objects/columns", get(get_metadata_columns))
+        .route("/api/metadata/{conn_id}/objects/relations", get(get_metadata_relations))
         .route("/api/metadata/{conn_id}/objects/design/preview", post(change_design::<false>))
         .route("/api/metadata/{conn_id}/objects/design/execute", post(change_design::<true>))
         .route("/api/metadata/{conn_id}/tables/lifecycle/preview", post(table_lifecycle::<false>))
@@ -403,8 +411,20 @@ struct LoginRequest {
     password: String,
 }
 
+fn session_cookie_header(value: &str, max_age_zero: bool, secure: bool) -> String {
+    let mut parts = format!("{SESSION_COOKIE_NAME}={value}; HttpOnly; SameSite=Lax; Path=/");
+    if max_age_zero {
+        parts.push_str("; Max-Age=0");
+    }
+    if secure {
+        parts.push_str("; Secure");
+    }
+    parts
+}
+
 async fn post_login(
     State(state): State<ServerState>,
+    headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Response> {
     if state.auth_mode == AuthMode::Disabled {
@@ -414,20 +434,70 @@ async fn post_login(
             "当前服务端未启用用户认证。",
         )));
     }
+    let client_ip = crate::security::current_audit_context()
+        .and_then(|c| c.remote_address)
+        .unwrap_or_else(|| "unknown".to_string());
+
+    if let Err(retry_after) = state.login_limiter.check(&client_ip, &req.username) {
+        let _ = crate::security::append_audit_with_context(
+            &state.services.store,
+            zql_store::NewAuditEvent {
+                actor: req.username.chars().take(120).collect(),
+                action: "AUTH_LOGIN_FAILED".into(),
+                target: Some("auth:login".into()),
+                detail: Some(format!("rate_limited; retryAfter={retry_after}s")),
+                ..Default::default()
+            },
+        );
+        let err = ZqlError::new(
+            429,
+            ErrorCode::AccessDenied,
+            format!("登录失败次数过多，请在 {retry_after} 秒后重试。"),
+        );
+        let mut resp = (StatusCode::TOO_MANY_REQUESTS, Json(err)).into_response();
+        if let Ok(hv) = HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, hv);
+        }
+        return Ok(resp);
+    }
+
     let user = state
         .services
         .store
-        .authenticate_local_user(&req.username, &req.password).inspect_err(|_|{
-            let _=state.services.store.append_audit_log(&zql_store::NewAuditEvent{
-                actor:req.username.chars().take(120).collect(),
-                action:"AUTH_LOGIN_FAILED".into(),target:Some("auth:login".into()),..Default::default()
-            });
+        .authenticate_local_user(&req.username, &req.password)
+        .inspect_err(|_| {
+            state.login_limiter.record_failure(&client_ip, &req.username);
+            let _ = crate::security::append_audit_with_context(
+                &state.services.store,
+                zql_store::NewAuditEvent {
+                    actor: req.username.chars().take(120).collect(),
+                    action: "AUTH_LOGIN_FAILED".into(),
+                    target: Some("auth:login".into()),
+                    ..Default::default()
+                },
+            );
         })?;
+
+    state.login_limiter.record_success(&client_ip, &req.username);
+
+    // 销毁既有旧 Session，防御会话固定攻击
+    if let Some(old_sid) = crate::auth::extract_cookie(&headers, SESSION_COOKIE_NAME) {
+        state.sessions.remove(&old_sid);
+    }
+
     let session = state.sessions.create(&user);
-    let cookie = format!(
-        "{SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Lax; Path=/",
-        session.session_id
+    let _ = crate::security::append_audit_with_context(
+        &state.services.store,
+        zql_store::NewAuditEvent {
+            actor: user.username.clone(),
+            action: "AUTH_LOGIN".into(),
+            target: Some("auth:login".into()),
+            detail: Some(format!("role={}", user.role)),
+            ..Default::default()
+        },
     );
+
+    let cookie = session_cookie_header(&session.session_id, false, state.cookie_secure);
     let mut resp = Json(json!({
         "authenticated": true,
         "username": user.username,
@@ -450,10 +520,20 @@ async fn post_logout(
     if let Some(sid) = ctx.session_id {
         state.sessions.remove(&sid);
     }
+    if ctx.authenticated {
+        let _ = crate::security::append_audit_with_context(
+            &state.services.store,
+            zql_store::NewAuditEvent {
+                actor: ctx.actor,
+                action: "AUTH_LOGOUT".into(),
+                target: Some("auth:logout".into()),
+                ..Default::default()
+            },
+        );
+    }
     let mut resp = Json(json!({ "ok": true })).into_response();
-    if let Ok(hv) = HeaderValue::from_str(&format!(
-        "{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
-    )) {
+    let cookie = session_cookie_header("", true, state.cookie_secure);
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, hv);
     }
     Ok(resp)
@@ -515,6 +595,21 @@ async fn create_my_token(
     let created = state.services.store.create_access_token(
         user.id, &body.name, &scope, &body.connection_ids, expires.as_deref(),
     )?;
+    let _ = crate::security::append_audit_with_context(
+        &state.services.store,
+        zql_store::NewAuditEvent {
+            actor: ctx.actor,
+            action: "ACCESS_TOKEN_CREATE".into(),
+            target: Some(created.token.id.clone()),
+            detail: Some(format!(
+                "name={}, scope={}, connections={}",
+                created.token.name,
+                created.token.connection_scope,
+                created.token.connection_ids.len()
+            )),
+            ..Default::default()
+        },
+    );
     Ok(Json(json!(created)))
 }
 
@@ -633,13 +728,20 @@ async fn get_audit_detail(
     Ok(Json(json!({"detail":state.services.store.audit_detail(id)?})))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AuditChainQuery {
+    from_id: Option<i64>,
+}
+
 async fn get_audit_verification(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    Query(q): Query<AuditChainQuery>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_admin()?;
-    let verification = state.services.store.verify_audit_chain()?;
+    let verification = state.services.store.verify_audit_chain_from(q.from_id)?;
     Ok(Json(
         serde_json::to_value(verification).unwrap_or_else(|_| json!({})),
     ))
@@ -652,8 +754,21 @@ async fn get_audit_export(
 ) -> ApiResult<Response> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_admin()?;
-    let csv = state.services.store.export_audit_logs_csv(&query.into_query()?)?;
-    let mut response = csv.into_response();
+    let exported = state.services.store.export_audit_csv(&query.into_query()?)?;
+    let _ = crate::security::append_audit_with_context(
+        &state.services.store,
+        zql_store::NewAuditEvent {
+            actor: ctx.actor,
+            action: "AUDIT_EXPORT".into(),
+            target: Some("audit:export".into()),
+            detail: Some(format!(
+                "rows={}, capped={}",
+                exported.row_count, exported.capped
+            )),
+            ..Default::default()
+        },
+    );
+    let mut response = exported.csv_bytes.into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/csv; charset=utf-8"),
@@ -662,7 +777,87 @@ async fn get_audit_export(
         header::CONTENT_DISPOSITION,
         HeaderValue::from_static("attachment; filename=\"zql-audit.csv\""),
     );
+    if let Ok(rows_hv) = HeaderValue::from_str(&exported.row_count.to_string()) {
+        response
+            .headers_mut()
+            .insert("x-audit-export-rows", rows_hv);
+    }
+    response.headers_mut().insert(
+        "x-audit-export-capped",
+        HeaderValue::from_static(if exported.capped { "true" } else { "false" }),
+    );
     Ok(response)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchiveExportBody {
+    passphrase: String,
+    connection_ids: Option<Vec<i64>>,
+    #[serde(default)]
+    include_mcp: bool,
+}
+
+async fn post_connections_archive_export(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<ArchiveExportBody>,
+) -> ApiResult<Response> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_admin()?;
+    let options = zql_ops::ConfigArchiveExportOptions {
+        connection_ids: req.connection_ids,
+        include_mcp: req.include_mcp,
+        actor: Some(ctx.actor),
+    };
+    let archive = state
+        .services
+        .export_config_archive_with_options(&req.passphrase, &options)?;
+    let mut resp = Json(archive).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+fn default_include_mcp() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchiveImportBody {
+    archive: zql_store::EncryptedConfigArchive,
+    passphrase: String,
+    conflict_strategy: Option<String>,
+    #[serde(default)]
+    overwrite_existing: Option<bool>,
+    #[serde(default = "default_include_mcp")]
+    include_mcp: bool,
+}
+
+async fn post_connections_archive_import(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<ArchiveImportBody>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_admin()?;
+    let conflict_strategy = match req.conflict_strategy.as_deref() {
+        Some(raw) => raw.parse::<zql_ops::ConfigArchiveConflictStrategy>()?,
+        None if req.overwrite_existing == Some(true) => {
+            zql_ops::ConfigArchiveConflictStrategy::Overwrite
+        }
+        None => zql_ops::ConfigArchiveConflictStrategy::Skip,
+    };
+    let options = zql_ops::ConfigArchiveImportOptions {
+        conflict_strategy,
+        include_mcp: req.include_mcp,
+        actor: Some(ctx.actor),
+    };
+    let summary = state
+        .services
+        .import_config_archive_with_options(&req.archive, &req.passphrase, &options)?;
+    Ok(Json(serde_json::to_value(summary).unwrap_or_else(|_| json!({}))))
 }
 
 async fn get_storage_profiles(
@@ -808,6 +1003,30 @@ async fn get_migration_artifact(
     Ok(Json(package_view(&artifact)))
 }
 
+fn can_access_migration(
+    state: &ServerState,
+    ctx: &crate::auth::AuthContext,
+    job: &zql_store::MigrationJobRecord,
+) -> bool {
+    if !ctx.authenticated {
+        return false;
+    }
+    if (job.source_artifact_id.is_some() || job.output_artifact_id.is_some()) && !ctx.is_admin() {
+        return false;
+    }
+    if let Some(id) = job.source_connection_id
+        && !ctx.has_permissions(&state.services.store, id, &[Perm::Query, Perm::Export])
+    {
+        return false;
+    }
+    if let Some(id) = job.target_connection_id
+        && !ctx.has_permissions(&state.services.store, id, &[Perm::DataWrite, Perm::Ddl])
+    {
+        return false;
+    }
+    true
+}
+
 fn check_migration_access(
     state: &ServerState,
     ctx: &crate::auth::AuthContext,
@@ -835,7 +1054,7 @@ async fn get_migration_jobs(
     let jobs = state.services.ops.migration.list_jobs(query.limit.unwrap_or(100))?;
     let jobs: Vec<_> = jobs
         .into_iter()
-        .filter(|job| check_migration_access(&state, &ctx, job).is_ok())
+        .filter(|job| can_access_migration(&state, &ctx, job))
         .collect();
     Ok(Json(serde_json::to_value(jobs).unwrap_or_else(|_| json!([]))))
 }
@@ -988,14 +1207,27 @@ async fn get_native_tools(
 async fn post_schema_diff(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    Json(mut request): Json<SchemaDiffRequest>,
+    Json(mut request): Json<zql_ops::SchemaDiffCompareRequest>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_authenticated()?;
-    ctx.require_permissions(&state.services.store, request.source_connection_id, &[Perm::ViewMetadata])?;
-    ctx.require_permissions(&state.services.store, request.target_connection_id, &[Perm::ViewMetadata])?;
-    request.actor = Some(ctx.actor);
-    let response = state.services.ops.schema_diff.compare(&request).await?;
+    ctx.require_permissions(
+        &state.services.store,
+        request.base.source_connection_id,
+        &[Perm::ViewMetadata],
+    )?;
+    ctx.require_permissions(
+        &state.services.store,
+        request.base.target_connection_id,
+        &[Perm::ViewMetadata],
+    )?;
+    request.base.actor = Some(ctx.actor);
+    let response = state
+        .services
+        .ops
+        .schema_diff
+        .compare_with_options(&request.base, &request.options)
+        .await?;
     Ok(Json(serde_json::to_value(response).unwrap_or_else(|_| json!({}))))
 }
 
@@ -1078,6 +1310,14 @@ async fn create_connection(
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_connection_admin(&state.services.store, None)?;
     let created = state.services.engine.create_connection(&req, &ctx.actor)?;
+    if let Some(ref user) = ctx.user
+        && !user.role.eq_ignore_ascii_case("ADMIN")
+    {
+        state
+            .services
+            .store
+            .set_connection_access_policy(created.id, "RESTRICTED", Some(user.id))?;
+    }
     Ok(Json(serde_json::to_value(created).unwrap_or_else(|_| json!({}))))
 }
 
@@ -2057,6 +2297,13 @@ async fn run_script(
                     break;
                 }
                 let c = SqlClassifier::classify(&span.sql, profile.db_type);
+                let is_tx_ctrl = c.detailed_kind == DetailedStatementKind::TransactionControl;
+                if is_tx_ctrl {
+                    bg_rec.transaction_control_count += 1;
+                }
+                if c.detailed_kind == DetailedStatementKind::Other {
+                    bg_rec.opaque_count += 1;
+                }
                 let res = if c.detailed_kind == DetailedStatementKind::Query {
                     session
                         .execute_query(&span.sql, &[], 500, 300, cancel.clone())
@@ -2080,6 +2327,15 @@ async fn run_script(
                     Ok(()) => {
                         done += 1;
                         bg_rec.statement_done = done;
+                        if is_tx_ctrl {
+                            let lead = span.sql.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+                            if lead == "COMMIT" {
+                                bg_rec.commit_count += 1;
+                                bg_rec.last_commit_index = Some(done);
+                            } else if lead == "ROLLBACK" {
+                                bg_rec.rollback_count += 1;
+                            }
+                        }
                         let _ = services.store.update_sql_file_execution(&bg_rec);
                         op_guard
                             .update_progress(Some("EXECUTING"), done as u64, Some(spans.len() as u64))
@@ -2393,6 +2649,80 @@ async fn get_metadata_detail(
     value["importedKeys"] = json!(detail.foreign_keys);
     value["exportedKeys"] = json!(detail.incoming_foreign_keys);
     Ok(Json(value))
+}
+
+async fn get_metadata_structure(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(conn_id): Path<i64>,
+    Query(q): Query<ObjectTargetQuery>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_permissions(&state.services.store, conn_id, &[Perm::ViewMetadata])?;
+    let detail = state
+        .services
+        .engine
+        .metadata
+        .object_detail(conn_id, q.schema_name.as_deref(), &q.object_name)
+        .await?;
+    Ok(Json(json!({
+        "schemaName": detail.schema_name,
+        "name": detail.name,
+        "objectType": detail.object_type,
+        "type": detail.object_type,
+        "remarks": detail.remarks,
+        "primaryKeys": detail.primary_keys,
+        "indexes": detail.indexes,
+        "structureVersion": detail.structure_version,
+    })))
+}
+
+async fn get_metadata_columns(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(conn_id): Path<i64>,
+    Query(q): Query<ObjectTargetQuery>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_permissions(&state.services.store, conn_id, &[Perm::ViewMetadata])?;
+    let detail = state
+        .services
+        .engine
+        .metadata
+        .object_detail(conn_id, q.schema_name.as_deref(), &q.object_name)
+        .await?;
+    Ok(Json(json!({
+        "schemaName": detail.schema_name,
+        "name": detail.name,
+        "columns": detail.columns,
+        "primaryKeys": detail.primary_keys,
+        "structureVersion": detail.structure_version,
+    })))
+}
+
+async fn get_metadata_relations(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(conn_id): Path<i64>,
+    Query(q): Query<ObjectTargetQuery>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_permissions(&state.services.store, conn_id, &[Perm::ViewMetadata])?;
+    let detail = state
+        .services
+        .engine
+        .metadata
+        .object_detail(conn_id, q.schema_name.as_deref(), &q.object_name)
+        .await?;
+    Ok(Json(json!({
+        "schemaName": detail.schema_name,
+        "name": detail.name,
+        "foreignKeys": detail.foreign_keys,
+        "incomingForeignKeys": detail.incoming_foreign_keys,
+        "importedKeys": detail.foreign_keys,
+        "exportedKeys": detail.incoming_foreign_keys,
+        "structureVersion": detail.structure_version,
+    })))
 }
 
 async fn get_metadata_ddl(
@@ -2767,9 +3097,11 @@ fn visible_operations(
     filter: Option<i64>,
 ) -> zql_ops::ActiveOperationsSnapshot {
     snap.items.retain(|item| match item.connection_id {
-        Some(id) => filter.is_none_or(|f| id == f)
-            && ctx.require_permissions(&state.services.store, id, &[Perm::ViewMetadata]).is_ok(),
-        None => filter.is_none() && ctx.require_admin().is_ok(),
+        Some(id) => {
+            filter.is_none_or(|f| id == f)
+                && ctx.has_permissions(&state.services.store, id, &[Perm::BackupRestore])
+        }
+        None => filter.is_none() && ctx.is_admin(),
     });
     zql_ops::ActiveOperationsSnapshot::from_items(snap.items)
 }
@@ -2782,11 +3114,21 @@ async fn get_active_operations(
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_authenticated()?;
     if let Some(cid) = q.connection_id {
-        ctx.require_permissions(&state.services.store, cid, &[Perm::ViewMetadata])?;
+        ctx.require_permissions(&state.services.store, cid, &[Perm::BackupRestore])?;
     }
     let snap = state.services.ops.coordinator.snapshot(q.connection_id).await;
     let snap = visible_operations(&state, &ctx, snap, q.connection_id);
     Ok(Json(serde_json::to_value(snap).unwrap_or_else(|_| json!({}))))
+}
+
+struct SseLoopState {
+    rx: tokio::sync::broadcast::Receiver<BackendEvent>,
+    state: ServerState,
+    ctx: AuthContext,
+    last_payload: String,
+    deadline: tokio::time::Instant,
+    shutdown: tokio_util::sync::CancellationToken,
+    terminated: bool,
 }
 
 async fn stream_active_operations(
@@ -2799,7 +3141,11 @@ async fn stream_active_operations(
     ctx.require_authenticated()?;
     let exports = uri.path() == "/api/scheduled-queries/stream";
     if let Some(cid) = q.connection_id {
-        let required: &[Perm] = if exports { &[Perm::Query, Perm::Export] } else { &[Perm::ViewMetadata] };
+        let required: &[Perm] = if exports {
+            &[Perm::Query, Perm::Export]
+        } else {
+            &[Perm::BackupRestore]
+        };
         ctx.require_permissions(&state.services.store, cid, required)?;
     }
 
@@ -2809,22 +3155,71 @@ async fn stream_active_operations(
 
     let initial = stream_payload(&state, &ctx, initial, filter_conn, exports);
     let initial_data = serde_json::to_string(&initial).unwrap_or_else(|_| "{}".into());
+    let first_data = initial_data.clone();
     let first = futures::stream::once(async move {
-        Ok::<Event, Infallible>(Event::default().event("operations").data(initial_data))
+        Ok::<Event, Infallible>(Event::default().event("operations").data(first_data))
     });
 
-    let rest = futures::stream::unfold((rx, state, ctx), move |(mut rx, state, ctx)| async move {
+    let deadline = tokio::time::Instant::now() + state.sse_max_duration;
+    let shutdown = state.shutdown_token.clone();
+    let loop_state = SseLoopState {
+        rx,
+        state,
+        ctx,
+        last_payload: initial_data,
+        deadline,
+        shutdown,
+        terminated: false,
+    };
+
+    let rest = futures::stream::unfold(loop_state, move |mut st| async move {
+        if st.terminated {
+            return None;
+        }
         loop {
-            match rx.recv().await {
-                Ok(BackendEvent::OperationsChanged(snap)) => {
-                    let snap = stream_payload(&state, &ctx, snap, filter_conn, exports);
-                    let data = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into());
-                    let ev = Event::default().event("operations").data(data);
-                    return Some((Ok::<Event, Infallible>(ev), (rx, state, ctx)));
+            tokio::select! {
+                _ = st.shutdown.cancelled() => {
+                    return None;
                 }
-                Ok(_) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                _ = tokio::time::sleep_until(st.deadline) => {
+                    st.terminated = true;
+                    let timeout_ev = Event::default()
+                        .event("timeout")
+                        .data(json!({
+                            "reason": "stream_timeout",
+                            "reconnect": true,
+                            "message": "实时事件流已达到最大存活时间，请重新连接。"
+                        }).to_string());
+                    return Some((Ok::<Event, Infallible>(timeout_ev), st));
+                }
+                recv = st.rx.recv() => {
+                    match recv {
+                        Ok(BackendEvent::OperationsChanged(snap)) => {
+                            let filtered = stream_payload(&st.state, &st.ctx, snap, filter_conn, exports);
+                            let data = serde_json::to_string(&filtered).unwrap_or_else(|_| "{}".into());
+                            if data == st.last_payload {
+                                continue;
+                            }
+                            st.last_payload = data.clone();
+                            let ev = Event::default().event("operations").data(data);
+                            return Some((Ok::<Event, Infallible>(ev), st));
+                        }
+                        Ok(_) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            // Immediately resync latest snapshot to avoid dropping terminal transitions
+                            let fresh = st.state.services.ops.coordinator.snapshot(filter_conn).await;
+                            let filtered = stream_payload(&st.state, &st.ctx, fresh, filter_conn, exports);
+                            let data = serde_json::to_string(&filtered).unwrap_or_else(|_| "{}".into());
+                            if data == st.last_payload {
+                                continue;
+                            }
+                            st.last_payload = data.clone();
+                            let ev = Event::default().event("operations").data(data);
+                            return Some((Ok::<Event, Infallible>(ev), st));
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
             }
         }
     });

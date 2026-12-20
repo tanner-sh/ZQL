@@ -21,12 +21,15 @@ fn admin(state: &ServerState, headers: &HeaderMap, write: bool) -> ApiResult<Aut
     Ok(ctx)
 }
 fn audit(state: &ServerState, ctx: AuthContext, action: &str, id: impl std::fmt::Display) {
-    let _ = state.services.store.append_audit_log(&NewAuditEvent {
-        actor: ctx.actor,
-        action: action.into(),
-        target: Some(id.to_string()),
-        ..Default::default()
-    });
+    let _ = crate::security::append_audit_with_context(
+        &state.services.store,
+        NewAuditEvent {
+            actor: ctx.actor,
+            action: action.into(),
+            target: Some(id.to_string()),
+            ..Default::default()
+        },
+    );
 }
 fn user_id(ctx: &AuthContext) -> Option<i64> {
     ctx.user.as_ref().map(|u| u.id)
@@ -188,7 +191,7 @@ pub(super) async fn my_permissions(
         let id = text
             .parse::<i64>()
             .map_err(|_| ZqlError::bad_request("连接编号无效。"))?;
-        if !connections.iter().any(|c| c.id == id) || ctx.check_connection_scope(id).is_err() {
+        if !connections.iter().any(|c| c.id == id) || !ctx.has_connection_scope(id) {
             result[id.to_string()] = json!([]);
             continue;
         }
@@ -347,12 +350,15 @@ pub(super) async fn test_alert(
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     let ctx = admin(&state, &headers, true)?;
-    state.services.store.append_audit_log(&NewAuditEvent {
-        actor: ctx.actor,
-        action: "AUDIT_ALERT_TEST".into(),
-        target: Some("audit:webhook".into()),
-        detail: Some("管理员发送测试安全告警".into()),
-        ..Default::default()
-    })?;
+    crate::security::append_audit_with_context(
+        &state.services.store,
+        NewAuditEvent {
+            actor: ctx.actor,
+            action: "AUDIT_ALERT_TEST".into(),
+            target: Some("audit:webhook".into()),
+            detail: Some("管理员发送测试安全告警".into()),
+            ..Default::default()
+        },
+    )?;
     Ok(Json(json!({"ok":true})))
 }

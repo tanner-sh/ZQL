@@ -1,0 +1,307 @@
+use chrono::{DateTime, Utc};
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use zql_core::cron_eval::{CronSchedule, parse_timezone};
+use zql_core::{ZqlError, ZqlResult};
+use zql_ops::AppServices;
+use zql_store::{AppUserRecord, NewAuditEvent, Store};
+
+pub const ADMIN_USERNAME_ENV: &str = "ZQL_ADMIN_USERNAME";
+pub const ADMIN_PASSWORD_ENV: &str = "ZQL_ADMIN_PASSWORD";
+pub const WEB_CRON_SWEEP_INTERVAL_SECS: u64 = 30;
+const STAGING_CLEANUP_EVERY_TICKS: u64 = 20; // ~10 minutes at 30s ticks
+
+/// Bootstrap the initial local `ADMIN` account when the user table is empty.
+///
+/// Reads `ZQL_ADMIN_USERNAME` (default `"admin"`) and `ZQL_ADMIN_PASSWORD` (must be >= 12 chars).
+/// If users already exist, this is a no-op returning `Ok(None)`.
+pub fn bootstrap_initial_admin_from_env(store: &Store) -> ZqlResult<Option<AppUserRecord>> {
+    let username = std::env::var(ADMIN_USERNAME_ENV)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "admin".to_string());
+    let password = std::env::var(ADMIN_PASSWORD_ENV).ok();
+    bootstrap_initial_admin(store, &username, password.as_deref())
+}
+
+/// Deterministic testable helper for first-boot local admin creation.
+pub fn bootstrap_initial_admin(
+    store: &Store,
+    username: &str,
+    password: Option<&str>,
+) -> ZqlResult<Option<AppUserRecord>> {
+    if !store.list_users()?.is_empty() {
+        return Ok(None);
+    }
+    let Some(raw_pw) = password.map(str::trim).filter(|s| !s.is_empty()) else {
+        tracing::warn!(
+            target: "zql_web",
+            "用户表为空且未配置 ZQL_ADMIN_PASSWORD，暂未自动创建初始管理员账号。"
+        );
+        return Ok(None);
+    };
+    if raw_pw.chars().count() < 12 {
+        return Err(ZqlError::bad_request(
+            "ZQL_ADMIN_PASSWORD 长度不能少于 12 个字符。",
+        ));
+    }
+    let uname = username.trim();
+    if uname.is_empty()
+        || uname.len() > 120
+        || !uname
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err(ZqlError::bad_request(
+            "ZQL_ADMIN_USERNAME 仅允许字母、数字及 `._-`，长度 1-120。",
+        ));
+    }
+    let user = store.create_local_user(uname, "Administrator", raw_pw, "ADMIN")?;
+    let _ = store.append_audit_log(&NewAuditEvent {
+        actor: "system".into(),
+        action: "ADMIN_BOOTSTRAP".into(),
+        target: Some(format!("user:{} ({})", user.id, user.username)),
+        detail: Some("首次启动自动初始化首位本地管理员".into()),
+        ..Default::default()
+    });
+    tracing::info!(
+        target: "zql_web",
+        username = %user.username,
+        user_id = user.id,
+        "已自动初始化首位本地管理员账号"
+    );
+    Ok(Some(user))
+}
+
+/// Pure cron due-check helper matching `zql-app`'s schedule evaluation semantics.
+pub fn is_cron_due(
+    expr: &str,
+    zone: Option<&str>,
+    last_run_at: Option<&str>,
+    scheduler_started_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> bool {
+    let Ok(schedule) = CronSchedule::parse(expr) else {
+        return false;
+    };
+    let Ok(tz) = parse_timezone(zone).or_else(|_| parse_timezone(None)) else {
+        return false;
+    };
+    let last = last_run_at
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|| scheduler_started_at.min(now - chrono::Duration::seconds(60)));
+    schedule.is_due(tz, Some(last), now)
+}
+
+#[derive(Default)]
+pub struct WebScheduleSweep {
+    active: HashMap<(&'static str, i64), JoinHandle<()>>,
+    fired: HashMap<(&'static str, i64), DateTime<Utc>>,
+}
+
+impl WebScheduleSweep {
+    fn due(
+        &self,
+        key: (&'static str, i64),
+        expr: &str,
+        zone: Option<&str>,
+        last: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        if self.active.contains_key(&key) {
+            return false;
+        }
+        let previous = self.fired.get(&key).copied();
+        let latest = last
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|v| v.with_timezone(&Utc))
+            .max(previous);
+        let text = latest.map(|dt| dt.to_rfc3339());
+        is_cron_due(expr, zone, text.as_deref(), now, now)
+    }
+
+    fn start(
+        &mut self,
+        key: (&'static str, i64),
+        now: DateTime<Utc>,
+        task: impl Future<Output = ()> + Send + 'static,
+    ) {
+        self.fired.insert(key, now);
+        self.active.insert(key, tokio::spawn(task));
+    }
+
+    pub async fn drain_active(&mut self) {
+        for (_, handle) in self.active.drain() {
+            let _ = handle.await;
+        }
+    }
+}
+
+/// Evaluate all enabled scheduled backups, scheduled query exports, and schema snapshot targets.
+pub async fn sweep_due_schedules(
+    services: &Arc<AppServices>,
+    sweep: &mut WebScheduleSweep,
+    now: DateTime<Utc>,
+) {
+    sweep.active.retain(|_, worker| !worker.is_finished());
+    let mut known = HashSet::new();
+
+    // 1. Scheduled backup tasks
+    if let Ok(tasks) = services.ops.backup.list_tasks(None) {
+        for task in tasks {
+            if !task.enabled {
+                continue;
+            }
+            let Some(cron_expr) = task.cron.as_deref() else {
+                continue;
+            };
+            let key = ("backup", task.id);
+            known.insert(key);
+            if sweep.due(
+                key,
+                cron_expr,
+                task.schedule_zone.as_deref(),
+                task.last_run_at.as_deref(),
+                now,
+            ) {
+                let svc = services.clone();
+                let tid = task.id;
+                let tname = task.name.clone();
+                sweep.start(key, now, async move {
+                    tracing::info!(
+                        target: "zql_web",
+                        task_id = tid,
+                        task = %tname,
+                        "执行定时备份任务"
+                    );
+                    if let Err(err) = svc.ops.backup.run_task(tid, "scheduler").await {
+                        tracing::warn!(
+                            target: "zql_web",
+                            task_id = tid,
+                            error = %err,
+                            "定时备份任务失败"
+                        );
+                    }
+                });
+            }
+        }
+    }
+
+    // 2. Scheduled query exports
+    if let Ok(queries) = services.store.list_scheduled_queries(None) {
+        for sq in queries.into_iter().filter(|q| q.enabled) {
+            let key = ("query", sq.id);
+            known.insert(key);
+            if sweep.due(
+                key,
+                &sq.cron,
+                Some(&sq.schedule_zone),
+                sq.last_run_at.as_deref(),
+                now,
+            ) {
+                let svc = services.clone();
+                sweep.start(key, now, async move {
+                    tracing::info!(
+                        target: "zql_web",
+                        task_id = sq.id,
+                        task = %sq.name,
+                        "执行定时查询导出任务"
+                    );
+                    if let Err(err) = svc.ops.scheduled_query.run_now(&sq, "scheduler").await {
+                        tracing::warn!(
+                            target: "zql_web",
+                            task_id = sq.id,
+                            error = %err,
+                            "定时查询导出失败"
+                        );
+                    }
+                });
+            }
+        }
+    }
+
+    // 3. Scheduled schema snapshot targets (across all connections)
+    if let Ok(conns) = services.store.list_connections() {
+        for conn in conns {
+            let Ok(targets) = services.store.snapshot_targets(conn.id) else {
+                continue;
+            };
+            for target in targets.into_iter().filter(|t| t.enabled) {
+                let key = ("snapshot", target.id);
+                known.insert(key);
+                if sweep.due(
+                    key,
+                    &target.cron,
+                    Some(&target.schedule_zone),
+                    target.last_run_at.as_deref(),
+                    now,
+                ) {
+                    let svc = services.clone();
+                    sweep.start(key, now, async move {
+                        tracing::info!(
+                            target: "zql_web",
+                            target_id = target.id,
+                            connection_id = target.connection_id,
+                            schema = %target.schema_name,
+                            "执行定时结构快照"
+                        );
+                        if let Err(err) = svc.ops.snapshots.run_target(&target, "scheduler").await {
+                            tracing::warn!(
+                                target: "zql_web",
+                                target_id = target.id,
+                                error = %err,
+                                "定时结构快照失败"
+                            );
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    sweep.fired.retain(|key, _| known.contains(key));
+}
+
+/// Spawn the 30-second periodic background scheduler for standalone `zql-web`.
+pub fn spawn_web_scheduler(
+    services: Arc<AppServices>,
+    cancel: CancellationToken,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut sweep = WebScheduleSweep::default();
+        let mut interval = tokio::time::interval(Duration::from_secs(WEB_CRON_SWEEP_INTERVAL_SECS));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Skip immediate startup tick
+        interval.tick().await;
+        let mut tick_count: u64 = 0;
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    tracing::info!(target: "zql_web", "后台定时调度循环已停止");
+                    break;
+                }
+                _ = interval.tick() => {
+                    tick_count = tick_count.wrapping_add(1);
+                    sweep_due_schedules(&services, &mut sweep, Utc::now()).await;
+                    if tick_count.is_multiple_of(STAGING_CLEANUP_EVERY_TICKS)
+                        && let Ok(report) = services.cleanup_expired_staging_and_uploads()
+                        && report.total_removed > 0
+                    {
+                        tracing::info!(
+                            target: "zql_web",
+                            removed = report.total_removed,
+                            "定时清理过期暂存与上传文件完成"
+                        );
+                    }
+                }
+            }
+        }
+    })
+}

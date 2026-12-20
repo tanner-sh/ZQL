@@ -392,13 +392,11 @@ pub(super) async fn sessions(
         .sessions
         .inspect_sessions(q.connection_id)
         .await?;
-    overview.page.can_kill &= ctx
-        .require_permissions(
-            &state.services.store,
-            q.connection_id,
-            &[Perm::ConnectionAdmin],
-        )
-        .is_ok();
+    overview.page.can_kill &= ctx.has_permissions(
+        &state.services.store,
+        q.connection_id,
+        &[Perm::ConnectionAdmin],
+    );
     Ok(Json(json!(overview.page)))
 }
 pub(super) async fn kill_session(

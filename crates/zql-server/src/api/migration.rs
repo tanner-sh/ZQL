@@ -468,7 +468,7 @@ pub(super) async fn job_page(
                     || q.connection_id == j.source_connection_id
                     || q.connection_id == j.target_connection_id
             })
-            .filter(|j| check_migration_access(&s, &ctx, j).is_ok())
+            .filter(|j| can_access_migration(&s, &ctx, j))
             .map(job_view),
     ))
 }
@@ -502,12 +502,15 @@ pub(super) struct Remote {
 }
 
 fn audit_package(s: &ServerState, ctx: AuthContext, action: &str, id: i64) {
-    let _ = s.services.store.append_audit_log(&NewAuditEvent {
-        actor: ctx.actor,
-        action: action.into(),
-        target: Some(format!("artifact:{id}")),
-        ..Default::default()
-    });
+    let _ = crate::security::append_audit_with_context(
+        &s.services.store,
+        NewAuditEvent {
+            actor: ctx.actor,
+            action: action.into(),
+            target: Some(format!("artifact:{id}")),
+            ..Default::default()
+        },
+    );
 }
 
 pub(super) async fn package_upload(
