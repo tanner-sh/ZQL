@@ -727,7 +727,7 @@ impl AuditWebhookService {
                             }
                         }
                         let Ok(body) = serde_json::to_vec(&serde_json::json!({
-                            "type": "mydatadev.audit",
+                            "type": "zql.audit",
                             "occurredAt": entry.created_at,
                             "actor": entry.actor,
                             "action": entry.action,
@@ -748,9 +748,7 @@ impl AuditWebhookService {
                             && !secret.is_empty()
                         {
                             let sig = Self::sign_payload(secret, &body);
-                            req = req
-                                .header("X-ZQL-Signature", &sig)
-                                .header("X-MyDataDev-Signature-256", sig);
+                            req = req.header("X-ZQL-Signature", sig);
                         }
                         if let Err(err) = req.send().await.and_then(|r| r.error_for_status()) {
                             tracing::warn!(

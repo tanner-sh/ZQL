@@ -1,12 +1,10 @@
 # ZQL 待办
 
-2026-12-20 · 对照基线 `0497a7c` · [产品原则](PRODUCT.md) · [文档索引](docs/README.md)
+2026-12-20 · ZQL 产品工作树 · [产品原则](PRODUCT.md) · [文档索引](docs/README.md)
 
 仅保留尚未关闭的事项。完成时先在对应文档记录基线提交、实测环境、验证证据与未覆盖范围，再从本列表移除；未验证项继续保留。
 
 ## 待实现
-
-- [ ] **原版接口和桌面功能对齐**。按[对齐审查](docs/PARITY_REVIEW.md)逐项核对请求响应、后台任务、OIDC、托盘恢复与正式发布源检查，静态方法和路径已覆盖 194/194，仍需用原版客户端验证行为和字段。
 
 - [ ] **CI 自动化工作流建设**。建立 `.github/workflows/ci.yml`，覆盖 `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 及跨平台构建基线；落地后在 [验证矩阵](docs/agents/verification.md) 补充 CI 排查章节。
 - [ ] **Tier 2/3 专有数据库真库联调与原生升级评估**。分层驱动路由、进程外 JSON-RPC 2.0 `AgentSession`、独立通用 JDBC Agent（`agents/jdbc-agent/`）及嵌入式 H2 端到端测试已落地；后续需在真实 Oracle、OceanBase-Oracle、达梦 DM8 实例上完成实库联调，并评估 Oracle 官方纯 Rust `oracledb` 或独立原生二进制 Agent（`zql-agent-oracle`）平滑升入 Tier 1/2。[ADR-0004](docs/adr/0004-tiered-driver-and-agent-architecture.md)
@@ -14,7 +12,7 @@
 
 ## 待验证
 
-- [ ] **SMB / NFS 跨平台联调**。本机隔离服务已通过[直连读写回归](docs/PARITY_REVIEW.md)，继续验证 Windows、Linux、实体 NAS、域控及独立 rpcbind/mountd。
+- [ ] **SMB / NFS 跨平台联调**。本机隔离服务已通过直连读写回归，继续验证 Windows、Linux、实体 NAS、域控及独立 rpcbind/mountd。
 
 - [ ] **UI 布局对齐实机视觉验收**。在真实 macOS GPUI 桌面窗口逐项核对 [2026-12-20 UI 布局审查归档](docs/reviews/2026-12-20-ui-layout-audit.md) 中于 `2e40fa7` 落地的改动，覆盖 `>=1200px` 宽屏停靠、`<1200px` 窄窗回退、浅色/深色主题、拖拽分栏及管理抽屉 18 个分区。[GPUI 验收规范](docs/agents/gpui.md#3-视觉与交互验收清单)
 - [ ] **多数据库真库端到端联调**。在隔离测试实例上分别实测 PostgreSQL、MySQL/MariaDB、SQL Server、ClickHouse 及 SSH 隧道下的元数据浏览、表编辑冲突、备份/恢复与 `.zqlpkg` 异构迁移（当前自动化测试以 SQLite 与本地模拟为主，尚不能替代真库验收）。[验证矩阵](docs/agents/verification.md#2-按改动选择验证范围)

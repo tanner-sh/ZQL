@@ -17,7 +17,7 @@ ZQL 主程序严格遵守纯 Rust、零外部原生编译依赖红线（不引�
    - **Tier 2（独立原生二进制 Sidecar 插件位，`DriverTier::SidecarNative`）**：面向 Oracle / OceanBase-Oracle 预留进程外原生二进制扩展位（`<ZQL_HOME>/drivers/agents/zql-agent-<db>` 或 `ZQL_AGENT_BIN_<DB>`）；未部署独立原生 Agent 时平滑回退至 Tier 3 通用 JDBC Agent。后续官方纯 Rust 驱动成熟并通过实库回归后可直接升入 Tier 1。
    - **Tier 3（通用可选 JDBC 代理，`DriverTier::JdbcAgent`）**：在仓内独立目录 `agents/jdbc-agent/` 维护零第三方运行时依赖的 `zql-jdbc-agent.jar`（不纳入 Rust `Cargo.toml` 构建链），运行时动态扫描 `<ZQL_HOME>/drivers/jdbc/*.jar` 加载厂商驱动，一次性承接 Oracle、OceanBase-Oracle、达梦 DM8、嵌入式 H2，以及老旧 SQL Server 等兼容降级场景。
 2. **连接级可选驱动模式（`DriverMode`）与统一进程外 `AgentSession`**：
-   - 连接配置新增 `driver_mode`（`auto` / `native` / `external-agent` / `jdbc-agent`，默认 `auto`），在 `zql-store` SQLite 迁移 v3 持久化并向后兼容旧配置归档与接口请求。
+   - 连接配置新增 `driver_mode`（`auto` / `native` / `external-agent` / `jdbc-agent`，默认 `auto`），在 `zql-store` SQLite 迁移 v3 持久化，缺省字段使用产品默认值。
    - `zql-engine` 新增 `AgentSession` 实现统一的 `DbSession` trait，通过 `stdin`/`stdout` 换行分隔 JSON-RPC 2.0（NDJSON）与子进程通信，标准错误安全转发至 `tracing`；单子进程按会话池化复用并在崩溃时自动剔除重建。
    - 安全与隧道边界不变：`ExecutionGuard`、审计哈希链与 `russh` SSH 隧道端口重写仍在 `zql-engine` 主进程强制执行；连接凭据仅经 `stdin` 传递，禁止写入命令行参数或日志。
 3. **补强内置驱动健壮性**：

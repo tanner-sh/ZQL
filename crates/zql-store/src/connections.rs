@@ -1,4 +1,3 @@
-pub mod archive;
 use crate::{
     audit::{NewAuditEvent, append_audit_log_in_tx},
     crypto::{ConfigArchiveCrypto, EncryptedConfigArchive},

@@ -404,7 +404,7 @@ mod tests {
 
     #[test]
     fn spring_calendar_rules_match_reference_runs() {
-        // 从原版项目 Spring CronExpression.next 取得的 UTC 日期序列。
+        // 由标准 Cron 规则计算出的 UTC 日期序列。
         let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
         for (expr, expected) in [
             ("0 0 0 L * ?", [131, 228, 331]),

@@ -2036,7 +2036,7 @@ async fn legacy_restore_table_edit_and_scope_contracts() {
     let mut export = sql.clone();
     export["format"] = json!("csv");
     export["maxRows"] = json!(1);
-    let file = post("sql/export-parameterized", &export)
+    let file = post("sql/export", &export)
         .send()
         .await
         .unwrap()
@@ -2044,7 +2044,7 @@ async fn legacy_restore_table_edit_and_scope_contracts() {
         .unwrap();
     assert_eq!(file.headers()["x-export-truncated"], "true");
     assert!(file.text().await.unwrap().contains('2'));
-    post("sql/execute-parameterized", &sql)
+    post("sql/execute", &sql)
         .send()
         .await
         .unwrap()
@@ -2696,7 +2696,7 @@ async fn admin_policy_group_token_and_disabled_user() {
             .status(),
         403
     );
-    let tokens = format!("{base}/api/auth/tokens");
+    let tokens = format!("{base}/api/tokens");
     let mut token = json!({"name":"selected","connectionScope":"SELECTED","connectionIds":[],"expiresInDays":1});
     assert_eq!(
         op.post(&tokens).json(&token).send().await.unwrap().status(),
@@ -2714,8 +2714,8 @@ async fn admin_policy_group_token_and_disabled_user() {
         .json()
         .await
         .unwrap();
-    let id = created["tokenInfo"]["id"].as_str().unwrap();
-    let key = created["token"].as_str().unwrap();
+    let id = created["token"]["id"].as_str().unwrap();
+    let key = created["plaintext"].as_str().unwrap();
     let request = |cid| {
         Client::new()
             .get(format!("{base}/api/metadata/{cid}"))
@@ -3340,122 +3340,16 @@ async fn audit_alert_signature_matches_received_body() {
         .unwrap()
         .unwrap();
     let sig = zql_store::AuditWebhookService::sign_payload("local-signing-test", &body);
-    assert_eq!(headers["x-mydatadev-signature-256"], sig);
     assert_eq!(headers["x-zql-signature"], sig);
     let event: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(event["action"], "AUDIT_ALERT_TEST");
-    assert_eq!(event["type"], "mydatadev.audit");
+    assert_eq!(event["type"], "zql.audit");
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
             .await
             .is_err()
     );
     server.abort();
-    handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-// 由原版 ConfigArchiveCrypto.seal 生成，内容限合成的内存 SQLite 配置。
-#[tokio::test]
-async fn archive_java_fixture_roundtrip_skip_rename_and_authentication() {
-    init_tls();
-    let (home, dir) = temp_home("archive");
-    let store = Arc::new(
-        Store::open_with_crypto(
-            home,
-            Arc::new(zql_store::CryptoService::new("archive-fixture-key")),
-        )
-        .unwrap(),
-    );
-    let handle = ZqlServer::start(AppServices::from_store(store.clone()), ephemeral_loopback())
-        .await
-        .unwrap();
-    let client = Client::new();
-    let base = format!("{}/api/admin/connections/archive", handle.base_url());
-    let pass = "test-passphrase-12345";
-    let import = |v: &Value, mode: &str| {
-        client
-            .post(format!("{base}/import"))
-            .json(&json!({"archive":v,"passphrase":pass,"onConflict":mode}))
-    };
-    let source: Value =
-        serde_json::from_str(include_str!("fixtures/mydatadev-archive.json")).unwrap();
-    let imported: Value = import(&source, "SKIP")
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(imported["imported"], 1);
-    let original = store.get_connection_by_name("java-db").unwrap().unwrap();
-    assert_eq!(
-        store
-            .get_connection_secrets(original.id)
-            .unwrap()
-            .password
-            .as_deref(),
-        Some("fixture-only")
-    );
-    store
-        .create_mcp_agent(
-            "archive-agent",
-            false,
-            false,
-            &[(original.id, McpAccessLevel::ReadOnly)],
-        )
-        .unwrap();
-    let exported: Value = client
-        .post(format!("{base}/export"))
-        .json(&json!({"passphrase":pass,"connectionIds":[original.id],"includeMcp":true}))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(exported["format"], source["format"]);
-    assert!(!exported.to_string().contains("fixture-only"));
-    let skipped: Value = import(&exported, "SKIP")
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(skipped["skipped"], 1);
-    store.delete_mcp_agent("archive-agent").unwrap();
-    let renamed: Value = import(&exported, "RENAME")
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(renamed["renamed"], 1);
-    assert_eq!(renamed["importedNames"][0], "java-db（导入）");
-    let second = store
-        .get_connection_by_name("java-db（导入）")
-        .unwrap()
-        .unwrap();
-    let grants = store.get_mcp_agent("archive-agent").unwrap().connections;
-    assert_eq!(grants.len(), 1);
-    assert_eq!(grants[0].connection_id, second.id);
-    let mut damaged = exported.clone();
-    damaged["iv"] = source["iv"].clone();
-    assert_eq!(
-        import(&damaged, "RENAME").send().await.unwrap().status(),
-        400
-    );
-    assert_eq!(store.list_connections().unwrap().len(), 2);
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -3879,7 +3773,7 @@ async fn bug03_readonly_background_script_blocks_unknown_statements_over_http_an
     let client = Client::new();
     let sid = mcp_initialize(&client, &base, &full_agent.api_key).await;
 
-    // HTTP /api/sql-file-executions/scripts & /api/sql/scripts must reject Unknown statements on readonly connections
+    // HTTP background scripts must reject Unknown statements on readonly connections
     for (conn_id, sql, label) in [
         (ro_pg.id, "DO $$ BEGIN DELETE FROM items; END $$;", "PG DO block"),
         (ro_pg.id, "CALL cleanup_items();", "PG CALL"),
@@ -3887,7 +3781,7 @@ async fn bug03_readonly_background_script_blocks_unknown_statements_over_http_an
         (ro_sqlite.id, "PRAGMA user_version = 42;", "SQLite PRAGMA"),
     ] {
         let http_resp = client
-            .post(format!("{base}/api/sql/scripts"))
+            .post(format!("{base}/api/sql-file-executions/scripts"))
             .json(&json!({
                 "connectionId": conn_id,
                 "sql": sql
@@ -3942,7 +3836,7 @@ async fn bug03_readonly_background_script_blocks_unknown_statements_over_http_an
 
     // Pure SELECT script on readonly SQLite connection still succeeds (202 Accepted)
     let ro_ok = client
-        .post(format!("{base}/api/sql/scripts"))
+        .post(format!("{base}/api/sql-file-executions/scripts"))
         .json(&json!({
             "connectionId": ro_sqlite.id,
             "sql": "SELECT id, name FROM items;"
