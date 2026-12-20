@@ -31,10 +31,12 @@ use chrono::Utc;
 use futures::stream::Stream;
 use zql_core::ConnectionPermission as Perm;
 use zql_core::{
-    CellValue, ConnectionRequest, DbType, ErrorCode, ExecutionGuard, ExportFormat, ZqlError,
-    ScriptEofAction, ScriptTransactionMode, StatementKind, TableQuery,
+    CellValue, ConnectionPermission, ConnectionRequest, DbType, ErrorCode, ExecutionGuard,
+    ExportFormat, ZqlError, ScriptEofAction, ScriptTransactionMode, StatementKind, TableQuery,
 };
-use zql_dialects::{DetailedStatementKind, SqlClassifier, SqlFormatter, SqlSplitter};
+use zql_dialects::{
+    DetailedStatementKind, SqlClassifier, SqlFormatter, SqlSplitter,
+};
 use zql_engine::{
     DataChangeBatch, QueryExportRequest, SqlExecuteRequest, SqlPageRequest, SqlScriptRequest,
     TableDataRequest, TableExportRequest, TestConnectionRequest,
@@ -48,13 +50,13 @@ use zql_store::{AuditLogQuery, BackupTaskRequest, SqlFileExecutionRecord, Storag
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::time::Duration;
 use uuid::Uuid;
 
 use crate::auth::{
-    ApiError, ApiResult, AuthMode, SESSION_COOKIE_NAME, ServerState,
+    ApiError, ApiResult, AuthContext, AuthMode, SESSION_COOKIE_NAME, ServerState,
     extract_production_confirmation, resolve_auth_context,
 };
 use crate::lifecycle::SERVER_VERSION;
@@ -1077,7 +1079,7 @@ async fn list_connections(
     let all = state.services.engine.list_connections()?;
     let filtered: Vec<_> = all
         .into_iter()
-        .filter(|c| ctx.require_permissions(&state.services.store, c.id, &[Perm::ViewMetadata]).is_ok())
+        .filter(|c| ctx.allows_connection_with_store(&state.services.store, c.id))
         .collect();
     Ok(Json(serde_json::to_value(filtered).unwrap_or_else(|_| json!([]))))
 }
@@ -1088,7 +1090,7 @@ async fn get_connection(
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.require_permissions(&state.services.store, id, &[Perm::ViewMetadata])?;
+    ctx.check_any_connection_permission(&state.services.store, id)?;
     let conn = state.services.engine.get_connection(id)?;
     Ok(Json(serde_json::to_value(conn).unwrap_or_else(|_| json!({}))))
 }
@@ -1172,7 +1174,7 @@ async fn test_draft_connection(
     Json(req): Json<TestConnectionRequest>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.require_authenticated()?;
+    ctx.require_connection_admin(&state.services.store, None)?;
     let res = state.services.engine.test_draft_connection(&req).await;
     Ok(Json(serde_json::to_value(res).unwrap_or_else(|_| json!({}))))
 }
@@ -1265,6 +1267,65 @@ fn serialize_sql_result(res: &zql_core::SqlResult) -> Value {
     val
 }
 
+fn required_permissions_for_classification(
+    c: &zql_dialects::ClassifiedStatement,
+    required: &mut HashSet<ConnectionPermission>,
+) {
+    match c.kind {
+        StatementKind::Query if c.readonly_safe => {
+            required.insert(ConnectionPermission::Query);
+        }
+        StatementKind::Mutation => {
+            required.insert(ConnectionPermission::DataWrite);
+        }
+        StatementKind::Ddl => {
+            required.insert(ConnectionPermission::Ddl);
+        }
+        StatementKind::Unknown => {
+            if c.detailed_kind == DetailedStatementKind::TransactionControl {
+                required.insert(ConnectionPermission::DataWrite);
+            } else {
+                required.insert(ConnectionPermission::Ddl);
+            }
+        }
+        StatementKind::Query => {
+            // Non-readonly-safe Query (defensive fallback)
+            required.insert(ConnectionPermission::DataWrite);
+        }
+    }
+}
+
+/// Enforce RBAC connection permissions matching all statements contained in `sql`.
+fn authorize_sql(
+    state: &ServerState,
+    ctx: &AuthContext,
+    connection_id: i64,
+    sql: &str,
+    delimiter: Option<&str>,
+) -> zql_core::ZqlResult<()> {
+    let store = &state.services.store;
+    ctx.check_connection_scope(connection_id)?;
+    if ctx.auth_type == "DISABLED" {
+        return Ok(());
+    }
+    let profile = state.services.engine.get_connection(connection_id)?;
+    let mut required = HashSet::new();
+    let spans = SqlSplitter::split(sql, profile.db_type, delimiter);
+    if spans.is_empty() {
+        required.insert(ConnectionPermission::Query);
+    } else {
+        for sp in &spans {
+            let c = SqlClassifier::classify(&sp.sql, profile.db_type);
+            required_permissions_for_classification(&c, &mut required);
+        }
+        if spans.len() == 1 {
+            let whole = SqlClassifier::classify(sql, profile.db_type);
+            required_permissions_for_classification(&whole, &mut required);
+        }
+    }
+    ctx.require_permissions(store, connection_id, &required.into_iter().collect::<Vec<_>>())
+}
+
 async fn post_sql_query(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -1275,6 +1336,12 @@ async fn post_sql_query(
     let prod_confirm = req
         .production_confirmation
         .or_else(|| extract_production_confirmation(&headers));
+    let scoped_exec_id = req.execution_id.as_deref().map(|id| ctx.execution_key(id));
+    let _exec_guard = state.track_execution(
+        scoped_exec_id.as_deref(),
+        req.connection_id,
+        &ctx.actor,
+    );
 
     let result = if req.offset.is_some() || req.page.is_some() || req.query.is_some() {
         let page_size = req.page_size.or(req.max_rows).unwrap_or(200);
@@ -1293,7 +1360,7 @@ async fn post_sql_query(
                 page_size,
                 query: req.query.unwrap_or_default(),
                 params: req.params,
-                execution_id: req.execution_id.map(|id| ctx.execution_key(&id)),
+                execution_id: scoped_exec_id,
                 production_confirmation: prod_confirm,
                 actor: Some(ctx.actor),
             })
@@ -1310,7 +1377,7 @@ async fn post_sql_query(
                     schema_name: req.schema_name,
                     max_rows: req.max_rows.or(req.page_size),
                     timeout_secs: req.timeout_secs,
-                    execution_id: req.execution_id.map(|id| ctx.execution_key(&id)),
+                    execution_id: scoped_exec_id,
                     params: req.params,
                     production_confirmation: prod_confirm,
                     unscoped_mutation_confirmed: false,
@@ -1324,30 +1391,6 @@ async fn post_sql_query(
     Ok(Json(serialize_sql_result(&result)))
 }
 
-fn authorize_sql(
-    state: &ServerState,
-    ctx: &crate::auth::AuthContext,
-    id: i64,
-    sql: &str,
-    delimiter: Option<&str>,
-) -> zql_core::ZqlResult<()> {
-    let store = &state.services.store;
-    ctx.check_connection_scope(id)?;
-    let db = store.get_connection(id)?.db_type;
-    let mut required = std::collections::HashSet::new();
-    for span in SqlSplitter::split(sql, db, delimiter) {
-        match SqlClassifier::classify(&span.sql, db).detailed_kind {
-            DetailedStatementKind::Query | DetailedStatementKind::TransactionControl => {
-                required.insert(Perm::Query);
-            }
-            DetailedStatementKind::Dml => { required.insert(Perm::DataWrite); }
-            DetailedStatementKind::Ddl => { required.insert(Perm::Ddl); }
-            _ => required.extend([Perm::DataWrite, Perm::Ddl]),
-        }
-    }
-    ctx.require_permissions(store, id, &required.into_iter().collect::<Vec<_>>())
-}
-
 async fn post_sql_execute(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -1358,6 +1401,12 @@ async fn post_sql_execute(
     let prod_confirm = req
         .production_confirmation
         .or_else(|| extract_production_confirmation(&headers));
+    let scoped_exec_id = req.execution_id.as_deref().map(|id| ctx.execution_key(id));
+    let _exec_guard = state.track_execution(
+        scoped_exec_id.as_deref(),
+        req.connection_id,
+        &ctx.actor,
+    );
 
     let result = state
         .services
@@ -1370,7 +1419,7 @@ async fn post_sql_execute(
                 schema_name: req.schema_name,
                 max_rows: req.max_rows.or(req.page_size),
                 timeout_secs: req.timeout_secs,
-                execution_id: req.execution_id.map(|id| ctx.execution_key(&id)),
+                execution_id: scoped_exec_id,
                 params: req.params,
                 production_confirmation: prod_confirm,
                 unscoped_mutation_confirmed: req.unscoped_mutation_confirmed,
@@ -1411,6 +1460,12 @@ async fn post_sql_execute_script(
     let prod_confirm = req
         .production_confirmation
         .or_else(|| extract_production_confirmation(&headers));
+    let scoped_exec_id = req.execution_id.as_deref().map(|id| ctx.execution_key(id));
+    let _exec_guard = state.track_execution(
+        scoped_exec_id.as_deref(),
+        req.connection_id,
+        &ctx.actor,
+    );
 
     let res = state
         .services
@@ -1425,7 +1480,7 @@ async fn post_sql_execute_script(
             end_of_file_action: req.end_of_file_action.unwrap_or_default(),
             max_rows: req.max_rows,
             timeout_secs: req.timeout_secs,
-            execution_id: req.execution_id.map(|id| ctx.execution_key(&id)),
+            execution_id: scoped_exec_id,
             production_confirmation: prod_confirm,
             unscoped_mutation_confirmed: req.unscoped_mutation_confirmed,
             actor: Some(ctx.actor),
@@ -1486,6 +1541,12 @@ async fn post_sql_explain(
     let prod_confirm = req
         .production_confirmation
         .or_else(|| extract_production_confirmation(&headers));
+    let scoped_exec_id = req.execution_id.as_deref().map(|id| ctx.execution_key(id));
+    let _exec_guard = state.track_execution(
+        scoped_exec_id.as_deref(),
+        req.connection_id,
+        &ctx.actor,
+    );
 
     let resp = state
         .services
@@ -1497,7 +1558,7 @@ async fn post_sql_explain(
             schema_name: req.schema_name,
             max_rows: req.max_rows,
             timeout_secs: req.timeout_secs,
-            execution_id: req.execution_id.map(|id| ctx.execution_key(&id)),
+            execution_id: scoped_exec_id,
             params: req.params,
             production_confirmation: prod_confirm,
             unscoped_mutation_confirmed: false,
@@ -1539,14 +1600,54 @@ struct CancelExecutionBody {
     execution_id: String,
 }
 
+async fn cancel_sql_execution(
+    state: &ServerState,
+    ctx: &AuthContext,
+    execution_id: &str,
+) -> Result<bool, ZqlError> {
+    ctx.require_authenticated()?;
+    let trimmed = execution_id.trim();
+    if trimmed.is_empty() {
+        return Err(ZqlError::bad_request("executionId 不能为空。"));
+    }
+    let scoped_id = ctx.execution_key(trimmed);
+
+    if ctx.auth_type != "DISABLED" {
+        let tracked = state
+            .execution_connections
+            .read()
+            .ok()
+            .and_then(|g| g.get(&scoped_id).cloned());
+        match tracked {
+            Some(entry) => {
+                ctx.check_any_connection_permission(&state.services.store, entry.connection_id)?;
+            }
+            None => {
+                let is_unrestricted_admin = !ctx.is_pat()
+                    && ctx
+                        .user
+                        .as_ref()
+                        .is_some_and(|u| u.role.eq_ignore_ascii_case("ADMIN"));
+                if !is_unrestricted_admin {
+                    return Err(ZqlError::forbidden(
+                        ErrorCode::ConnectionAccessDenied,
+                        "当前身份无权取消未知归属或未授权连接的 SQL 执行任务。",
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(state.services.engine.executions.cancel(&scoped_id).await)
+}
+
 async fn post_sql_cancel_body(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Json(body): Json<CancelExecutionBody>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.require_authenticated()?;
-    let ok = state.services.engine.executions.cancel(&ctx.execution_key(&body.execution_id)).await;
+    let ok = cancel_sql_execution(&state, &ctx, &body.execution_id).await?;
     Ok(Json(json!({ "ok": ok })))
 }
 
@@ -1556,8 +1657,7 @@ async fn post_sql_cancel_path(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.require_authenticated()?;
-    let ok = state.services.engine.executions.cancel(&ctx.execution_key(&id)).await;
+    let ok = cancel_sql_execution(&state, &ctx, &id).await?;
     Ok(Json(json!({ "ok": ok })))
 }
 
@@ -1579,7 +1679,7 @@ async fn post_tx_begin(
     Json(req): Json<TxBeginRequest>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.require_permissions(&state.services.store, req.connection_id, &[Perm::Query])?;
+    ctx.require_permissions(&state.services.store, req.connection_id, &[Perm::DataWrite])?;
     let prod_confirm = req
         .production_confirmation
         .or_else(|| extract_production_confirmation(&headers));
@@ -1602,7 +1702,7 @@ async fn post_tx_begin(
 
 async fn enforce_tx_connection_scope(
     state: &ServerState,
-    ctx: &crate::auth::AuthContext,
+    ctx: &AuthContext,
     tx_id: &str,
 ) -> Result<i64, ZqlError> {
     ctx.require_authenticated()?;
@@ -1634,7 +1734,7 @@ async fn enforce_tx_connection_scope(
         found
     };
     let cid = conn_id.ok_or_else(|| ZqlError::bad_request("事务不存在或已结束。"))?;
-    ctx.require_permissions(&state.services.store, cid, &[Perm::Query])?;
+    ctx.require_permissions(&state.services.store, cid, &[Perm::DataWrite])?;
     Ok(cid)
 }
 
@@ -1845,10 +1945,25 @@ async fn run_script(
     let mut unscoped = Vec::new();
     for sp in &spans {
         let c = SqlClassifier::classify(&sp.sql, profile.db_type);
-        if c.kind == StatementKind::Ddl {
-            worst = StatementKind::Ddl;
-        } else if c.kind != StatementKind::Query && worst == StatementKind::Query {
-            worst = StatementKind::Mutation;
+        match c.kind {
+            StatementKind::Ddl => {
+                worst = StatementKind::Ddl;
+            }
+            StatementKind::Mutation => {
+                if worst != StatementKind::Ddl {
+                    worst = StatementKind::Mutation;
+                }
+            }
+            StatementKind::Unknown => {
+                if worst == StatementKind::Query {
+                    worst = StatementKind::Unknown;
+                }
+            }
+            StatementKind::Query => {
+                if !c.readonly_safe && worst == StatementKind::Query {
+                    worst = StatementKind::Unknown;
+                }
+            }
         }
         if c.is_unscoped_mutation {
             unscoped.push(sp.sql.clone());
@@ -2507,8 +2622,8 @@ async fn post_sql_export(
         .data_edit
         .export_bound_query(&QueryExportRequest {
             connection_id: req.connection_id,
-            schema_name: req.schema_name,
-            sql: req.sql,
+            schema_name: req.schema_name.clone(),
+            sql: req.sql.clone(),
             format,
             target_table,
             csv_bom: req.csv_bom,
@@ -2599,6 +2714,11 @@ async fn post_table_export(
     let prod_confirm = req
         .production_confirmation
         .or_else(|| extract_production_confirmation(&headers));
+    let table_query = TableQuery {
+        filters: req.query.filters,
+        sorts: req.query.sorts,
+        filter_logic: req.query.filter_logic,
+    };
 
     let artifact = state
         .services
@@ -2606,14 +2726,10 @@ async fn post_table_export(
         .data_edit
         .export_table(&TableExportRequest {
             connection_id: req.query.connection_id,
-            schema_name: req.query.schema_name,
-            table_name: req.query.table_name,
+            schema_name: req.query.schema_name.clone(),
+            table_name: req.query.table_name.clone(),
             format,
-            query: TableQuery {
-                filters: req.query.filters,
-                sorts: req.query.sorts,
-                filter_logic: req.query.filter_logic,
-            },
+            query: table_query,
             csv_bom: req.csv_bom,
             max_rows: req.max_rows,
             production_confirmation: prod_confirm,
@@ -2652,8 +2768,10 @@ fn build_export_response(artifact: zql_engine::ExportArtifact) -> Response {
     if let Some(limit) = artifact.row_limit {
         resp.headers_mut().insert("x-export-row-limit", limit.into());
     }
-    resp.headers_mut().insert("x-export-truncated",
-        HeaderValue::from_static(if artifact.truncated { "true" } else { "false" }));
+    resp.headers_mut().insert(
+        "x-export-truncated",
+        HeaderValue::from_static(if artifact.truncated { "true" } else { "false" }),
+    );
     resp
 }
 

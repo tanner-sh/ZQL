@@ -135,6 +135,25 @@ fn inflight_key(agent_id: &str, session_id: Option<&str>, request_id: &Value) ->
     )
 }
 
+fn require_mcp_session<'a>(
+    state: &ServerState,
+    agent: &McpAgentRecord,
+    settings: &McpSettings,
+    session_hdr: &'a Option<String>,
+) -> Result<&'a str, ZqlError> {
+    let Some(sid) = session_hdr.as_deref() else {
+        return Err(ZqlError::new(
+            404,
+            ErrorCode::SessionRequired,
+            "缺少 Mcp-Session-Id 请求头，请先执行 initialize 建立会话。",
+        ));
+    };
+    state
+        .mcp_sessions
+        .touch(sid, &agent.agent_id, settings.session_ttl_minutes)?;
+    Ok(sid)
+}
+
 async fn handle_mcp_delete(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -143,20 +162,17 @@ async fn handle_mcp_delete(
         Ok(pair) => pair,
         Err(err) => return mcp_http_error(err),
     };
-    if let Some(sid) = headers
+    let session_hdr = headers
         .get(MCP_SESSION_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        if let Err(err) = state
-            .mcp_sessions
-            .touch(sid, &agent.agent_id, settings.session_ttl_minutes)
-        {
-            return mcp_http_error(err);
-        }
-        state.mcp_sessions.remove(sid);
-    }
+        .map(ToOwned::to_owned);
+    let sid = match require_mcp_session(&state, &agent, &settings, &session_hdr) {
+        Ok(sid) => sid,
+        Err(err) => return mcp_http_error(err),
+    };
+    state.mcp_sessions.remove(sid);
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -177,20 +193,20 @@ async fn handle_mcp_post(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    // Handle notifications (no id)
+    // Handle notifications (no id) — all post-initialize traffic requires a valid Mcp-Session-Id.
     if req.method == "notifications/initialized" {
+        if let Err(err) = require_mcp_session(&state, &agent, &settings, &session_hdr) {
+            return mcp_http_error(err);
+        }
         return StatusCode::ACCEPTED.into_response();
     }
     if req.method == "notifications/cancelled" {
+        let sid = match require_mcp_session(&state, &agent, &settings, &session_hdr) {
+            Ok(sid) => sid,
+            Err(err) => return mcp_http_error(err),
+        };
         if let Some(rid) = req.params.get("requestId") {
-            if let Some(ref sid) = session_hdr
-                && let Err(err) = state
-                    .mcp_sessions
-                    .touch(sid, &agent.agent_id, settings.session_ttl_minutes)
-            {
-                return mcp_http_error(err);
-            }
-            let key = inflight_key(&agent.agent_id, session_hdr.as_deref(), rid);
+            let key = inflight_key(&agent.agent_id, Some(sid), rid);
             if let Some(token) = state.mcp_inflight.lock().await.remove(&key) {
                 token.cancel();
             }
@@ -223,23 +239,13 @@ async fn handle_mcp_post(
             resp
         }
         "ping" => {
-            if let Some(ref sid) = session_hdr
-                && let Err(err) =
-                    state
-                        .mcp_sessions
-                        .touch(sid, &agent.agent_id, settings.session_ttl_minutes)
-            {
+            if let Err(err) = require_mcp_session(&state, &agent, &settings, &session_hdr) {
                 return mcp_http_error(err);
             }
             (StatusCode::OK, Json(jsonrpc_ok(rpc_id, json!({})))).into_response()
         }
         "tools/list" => {
-            if let Some(ref sid) = session_hdr
-                && let Err(err) =
-                    state
-                        .mcp_sessions
-                        .touch(sid, &agent.agent_id, settings.session_ttl_minutes)
-            {
+            if let Err(err) = require_mcp_session(&state, &agent, &settings, &session_hdr) {
                 return mcp_http_error(err);
             }
             let tools = mcp_tool_definitions();
@@ -250,14 +256,10 @@ async fn handle_mcp_post(
                 .into_response()
         }
         "tools/call" => {
-            if let Some(ref sid) = session_hdr
-                && let Err(err) =
-                    state
-                        .mcp_sessions
-                        .touch(sid, &agent.agent_id, settings.session_ttl_minutes)
-            {
-                return mcp_http_error(err);
-            }
+            let sid = match require_mcp_session(&state, &agent, &settings, &session_hdr) {
+                Ok(sid) => sid,
+                Err(err) => return mcp_http_error(err),
+            };
 
             let tool_name = req
                 .params
@@ -271,7 +273,7 @@ async fn handle_mcp_post(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
-            let req_key = inflight_key(&agent.agent_id, session_hdr.as_deref(), &rpc_id);
+            let req_key = inflight_key(&agent.agent_id, Some(sid), &rpc_id);
             let cancel = CancellationToken::new();
             state
                 .mcp_inflight
@@ -310,15 +312,20 @@ async fn handle_mcp_post(
             };
             (StatusCode::OK, Json(jsonrpc_ok(rpc_id, tool_result))).into_response()
         }
-        other => (
-            StatusCode::OK,
-            Json(jsonrpc_error(
-                rpc_id,
-                -32601,
-                format!("Unsupported MCP method: {other}"),
-            )),
-        )
-            .into_response(),
+        other => {
+            if let Err(err) = require_mcp_session(&state, &agent, &settings, &session_hdr) {
+                return mcp_http_error(err);
+            }
+            (
+                StatusCode::OK,
+                Json(jsonrpc_error(
+                    rpc_id,
+                    -32601,
+                    format!("Unsupported MCP method: {other}"),
+                )),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -739,6 +746,9 @@ async fn dispatch_mcp_tool(
                 None
             };
 
+            let actor = format!("mcp:{}", agent.agent_id);
+            let _exec_guard = state.track_execution(Some(exec_id), conn_id, &actor);
+
             let res = if offset > 0 {
                 state
                     .services
@@ -754,7 +764,7 @@ async fn dispatch_mcp_tool(
                         params: None,
                         execution_id: Some(exec_id.to_string()),
                         production_confirmation: prod_confirm,
-                        actor: Some(format!("mcp:{}", agent.agent_id)),
+                        actor: Some(actor),
                     })
                     .await?
             } else {
@@ -773,7 +783,7 @@ async fn dispatch_mcp_tool(
                             params: None,
                             production_confirmation: prod_confirm,
                             unscoped_mutation_confirmed: false,
-                            actor: Some(format!("mcp:{}", agent.agent_id)),
+                            actor: Some(actor),
                         },
                         true,
                     )
@@ -808,6 +818,8 @@ async fn dispatch_mcp_tool(
             } else {
                 None
             };
+            let actor = format!("mcp:{}", agent.agent_id);
+            let _exec_guard = state.track_execution(Some(exec_id), conn_id, &actor);
             let explain = state
                 .services
                 .engine
@@ -822,7 +834,7 @@ async fn dispatch_mcp_tool(
                     params: None,
                     production_confirmation: prod_confirm,
                     unscoped_mutation_confirmed: false,
-                    actor: Some(format!("mcp:{}", agent.agent_id)),
+                    actor: Some(actor),
                 })
                 .await?;
             let (rows, clipped, reason) = apply_mcp_result_limits(
@@ -1000,11 +1012,16 @@ async fn dispatch_mcp_tool(
             let profile_probe = state.services.engine.get_connection(conn_id)?;
             let classified = SqlClassifier::classify(statement, profile_probe.db_type);
             let needed = match classified.kind {
-                StatementKind::Query => McpAccessLevel::ReadOnly,
+                StatementKind::Query if classified.readonly_safe => McpAccessLevel::ReadOnly,
                 StatementKind::Mutation => McpAccessLevel::DataWrite,
-                StatementKind::Ddl | StatementKind::Unknown => McpAccessLevel::Full,
+                StatementKind::Ddl | StatementKind::Unknown | StatementKind::Query => {
+                    McpAccessLevel::Full
+                }
             };
             require_connection_level(state, agent, conn_id, needed)?;
+
+            let actor = format!("mcp:{}", agent.agent_id);
+            let _exec_guard = state.track_execution(Some(exec_id), conn_id, &actor);
 
             let res = state
                 .services
@@ -1023,7 +1040,7 @@ async fn dispatch_mcp_tool(
                             .map(ToOwned::to_owned),
                         unscoped_mutation_confirmed: opt_bool(args, "unscopedMutationConfirmed")
                             .unwrap_or(false),
-                        actor: Some(format!("mcp:{}", agent.agent_id)),
+                        actor: Some(actor),
                     },
                     false,
                 )
@@ -1057,7 +1074,9 @@ async fn dispatch_mcp_tool(
             let mut needed = McpAccessLevel::DataWrite;
             for sp in &spans {
                 let c = SqlClassifier::classify(&sp.sql, profile_probe.db_type);
-                if matches!(c.kind, StatementKind::Ddl | StatementKind::Unknown) {
+                if matches!(c.kind, StatementKind::Ddl | StatementKind::Unknown)
+                    || (c.kind == StatementKind::Query && !c.readonly_safe)
+                {
                     needed = McpAccessLevel::Full;
                     break;
                 }

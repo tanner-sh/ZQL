@@ -1,5 +1,5 @@
-use zql_core::{ConnectionRequest, DbType, Environment, McpAccessLevel};
-use zql_ops::AppServices;
+use zql_core::{ConnectionPermission, ConnectionRequest, DbType, Environment, McpAccessLevel};
+use zql_ops::{AppServices, OperationKind};
 use zql_server::{AuthMode, CliEndpointFile, ZqlServer, ZqlServerConfig, ServerMode};
 use zql_store::{AppHome, Store};
 use reqwest::Client;
@@ -49,6 +49,48 @@ async fn mcp_call(
         req = req.header("Origin", org);
     }
     req.send().await.unwrap()
+}
+
+async fn mcp_initialize(client: &Client, url: &str, api_key: &str) -> String {
+    let resp = mcp_call(
+        client,
+        url,
+        api_key,
+        None,
+        None,
+        json!({"jsonrpc":"2.0","id":"init","method":"initialize","params":{}}),
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    resp.headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+async fn login_session(client: &Client, base: &str, username: &str, password: &str) -> (String, String) {
+    let resp = client
+        .post(format!("{base}/api/auth/login"))
+        .json(&json!({"username": username, "password": password}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "login failed for {username}");
+    let cookie = resp
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let body: Value = resp.json().await.unwrap();
+    let csrf = body["csrfToken"].as_str().unwrap().to_string();
+    (cookie, csrf)
 }
 
 #[tokio::test]
@@ -387,11 +429,12 @@ async fn mcp_all_20_tools_auth_origin_access_levels_and_null_preservation() {
     );
 
     // 8. Full agent: db_execute + unscoped guard + db_execute_script + db_script_status long-poll
+    let full_sid = mcp_initialize(&client, &url, &full_agent.api_key).await;
     let unscoped: Value = mcp_call(
         &client,
         &url,
         &full_agent.api_key,
-        None,
+        Some(&full_sid),
         None,
         json!({
             "jsonrpc": "2.0",
@@ -422,7 +465,7 @@ async fn mcp_all_20_tools_auth_origin_access_levels_and_null_preservation() {
         &client,
         &url,
         &full_agent.api_key,
-        None,
+        Some(&full_sid),
         None,
         json!({
             "jsonrpc": "2.0",
@@ -449,7 +492,7 @@ async fn mcp_all_20_tools_auth_origin_access_levels_and_null_preservation() {
         &client,
         &url,
         &full_agent.api_key,
-        None,
+        Some(&full_sid),
         None,
         json!({
             "jsonrpc": "2.0",
@@ -477,7 +520,7 @@ async fn mcp_all_20_tools_auth_origin_access_levels_and_null_preservation() {
         &client,
         &url,
         &full_agent.api_key,
-        None,
+        Some(&full_sid),
         None,
         json!({
             "jsonrpc": "2.0",
@@ -532,7 +575,7 @@ async fn mcp_all_20_tools_auth_origin_access_levels_and_null_preservation() {
         &client,
         &url,
         &full_agent.api_key,
-        None,
+        Some(&full_sid),
         None,
         json!({
             "jsonrpc": "2.0",
@@ -560,7 +603,7 @@ async fn mcp_all_20_tools_auth_origin_access_levels_and_null_preservation() {
         &client,
         &url,
         &full_agent.api_key,
-        None,
+        Some(&full_sid),
         None,
         json!({
             "jsonrpc": "2.0",
@@ -587,7 +630,7 @@ async fn mcp_all_20_tools_auth_origin_access_levels_and_null_preservation() {
         &client,
         &url,
         &full_agent.api_key,
-        None,
+        Some(&full_sid),
         None,
         json!({
             "jsonrpc": "2.0",
@@ -742,6 +785,8 @@ async fn mcp_remaining_tools_disabled_gate_and_rest_cli_aux_endpoints() {
     let base = handle.base_url().to_string();
     let client = Client::new();
 
+    let aux_sid = mcp_initialize(&client, &base, &agent.api_key).await;
+
     // Test remaining MCP tools: list_connections, list_namespaces, search_objects, get_object_ddl,
     // browse_table, explain, list_schema_objects, get_schema_object, test_connection, update_connection
     for (id, name, arguments) in [
@@ -761,7 +806,7 @@ async fn mcp_remaining_tools_disabled_gate_and_rest_cli_aux_endpoints() {
             &client,
             &base,
             &agent.api_key,
-            None,
+            Some(&aux_sid),
             None,
             json!({
                 "jsonrpc": "2.0",
@@ -1368,11 +1413,13 @@ async fn security_audit_regressions_all_8_fixes() {
         .unwrap();
 
     // Fix #4: db_update_connection promoting dev -> prod requires productionConfirmation AND preserves tags
+    let agent_a_sid = mcp_initialize(&client, &base, &agent_a.api_key).await;
+    let agent_b_sid = mcp_initialize(&client, &base, &agent_b.api_key).await;
     let promote_missing_confirm: Value = mcp_call(
         &client,
         &base,
         &agent_a.api_key,
-        None,
+        Some(&agent_a_sid),
         None,
         json!({
             "jsonrpc": "2.0",
@@ -1403,7 +1450,7 @@ async fn security_audit_regressions_all_8_fixes() {
         &client,
         &base,
         &agent_a.api_key,
-        None,
+        Some(&agent_a_sid),
         None,
         json!({
             "jsonrpc": "2.0",
@@ -1469,7 +1516,7 @@ async fn security_audit_regressions_all_8_fixes() {
         &client,
         &base,
         &agent_a.api_key,
-        None,
+        Some(&agent_a_sid),
         None,
         json!({
             "jsonrpc": "2.0",
@@ -1516,7 +1563,7 @@ async fn security_audit_regressions_all_8_fixes() {
         &client,
         &base,
         &agent_a.api_key,
-        None,
+        Some(&agent_a_sid),
         None,
         json!({
             "jsonrpc": "2.0",
@@ -1544,7 +1591,7 @@ async fn security_audit_regressions_all_8_fixes() {
         &client,
         &base,
         &agent_b.api_key,
-        None,
+        Some(&agent_b_sid),
         None,
         json!({
             "jsonrpc": "2.0",
@@ -3238,7 +3285,7 @@ async fn audit_alert_signature_matches_received_body() {
     let server = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
-    store.configure_alerts(
+    store.configure_alerts_allow_private(
         true,
         zql_store::AuditWebhookConfig {
             url: format!("http://{addr}/hook"),
@@ -3706,4 +3753,1203 @@ async fn migration_plan_package_and_storage_round_trip() {
     assert!(cancelled.output_artifact_id.is_none());
     server.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn bug03_readonly_background_script_blocks_unknown_statements_over_http_and_mcp() {
+    init_tls();
+    let (home, dir) = temp_home("bug03-readonly-script");
+    let store = Arc::new(Store::open_with_crypto(
+        home,
+        Arc::new(zql_store::CryptoService::new("test-master-key-bug03")),
+    )
+    .unwrap());
+    let services = AppServices::from_store(store.clone());
+
+    let sqlite_url = temp_sqlite_url(&dir, "ro_sqlite");
+    let rw_seed = services
+        .engine
+        .create_connection(
+            &ConnectionRequest {
+                name: "seed-sqlite".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: sqlite_url.clone(),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            },
+            "setup",
+        )
+        .unwrap();
+    services
+        .engine
+        .sql
+        .execute_script(&zql_engine::SqlScriptRequest {
+            connection_id: rw_seed.id,
+            script: "CREATE TABLE items (id INT PRIMARY KEY, name TEXT); INSERT INTO items VALUES (1, 'a');".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let ro_sqlite = services
+        .engine
+        .create_connection(
+            &ConnectionRequest {
+                name: "ro-sqlite".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: sqlite_url,
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: true,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            },
+            "setup",
+        )
+        .unwrap();
+
+    // Readonly PostgreSQL profile (never dialed because pre-flight ExecutionGuard rejects first)
+    let ro_pg = services
+        .engine
+        .create_connection(
+            &ConnectionRequest {
+                name: "ro-pg".into(),
+                db_type: DbType::PostgreSql,
+                jdbc_url: "jdbc:postgresql://127.0.0.1:59999/never_dialed".into(),
+                username: "ro".into(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: true,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            },
+            "setup",
+        )
+        .unwrap();
+
+    let full_agent = store
+        .create_mcp_agent(
+            "agent-ro-test",
+            false,
+            false,
+            &[
+                (ro_sqlite.id, McpAccessLevel::Full),
+                (ro_pg.id, McpAccessLevel::Full),
+            ],
+        )
+        .unwrap();
+
+    let handle = ZqlServer::start(services, ephemeral_loopback()).await.unwrap();
+    let base = handle.base_url().to_string();
+    let client = Client::new();
+    let sid = mcp_initialize(&client, &base, &full_agent.api_key).await;
+
+    // HTTP /api/sql-file-executions/scripts & /api/sql/scripts must reject Unknown statements on readonly connections
+    for (conn_id, sql, label) in [
+        (ro_pg.id, "DO $$ BEGIN DELETE FROM items; END $$;", "PG DO block"),
+        (ro_pg.id, "CALL cleanup_items();", "PG CALL"),
+        (ro_pg.id, "SELECT * FROM items FOR UPDATE;", "PG SELECT FOR UPDATE"),
+        (ro_sqlite.id, "PRAGMA user_version = 42;", "SQLite PRAGMA"),
+    ] {
+        let http_resp = client
+            .post(format!("{base}/api/sql/scripts"))
+            .json(&json!({
+                "connectionId": conn_id,
+                "sql": sql
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            http_resp.status(),
+            403,
+            "HTTP script must reject {label} on readonly connection"
+        );
+        let err_json: Value = http_resp.json().await.unwrap();
+        assert_eq!(err_json["code"], "READONLY_CONNECTION", "label={label}");
+
+        // MCP db_execute_script must also reject with [READONLY_CONNECTION]
+        let mcp_resp: Value = mcp_call(
+            &client,
+            &base,
+            &full_agent.api_key,
+            Some(&sid),
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": label,
+                "method": "tools/call",
+                "params": {
+                    "name": "db_execute_script",
+                    "arguments": {
+                        "connectionId": conn_id,
+                        "script": sql,
+                        "transactionMode": "AUTOCOMMIT",
+                        "endOfFileAction": "COMMIT"
+                    }
+                }
+            }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(
+            mcp_resp["result"]["isError"], true,
+            "MCP db_execute_script must reject {label} on readonly connection"
+        );
+        let msg = mcp_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            msg.starts_with("[READONLY_CONNECTION]"),
+            "MCP expected [READONLY_CONNECTION] for {label}, got: {msg}"
+        );
+    }
+
+    // Pure SELECT script on readonly SQLite connection still succeeds (202 Accepted)
+    let ro_ok = client
+        .post(format!("{base}/api/sql/scripts"))
+        .json(&json!({
+            "connectionId": ro_sqlite.id,
+            "sql": "SELECT id, name FROM items;"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_ok.status(), 202);
+
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn bug04_local_auth_enforces_rbac_viewer_and_restricted_connections() {
+    init_tls();
+    let (home, dir) = temp_home("bug04-rbac");
+    let store = Arc::new(Store::open_with_crypto(
+        home,
+        Arc::new(zql_store::CryptoService::new("test-master-key-bug04")),
+    )
+    .unwrap());
+    let services = AppServices::from_store(store.clone());
+
+    let open_conn = services
+        .engine
+        .create_connection(
+            &ConnectionRequest {
+                name: "open-db".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: temp_sqlite_url(&dir, "open"),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            },
+            "setup",
+        )
+        .unwrap();
+
+    let restricted_conn = services
+        .engine
+        .create_connection(
+            &ConnectionRequest {
+                name: "restricted-db".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: temp_sqlite_url(&dir, "restricted"),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            },
+            "setup",
+        )
+        .unwrap();
+
+    for cid in [open_conn.id, restricted_conn.id] {
+        services
+            .engine
+            .sql
+            .execute_script(&zql_engine::SqlScriptRequest {
+                connection_id: cid,
+                script: "CREATE TABLE records (id INT PRIMARY KEY, val TEXT); INSERT INTO records VALUES (1, 'init');".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    let admin = store
+        .create_local_user("rbac_admin", "Admin", "AdminPass#2026", "ADMIN")
+        .unwrap();
+    let viewer = store
+        .create_local_user("rbac_viewer", "Viewer", "ViewerPass#2026", "VIEWER")
+        .unwrap();
+    let op_ungranted = store
+        .create_local_user("rbac_op_none", "OpNone", "OperPass#2026", "OPERATOR")
+        .unwrap();
+    let op_granted = store
+        .create_local_user("rbac_op_grant", "OpGrant", "OperPass#2026", "OPERATOR")
+        .unwrap();
+
+    // Mark restricted_conn as RESTRICTED owned by admin; grant op_granted Query + DataWrite only
+    store
+        .set_connection_access_policy(restricted_conn.id, "RESTRICTED", Some(admin.id))
+        .unwrap();
+    store
+        .grant_connection_permission(
+            restricted_conn.id,
+            "USER",
+            op_granted.id,
+            ConnectionPermission::Query,
+        )
+        .unwrap();
+    store
+        .grant_connection_permission(
+            restricted_conn.id,
+            "USER",
+            op_granted.id,
+            ConnectionPermission::DataWrite,
+        )
+        .unwrap();
+    let _ = op_ungranted;
+
+    let viewer_pat = store
+        .create_access_token(viewer.id, "viewer-pat", "ALL", &[], None)
+        .unwrap();
+
+    let handle = ZqlServer::start_with_config(
+        services,
+        ephemeral_loopback(),
+        ZqlServerConfig {
+            mode: ServerMode::Web,
+            auth_mode: AuthMode::Local,
+            write_cli_endpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    let base = handle.base_url().to_string();
+    let client = Client::new();
+
+    let (admin_cookie, admin_csrf) =
+        login_session(&client, &base, "rbac_admin", "AdminPass#2026").await;
+    let (viewer_cookie, viewer_csrf) =
+        login_session(&client, &base, "rbac_viewer", "ViewerPass#2026").await;
+    let (op_none_cookie, op_none_csrf) =
+        login_session(&client, &base, "rbac_op_none", "OperPass#2026").await;
+    let (op_grant_cookie, op_grant_csrf) =
+        login_session(&client, &base, "rbac_op_grant", "OperPass#2026").await;
+
+    // 1. GET /api/connections filters out RESTRICTED connections for unauthorized users
+    let viewer_conns: Value = client
+        .get(format!("{base}/api/connections"))
+        .header("Cookie", &viewer_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(viewer_conns.as_array().unwrap().len(), 1);
+    assert_eq!(viewer_conns[0]["id"], open_conn.id);
+
+    let op_none_conns: Value = client
+        .get(format!("{base}/api/connections"))
+        .header("Cookie", &op_none_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(op_none_conns.as_array().unwrap().len(), 1);
+    assert_eq!(op_none_conns[0]["id"], open_conn.id);
+
+    let op_grant_conns: Value = client
+        .get(format!("{base}/api/connections"))
+        .header("Cookie", &op_grant_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(op_grant_conns.as_array().unwrap().len(), 2);
+
+    let admin_conns: Value = client
+        .get(format!("{base}/api/connections"))
+        .header("Cookie", &admin_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(admin_conns.as_array().unwrap().len(), 2);
+
+    // 2. VIEWER on OPEN connection: read/metadata succeed, write/DDL/tx/export/backup return 403
+    let v_query = client
+        .post(format!("{base}/api/sql/query"))
+        .header("Cookie", &viewer_cookie)
+        .header("X-CSRF-Token", &viewer_csrf)
+        .json(&json!({"connectionId": open_conn.id, "sql": "SELECT id, val FROM records"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v_query.status(), 200);
+
+    let v_meta = client
+        .get(format!("{base}/api/metadata/{}", open_conn.id))
+        .header("Cookie", &viewer_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v_meta.status(), 200);
+
+    let v_select_exec = client
+        .post(format!("{base}/api/sql/execute"))
+        .header("Cookie", &viewer_cookie)
+        .header("X-CSRF-Token", &viewer_csrf)
+        .json(&json!({"connectionId": open_conn.id, "sql": "SELECT 1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v_select_exec.status(), 200);
+
+    for (path, body, label) in [
+        (
+            "/api/sql/execute",
+            json!({"connectionId": open_conn.id, "sql": "INSERT INTO records VALUES (2, 'bad')"}),
+            "VIEWER INSERT",
+        ),
+        (
+            "/api/sql/execute",
+            json!({"connectionId": open_conn.id, "sql": "CREATE TABLE illegal_tbl (id INT)"}),
+            "VIEWER CREATE TABLE",
+        ),
+        (
+            "/api/sql/execute",
+            json!({"connectionId": open_conn.id, "sql": "PRAGMA user_version = 7"}),
+            "VIEWER PRAGMA",
+        ),
+        (
+            "/api/sql/execute-script",
+            json!({"connectionId": open_conn.id, "sql": "SELECT 1; DELETE FROM records WHERE id = 1;"}),
+            "VIEWER execute-script DML",
+        ),
+        (
+            "/api/sql-file-executions/scripts",
+            json!({"connectionId": open_conn.id, "sql": "INSERT INTO records VALUES (9, 'bg');"}),
+            "VIEWER bg script DML",
+        ),
+        (
+            "/api/sql/transactions",
+            json!({"connectionId": open_conn.id}),
+            "VIEWER begin tx",
+        ),
+        (
+            "/api/sql/export",
+            json!({"connectionId": open_conn.id, "sql": "SELECT * FROM records", "format": "csv"}),
+            "VIEWER sql export",
+        ),
+        (
+            "/api/data/table/export",
+            json!({"query": {"connectionId": open_conn.id, "tableName": "records"}, "format": "csv"}),
+            "VIEWER table export",
+        ),
+    ] {
+        let resp = client
+            .post(format!("{base}{path}"))
+            .header("Cookie", &viewer_cookie)
+            .header("X-CSRF-Token", &viewer_csrf)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403, "{label} must be 403");
+        let err: Value = resp.json().await.unwrap();
+        assert_eq!(err["code"], "CONNECTION_ACCESS_DENIED", "{label}");
+    }
+
+    let v_backup_list = client
+        .get(format!("{base}/api/backups?connectionId={}", open_conn.id))
+        .header("Cookie", &viewer_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v_backup_list.status(), 403);
+
+    // VIEWER's PAT is ALSO bound by VIEWER RBAC (cannot write) AND blocked from admin/token endpoints
+    let viewer_pat_hdr = format!("Bearer {}", viewer_pat.plaintext);
+    let v_pat_write = client
+        .post(format!("{base}/api/sql/execute"))
+        .header("Authorization", &viewer_pat_hdr)
+        .json(&json!({"connectionId": open_conn.id, "sql": "CREATE TABLE pat_bad (id INT)"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v_pat_write.status(), 403);
+    assert_eq!(
+        client
+            .get(format!("{base}/api/tokens"))
+            .header("Authorization", &viewer_pat_hdr)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+
+    // 3. Unauthorized VIEWER & OPERATOR on RESTRICTED connection: ALL endpoints return 403 CONNECTION_ACCESS_DENIED
+    for (cookie, csrf, who) in [
+        (&viewer_cookie, &viewer_csrf, "viewer"),
+        (&op_none_cookie, &op_none_csrf, "ungranted-operator"),
+    ] {
+        for path in [
+            format!("/api/connections/{}", restricted_conn.id),
+            format!("/api/connections/{}/server-info", restricted_conn.id),
+            format!("/api/connections/{}/capabilities", restricted_conn.id),
+            format!("/api/metadata/{}", restricted_conn.id),
+            format!("/api/metadata/{}/namespaces", restricted_conn.id),
+            format!("/api/metadata/{}/objects", restricted_conn.id),
+            format!("/api/metadata/{}/objects/ddl?objectName=records", restricted_conn.id),
+            format!("/api/schema-snapshots?connectionId={}", restricted_conn.id),
+        ] {
+            let r = client
+                .get(format!("{base}{path}"))
+                .header("Cookie", cookie)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 403, "{who} GET {path} must be 403");
+            let e: Value = r.json().await.unwrap();
+            assert_eq!(e["code"], "CONNECTION_ACCESS_DENIED");
+        }
+        let r_query = client
+            .post(format!("{base}/api/sql/query"))
+            .header("Cookie", cookie)
+            .header("X-CSRF-Token", csrf)
+            .json(&json!({"connectionId": restricted_conn.id, "sql": "SELECT 1"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_query.status(), 403, "{who} query restricted must be 403");
+        let r_test = client
+            .post(format!("{base}/api/connections/{}/test", restricted_conn.id))
+            .header("Cookie", cookie)
+            .header("X-CSRF-Token", csrf)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_test.status(), 403, "{who} test restricted must be 403");
+    }
+
+    // 4. Granted OPERATOR (Query + DataWrite on RESTRICTED): SELECT & INSERT succeed, CREATE TABLE & export denied
+    assert_eq!(
+        client
+            .post(format!("{base}/api/sql/query"))
+            .header("Cookie", &op_grant_cookie)
+            .header("X-CSRF-Token", &op_grant_csrf)
+            .json(&json!({"connectionId": restricted_conn.id, "sql": "SELECT * FROM records"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/sql/execute"))
+            .header("Cookie", &op_grant_cookie)
+            .header("X-CSRF-Token", &op_grant_csrf)
+            .json(&json!({"connectionId": restricted_conn.id, "sql": "INSERT INTO records VALUES (2, 'ok')"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/sql/execute"))
+            .header("Cookie", &op_grant_cookie)
+            .header("X-CSRF-Token", &op_grant_csrf)
+            .json(&json!({"connectionId": restricted_conn.id, "sql": "CREATE TABLE denied_ddl (id INT)"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/sql/export"))
+            .header("Cookie", &op_grant_cookie)
+            .header("X-CSRF-Token", &op_grant_csrf)
+            .json(&json!({"connectionId": restricted_conn.id, "sql": "SELECT * FROM records", "format": "csv"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+
+    // 5. ADMIN on RESTRICTED connection: DDL, query, and export all succeed
+    assert_eq!(
+        client
+            .post(format!("{base}/api/sql/execute"))
+            .header("Cookie", &admin_cookie)
+            .header("X-CSRF-Token", &admin_csrf)
+            .json(&json!({"connectionId": restricted_conn.id, "sql": "CREATE TABLE admin_tbl (id INT)"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/sql/export"))
+            .header("Cookie", &admin_cookie)
+            .header("X-CSRF-Token", &admin_csrf)
+            .json(&json!({"connectionId": restricted_conn.id, "sql": "SELECT * FROM records", "format": "csv"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn bug21_mcp_requires_session_header_on_all_non_initialize_requests() {
+    init_tls();
+    let (home, dir) = temp_home("bug21-mcp-session");
+    let store = Arc::new(Store::open_with_crypto(
+        home,
+        Arc::new(zql_store::CryptoService::new("test-master-key-bug21")),
+    )
+    .unwrap());
+    let services = AppServices::from_store(store.clone());
+
+    let conn = services
+        .engine
+        .create_connection(
+            &ConnectionRequest {
+                name: "sess-db".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: temp_sqlite_url(&dir, "sess"),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            },
+            "setup",
+        )
+        .unwrap();
+
+    let agent = store
+        .create_mcp_agent("agent-sess", false, false, &[(conn.id, McpAccessLevel::ReadOnly)])
+        .unwrap();
+
+    let handle = ZqlServer::start(services, ephemeral_loopback()).await.unwrap();
+    let base = handle.base_url().to_string();
+    let client = Client::new();
+
+    // Omitting Mcp-Session-Id on ping, tools/list, tools/call, notifications/*, DELETE -> 404 SESSION_REQUIRED
+    for body in [
+        json!({"jsonrpc":"2.0","id":1,"method":"ping"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        json!({
+            "jsonrpc":"2.0",
+            "id":3,
+            "method":"tools/call",
+            "params":{"name":"db_list_connections","arguments":{}}
+        }),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":99}}),
+    ] {
+        let resp = mcp_call(&client, &base, &agent.api_key, None, None, body.clone()).await;
+        assert_eq!(resp.status(), 404, "missing session must return 404 for {body}");
+        let err: Value = resp.json().await.unwrap();
+        assert_eq!(err["code"], "SESSION_REQUIRED");
+    }
+
+    let del_no_sid = client
+        .delete(format!("{base}/mcp"))
+        .header("Authorization", format!("Bearer {}", agent.api_key))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_no_sid.status(), 404);
+    let del_err: Value = del_no_sid.json().await.unwrap();
+    assert_eq!(del_err["code"], "SESSION_REQUIRED");
+
+    // Initialize -> valid session allows ping, notifications/initialized, tools/list, tools/call, notifications/cancelled, DELETE
+    let sid = mcp_initialize(&client, &base, &agent.api_key).await;
+
+    assert_eq!(
+        mcp_call(
+            &client,
+            &base,
+            &agent.api_key,
+            Some(&sid),
+            None,
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        )
+        .await
+        .status(),
+        202
+    );
+    assert_eq!(
+        mcp_call(
+            &client,
+            &base,
+            &agent.api_key,
+            Some(&sid),
+            None,
+            json!({"jsonrpc":"2.0","id":10,"method":"ping"}),
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        mcp_call(
+            &client,
+            &base,
+            &agent.api_key,
+            Some(&sid),
+            None,
+            json!({"jsonrpc":"2.0","id":11,"method":"tools/list"}),
+        )
+        .await
+        .status(),
+        200
+    );
+    let call_resp = mcp_call(
+        &client,
+        &base,
+        &agent.api_key,
+        Some(&sid),
+        None,
+        json!({
+            "jsonrpc":"2.0",
+            "id":12,
+            "method":"tools/call",
+            "params":{"name":"db_list_connections","arguments":{}}
+        }),
+    )
+    .await;
+    assert_eq!(call_resp.status(), 200);
+    let call_json: Value = call_resp.json().await.unwrap();
+    assert_eq!(call_json["result"]["isError"], false);
+
+    assert_eq!(
+        mcp_call(
+            &client,
+            &base,
+            &agent.api_key,
+            Some(&sid),
+            None,
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":12}}),
+        )
+        .await
+        .status(),
+        202
+    );
+    assert_eq!(
+        client
+            .delete(format!("{base}/mcp"))
+            .header("Authorization", format!("Bearer {}", agent.api_key))
+            .header("Mcp-Session-Id", &sid)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn bug22_csrf_active_ops_filtering_and_scoped_sql_cancel() {
+    init_tls();
+    let (home, dir) = temp_home("bug22-sec");
+    let store = Arc::new(Store::open_with_crypto(
+        home,
+        Arc::new(zql_store::CryptoService::new("test-master-key-bug22")),
+    )
+    .unwrap());
+    let services = AppServices::from_store(store.clone());
+
+    let conn1 = services
+        .engine
+        .create_connection(
+            &ConnectionRequest {
+                name: "c1-db".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: temp_sqlite_url(&dir, "c1"),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            },
+            "setup",
+        )
+        .unwrap();
+    let conn2 = services
+        .engine
+        .create_connection(
+            &ConnectionRequest {
+                name: "c2-db".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: temp_sqlite_url(&dir, "c2"),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            },
+            "setup",
+        )
+        .unwrap();
+
+    for cid in [conn1.id, conn2.id] {
+        services
+            .engine
+            .sql
+            .execute_script(&zql_engine::SqlScriptRequest {
+                connection_id: cid,
+                script: "CREATE TABLE t (id INT PRIMARY KEY);".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    let admin = store
+        .create_local_user("b22_admin", "Admin", "AdminPass#2026", "ADMIN")
+        .unwrap();
+    let pat_c1_only = store
+        .create_access_token(admin.id, "pat-c1-only", "SELECTED", &[conn1.id], None)
+        .unwrap();
+    let pat_c2_only = store
+        .create_access_token(admin.id, "pat-c2-only", "SELECTED", &[conn2.id], None)
+        .unwrap();
+
+    let handle = ZqlServer::start_with_config(
+        services.clone(),
+        ephemeral_loopback(),
+        ZqlServerConfig {
+            mode: ServerMode::Web,
+            auth_mode: AuthMode::Local,
+            write_cli_endpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    let base = handle.base_url().to_string();
+    let client = Client::new();
+
+    // 1. CSRF required on POST /api/schema-snapshots and POST /api/auth/logout
+    let (cookie, csrf) = login_session(&client, &base, "b22_admin", "AdminPass#2026").await;
+
+    let snap_no_csrf = client
+        .post(format!("{base}/api/schema-snapshots"))
+        .header("Cookie", &cookie)
+        .json(&json!({"connectionId": conn1.id, "schemaName": "main", "label": "no-csrf"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(snap_no_csrf.status(), 403);
+
+    let snap_with_csrf = client
+        .post(format!("{base}/api/schema-snapshots"))
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"connectionId": conn1.id, "schemaName": "main", "label": "with-csrf"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(snap_with_csrf.status(), 200);
+
+    let logout_no_csrf = client
+        .post(format!("{base}/api/auth/logout"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout_no_csrf.status(), 403);
+
+    let logout_with_csrf = client
+        .post(format!("{base}/api/auth/logout"))
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout_with_csrf.status(), 200);
+
+    // 2. Active operations REST + SSE filter out unauthorized connection tasks
+    let op1 = services
+        .ops
+        .coordinator
+        .register_guarded("op-c1", OperationKind::Backup, Some(conn1.id), "c1 task", 10)
+        .await
+        .unwrap();
+    let op2 = services
+        .ops
+        .coordinator
+        .register_guarded("op-c2", OperationKind::Backup, Some(conn2.id), "c2 task", 10)
+        .await
+        .unwrap();
+
+    let pat1_hdr = format!("Bearer {}", pat_c1_only.plaintext);
+    let pat2_hdr = format!("Bearer {}", pat_c2_only.plaintext);
+
+    let active_for_pat1: Value = client
+        .get(format!("{base}/api/restores/operations/active"))
+        .header("Authorization", &pat1_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(active_for_pat1["total"], 1);
+    assert_eq!(active_for_pat1["items"][0]["connectionId"], conn1.id);
+
+    // SSE stream initial frame must also filter to conn1 only
+    let mut sse_resp = client
+        .get(format!("{base}/api/restores/operations/stream"))
+        .header("Authorization", &pat1_hdr)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), 200);
+    let first_chunk = tokio::time::timeout(std::time::Duration::from_secs(3), sse_resp.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let first_text = String::from_utf8_lossy(&first_chunk);
+    assert!(
+        first_text.contains("op-c1"),
+        "SSE must include allowed op-c1: {first_text}"
+    );
+    assert!(
+        !first_text.contains("op-c2"),
+        "SSE must NOT leak forbidden op-c2: {first_text}"
+    );
+    drop(sse_resp);
+    op1.finish();
+    op2.finish();
+
+    // 3. POST /api/sql/cancel denies scoped PAT cancelling another connection's execution OR unknown execution
+    let cancel_unknown = client
+        .post(format!("{base}/api/sql/cancel"))
+        .header("Authorization", &pat1_hdr)
+        .json(&json!({"executionId": "unknown-exec-id"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_unknown.status(), 403);
+
+    // Start a slow query on conn2 via pat_c2_only with a known execution_id
+    let exec_id = format!("slow-c2-{}", Uuid::new_v4());
+    let slow_client = client.clone();
+    let slow_base = base.clone();
+    let slow_pat2 = pat2_hdr.clone();
+    let slow_exec_id = exec_id.clone();
+    let slow_task = tokio::spawn(async move {
+        slow_client
+            .post(format!("{slow_base}/api/sql/query"))
+            .header("Authorization", &slow_pat2)
+            .json(&json!({
+                "connectionId": conn2.id,
+                "executionId": slow_exec_id,
+                "sql": "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 50000000) SELECT SUM(x) FROM cnt"
+            }))
+            .send()
+            .await
+    });
+
+    // Wait briefly until conn2's slow query has borrowed a session and is actively running
+    let mut active = false;
+    for _ in 0..80 {
+        let ov = services.engine.pool_overview().await;
+        if ov
+            .pools
+            .iter()
+            .any(|p| p.connection_id == conn2.id && p.active > 0)
+        {
+            active = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(active, "slow query on conn2 should become active");
+
+    // pat_c1_only (scoped to conn1 ONLY) MUST be rejected with 403 when cancelling conn2's execution
+    let cross_cancel = client
+        .post(format!("{base}/api/sql/cancel"))
+        .header("Authorization", &pat1_hdr)
+        .json(&json!({"executionId": &exec_id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_cancel.status(), 403);
+    let cross_cancel_path = client
+        .post(format!("{base}/api/sql/executions/{exec_id}/cancel"))
+        .header("Authorization", &pat1_hdr)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_cancel_path.status(), 403);
+    // Execution on conn2 must still be running (not killed by pat_c1_only)
+    assert!(!slow_task.is_finished());
+
+    // Authorized pat_c2_only CAN cancel conn2's execution (200 ok: true)
+    let auth_cancel = client
+        .post(format!("{base}/api/sql/cancel"))
+        .header("Authorization", &pat2_hdr)
+        .json(&json!({"executionId": &exec_id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth_cancel.status(), 200);
+    let auth_cancel_body: Value = auth_cancel.json().await.unwrap();
+    assert_eq!(auth_cancel_body["ok"], true);
+
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), slow_task).await;
+
+    // Once execution completes, execution_id ownership mapping is cleaned up (scoped PAT gets 403)
+    let post_cleanup_cancel = client
+        .post(format!("{base}/api/sql/cancel"))
+        .header("Authorization", &pat2_hdr)
+        .json(&json!({"executionId": &exec_id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_cleanup_cancel.status(), 403);
+
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn p3_export_sets_accurate_x_export_truncated_header() {
+    init_tls();
+    let (home, dir) = temp_home("p3-export-trunc");
+    let store = Arc::new(Store::open_with_crypto(
+        home,
+        Arc::new(zql_store::CryptoService::new("test-master-key-p3-exp")),
+    )
+    .unwrap());
+    let services = AppServices::from_store(store);
+
+    let conn = services
+        .engine
+        .create_connection(
+            &ConnectionRequest {
+                name: "exp-db".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: temp_sqlite_url(&dir, "exp"),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            },
+            "setup",
+        )
+        .unwrap();
+
+    services
+        .engine
+        .sql
+        .execute_script(&zql_engine::SqlScriptRequest {
+            connection_id: conn.id,
+            script: "CREATE TABLE nums (id INT PRIMARY KEY, label TEXT);\n\
+                     INSERT INTO nums VALUES (1,'a'),(2,'b'),(3,'c'),(4,'d'),(5,'e');"
+                .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let handle = ZqlServer::start(services, ephemeral_loopback()).await.unwrap();
+    let base = handle.base_url().to_string();
+    let client = Client::new();
+
+    // SQL export: 5 rows with maxRows=3 -> truncated=true
+    let r_trunc = client
+        .post(format!("{base}/api/sql/export"))
+        .json(&json!({
+            "connectionId": conn.id,
+            "sql": "SELECT id, label FROM nums ORDER BY id",
+            "format": "csv",
+            "maxRows": 3
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_trunc.status(), 200);
+    assert_eq!(
+        r_trunc
+            .headers()
+            .get("x-export-truncated")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "true"
+    );
+
+    // SQL export: 5 rows with maxRows=5 (exact match, no 6th row) -> truncated=false
+    let r_exact = client
+        .post(format!("{base}/api/sql/export"))
+        .json(&json!({
+            "connectionId": conn.id,
+            "sql": "SELECT id, label FROM nums ORDER BY id",
+            "format": "csv",
+            "maxRows": 5
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_exact.status(), 200);
+    assert_eq!(
+        r_exact
+            .headers()
+            .get("x-export-truncated")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "false"
+    );
+
+    // SQL export: 5 rows with maxRows=10 -> truncated=false
+    let r_under = client
+        .post(format!("{base}/api/sql/export"))
+        .json(&json!({
+            "connectionId": conn.id,
+            "sql": "SELECT id, label FROM nums ORDER BY id",
+            "format": "json",
+            "maxRows": 10
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_under.status(), 200);
+    assert_eq!(
+        r_under
+            .headers()
+            .get("x-export-truncated")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "false"
+    );
+
+    // Table export: 5 rows with maxRows=2 -> truncated=true; maxRows=5 -> truncated=false
+    let t_trunc = client
+        .post(format!("{base}/api/data/table/export"))
+        .json(&json!({
+            "query": { "connectionId": conn.id, "tableName": "nums" },
+            "format": "csv",
+            "maxRows": 2
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(t_trunc.status(), 200);
+    assert_eq!(
+        t_trunc
+            .headers()
+            .get("x-export-truncated")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "true"
+    );
+
+    let t_exact = client
+        .post(format!("{base}/api/data/table/export"))
+        .json(&json!({
+            "query": { "connectionId": conn.id, "tableName": "nums" },
+            "format": "csv",
+            "maxRows": 5
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(t_exact.status(), 200);
+    assert_eq!(
+        t_exact
+            .headers()
+            .get("x-export-truncated")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "false"
+    );
+
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

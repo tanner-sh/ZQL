@@ -2,11 +2,11 @@ use axum::Json;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
-use zql_core::{ErrorCode, ZqlError, ZqlResult};
+use zql_core::{ConnectionPermission, ErrorCode, ZqlError, ZqlResult};
 use zql_ops::AppServices;
 use zql_store::{AppAccessTokenRecord, AppUserRecord, Store};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -161,6 +161,29 @@ impl McpSessionStore {
     }
 }
 
+/// Ownership metadata for an in-flight SQL execution initiated through `zql-server`.
+#[derive(Clone, Debug)]
+pub struct TrackedExecution {
+    pub connection_id: i64,
+    pub actor: String,
+}
+
+/// RAII guard that removes an in-flight `execution_id -> TrackedExecution` entry when dropped.
+pub struct ExecutionScopeGuard {
+    map: Arc<RwLock<HashMap<String, TrackedExecution>>>,
+    execution_id: Option<String>,
+}
+
+impl Drop for ExecutionScopeGuard {
+    fn drop(&mut self) {
+        if let Some(exec_id) = self.execution_id.take()
+            && let Ok(mut guard) = self.map.write()
+        {
+            guard.remove(&exec_id);
+        }
+    }
+}
+
 /// Shared Axum router state.
 #[derive(Clone)]
 pub struct ServerState {
@@ -170,12 +193,14 @@ pub struct ServerState {
     pub sessions: Arc<SessionStore>,
     pub mcp_sessions: Arc<McpSessionStore>,
     pub mcp_inflight: Arc<Mutex<HashMap<String, CancellationToken>>>,
-    /// Maps active manual transaction UUID -> `connection_id` for PAT scope checks.
+    /// Maps active manual transaction UUID -> `connection_id` for PAT/RBAC scope checks.
     pub tx_connections: Arc<RwLock<HashMap<String, i64>>>,
     /// Maps background script record ID -> coordinator operation ID for cancellation.
     pub(crate) migration_plans: crate::api::migration::PlanCache,
     pub(crate) restore_plans: Arc<Mutex<HashMap<String, (i64, String)>>>,
     pub script_op_ids: Arc<RwLock<HashMap<i64, String>>>,
+    /// Maps in-flight server SQL `execution_id` -> owning `(connection_id, actor)` for cancel checks.
+    pub execution_connections: Arc<RwLock<HashMap<String, TrackedExecution>>>,
 }
 
 impl ServerState {
@@ -191,6 +216,35 @@ impl ServerState {
             migration_plans: Default::default(),
             restore_plans: Default::default(),
             script_op_ids: Arc::new(RwLock::new(HashMap::new())),
+            execution_connections: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Register an in-flight SQL execution's owning connection and actor until the returned guard drops.
+    pub fn track_execution(
+        &self,
+        execution_id: Option<&str>,
+        connection_id: i64,
+        actor: &str,
+    ) -> ExecutionScopeGuard {
+        let tracked = execution_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if let Some(ref id) = tracked
+            && let Ok(mut guard) = self.execution_connections.write()
+        {
+            guard.insert(
+                id.clone(),
+                TrackedExecution {
+                    connection_id,
+                    actor: actor.to_string(),
+                },
+            );
+        }
+        ExecutionScopeGuard {
+            map: self.execution_connections.clone(),
+            execution_id: tracked,
         }
     }
 }
@@ -305,6 +359,122 @@ impl AuthContext {
             ErrorCode::ConnectionAccessDenied,
             format!("当前账号无权对连接 #{connection_id} 执行此操作。"),
         ))
+    }
+
+    /// Resolve effective RBAC permissions for `connection_id` after verifying authentication and
+    /// PAT connection scope. Returns `Ok(None)` in `AuthMode::Disabled` (unrestricted desktop mode).
+    pub fn evaluate_connection_permissions(
+        &self,
+        store: &Store,
+        connection_id: i64,
+    ) -> ZqlResult<Option<HashSet<ConnectionPermission>>> {
+        self.check_connection_scope(connection_id)?;
+        if self.auth_type == "DISABLED" {
+            return Ok(None);
+        }
+        let user = self.user.as_ref().ok_or_else(|| {
+            ZqlError::new(
+                401,
+                ErrorCode::AuthRequired,
+                "请先登录或提供有效的 Personal Access Token。",
+            )
+        })?;
+        let perms = store.evaluate_connection_permissions(user.id, connection_id)?;
+        Ok(Some(perms))
+    }
+
+    /// Require at least one effective RBAC permission on `connection_id` (plus PAT scope when applicable).
+    pub fn check_any_connection_permission(
+        &self,
+        store: &Store,
+        connection_id: i64,
+    ) -> ZqlResult<()> {
+        if let Some(perms) = self.evaluate_connection_permissions(store, connection_id)?
+            && perms.is_empty()
+        {
+            return Err(ZqlError::forbidden(
+                ErrorCode::ConnectionAccessDenied,
+                format!("当前用户无权访问连接 #{connection_id}。"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Require a specific `ConnectionPermission` on `connection_id` (plus PAT scope when applicable).
+    pub fn check_connection_permission(
+        &self,
+        store: &Store,
+        connection_id: i64,
+        required: ConnectionPermission,
+    ) -> ZqlResult<()> {
+        if let Some(perms) = self.evaluate_connection_permissions(store, connection_id)?
+            && !perms.contains(&required)
+        {
+            return Err(ZqlError::forbidden(
+                ErrorCode::ConnectionAccessDenied,
+                format!("当前用户对连接 #{connection_id} 缺少所需权限 {required:?}。"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Require at least one of the listed `ConnectionPermission`s on `connection_id`.
+    pub fn check_connection_permissions_any(
+        &self,
+        store: &Store,
+        connection_id: i64,
+        required: &[ConnectionPermission],
+    ) -> ZqlResult<()> {
+        if let Some(perms) = self.evaluate_connection_permissions(store, connection_id)?
+            && !required.iter().any(|p| perms.contains(p))
+        {
+            return Err(ZqlError::forbidden(
+                ErrorCode::ConnectionAccessDenied,
+                format!("当前用户对连接 #{connection_id} 缺少所需访问权限。"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check whether the caller has at least one effective RBAC permission on `connection_id`
+    /// while also honoring PAT scope.
+    pub fn allows_connection_with_store(&self, store: &Store, connection_id: i64) -> bool {
+        if self.check_connection_scope(connection_id).is_err() {
+            return false;
+        }
+        if self.auth_type == "DISABLED" {
+            return true;
+        }
+        let Some(ref user) = self.user else {
+            return false;
+        };
+        store
+            .evaluate_connection_permissions(user.id, connection_id)
+            .map(|perms| !perms.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Check whether the caller holds a specific `ConnectionPermission` on `connection_id`
+    /// while also honoring PAT scope.
+    pub fn has_connection_permission(
+        &self,
+        store: &Store,
+        connection_id: i64,
+        required: ConnectionPermission,
+    ) -> bool {
+        if self.check_connection_scope(connection_id).is_err() {
+            return false;
+        }
+        if self.auth_type == "DISABLED" {
+            return true;
+        }
+        let Some(ref user) = self.user else {
+            return false;
+        };
+        store
+            .evaluate_connection_permissions(user.id, connection_id)
+            .map(|perms| perms.contains(&required))
+            .unwrap_or(false)
     }
 }
 
