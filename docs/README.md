@@ -1,0 +1,30 @@
+# ZQL 文档索引
+
+产品原则见根目录 [PRODUCT.md](../PRODUCT.md)，仓库开发与 Agent 规范见 [AGENTS.md](../AGENTS.md)，对外上手与环境变量见 [README.md](../README.md)，动态事项见 [TODO.md](../TODO.md)。
+
+> **阅读与证据规则**：代码实现状态、自动化单测/集成测试结果、真实桌面窗口或外部数据库实测属于三类不同结论；历史基线与审查文档不代表当前工作树已全部验收。文档与实现冲突时，以当前代码与测试为准，并同步修正或标明过期内容。
+
+## 架构契约与决策记录
+
+- [架构与跨 Crate 契约](architecture.md)：12-crate 精确依赖图、安全门禁、存储与审计哈希链协议、驱动/存储实现矩阵、MCP 20 工具与 UI 状态边界（对照基线 `0497a7c` 核对）。
+- [ADR-0001：纯 Rust + GPUI 重写与零外部原生依赖约束](adr/0001-pure-rust-gpui-rewrite.md)：从 Java/Electron 迁移至纯 Rust 的技术边界、工具链约定与移除旧版内置 AI 助手决策。
+- [ADR-0002：桌面进程内直调与本地回环 HTTP / MCP 双入口](adr/0002-in-process-ui-and-loopback-mcp.md)：桌面 UI 直调 `AppServices`、回环 `127.0.0.1:15173` 服务 `zql` CLI 与 Streamable HTTP `/mcp` 的运行模型与鉴权边界。
+- [ADR-0003：统一安全门禁 `ExecutionGuard` 与 11 方言抽象边界](adr/0003-execution-guard-and-dialect-boundary.md)：全入口只读/生产/无 `WHERE` 拦截、行级乐观并发校验与 `DatabaseDialect` 隔离原则。
+
+## 开发与验收规范（`docs/agents/`）
+
+- [GPUI 开发、API 避坑与视觉验收规范](agents/gpui.md)：`gpui-kit 1.0.0`（`gpui 0.3.0`）高频 API 备忘、版本破坏性变更、`ThemeTokens` 约束、Taffy 布局陷阱与可量测视觉验收清单。
+- [验证矩阵与交付规范](agents/verification.md)：按改动分层的最小验证起点、隔离测试环境约定、桌面冒烟方法与交付报告格式。
+
+## 审查与历史基线（`docs/reviews/`）
+
+以下记录对应特定提交基线的历史上下文或阶段审计，不替代当前工作树的实时核验：
+
+- [2026-12-20 UI 布局差异审查与对齐记录](reviews/2026-12-20-ui-layout-audit.md)：对照原版前端梳理的布局差异清单及基线 `2e40fa7` 落地说明。
+- [原版 MyDataDev v1.0.3 功能基线参考](reviews/legacy-mydatadev-baseline.md)：重写起点的原始技术栈、不变量与取舍记录（仅供历史对照，不代表当前待办进度）。
+
+## 文档维护规则
+
+- **全中文与相对路径**：本仓库所有文档、设计说明与 **Git 提交信息**（`<type>(<scope>): <中文摘要>`）均使用中文；文档链接一律采用仓库相对路径，禁止写死本机用户名或绝对路径。
+- **单一事实源**：不在文档中整段复制 `Cargo.toml` 依赖清单或源码逐字段定义，结构体与建表细节以源码为准，文档聚焦架构边界、协议不变量与状态矩阵。
+- **同步更新索引**：新增架构决策、开发指南或审查归档时同步更新本索引，并在归档文首标注基线提交与核验范围。

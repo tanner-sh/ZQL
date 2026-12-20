@@ -1,0 +1,22 @@
+# ZQL 待办
+
+2026-12-20 · 对照基线 `0497a7c` · [产品原则](PRODUCT.md) · [文档索引](docs/README.md)
+
+仅保留尚未关闭的事项。完成时先在对应文档记录基线提交、实测环境、验证证据与未覆盖范围，再从本列表移除；未验证项继续保留。
+
+## 待实现
+
+- [ ] **CI 自动化工作流建设**。建立 `.github/workflows/ci.yml`，覆盖 `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 及跨平台构建基线；落地后在 [验证矩阵](docs/agents/verification.md) 补充 CI 排查章节。
+- [ ] **专有数据库驱动可选桥接**。评估并以可选 Cargo feature 接入 Oracle / OceanBase Oracle（ODPI-C）与达梦 DM8（ODBC）连接能力，保持默认构建纯 Rust 零外部依赖。[架构与契约 §4.1](docs/architecture.md#41-数据库驱动实现矩阵)
+- [ ] **补齐 `zql-app` 桌面打包与跨平台发行流程**。梳理 macOS（arm64/x64）、Windows 与 Linux 打包脚本、图标资源与版本同步规则。
+
+## 待验证
+
+- [ ] **UI 布局对齐实机视觉验收**。在真实 macOS GPUI 桌面窗口逐项核对 [2026-12-20 UI 布局审查归档](docs/reviews/2026-12-20-ui-layout-audit.md) 中于 `2e40fa7` 落地的改动，覆盖 `>=1200px` 宽屏停靠、`<1200px` 窄窗回退、浅色/深色主题、拖拽分栏及管理抽屉 18 个分区。[GPUI 验收规范](docs/agents/gpui.md#3-视觉与交互验收清单)
+- [ ] **多数据库真库端到端联调**。在隔离测试实例上分别实测 PostgreSQL、MySQL/MariaDB、SQL Server、ClickHouse 及 SSH 隧道下的元数据浏览、表编辑冲突、备份/恢复与 `.zqlpkg` 异构迁移（当前自动化测试以 SQLite 与本地模拟为主，尚不能替代真库验收）。[验证矩阵](docs/agents/verification.md#2-按改动选择验证范围)
+- [ ] **外部 MCP 客户端真机联调**。使用主流 MCP 客户端（如 Claude Code / Codex / Cursor）对接 `http://127.0.0.1:15173/mcp`，核对初始化握手、20 个工具 Schema、Origin 白名单、`ExecutionGuard` 拒绝提示与会话过期续接。
+
+## 待决策
+
+- [ ] **SMB / NFS 备份存储是否需要原生协议实现**。评估当前操作系统挂载点模式（`MountBackedStorage`）是否满足高频备份场景，再决定是否引入原生 SMB/NFS 客户端依赖。[架构与契约 §4.3](docs/architecture.md#43-备份存储适配器矩阵)
+- [ ] **源码中少量历史文档注释路径更新**。当前 `crates/` 中有 5 处文档注释仍指向旧大写路径（`docs/ARCHITECTURE.md`、`docs/ORIGINAL_SPEC.md`），待主工作区并行改动合入后再统一更新注释，避免合并冲突。

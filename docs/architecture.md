@@ -1,0 +1,170 @@
+# ZQL 架构与跨 Crate 契约
+
+> 对照基线：`0497a7c` · 面向 ZQL 12-crate 工作区的现行架构约束与跨边界协议说明。
+>
+> 结构体字段与建表 SQL 细节以对应源码为单一事实源，本文只固化**依赖方向、不变量、字节级编码协议、能力矩阵与接口契约**。
+
+---
+
+## 1. 工作区拓扑与严格无环依赖
+
+全仓统一使用 **Rust Edition 2024**，界面依赖统一通过根 `Cargo.toml` 锁定 `gpui-kit = "1.0.0"`（启用 `gpui-pre`、`component`、`assets`、`tree-sitter-sql`）。以下依赖表已逐项核对各 crate 的 `Cargo.toml`：
+
+| Crate | 允许依赖的工作区 Crate | 核心职责与主要导出 |
+| --- | --- | --- |
+| `zql-core` | *(无)* | 零 I/O 领域模型、93 个 `ErrorCode`、`ZqlError`/`ZqlResult`、`ExecutionGuard`、HMAC 行定位与游标编解码、外键拓扑排序、JOIN 推断、未知对象检测、ER 布局、图表模型、6 格式导出 |
+| `zql-store` | `zql-core` | 本地 SQLite WAL 仓库（34 张业务表 + 1 张 `schema_migrations`）、`CryptoService`、`ConfigArchiveCrypto`、`AuditChain`、`AuditAlertDispatcher`、`PreferencesStore`、`AppHome` |
+| `zql-dialects` | `zql-core` | `DatabaseDialect`、`SchemaObjectSql`、`DialectRegistry`、11 种方言 + `DefaultDialect`、SQL 拆分/分类/格式化、`:param` 绑定、结果下推改写、JOIN 挖掘、跨方言类型映射 |
+| `zql-engine` | `zql-core`, `zql-store`, `zql-dialects` | `EngineHub`、数据库驱动工厂（`open_session`）、连接池、`russh` SSH 隧道、`moka` 元数据缓存，以及 SQL、事务、数据编辑、导入、表设计、可编程对象、会话服务 |
+| `zql-ops` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine` | `AppServices`、`OpsHub`、`BackgroundCoordinator`（RAII 守卫）、备份存储适配器、备份/恢复、流式 SQL 文件执行、定时查询、结构/数据对比、快照、检索、传输、`.zqlpkg` 迁移引擎 |
+| `zql-server` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine`, `zql-ops` | `ZqlServer`、`ZqlServerConfig`、`/api/*` REST 路由、`/mcp` Streamable HTTP（20 工具）、会话/PAT/MCP 鉴权、`cli-endpoint.json` 生命周期管理 |
+| `zql-cli` | `zql-core` | 独立 `zql` 可执行程序：10 个顶层子命令、交互式 REPL、Profile 配置与 HTTP 客户端 |
+| `zql-ui-shell` | `zql-core`, `zql-store` | `ThemeTokens`、尺寸常量、`AppState`、`WorkbenchEvent`、顶栏、资源管理器、文档标签栏、状态栏、命令面板、对象检索与通用弹窗 |
+| `zql-ui-sql` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine`, `zql-ui-shell` | `SqlWorkspaceView`、`SqlEditorView`、`ResultGridView`、`ResultChartView`、`ExplainInsightsView`、`CommandConsoleView` 及历史/片段/文件抽屉 |
+| `zql-ui-table` | `zql-core`, `zql-engine`, `zql-ui-shell` | `TableWorkspaceView`、`EditableTableView`、`TableQueryBuilderDrawer`、`ObjectDetailView`、`TableDefinitionEditorView`、`SchemaObjectView`、`RoutineInvokeModal`、`ErDiagramView` |
+| `zql-ui-mgmt` | `zql-core`, `zql-store`, `zql-engine`, `zql-ops`, `zql-ui-shell` | `ManagementDrawerView`（4 大分组、18 个管理分区面板）与 `AccessTokenModal` |
+| `zql-app` | 除 `zql-cli` 外全部内部 Crate | 桌面入口：安装 `rustls::crypto::ring` 提供者、单实例锁、启动嵌入式 `ZqlServer`、30 秒 Cron 调度、`RootWorkbenchView` 组合与退出保护 |
+
+**依赖边界硬约束**：
+- `zql-core` 绝不引入 I/O、网络或异步运行时。
+- `zql-ui-sql`、`zql-ui-table`、`zql-ui-mgmt` 之间禁止横向互相依赖，全部通过 `zql-ui-shell` 的 `Entity<AppState>` 与 `WorkbenchEvent` 协作。
+- `zql-cli` 不直接依赖本地引擎或数据库驱动，所有操作均经 HTTP 调用 `zql-server`。
+
+---
+
+## 2. 核心领域与安全门禁
+
+本节覆盖 `zql-core` 与 `zql-dialects` 的稳定领域契约。
+
+### 2.1 错误码与核心枚举
+- **错误模型**（`crates/zql-core/src/error.rs`）：共定义 **93** 个稳定 `ErrorCode` 变体，统一封装为 `ZqlError { status, code, message, confirmation_text, statements, details }`。变更或新增错误码不得破坏既有错误码枚举名与 HTTP 状态语义。
+- **核心枚举**（`crates/zql-core/src/enums.rs`）：涵盖 11 种 `DbType`、3 种 `Environment`（`dev`/`test`/`prod`）、`NamespaceKind`、`SchemaObjectKind`（6 类）、`SchemaObjectOperation`、`ExportFormat`（6 种）、`ImportConflictMode`、`ConnectionPermission`、`McpAccessLevel`、`ManagementSection`（18 项）等。
+
+### 2.2 统一安全门禁 `ExecutionGuard`
+位于 `crates/zql-core/src/guard.rs`，所有 SQL 执行、行编辑、DDL、导出/导入、恢复与迁移必须按顺序通过三道校验：
+1. **只读阻断（`check_readonly`）**：`connection.readonly == true` 且 `kind != StatementKind::Query` 时，直接返回 `403 ReadonlyConnection`。
+2. **生产确认（`check_production`）**：`connection.environment == Environment::Prod` 时，必须传入与 `connection.name` **完全相等**的确认文本，否则返回 `409 ProductionConfirmationRequired` 并附带 `confirmation_text`。
+3. **无条件变更拦截（`check_unscoped_mutations`）**：若包含缺少顶层 `WHERE` 的 `UPDATE`/`DELETE` 语句且未显式二次确认，返回 `409 UnscopedMutationConfirmationRequired` 并返回问题语句列表。
+
+### 2.3 行定位与游标编解码
+- 行内编辑使用 `RowLocatorCodec` 生成带 HMAC-SHA256 签名的不透明行定位符，防止篡改主键条件；提交时执行乐观并发检查，行内容变化时返回冲突与线上最新数据。
+- 表浏览分页使用 `TableCursorCodec` 编码 Keyset 游标。
+
+### 2.4 方言抽象（`zql-dialects`）
+所有数据库差异（标识符转义、分页改写、`EXPLAIN`、DDL 生成、多行 `VALUES`、导入冲突子句、活跃/阻塞会话查询、Oracle 编译错误与 `DBMS_OUTPUT`、脚本分隔符、跨方言类型映射）统一收敛于 `DatabaseDialect` 与 `SchemaObjectSql` trait，禁止在引擎或 UI 层散落硬编码 `match db_type` 拼接方言 SQL。
+
+---
+
+## 3. 本地存储、加密与审计哈希链
+
+本节覆盖 `zql-store` 的本地 SQLite 元数据库与加密/审计协议。
+
+### 3.1 元数据库边界（`data/zql.db`）
+本地 SQLite 以 WAL 模式运行，由 `crates/zql-store/src/migrations.rs` 管理 **34 张业务表**（外加 1 张内部 `schema_migrations`），按领域分为：
+- **连接与连接池（2）**：`db_connection`、`remote_pool_settings`
+- **SQL 开发与关系（6）**：`sql_history`、`sql_snippet`、`sql_file_execution`、`sql_command_job`、`sql_command_log`、`table_relation`
+- **备份、恢复与定时任务（8）**：`storage_profile`、`backup_task`、`backup_task_table`、`backup_history`、`restore_upload`、`restore_job`、`scheduled_query`、`scheduled_query_run`
+- **快照与异构迁移（5）**：`schema_snapshot`、`schema_snapshot_target`、`migration_artifact`、`migration_job`、`migration_item`
+- **MCP 治理（4）**：`mcp_settings`、`mcp_agent`、`mcp_agent_connection`、`mcp_allowed_origin`
+- **用户、权限与访问令牌（7）**：`app_user`、`app_user_group`、`app_user_group_member`、`connection_access_policy`、`connection_access_grant`、`app_access_token`、`app_access_token_connection`
+- **防篡改审计（2）**：`audit_log`、`audit_chain_state`
+
+> 严禁在本地元数据库中持久化目标业务表数据。
+
+### 3.2 主密钥与加密协议（`crates/zql-store/src/crypto.rs`）
+- **主密钥派生**：`key = SHA-256(master_key_material.as_bytes())`（32 字节），密文采用 12 字节随机 IV + `AES-256-GCM` → `Base64(IV || ciphertext || tag)`。
+- **主密钥加载优先级**：
+  1. 环境变量 `ZQL_MASTER_KEY`（非空时优先，适用于无头/隔离测试）；
+  2. `<home>/secrets/zql-master.key` 或兼容旧版 `<home>/desktop-secret.json`；
+  3. 系统钥匙串（服务名 `"ZQL"`，账号 `"master-key"`，当启用钥匙串时）；
+  4. 生成 32 字节随机十六进制密钥，尽力写入钥匙串并落盘 `<home>/secrets/zql-master.key`。
+- **加密配置归档（`ConfigArchiveCrypto`）**：格式 `"zql-config-archive"` v1，`PBKDF2-HMAC-SHA256`（210,000 次迭代，16 字节盐，口令至少 12 位）+ `AES-256-GCM`（序列化头部作为 AAD）。
+
+### 3.3 防篡改审计哈希链（`crates/zql-store/src/audit.rs`）
+每条审计事件哈希为 `hex(SHA-256(field_0 || ... || field_10))`，按固定顺序编码 11 个可选 UTF-8 字段：
+`[previous_hash, actor, action, connection_id, target, detail, remote_address, forwarded_for, user_agent, request_id, created_at_ms]`。
+- `None` → 单字节 `0xFF`
+- `Some(s)` → 大端 `u32` 字节长度（`(len as u32).to_be_bytes()`）后接 `s.as_bytes()`
+
+该二进制编码与历史审计链保持字节级一致，**修改字段顺序或编码格式属于破坏性变更**。
+
+---
+
+## 4. 驱动矩阵、引擎与运维服务
+
+本节覆盖 `zql-engine` 与 `zql-ops` 的驱动、连接池、存储适配器与后台任务契约。
+
+### 4.1 数据库驱动实现矩阵
+
+驱动路由源码位于 `crates/zql-engine/src/drivers/mod.rs`：
+
+| `DbType` | 方言支持 | 当前纯 Rust 驱动实现 | 说明 |
+| --- | --- | --- | --- |
+| `sqlite` | 完整 | 原生内置（`rusqlite` bundled） | 零外部依赖，适合本地与自动化测试 |
+| `postgresql` | 完整 | 原生内置（`tokio-postgres` + `rustls`） | 支持 TLS 与 SSH 隧道重写 |
+| `mysql` / `mariadb` / `oceanbase-mysql` | 完整 | 原生内置（`mysql_async` + `rustls`） | 共用 MySQL 协议会话 |
+| `sqlserver` | 完整 | 原生内置（`tiberius` + `rustls`） | 支持 `jdbc:sqlserver://host:port;databaseName=...` |
+| `clickhouse` | 完整 | 原生内置（HTTP `reqwest` + `rustls`） | 通过 HTTP 接口执行查询与元数据探测 |
+| `h2` | 完整 | 兼容协议模式 | 传入 `postgresql://` 或 `jdbc:postgresql:` 时复用 PostgreSQL 驱动；嵌入式 JVM URL 返回 `501` 诊断 |
+| `oracle` / `oceanbase-oracle` | 完整 | 未内置（返回 `501`） | 需外部 Oracle Instant Client（ODPI-C）或兼容网关 |
+| `dm`（达梦 DM8） | 完整 | 未内置（返回 `501`） | 需达梦 ODBC 桥接，当前纯 Rust 默认构建不引入 C/ODBC 依赖 |
+
+### 4.2 连接池、SSH 隧道与会话生命周期
+- SSH 隧道基于纯 Rust `russh`，绑定到连接池条目生命周期；开启隧道后自动重写目标连接串 `host:port` 为本地回环临时端口。
+- 会话若因取消或超时导致线协议不同步（`DbSession::is_broken() == true`），必须直接丢弃，禁止归还空闲池。
+
+### 4.3 备份存储适配器矩阵
+
+适配器源码位于 `crates/zql-ops/src/storage.rs`：
+
+| 存储类型 | 实现类 | 真实行为 |
+| --- | --- | --- |
+| `LOCAL` | `LocalBackupStorage` | 本地目录原子上传/下载/列举/删除 |
+| `SFTP` | `SftpBackupStorage` | 原生 `russh-sftp` |
+| `FTP` / `FTPS` | `FtpBackupStorage` | 原生 `suppaftp`（`tokio-rustls-ring`） |
+| `SMB` / `NFS` | `MountBackedStorage` | 通过操作系统已挂载的本地绝对目录代理访问；未挂载或路径不存在时返回 `501` 明确提示 |
+
+### 4.4 后台任务与迁移引擎
+- 所有长耗时操作（备份、恢复、大 SQL 文件执行、数据导出/传输、异构迁移）均通过 `BackgroundCoordinator` 登记并配合 `CancellationToken` 与 RAII 守卫管理活跃状态，供状态栏与退出保护查询。
+- 异构迁移支持在线直连与 `.zqlpkg` v1 二进制归档，支持 `L1` / `L2` / `L3_FULL_HASH` 分级校验。
+
+---
+
+## 5. 嵌入式服务端、MCP 与 CLI 契约
+
+本节覆盖 `zql-server` 与 `zql-cli` 的通信与鉴权契约。
+
+### 5.1 本地端点发现（`<home>/runtime/cli-endpoint.json`）
+`zql-server` 绑定 `127.0.0.1:<port>`（默认 `15173`，端口被占时回退临时端口）后以 `0600` 权限原子写入：
+```json
+{ "pid": 12345, "port": 15173, "version": "1.0.3", "startedAt": "2026-12-20T00:00:00Z" }
+```
+服务关闭或句柄 `Drop` 时由 `EndpointFileGuard` 清理该文件。
+
+### 5.2 鉴权模型（`crates/zql-server/src/auth.rs`）
+- 支持桌面无鉴权模式（`AuthMode::Disabled`）与本地账号模式（`AuthMode::Local`）。
+- 凭证类型包括 Web 会话 Cookie（`zql_session` + `x-csrf-token`，默认 12 小时 TTL）、个人访问令牌（`zql_pat_*`）与 MCP Agent 密钥（`zql_mcp_*`）。
+- **硬性隔离**：PAT 严禁访问管理员与令牌管理接口（`AuthContext::require_non_pat` 返回 `403`）。
+
+### 5.3 嵌入式 MCP Server（`/mcp`，Streamable HTTP）
+- 鉴权：`Authorization: Bearer <agent_api_key>` 核对 `mcp_agent.key_hash`，并校验 `Origin` 白名单与会话 TTL（过期返回 `404 SessionRequired` 要求重新 `initialize`）。
+- **协议约束**：结构化工具响应必须显式序列化所有字段（包含 `null`，禁止省略 `None` 键）；失败统一返回 `[ERROR_CODE] 中文说明`。
+- **完整 20 个工具清单**（以 `crates/zql-server/src/mcp.rs` 为准）：
+  - **连接与元数据只读（11）**：`db_list_connections`、`db_list_namespaces`、`db_search_objects`、`db_describe_object`、`db_get_object_ddl`、`db_browse_table`、`db_query`、`db_explain`、`db_export_query`、`db_list_schema_objects`、`db_get_schema_object`
+  - **执行与后台脚本（5）**：`db_execute`、`db_execute_script`、`db_list_script_tasks`、`db_script_status`、`db_cancel_script`（写入/取消要求 `DATA_WRITE` 或 `FULL`，并经过 `ExecutionGuard`）
+  - **连接管理（4）**：`db_test_connection`、`db_create_connection`、`db_update_connection`、`db_delete_connection`（要求开启 `allowConnectionManagement`）
+
+### 5.4 `zql` CLI 与 REST 契约
+- `zql-server` 提供 `/api/system/info`、`/api/auth/*`、`/api/tokens*`、`/api/connections*`、`/api/sql/*`、`/api/sql-file-executions/*`、`/api/metadata/*`、`/api/data/table/export` 等 REST 端点。
+- `zql` CLI（`crates/zql-cli/src/cli.rs`）提供 10 个顶层子命令：`repl`、`status`、`login`、`logout`、`profile`、`conn`、`sql`、`meta`、`export`、`api`。当显式传入 `--server` / `ZQL_SERVER` 时，仅可搭配 `ZQL_TOKEN`，**绝不继承命名 Profile 的保存凭据**。
+
+---
+
+## 6. GPUI 状态协调与桌面组合
+
+本节覆盖 `zql-ui-shell`、`zql-ui-sql`、`zql-ui-table`、`zql-ui-mgmt` 与 `zql-app`。
+
+- **单一状态总线**：`zql-ui-shell` 维护共享 `Entity<AppState>`（含当前连接、标签页列表、`HeaderDockState`、抽屉状态、后台任务摘要、主题模式）并通过 `WorkbenchEvent` 在视图间广播事件。
+- **6 类文档标签**：`Sql`、`CommandWindow`、`TableData`、`ObjectDetail`、`SchemaObject`、`ErDiagram`，其中 `Sql` 标签各自维护独立的 `execution_schema`。
+- **桌面组合（`zql-app`）**：`RootWorkbenchView` 组合顶栏（`48px`）、左侧资源管理器 + 拖拽分隔线、右侧工作区（`36px` 标签栏 + 活动视图 + `28px` 状态栏）及 1100px 管理抽屉与弹窗浮层；启动前先注册 `rustls::crypto::ring::default_provider()`，每 `ZQL_HOME` 持有独立单实例锁并运行 30 秒周期的 Cron 定时导出检查。
+- 详细的 GPUI API 用法、布局避坑与视觉变量见 [GPUI 开发与视觉验收规范](agents/gpui.md)。

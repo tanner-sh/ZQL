@@ -1,80 +1,89 @@
-# ZQL (Rust + GPUI)
+# ZQL
 
-Pure-Rust, GPU-accelerated native desktop database workbench, CLI (`zql`), and embedded Streamable HTTP MCP Server — built from the ground up in **Rust (Edition 2024) + GPUI (`gpui-kit 1.0.0`)** with zero JVM, zero Node.js/Electron, and zero OpenSSL native dependencies.
+纯 Rust + GPUI 构建的原生桌面数据库工作台、命令行工具（`zql`）与嵌入式 Streamable HTTP MCP 服务端。基于 **Rust（Edition 2024）+ GPUI（`gpui-kit 1.0.0`）** 从零实现，无 JVM、无 Electron/Node.js、无系统 OpenSSL 依赖。
 
----
-
-## Features
-
-- **Multi-Database Engine & 11 SQL Dialects**: PostgreSQL, MySQL, MariaDB, Oracle, Dameng (DM8), OceanBase (MySQL & Oracle modes), SQL Server, SQLite, ClickHouse, and H2, with built-in SSH tunneling (`russh`), pooled sessions, and `ExecutionGuard` safety gates (read-only blocking, exact-name `prod` confirmation, unscoped `UPDATE`/`DELETE` confirmation).
-- **SQL Workbench**: Tree-sitter SQL editor with metadata-driven autocomplete, 4-tier smart `JOIN` inference, unknown-table diagnostics, `:param` binding, manual transactions (`BEGIN`/`COMMIT`/`ROLLBACK` with schema lock), multi-result grids, pushdown paging/sort/filter, inline cell editing, 8-slot colorblind-safe Bar/Line/Pie result charts, `EXPLAIN` insights, Command Window (`STOP`/`CONTINUE`), SQL History/Stats, Snippets, and streaming multi-GB SQL file execution.
-- **Table Data, Visual Designer & Schema Objects**: Keyset-paginated editable table grid (explicit `NULL` vs `""`, optimistic concurrency conflict resolution modal, batch edit, undo/redo, 6-format export, streaming import), 7-tab Object Detail & visual Table Designer, programmable schema objects (Views, Materialized Views, Sequences, Triggers, Procedures, Functions) with Oracle `ALL_ERRORS` & `DBMS_OUTPUT`, Routine invocation, and native GPUI Canvas ER Diagram with SVG export.
-- **Operations & Governance (18-Section Unified Management Drawer)**:
-  - *Operations*: Connections CRUD + PBKDF2/AES-GCM encrypted config archive (`zql-config-archive` / `zql-connections.zql.json`), Backups (logical SQL + native `mysqldump`/`pg_dump`/`exp`, Local/SFTP/FTP/FTPS/SMB/NFS, SHA-256 verification), Streaming Restore Center, Sessions & Blocking/Deadlock Chain analysis, Server Info & Capabilities, Pool Monitor.
-  - *Data & Schema*: Schema Diff, Deduplicated Schema Snapshots & Drift, PK-Hash Data Diff (no `DELETE` by default), FK-Topological Schema Export, Cron Scheduled Exports, Cross-Connection Data Transfer, Full-Schema Data Search, Table Relations, and 11-Dialect Heterogeneous Database Migration (Direct Online + `.zqlpkg` v1 binary archive + `L1`/`L2`/`L3_FULL_HASH` verification + Markdown reports).
-  - *External Integrations & Security*: Embedded Streamable HTTP MCP Server (`/mcp`, 20 tools, per-agent access levels & resource caps), Tamper-Evident SHA-256 Audit Hash Chain + Webhook notifications (`X-ZQL-Signature`), Local Users (Argon2id + lockout), User Groups, Connection Access Policies, and Personal Access Tokens (`zql_pat_*`).
+- **产品原则与安全边界**：[PRODUCT.md](PRODUCT.md)
+- **开发与协作规范（含 Agent 指南）**：[AGENTS.md](AGENTS.md)
+- **文档总索引**：[docs/README.md](docs/README.md)
+- **当前待办**：[TODO.md](TODO.md)
 
 ---
 
-## Workspace Architecture (12 Crates)
+## 核心能力
 
-| Crate | Responsibility |
+- **多数据库引擎与 11 种 SQL 方言**：
+  - **内置纯 Rust 原生驱动**：SQLite（内嵌 `rusqlite`）、PostgreSQL（`tokio-postgres`）、MySQL / MariaDB / OceanBase MySQL 模式（`mysql_async`）、SQL Server（`tiberius`）、ClickHouse（HTTP `reqwest`），全链路基于 `rustls` + `ring`；H2 支持通过 PostgreSQL 兼容协议连接。
+  - **方言支持（未内置专有客户端库）**：Oracle、OceanBase Oracle 模式、达梦（DM8）具备完整方言解析与 SQL 生成能力，连接时返回 `501` 明确诊断说明所需外部驱动或兼容网关。
+  - 内置 `russh` SSH 隧道、连接池管理与统一安全门禁 `ExecutionGuard`（只读阻断、生产环境连接名精确确认、无顶层 `WHERE` 的 `UPDATE`/`DELETE` 二次确认）。
+- **SQL 工作台**：Tree-sitter SQL 语法高亮与元数据补全、4 级智能 `JOIN` 推断、未知表诊断、`:param` 参数绑定、手动事务（`BEGIN` / `COMMIT` / `ROLLBACK` 含 Schema 锁）、多结果集网格、下推分页/排序/筛选、单元格行内编辑、8 色色盲友好柱状/折线/饼图、`EXPLAIN` 视图、命令窗口、SQL 历史与片段库、流式大 SQL 文件执行。
+- **表数据、可视化设计与可编程对象**：Keyset 分页可编辑表网格（显式区分 `NULL` 与空串、乐观并发冲突解决弹窗、批量编辑、撤销/重做、6 种格式导出、流式导入）、对象详情与可视化表设计器、可编程对象管理（视图、物化视图、序列、触发器、存储过程、函数）及 GPUI Canvas ER 图（支持导出 SVG）。
+- **运维、数据流转与安全治理（统一管理抽屉 18 个分区）**：
+  - **运维管理**：连接管理与 PBKDF2/AES-256-GCM 加密配置归档（`zql-config-archive`）、备份（逻辑 SQL + 原生 CLI、本地 / SFTP / FTP / FTPS 以及通过系统挂载点访问的 SMB / NFS、SHA-256 校验）、流式恢复中心、会话与阻塞/死锁链分析、服务端信息与能力矩阵、连接池监控。
+  - **数据与结构**：结构对比、去重结构快照与漂移检测、主键哈希数据对比、外键拓扑导出、Cron 定时导出、跨连接数据迁移、全 Schema 数据检索、表关系管理、异构数据库迁移（在线直连 + `.zqlpkg` v1 二进制包 + `L1`/`L2`/`L3_FULL_HASH` 校验）。
+  - **外部集成与治理**：嵌入式 Streamable HTTP MCP 服务端（`/mcp`，20 个工具，支持按 Agent 分配权限与配额）、防篡改 SHA-256 审计哈希链与 Webhook 告警、本地用户（Argon2id + 锁定策略）、用户组、连接访问策略与个人访问令牌（`zql_pat_*`）。
+
+---
+
+## 工程结构（12 个 Crate）
+
+| Crate | 职责 |
 | --- | --- |
-| [`crates/zql-core`](crates/zql-core) | Domain models, ~90 `ErrorCode`s, `ZqlError`/`ZqlResult`, `ExecutionGuard`, HMAC row-locator/cursor codecs, FK topological sort, JOIN inference, ER layout, chart model, CSV/JSON/XML/Markdown/SQL/XLSX export |
-| [`crates/zql-dialects`](crates/zql-dialects) | 11 database dialects + `DefaultDialect`, AST/lexical SQL classifier, splitter, formatter, `:param` binder, pushdown rewriter, JOIN miner, canonical cross-dialect type mapping |
-| [`crates/zql-store`](crates/zql-store) | Bundled SQLite WAL repository (`data/zql.db`, 34 tables), AES-256-GCM + OS Keychain (`"ZQL"`) master key, PBKDF2 encrypted config archive, SHA-256 audit hash chain, RBAC/PAT/MCP stores, user preferences |
-| [`crates/zql-engine`](crates/zql-engine) | Async drivers (SQLite, PostgreSQL, MySQL/MariaDB, MSSQL, ClickHouse), `russh` SSH tunnels, connection pool, `moka` metadata cache, SQL/tx/data-edit/import/design/routines/sessions services |
-| [`crates/zql-ops`](crates/zql-ops) | `AppServices` & `OpsHub`, `BackgroundTaskCoordinator` (RAII guards), storage adapters, Backup/Restore, streaming SQL file runner, Diff, Snapshots, Search, Transfer, `.zqlpkg` v1 Migration Engine |
-| [`crates/zql-server`](crates/zql-server) | Embedded Axum HTTP REST (`/api/*`) + Streamable HTTP MCP Server (`/mcp`, 20 tools), `ZqlServer`/`ZqlServerConfig`, session (`zql_session`)/PAT (`zql_pat_*`)/MCP-key (`zql_mcp_*`) auth, `cli-endpoint.json` discovery |
-| [`crates/zql-cli`](crates/zql-cli) | Standalone `zql` CLI & REPL (`connections`, `query`, `exec`, `explain`, `format`, `tx`, `script`, `schema`, `export`, `repl`, `config`, `status`), installed to `~/.local/bin/zql` |
-| [`crates/zql-ui-shell`](crates/zql-ui-shell) | Light/Dark theme tokens, `AppState`, header bar, resource explorer tree, document tab strip, status bar, command palette (`⌘K`), object search (`⌘P`), confirmation & error modals |
-| [`crates/zql-ui-sql`](crates/zql-ui-sql) | SQL Workbench, Tree-sitter editor, virtualized result grid, GPUI Canvas charts, Explain panel, Command Console, parameter/export modals, History/Snippets/SQL-file drawers |
-| [`crates/zql-ui-table`](crates/zql-ui-table) | Editable Table Data grid, query builder drawer, conflict resolution modal, Object Detail & visual Table Designer, Schema Object manager, Routine invoke modal, GPUI Canvas ER Diagram |
-| [`crates/zql-ui-mgmt`](crates/zql-ui-mgmt) | Unified 1100px Management Drawer covering all 18 operational, data, MCP, and governance panels + PAT modal |
-| [`crates/zql-app`](crates/zql-app) | Native desktop binary: GPUI bootstrap, macOS/OS menus, single-instance lock, quit guard, embedded `ZqlServer`, 30s cron scheduler, full workbench composition |
+| [`crates/zql-core`](crates/zql-core) | 零 I/O 领域模型、93 个 `ErrorCode`、`ExecutionGuard`、HMAC 行定位与游标编解码、外键拓扑排序、JOIN 推断、ER 布局、图表模型、6 格式导出 |
+| [`crates/zql-dialects`](crates/zql-dialects) | 11 种数据库方言 + `DefaultDialect`、词法/AST 分类器、语句拆分、格式化、`:param` 绑定、结果下推改写、跨方言类型映射 |
+| [`crates/zql-store`](crates/zql-store) | 内嵌 SQLite WAL 元数据库（`data/zql.db`，34 张业务表 + 1 张迁移表）、AES-256-GCM + 系统钥匙串（`ZQL`）主密钥、加密配置归档、SHA-256 审计哈希链、RBAC/PAT/MCP 与偏好存储 |
+| [`crates/zql-engine`](crates/zql-engine) | 异步数据库驱动、`russh` SSH 隧道、连接池、`moka` 元数据缓存，以及 SQL、事务、数据编辑、导入、表设计、可编程对象、会话服务 |
+| [`crates/zql-ops`](crates/zql-ops) | `AppServices` 与 `OpsHub`、后台任务协调器、存储适配器、备份/恢复、流式 SQL 文件执行、结构/数据对比、快照、检索、传输与 `.zqlpkg` 迁移引擎 |
+| [`crates/zql-server`](crates/zql-server) | 嵌入式 Axum HTTP REST（`/api/*`）与 Streamable HTTP MCP 服务端（`/mcp`，20 个工具）、会话/PAT/MCP 鉴权与 `cli-endpoint.json` 本地发现 |
+| [`crates/zql-cli`](crates/zql-cli) | 独立 `zql` 命令行与交互式 REPL（`repl`、`status`、`login`、`logout`、`profile`、`conn`、`sql`、`meta`、`export`、`api`） |
+| [`crates/zql-ui-shell`](crates/zql-ui-shell) | 浅/深色 `ThemeTokens`、`AppState`、顶栏、资源管理器、文档标签栏、状态栏、命令面板（`⌘K`）、对象检索（`⌘P`）与通用弹窗 |
+| [`crates/zql-ui-sql`](crates/zql-ui-sql) | SQL 工作台、Tree-sitter 编辑器、虚拟化结果网格、GPUI Canvas 图表、执行计划面板、命令控制台及历史/片段/文件抽屉 |
+| [`crates/zql-ui-table`](crates/zql-ui-table) | 可编辑表数据网格、查询构造器、并发冲突弹窗、对象详情与表设计器、可编程对象管理、存储过程调用弹窗、GPUI Canvas ER 图 |
+| [`crates/zql-ui-mgmt`](crates/zql-ui-mgmt) | 1100px 统一管理抽屉，覆盖全部 18 个运维、数据、MCP 与安全治理面板及访问令牌弹窗 |
+| [`crates/zql-app`](crates/zql-app) | 原生桌面入口：GPUI 启动、系统菜单、单实例锁、退出保护、嵌入式 `ZqlServer` 与 30 秒 Cron 调度器 |
 
 ---
 
-## Prerequisites
+## 环境要求与常用命令
 
-- **Rust toolchain**: Rust `1.85+` (Edition 2024; verified on `rustc 1.100.1` / macOS arm64)
-- **No external C/OpenSSL/Node/Java dependencies**: TLS uses pure-Rust `rustls` + `ring`, SQLite is bundled via `rusqlite`, and GPUI assets/shaders are bundled via `gpui-kit`.
+- **Rust 工具链**：Rust `1.85+`（Edition 2024；当前基线验证于 macOS arm64 / `rustc 1.100.1`，仅需 Command Line Tools，无需完整 Xcode、CMake 或 OpenSSL）。
 
----
-
-## Build, Run & Test
-
-```bash
-# Run all tests across all 12 workspace crates
+```sh
+# 运行全仓 12 个 crate 的单元与集成测试
 cargo test --workspace
 
-# Run strict Clippy lints across all 12 workspace crates
+# 运行严格 Clippy 静态检查（零告警）
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Build & launch the native GPUI desktop workbench
+# 启动原生 GPUI 桌面工作台
 cargo run -p zql-app
 
-# Build & run the standalone `zql` CLI
+# 运行独立命令行工具 zql
 cargo run -p zql-cli -- --help
 cargo run -p zql-cli -- status
 ```
 
 ---
 
-## Embedded MCP Server & Environment Variables
+## 嵌入式服务、CLI 与环境变量
 
-When `zql-app` starts, it automatically boots the embedded Axum server on loopback (`127.0.0.1:15173` by default) and writes `<home>/runtime/cli-endpoint.json` so the `zql` CLI connects automatically. The Streamable HTTP MCP endpoint is served at `http://127.0.0.1:<port>/mcp` (configure MCP agents, allowed origins, and per-connection permissions inside **Management Drawer → 外部集成 → MCP Server**).
+`zql-app` 启动后默认在回环地址 `127.0.0.1:15173` 拉起嵌入式 HTTP + MCP 服务端，并原子写入 `<ZQL_HOME>/runtime/cli-endpoint.json`（权限 `0600`），供 `zql` CLI 自动发现；MCP Streamable HTTP 端点位于 `http://127.0.0.1:<port>/mcp`（在「管理 → 外部集成 → MCP Server」中管理 Agent 密钥、允许来源与连接权限）。
 
-| Environment Variable | Default | Description |
+| 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `ZQL_HOME` | OS app data dir (macOS `~/Library/Application Support/ZQL`, Windows `%LOCALAPPDATA%\ZQL`, Linux `$XDG_DATA_HOME/zql` or `~/.local/share/zql`) | Overrides the data directory (SQLite metadata DB `data/zql.db`, backups, exports, migrations, logs `logs/zql.log`, runtime) |
-| `ZQL_MASTER_KEY` | OS Keychain (`"ZQL"`) / `secrets/zql-master.key` | Explicit master encryption key (useful for CI/headless smoke tests without OS Keychain prompt) |
-| `ZQL_PORT` | `15173` (fallback `0`) | Port for the embedded HTTP/MCP server (`0` selects an ephemeral loopback port) |
-| `ZQL_LOG` | *(unset)* | Tracing log filter override (e.g. `debug,zql_app=trace`) |
-| `ZQL_THEME` | Persisted preference | Force initial theme (`light` or `dark`) |
-| `ZQL_OPEN_MGMT` | *(unset)* | Auto-open a specific management drawer section on startup (e.g. `connections`, `mcp`, `audit`) |
-| `ZQL_ALLOW_MULTI_INSTANCE` | `0` | Set to `1` to bypass the per-home single-instance lock |
-| `ZQL_QUIT_AFTER_MS` | *(unset)* | Auto-exit after N milliseconds (automated launch smoke testing) |
-| `ZQL_SERVER` | Auto-discovered desktop endpoint / active profile | Override target server URL for the `zql` CLI |
-| `ZQL_TOKEN` | Active profile PAT | Override Personal Access Token (`zql_pat_*`) for the `zql` CLI |
-| `ZQL_CONFIG` | `~/.config/zql/profiles.json` | Override CLI profile configuration file path |
+| `ZQL_HOME` | 系统应用数据目录（macOS `~/Library/Application Support/ZQL`，Windows `%LOCALAPPDATA%\ZQL`，Linux `$XDG_DATA_HOME/zql` 或 `~/.local/share/zql`） | 覆盖数据根目录（含 `data/zql.db`、`backups/`、`exports/`、`migrations/`、`logs/zql.log`、`runtime/`） |
+| `ZQL_MASTER_KEY` | 系统钥匙串（`ZQL`）或 `<home>/secrets/zql-master.key` | 显式指定主加密密钥材料（适合无头测试或隔离环境，避免触发系统钥匙串弹窗） |
+| `ZQL_PORT` | `15173`（冲突时回退随机端口） | 嵌入式 HTTP/MCP 服务监听端口（设为 `0` 使用临时回环端口） |
+| `ZQL_LOG` | *(未设置)* | Tracing 日志过滤规则（如 `debug,zql_app=trace`） |
+| `ZQL_THEME` | 持久化用户偏好 | 强制初始主题（`light` 或 `dark`） |
+| `ZQL_OPEN_MGMT` | *(未设置)* | 启动时自动打开指定管理分区（如 `connections`、`mcp`、`audit`） |
+| `ZQL_ALLOW_MULTI_INSTANCE` | `0` | 设为 `1` 跳过同目录单实例锁 |
+| `ZQL_QUIT_AFTER_MS` | *(未设置)* | 启动 N 毫秒后自动退出（用于桌面启动冒烟验证） |
+| `ZQL_SERVER` | 自动发现桌面端或当前 Profile | 覆盖 `zql` CLI 的目标服务地址（不继承 Profile 凭据） |
+| `ZQL_TOKEN` | 当前 Profile 的 PAT | 覆盖 `zql` CLI 的个人访问令牌（`zql_pat_*`） |
+| `ZQL_CONFIG` | `~/.config/zql/profiles.json` | 覆盖 `zql` CLI 配置文件路径 |
+
+---
+
+## 许可证
+
+本项目采用 [Apache-2.0](Cargo.toml) 许可证。
