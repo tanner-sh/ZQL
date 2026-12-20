@@ -5082,255 +5082,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ebb8d8732c6a6df3d8f032a82911cfc747e00efb95cc46e8d0acd5b5b88570c"
 
 [[package]]
-name = "mdd-app"
-version = "1.0.3"
-dependencies = [
- "chrono",
- "chrono-tz",
- "cron",
- "gpui-kit",
- "mdd-core",
- "mdd-dialects",
- "mdd-engine",
- "mdd-ops",
- "mdd-server",
- "mdd-store",
- "mdd-ui-mgmt",
- "mdd-ui-shell",
- "mdd-ui-sql",
- "mdd-ui-table",
- "rusqlite",
- "rustls",
- "serde",
- "serde_json",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "mdd-cli"
-version = "1.0.3"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "clap",
- "csv",
- "futures",
- "mdd-core",
- "reqwest 0.13.5",
- "rustls",
- "rustyline",
- "serde",
- "serde_json",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "mdd-core"
-version = "1.0.3"
-dependencies = [
- "base64 0.22.1",
- "chrono",
- "chrono-tz",
- "hmac 0.12.1",
- "quick-xml 0.37.5",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "zip",
-]
-
-[[package]]
-name = "mdd-dialects"
-version = "1.0.3"
-dependencies = [
- "mdd-core",
- "serde",
- "serde_json",
- "sqlparser",
-]
-
-[[package]]
-name = "mdd-engine"
-version = "1.0.3"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "chrono",
- "csv",
- "futures",
- "mdd-core",
- "mdd-dialects",
- "mdd-store",
- "moka",
- "mysql_async",
- "reqwest 0.13.5",
- "rusqlite",
- "russh",
- "rustls",
- "rustls-native-certs",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tiberius",
- "tokio",
- "tokio-postgres",
- "tokio-postgres-rustls",
- "tokio-util",
- "tracing",
- "uuid",
- "webpki-roots",
-]
-
-[[package]]
-name = "mdd-ops"
-version = "1.0.3"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "chrono",
- "chrono-tz",
- "cron",
- "flate2",
- "futures",
- "mdd-core",
- "mdd-dialects",
- "mdd-engine",
- "mdd-store",
- "rusqlite",
- "russh",
- "russh-sftp",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "suppaftp",
- "tokio",
- "tokio-util",
- "tracing",
- "uuid",
- "webpki-roots",
- "zip",
-]
-
-[[package]]
-name = "mdd-server"
-version = "1.0.3"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "chrono",
- "futures",
- "mdd-core",
- "mdd-dialects",
- "mdd-engine",
- "mdd-ops",
- "mdd-store",
- "reqwest 0.13.5",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "tokio-util",
- "tower-http 0.7.1",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "mdd-store"
-version = "1.0.3"
-dependencies = [
- "aes-gcm 0.10.3",
- "argon2 0.5.3",
- "base64 0.22.1",
- "chrono",
- "hmac 0.12.1",
- "keyring",
- "mdd-core",
- "pbkdf2 0.12.2",
- "rand 0.9.5",
- "reqwest 0.13.5",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "mdd-ui-mgmt"
-version = "1.0.3"
-dependencies = [
- "chrono",
- "gpui-kit",
- "mdd-core",
- "mdd-engine",
- "mdd-ops",
- "mdd-store",
- "mdd-ui-shell",
- "reqwest 0.13.5",
- "rusqlite",
- "serde",
- "serde_json",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "mdd-ui-shell"
-version = "1.0.3"
-dependencies = [
- "chrono",
- "gpui-kit",
- "mdd-core",
- "mdd-store",
- "serde",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "mdd-ui-sql"
-version = "1.0.3"
-dependencies = [
- "chrono",
- "gpui-kit",
- "mdd-core",
- "mdd-dialects",
- "mdd-engine",
- "mdd-store",
- "mdd-ui-shell",
- "serde",
- "serde_json",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "mdd-ui-table"
-version = "1.0.3"
-dependencies = [
- "chrono",
- "csv",
- "gpui-kit",
- "mdd-core",
- "mdd-engine",
- "mdd-ui-shell",
- "serde",
- "serde_json",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11494,6 +11245,255 @@ dependencies = [
  "crc32fast",
  "log",
  "simd-adler32",
+]
+
+[[package]]
+name = "zql-app"
+version = "1.0.3"
+dependencies = [
+ "chrono",
+ "chrono-tz",
+ "cron",
+ "gpui-kit",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "zql-core",
+ "zql-dialects",
+ "zql-engine",
+ "zql-ops",
+ "zql-server",
+ "zql-store",
+ "zql-ui-mgmt",
+ "zql-ui-shell",
+ "zql-ui-sql",
+ "zql-ui-table",
+]
+
+[[package]]
+name = "zql-cli"
+version = "1.0.3"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "csv",
+ "futures",
+ "reqwest 0.13.5",
+ "rustls",
+ "rustyline",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+ "zql-core",
+]
+
+[[package]]
+name = "zql-core"
+version = "1.0.3"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "chrono-tz",
+ "hmac 0.12.1",
+ "quick-xml 0.37.5",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "zip",
+]
+
+[[package]]
+name = "zql-dialects"
+version = "1.0.3"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sqlparser",
+ "zql-core",
+]
+
+[[package]]
+name = "zql-engine"
+version = "1.0.3"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "csv",
+ "futures",
+ "moka",
+ "mysql_async",
+ "reqwest 0.13.5",
+ "rusqlite",
+ "russh",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tiberius",
+ "tokio",
+ "tokio-postgres",
+ "tokio-postgres-rustls",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "webpki-roots",
+ "zql-core",
+ "zql-dialects",
+ "zql-store",
+]
+
+[[package]]
+name = "zql-ops"
+version = "1.0.3"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "chrono-tz",
+ "cron",
+ "flate2",
+ "futures",
+ "rusqlite",
+ "russh",
+ "russh-sftp",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "suppaftp",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "webpki-roots",
+ "zip",
+ "zql-core",
+ "zql-dialects",
+ "zql-engine",
+ "zql-store",
+]
+
+[[package]]
+name = "zql-server"
+version = "1.0.3"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "futures",
+ "reqwest 0.13.5",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-util",
+ "tower-http 0.7.1",
+ "tracing",
+ "uuid",
+ "zql-core",
+ "zql-dialects",
+ "zql-engine",
+ "zql-ops",
+ "zql-store",
+]
+
+[[package]]
+name = "zql-store"
+version = "1.0.3"
+dependencies = [
+ "aes-gcm 0.10.3",
+ "argon2 0.5.3",
+ "base64 0.22.1",
+ "chrono",
+ "hmac 0.12.1",
+ "keyring",
+ "pbkdf2 0.12.2",
+ "rand 0.9.5",
+ "reqwest 0.13.5",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zql-core",
+]
+
+[[package]]
+name = "zql-ui-mgmt"
+version = "1.0.3"
+dependencies = [
+ "chrono",
+ "gpui-kit",
+ "reqwest 0.13.5",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+ "zql-core",
+ "zql-engine",
+ "zql-ops",
+ "zql-store",
+ "zql-ui-shell",
+]
+
+[[package]]
+name = "zql-ui-shell"
+version = "1.0.3"
+dependencies = [
+ "chrono",
+ "gpui-kit",
+ "serde",
+ "tokio",
+ "uuid",
+ "zql-core",
+ "zql-store",
+]
+
+[[package]]
+name = "zql-ui-sql"
+version = "1.0.3"
+dependencies = [
+ "chrono",
+ "gpui-kit",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+ "zql-core",
+ "zql-dialects",
+ "zql-engine",
+ "zql-store",
+ "zql-ui-shell",
+]
+
+[[package]]
+name = "zql-ui-table"
+version = "1.0.3"
+dependencies = [
+ "chrono",
+ "csv",
+ "gpui-kit",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+ "zql-core",
+ "zql-engine",
+ "zql-ui-shell",
 ]
 
 [[package]]

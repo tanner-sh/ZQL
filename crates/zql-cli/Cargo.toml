@@ -1,0 +1,28 @@
+[package]
+name = "zql-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standalone zql CLI binary and interactive REPL for ZQL"
+
+[[bin]]
+name = "zql"
+path = "src/main.rs"
+
+[dependencies]
+zql-core.workspace = true
+tokio.workspace = true
+futures.workspace = true
+bytes.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+csv.workspace = true
+clap.workspace = true
+rustyline.workspace = true
+uuid.workspace = true
+base64.workspace = true
+
+[lints]
+workspace = true

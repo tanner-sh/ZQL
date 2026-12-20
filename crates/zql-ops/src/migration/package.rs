@@ -1,0 +1,992 @@
+//! `.zqlpkg` v1 ZIP container + `ZQLB` binary row format v1 writer and reader.
+//!
+//! Layout inside a `.zqlpkg` archive:
+//! - `manifest.json` — package metadata, tables, row counts, and part descriptors
+//! - `schema.json` — introspected table designs and schema metadata
+//! - `verify/checksums.json` — SHA-256 checksums of `schema.json` and every `data/<table_id>/part-NNNNN.zqlb`
+//! - `data/<table_id>/part-00001.zqlb` — binary framed rows (max 128 MiB or 200,000 rows per part)
+//!
+//! Binary `ZQLB` v1 format:
+//! - Header: magic `b"ZQLB"` (4 bytes) + version `1u8` + `column_count: u32` (big-endian)
+//! - Row loop: `0x01` (`ROW_PRESENT`) followed by `column_count` cells, terminated by `0x00` (`ROW_EOF`)
+//! - 13 typed cell tags (`0..=12`):
+//!   - `0`: NULL
+//!   - `1`: INT64 (`i64` BE)
+//!   - `2`: DOUBLE (`f64` BE)
+//!   - `3`: DECIMAL_STRING (`u32` len + UTF-8)
+//!   - `4`: BOOL (`u8`: 0 or 1)
+//!   - `5`: STRING (`codec: u8` + `u32` len + payload)
+//!   - `6`: BYTES (`codec: u8` + `u32` len + payload)
+//!   - `7`: DATE (`u32` len + ISO-8601 UTF-8)
+//!   - `8`: TIME (`u32` len + ISO-8601 UTF-8)
+//!   - `9`: DATETIME / DATETIME_TZ (`u32` len + ISO-8601 UTF-8)
+//!   - `10`: JSON (`codec: u8` + `u32` len + payload)
+//!   - `11`: STREAM_BLOB (`codec: u8` + chunked `[u32 chunk_len][bytes]...[0u32]`)
+//!   - `12`: STREAM_CLOB (`codec: u8` + chunked `[u32 chunk_len][bytes]...[0u32]`)
+//!
+//! Smart compression skips GZIP for payloads `< 512` bytes or already-compressed magic headers
+//! (JPEG, PNG, GIF, ZIP, GZIP, PDF, MP4, ZSTD, 7z, XZ).
+
+use base64::Engine as _;
+use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use zql_core::{CellValue, ColumnInfo, DbType, ErrorCode, ZqlError, ZqlResult, ObjectDetail};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{Cursor, Read, Write};
+use std::path::Path;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+pub const ZQLB_MAGIC: &[u8; 4] = b"ZQLB";
+pub const ZQLB_FORMAT_VERSION: u8 = 1;
+pub const ROW_EOF: u8 = 0x00;
+pub const ROW_PRESENT: u8 = 0x01;
+
+pub const CODEC_RAW: u8 = 0;
+pub const CODEC_GZIP: u8 = 1;
+
+pub const SMART_GZIP_MIN_BYTES: usize = 512;
+pub const INLINE_LOB_CAP_BYTES: usize = 64 * 1024;
+pub const STREAM_CHUNK_SIZE: usize = 32 * 1024;
+pub const MAX_PART_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_PART_ROWS: u64 = 200_000;
+
+pub const TAG_NULL: u8 = 0;
+pub const TAG_INT64: u8 = 1;
+pub const TAG_DOUBLE: u8 = 2;
+pub const TAG_DECIMAL: u8 = 3;
+pub const TAG_BOOL: u8 = 4;
+pub const TAG_STRING: u8 = 5;
+pub const TAG_BYTES: u8 = 6;
+pub const TAG_DATE: u8 = 7;
+pub const TAG_TIME: u8 = 8;
+pub const TAG_DATETIME: u8 = 9;
+pub const TAG_JSON: u8 = 10;
+pub const TAG_STREAM_BLOB: u8 = 11;
+pub const TAG_STREAM_CLOB: u8 = 12;
+
+/// Typed cell value stored inside a `.zqlb` data part.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ZqlbCell {
+    Null,
+    Int64(i64),
+    Double(f64),
+    Decimal(String),
+    Bool(bool),
+    String(String),
+    Bytes(Vec<u8>),
+    Date(String),
+    Time(String),
+    DateTime(String),
+    Json(String),
+    StreamBlob(Vec<u8>),
+    StreamClob(String),
+}
+
+impl ZqlbCell {
+    pub fn tag(&self) -> u8 {
+        match self {
+            Self::Null => TAG_NULL,
+            Self::Int64(_) => TAG_INT64,
+            Self::Double(_) => TAG_DOUBLE,
+            Self::Decimal(_) => TAG_DECIMAL,
+            Self::Bool(_) => TAG_BOOL,
+            Self::String(_) => TAG_STRING,
+            Self::Bytes(_) => TAG_BYTES,
+            Self::Date(_) => TAG_DATE,
+            Self::Time(_) => TAG_TIME,
+            Self::DateTime(_) => TAG_DATETIME,
+            Self::Json(_) => TAG_JSON,
+            Self::StreamBlob(_) => TAG_STREAM_BLOB,
+            Self::StreamClob(_) => TAG_STREAM_CLOB,
+        }
+    }
+
+    /// Approximate byte size of this cell in memory / payload.
+    pub fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Null => 1,
+            Self::Int64(_) | Self::Double(_) => 8,
+            Self::Bool(_) => 1,
+            Self::Decimal(s)
+            | Self::String(s)
+            | Self::Date(s)
+            | Self::Time(s)
+            | Self::DateTime(s)
+            | Self::Json(s)
+            | Self::StreamClob(s) => s.len(),
+            Self::Bytes(b) | Self::StreamBlob(b) => b.len(),
+        }
+    }
+
+    /// Convert a `CellValue` (as returned by `zql-engine`) into a typed `ZqlbCell`
+    /// using an optional `ColumnInfo` type hint. Preserves `NULL` vs `""`.
+    pub fn from_cell_value(value: &CellValue, col_hint: Option<&ColumnInfo>) -> Self {
+        let type_lower = col_hint
+            .map(|c| c.type_name.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        match value {
+            CellValue::Null => Self::Null,
+            CellValue::Bool(b) => Self::Bool(*b),
+            CellValue::Int(i) => {
+                if type_lower.contains("dec") || type_lower.contains("num") || type_lower.contains("money") {
+                    Self::Decimal(i.to_string())
+                } else {
+                    Self::Int64(*i)
+                }
+            }
+            CellValue::Float(f) => {
+                if type_lower.contains("dec") || type_lower.contains("num") || type_lower.contains("money") {
+                    Self::Decimal(f.to_string())
+                } else {
+                    Self::Double(*f)
+                }
+            }
+            CellValue::String(s) => {
+                if type_lower.contains("blob")
+                    || type_lower.contains("bytea")
+                    || type_lower.contains("binary")
+                    || type_lower.contains("raw")
+                    || type_lower.contains("image")
+                {
+                    let bytes = decode_binary_string(s);
+                    if bytes.len() > INLINE_LOB_CAP_BYTES {
+                        Self::StreamBlob(bytes)
+                    } else {
+                        Self::Bytes(bytes)
+                    }
+                } else if type_lower.contains("json") {
+                    Self::Json(s.clone())
+                } else if type_lower == "date" {
+                    Self::Date(s.clone())
+                } else if type_lower == "time" || type_lower.starts_with("time ") {
+                    Self::Time(s.clone())
+                } else if type_lower.contains("timestamp") || type_lower.contains("datetime") {
+                    Self::DateTime(s.clone())
+                } else if type_lower.contains("dec") || type_lower.contains("numeric") {
+                    Self::Decimal(s.clone())
+                } else if s.len() > INLINE_LOB_CAP_BYTES {
+                    Self::StreamClob(s.clone())
+                } else {
+                    Self::String(s.clone())
+                }
+            }
+        }
+    }
+
+    /// Convert back to a `CellValue` suitable for SQL binding / verification.
+    pub fn to_cell_value(&self) -> CellValue {
+        match self {
+            Self::Null => CellValue::Null,
+            Self::Int64(i) => CellValue::Int(*i),
+            Self::Double(f) => CellValue::Float(*f),
+            Self::Decimal(s)
+            | Self::String(s)
+            | Self::Date(s)
+            | Self::Time(s)
+            | Self::DateTime(s)
+            | Self::Json(s)
+            | Self::StreamClob(s) => CellValue::String(s.clone()),
+            Self::Bool(b) => CellValue::Bool(*b),
+            Self::Bytes(b) | Self::StreamBlob(b) => {
+                CellValue::String(format!(
+                    "base64:{}",
+                    base64::engine::general_purpose::STANDARD.encode(b)
+                ))
+            }
+        }
+    }
+}
+
+fn decode_binary_string(s: &str) -> Vec<u8> {
+    if let Some(rest) = s.strip_prefix("base64:")
+        && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(rest)
+    {
+        return bytes;
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("\\x"))
+        && hex.len().is_multiple_of(2)
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        let mut out = Vec::with_capacity(hex.len() / 2);
+        for chunk in hex.as_bytes().as_chunks::<2>().0 {
+            if let Ok(hex_str) = std::str::from_utf8(chunk)
+                && let Ok(byte) = u8::from_str_radix(hex_str, 16)
+            {
+                out.push(byte);
+            }
+        }
+        if out.len() == hex.len() / 2 {
+            return out;
+        }
+    }
+    s.as_bytes().to_vec()
+}
+
+/// Detect already-compressed binary payloads by magic header so we do not waste CPU re-GZIPping.
+pub fn has_precompressed_magic(data: &[u8]) -> bool {
+    if data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+        return true; // JPEG
+    }
+    if data.len() >= 4 && &data[0..4] == b"\x89PNG" {
+        return true; // PNG
+    }
+    if data.len() >= 4 && (&data[0..4] == b"GIF8") {
+        return true; // GIF
+    }
+    if data.len() >= 4 && &data[0..4] == b"PK\x03\x04" {
+        return true; // ZIP / DOCX / XLSX / JAR
+    }
+    if data.len() >= 2 && data[0] == 0x1F && data[1] == 0x8B {
+        return true; // GZIP
+    }
+    if data.len() >= 4 && &data[0..4] == b"%PDF" {
+        return true; // PDF
+    }
+    if data.len() >= 8 && &data[4..8] == b"ftyp" {
+        return true; // MP4 / MOV / HEIC
+    }
+    if data.len() >= 4 && data[0..4] == [0x28, 0xB5, 0x2F, 0xFD] {
+        return true; // ZSTD
+    }
+    if data.len() >= 6 && data[0..6] == [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C] {
+        return true; // 7z
+    }
+    if data.len() >= 6 && data[0..6] == [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00] {
+        return true; // XZ
+    }
+    false
+}
+
+/// Decide whether smart GZIP compression should be attempted for a payload.
+pub fn should_compress_payload(data: &[u8]) -> bool {
+    data.len() >= SMART_GZIP_MIN_BYTES && !has_precompressed_magic(data)
+}
+
+fn encode_smart_bytes(raw: &[u8]) -> ZqlResult<(u8, Vec<u8>)> {
+    if should_compress_payload(raw) {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(raw).map_err(io_err)?;
+        let compressed = enc.finish().map_err(io_err)?;
+        if compressed.len() < raw.len() {
+            return Ok((CODEC_GZIP, compressed));
+        }
+    }
+    Ok((CODEC_RAW, raw.to_vec()))
+}
+
+fn decode_smart_bytes(codec: u8, payload: &[u8]) -> ZqlResult<Vec<u8>> {
+    match codec {
+        CODEC_RAW => Ok(payload.to_vec()),
+        CODEC_GZIP => {
+            let mut dec = GzDecoder::new(payload);
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out).map_err(io_err)?;
+            Ok(out)
+        }
+        other => Err(ZqlError::bad_request(format!("不支持的 ZQLB 压缩编码: {other}"))),
+    }
+}
+
+/// Streaming writer for a single `.zqlb` data part.
+pub struct ZqlbPartWriter<W: Write> {
+    writer: W,
+    column_count: u32,
+    row_count: u64,
+    bytes_written: u64,
+    finished: bool,
+}
+
+impl<W: Write> ZqlbPartWriter<W> {
+    pub fn new(mut writer: W, column_count: u32) -> ZqlResult<Self> {
+        writer.write_all(ZQLB_MAGIC).map_err(io_err)?;
+        writer.write_all(&[ZQLB_FORMAT_VERSION]).map_err(io_err)?;
+        writer
+            .write_all(&column_count.to_be_bytes())
+            .map_err(io_err)?;
+        Ok(Self {
+            writer,
+            column_count,
+            row_count: 0,
+            bytes_written: 9,
+            finished: false,
+        })
+    }
+
+    pub fn write_row(&mut self, cells: &[ZqlbCell]) -> ZqlResult<()> {
+        if cells.len() != self.column_count as usize {
+            return Err(ZqlError::bad_request(format!(
+                "ZQLB 行列数不匹配: 期望 {}，实际 {}",
+                self.column_count,
+                cells.len()
+            )));
+        }
+        self.write_bytes(&[ROW_PRESENT])?;
+        for cell in cells {
+            self.write_cell(cell)?;
+        }
+        self.row_count += 1;
+        Ok(())
+    }
+
+    pub fn row_count(&self) -> u64 {
+        self.row_count
+    }
+
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes_written
+    }
+
+    pub fn should_rollover(&self, max_rows: u64, max_bytes: u64) -> bool {
+        self.row_count >= max_rows || self.bytes_written >= max_bytes
+    }
+
+    pub fn finish(mut self) -> ZqlResult<(W, u64, u64)> {
+        if !self.finished {
+            self.write_bytes(&[ROW_EOF])?;
+            self.writer.flush().map_err(io_err)?;
+            self.finished = true;
+        }
+        Ok((self.writer, self.row_count, self.bytes_written))
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> ZqlResult<()> {
+        self.writer.write_all(bytes).map_err(io_err)?;
+        self.bytes_written += bytes.len() as u64;
+        Ok(())
+    }
+
+    fn write_u32(&mut self, v: u32) -> ZqlResult<()> {
+        self.write_bytes(&v.to_be_bytes())
+    }
+
+    fn write_len_prefixed(&mut self, bytes: &[u8]) -> ZqlResult<()> {
+        let len = u32::try_from(bytes.len())
+            .map_err(|_| ZqlError::bad_request("单列值超过 u32 长度上限"))?;
+        self.write_u32(len)?;
+        self.write_bytes(bytes)
+    }
+
+    fn write_chunked_stream(&mut self, raw: &[u8]) -> ZqlResult<()> {
+        let (codec, payload) = encode_smart_bytes(raw)?;
+        self.write_bytes(&[codec])?;
+        for chunk in payload.chunks(STREAM_CHUNK_SIZE) {
+            self.write_u32(chunk.len() as u32)?;
+            self.write_bytes(chunk)?;
+        }
+        self.write_u32(0)
+    }
+
+    fn write_cell(&mut self, cell: &ZqlbCell) -> ZqlResult<()> {
+        self.write_bytes(&[cell.tag()])?;
+        match cell {
+            ZqlbCell::Null => Ok(()),
+            ZqlbCell::Int64(v) => self.write_bytes(&v.to_be_bytes()),
+            ZqlbCell::Double(v) => self.write_bytes(&v.to_be_bytes()),
+            ZqlbCell::Decimal(s)
+            | ZqlbCell::Date(s)
+            | ZqlbCell::Time(s)
+            | ZqlbCell::DateTime(s) => self.write_len_prefixed(s.as_bytes()),
+            ZqlbCell::Bool(b) => self.write_bytes(&[u8::from(*b)]),
+            ZqlbCell::String(s) | ZqlbCell::Json(s) => {
+                let (codec, payload) = encode_smart_bytes(s.as_bytes())?;
+                self.write_bytes(&[codec])?;
+                self.write_len_prefixed(&payload)
+            }
+            ZqlbCell::Bytes(b) => {
+                let (codec, payload) = encode_smart_bytes(b)?;
+                self.write_bytes(&[codec])?;
+                self.write_len_prefixed(&payload)
+            }
+            ZqlbCell::StreamBlob(b) => self.write_chunked_stream(b),
+            ZqlbCell::StreamClob(s) => self.write_chunked_stream(s.as_bytes()),
+        }
+    }
+}
+
+/// Streaming reader for a single `.zqlb` data part.
+pub struct ZqlbPartReader<R: Read> {
+    reader: R,
+    column_count: u32,
+    eof: bool,
+}
+
+impl<R: Read> ZqlbPartReader<R> {
+    pub fn new(mut reader: R) -> ZqlResult<Self> {
+        let mut magic = [0u8; 4];
+        reader.read_exact(&mut magic).map_err(io_err)?;
+        if &magic != ZQLB_MAGIC {
+            return Err(ZqlError::bad_request("无效的 ZQLB 文件头魔数"));
+        }
+        let mut ver = [0u8; 1];
+        reader.read_exact(&mut ver).map_err(io_err)?;
+        if ver[0] != ZQLB_FORMAT_VERSION {
+            return Err(ZqlError::bad_request(format!(
+                "不支持的 ZQLB 格式版本: {}",
+                ver[0]
+            )));
+        }
+        let mut col_buf = [0u8; 4];
+        reader.read_exact(&mut col_buf).map_err(io_err)?;
+        let column_count = u32::from_be_bytes(col_buf);
+        Ok(Self {
+            reader,
+            column_count,
+            eof: false,
+        })
+    }
+
+    pub fn column_count(&self) -> u32 {
+        self.column_count
+    }
+
+    pub fn next_row(&mut self) -> ZqlResult<Option<Vec<ZqlbCell>>> {
+        if self.eof {
+            return Ok(None);
+        }
+        let mut marker = [0u8; 1];
+        self.reader.read_exact(&mut marker).map_err(io_err)?;
+        match marker[0] {
+            ROW_EOF => {
+                self.eof = true;
+                Ok(None)
+            }
+            ROW_PRESENT => {
+                let mut row = Vec::with_capacity(self.column_count as usize);
+                for _ in 0..self.column_count {
+                    row.push(self.read_cell()?);
+                }
+                Ok(Some(row))
+            }
+            other => Err(ZqlError::bad_request(format!(
+                "无效的 ZQLB 行帧标记: 0x{other:02X}"
+            ))),
+        }
+    }
+
+    fn read_u8(&mut self) -> ZqlResult<u8> {
+        let mut buf = [0u8; 1];
+        self.reader.read_exact(&mut buf).map_err(io_err)?;
+        Ok(buf[0])
+    }
+
+    fn read_u32(&mut self) -> ZqlResult<u32> {
+        let mut buf = [0u8; 4];
+        self.reader.read_exact(&mut buf).map_err(io_err)?;
+        Ok(u32::from_be_bytes(buf))
+    }
+
+    fn read_len_prefixed(&mut self) -> ZqlResult<Vec<u8>> {
+        let len = self.read_u32()? as usize;
+        let mut buf = vec![0u8; len];
+        self.reader.read_exact(&mut buf).map_err(io_err)?;
+        Ok(buf)
+    }
+
+    fn read_chunked_stream(&mut self) -> ZqlResult<Vec<u8>> {
+        let codec = self.read_u8()?;
+        let mut compressed = Vec::new();
+        loop {
+            let chunk_len = self.read_u32()? as usize;
+            if chunk_len == 0 {
+                break;
+            }
+            let start = compressed.len();
+            compressed.resize(start + chunk_len, 0);
+            self.reader
+                .read_exact(&mut compressed[start..])
+                .map_err(io_err)?;
+        }
+        decode_smart_bytes(codec, &compressed)
+    }
+
+    fn read_cell(&mut self) -> ZqlResult<ZqlbCell> {
+        let tag = self.read_u8()?;
+        match tag {
+            TAG_NULL => Ok(ZqlbCell::Null),
+            TAG_INT64 => {
+                let mut buf = [0u8; 8];
+                self.reader.read_exact(&mut buf).map_err(io_err)?;
+                Ok(ZqlbCell::Int64(i64::from_be_bytes(buf)))
+            }
+            TAG_DOUBLE => {
+                let mut buf = [0u8; 8];
+                self.reader.read_exact(&mut buf).map_err(io_err)?;
+                Ok(ZqlbCell::Double(f64::from_be_bytes(buf)))
+            }
+            TAG_DECIMAL => Ok(ZqlbCell::Decimal(utf8_from_bytes(
+                self.read_len_prefixed()?,
+            )?)),
+            TAG_BOOL => Ok(ZqlbCell::Bool(self.read_u8()? != 0)),
+            TAG_STRING => {
+                let codec = self.read_u8()?;
+                let payload = self.read_len_prefixed()?;
+                let raw = decode_smart_bytes(codec, &payload)?;
+                Ok(ZqlbCell::String(utf8_from_bytes(raw)?))
+            }
+            TAG_BYTES => {
+                let codec = self.read_u8()?;
+                let payload = self.read_len_prefixed()?;
+                Ok(ZqlbCell::Bytes(decode_smart_bytes(codec, &payload)?))
+            }
+            TAG_DATE => Ok(ZqlbCell::Date(utf8_from_bytes(self.read_len_prefixed()?)?)),
+            TAG_TIME => Ok(ZqlbCell::Time(utf8_from_bytes(self.read_len_prefixed()?)?)),
+            TAG_DATETIME => Ok(ZqlbCell::DateTime(utf8_from_bytes(
+                self.read_len_prefixed()?,
+            )?)),
+            TAG_JSON => {
+                let codec = self.read_u8()?;
+                let payload = self.read_len_prefixed()?;
+                let raw = decode_smart_bytes(codec, &payload)?;
+                Ok(ZqlbCell::Json(utf8_from_bytes(raw)?))
+            }
+            TAG_STREAM_BLOB => Ok(ZqlbCell::StreamBlob(self.read_chunked_stream()?)),
+            TAG_STREAM_CLOB => {
+                let raw = self.read_chunked_stream()?;
+                Ok(ZqlbCell::StreamClob(utf8_from_bytes(raw)?))
+            }
+            other => Err(ZqlError::bad_request(format!(
+                "未知的 ZQLB 单元格类型标记: {other}"
+            ))),
+        }
+    }
+}
+
+/// Metadata for a single table inside a `.zqlpkg` archive.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackageTableMeta {
+    pub table_id: String,
+    pub schema: Option<String>,
+    pub name: String,
+    pub columns: Vec<String>,
+    pub row_count: u64,
+    pub part_count: u32,
+    pub data_bytes: u64,
+}
+
+/// Metadata for a single `.zqlb` data part inside a `.zqlpkg` archive.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackagePartMeta {
+    pub table_id: String,
+    pub part_index: u32,
+    pub path: String,
+    pub row_count: u64,
+    pub byte_size: u64,
+    pub sha256: String,
+}
+
+/// `manifest.json` stored inside `.zqlpkg`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackageManifest {
+    pub format_version: i32,
+    pub source_db_type: DbType,
+    pub source_version: Option<String>,
+    pub source_schema: Option<String>,
+    pub created_at: String,
+    pub table_count: usize,
+    pub total_rows: u64,
+    pub total_bytes: u64,
+    pub tables: Vec<PackageTableMeta>,
+    pub parts: Vec<PackagePartMeta>,
+}
+
+/// `schema.json` stored inside `.zqlpkg`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackageSchema {
+    pub source_db_type: DbType,
+    pub source_schema: Option<String>,
+    pub tables: Vec<ObjectDetail>,
+}
+
+/// `verify/checksums.json` stored inside `.zqlpkg`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackageChecksums {
+    pub algorithm: String,
+    pub files: BTreeMap<String, String>,
+}
+
+/// Complete builder for creating a `.zqlpkg` ZIP package.
+pub struct ZqlPackageWriter {
+    zip: ZipWriter<File>,
+    checksums: BTreeMap<String, String>,
+    tables: Vec<PackageTableMeta>,
+    parts: Vec<PackagePartMeta>,
+    source_db_type: DbType,
+    source_version: Option<String>,
+    source_schema: Option<String>,
+    total_rows: u64,
+    total_bytes: u64,
+}
+
+impl ZqlPackageWriter {
+    pub fn create(
+        path: &Path,
+        source_db_type: DbType,
+        source_version: Option<String>,
+        source_schema: Option<String>,
+    ) -> ZqlResult<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(io_err)?;
+        }
+        let file = File::create(path).map_err(io_err)?;
+        let zip = ZipWriter::new(file);
+        Ok(Self {
+            zip,
+            checksums: BTreeMap::new(),
+            tables: Vec::new(),
+            parts: Vec::new(),
+            source_db_type,
+            source_version,
+            source_schema,
+            total_rows: 0,
+            total_bytes: 0,
+        })
+    }
+
+    pub fn write_schema(&mut self, schema: &PackageSchema) -> ZqlResult<()> {
+        let bytes = serde_json::to_vec_pretty(schema).map_err(json_err)?;
+        self.write_entry("schema.json", &bytes, CompressionMethod::Deflated)?;
+        Ok(())
+    }
+
+    /// Write all rows for a table, splitting automatically into `.zqlb` parts
+    /// once `MAX_PART_ROWS` or `MAX_PART_BYTES` is reached.
+    pub fn write_table_rows(
+        &mut self,
+        table_id: &str,
+        schema: Option<String>,
+        table_name: &str,
+        columns: &[String],
+        rows: &[Vec<ZqlbCell>],
+    ) -> ZqlResult<PackageTableMeta> {
+        self.write_table_rows_with_limits(
+            table_id,
+            schema,
+            table_name,
+            columns,
+            rows,
+            MAX_PART_ROWS,
+            MAX_PART_BYTES,
+        )
+    }
+
+    /// Begin streaming rows for a single table across `.zqlb` parts without buffering the full table in RAM.
+    pub fn begin_table_stream<'a>(
+        &'a mut self,
+        table_id: impl Into<String>,
+        schema: Option<String>,
+        table_name: impl Into<String>,
+        columns: Vec<String>,
+        max_part_rows: u64,
+        max_part_bytes: u64,
+    ) -> ZqlResult<ZqlTableStream<'a>> {
+        let col_count = columns.len() as u32;
+        Ok(ZqlTableStream {
+            pkg: self,
+            table_id: table_id.into(),
+            schema,
+            table_name: table_name.into(),
+            columns,
+            max_part_rows,
+            max_part_bytes,
+            part_idx: 1,
+            table_rows: 0,
+            table_bytes: 0,
+            part_writer: ZqlbPartWriter::new(Vec::<u8>::new(), col_count)?,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_table_rows_with_limits(
+        &mut self,
+        table_id: &str,
+        schema: Option<String>,
+        table_name: &str,
+        columns: &[String],
+        rows: &[Vec<ZqlbCell>],
+        max_part_rows: u64,
+        max_part_bytes: u64,
+    ) -> ZqlResult<PackageTableMeta> {
+        let mut stream = self.begin_table_stream(
+            table_id,
+            schema,
+            table_name,
+            columns.to_vec(),
+            max_part_rows,
+            max_part_bytes,
+        )?;
+        for row in rows {
+            stream.write_row(row)?;
+        }
+        stream.finish()
+    }
+
+    /// Finalize the `.zqlpkg` archive by writing `verify/checksums.json` and `manifest.json`.
+    pub fn finish(mut self) -> ZqlResult<PackageManifest> {
+        let checksums = PackageChecksums {
+            algorithm: "SHA-256".to_string(),
+            files: self.checksums.clone(),
+        };
+        let cs_bytes = serde_json::to_vec_pretty(&checksums).map_err(json_err)?;
+        self.write_entry("verify/checksums.json", &cs_bytes, CompressionMethod::Deflated)?;
+
+        let manifest = PackageManifest {
+            format_version: i32::from(ZQLB_FORMAT_VERSION),
+            source_db_type: self.source_db_type,
+            source_version: self.source_version.clone(),
+            source_schema: self.source_schema.clone(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            table_count: self.tables.len(),
+            total_rows: self.total_rows,
+            total_bytes: self.total_bytes,
+            tables: self.tables.clone(),
+            parts: self.parts.clone(),
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(json_err)?;
+        self.write_entry("manifest.json", &manifest_bytes, CompressionMethod::Deflated)?;
+        self.zip.finish().map_err(zip_err)?;
+        Ok(manifest)
+    }
+
+    fn write_entry(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        method: CompressionMethod,
+    ) -> ZqlResult<String> {
+        let opts = SimpleFileOptions::default().compression_method(method);
+        self.zip.start_file(name, opts).map_err(zip_err)?;
+        self.zip.write_all(bytes).map_err(io_err)?;
+        let digest = hex_sha256(bytes);
+        if name != "manifest.json" && name != "verify/checksums.json" {
+            self.checksums.insert(name.to_string(), digest.clone());
+        }
+        Ok(digest)
+    }
+}
+
+/// Streaming per-table writer feeding rows across `.zqlb` parts without full-table RAM buffering.
+pub struct ZqlTableStream<'a> {
+    pkg: &'a mut ZqlPackageWriter,
+    table_id: String,
+    schema: Option<String>,
+    table_name: String,
+    columns: Vec<String>,
+    max_part_rows: u64,
+    max_part_bytes: u64,
+    part_idx: u32,
+    table_rows: u64,
+    table_bytes: u64,
+    part_writer: ZqlbPartWriter<Vec<u8>>,
+}
+
+impl<'a> ZqlTableStream<'a> {
+    pub fn write_row(&mut self, row: &[ZqlbCell]) -> ZqlResult<()> {
+        self.part_writer.write_row(row)?;
+        self.table_rows += 1;
+        if self
+            .part_writer
+            .should_rollover(self.max_part_rows, self.max_part_bytes)
+        {
+            let col_count = self.columns.len() as u32;
+            let finished = std::mem::replace(
+                &mut self.part_writer,
+                ZqlbPartWriter::new(Vec::<u8>::new(), col_count)?,
+            );
+            let (buf, part_rows, _) = finished.finish()?;
+            let entry_path = format!("data/{}/part-{:05}.zqlb", self.table_id, self.part_idx);
+            let sha = self
+                .pkg
+                .write_entry(&entry_path, &buf, CompressionMethod::Stored)?;
+            self.table_bytes += buf.len() as u64;
+            self.pkg.parts.push(PackagePartMeta {
+                table_id: self.table_id.clone(),
+                part_index: self.part_idx,
+                path: entry_path,
+                row_count: part_rows,
+                byte_size: buf.len() as u64,
+                sha256: sha,
+            });
+            self.part_idx += 1;
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> ZqlResult<PackageTableMeta> {
+        let final_part_count = if self.part_writer.row_count() > 0 || self.part_idx == 1 {
+            let (buf, part_rows, _) = self.part_writer.finish()?;
+            let entry_path = format!("data/{}/part-{:05}.zqlb", self.table_id, self.part_idx);
+            let sha = self
+                .pkg
+                .write_entry(&entry_path, &buf, CompressionMethod::Stored)?;
+            self.table_bytes += buf.len() as u64;
+            self.pkg.parts.push(PackagePartMeta {
+                table_id: self.table_id.clone(),
+                part_index: self.part_idx,
+                path: entry_path,
+                row_count: part_rows,
+                byte_size: buf.len() as u64,
+                sha256: sha,
+            });
+            self.part_idx
+        } else {
+            self.part_idx - 1
+        };
+
+        let meta = PackageTableMeta {
+            table_id: self.table_id,
+            schema: self.schema,
+            name: self.table_name,
+            columns: self.columns,
+            row_count: self.table_rows,
+            part_count: final_part_count,
+            data_bytes: self.table_bytes,
+        };
+        self.pkg.total_rows += meta.row_count;
+        self.pkg.total_bytes += meta.data_bytes;
+        self.pkg.tables.push(meta.clone());
+        Ok(meta)
+    }
+}
+
+/// Reader & integrity verifier for `.zqlpkg` archives.
+pub struct ZqlPackageReader {
+    archive: ZipArchive<File>,
+    pub manifest: PackageManifest,
+    pub schema: PackageSchema,
+    pub checksums: PackageChecksums,
+}
+
+impl ZqlPackageReader {
+    pub fn open(path: &Path) -> ZqlResult<Self> {
+        let file = File::open(path).map_err(io_err)?;
+        let mut archive = ZipArchive::new(file).map_err(zip_err)?;
+        let manifest: PackageManifest =
+            serde_json::from_slice(&read_zip_entry(&mut archive, "manifest.json")?)
+                .map_err(json_err)?;
+        if manifest.format_version != i32::from(ZQLB_FORMAT_VERSION) {
+            return Err(ZqlError::bad_request(format!(
+                "不支持的 .zqlpkg 格式版本: {}",
+                manifest.format_version
+            )));
+        }
+        let schema: PackageSchema =
+            serde_json::from_slice(&read_zip_entry(&mut archive, "schema.json")?)
+                .map_err(json_err)?;
+        let checksums: PackageChecksums =
+            serde_json::from_slice(&read_zip_entry(&mut archive, "verify/checksums.json")?)
+                .map_err(json_err)?;
+        Ok(Self {
+            archive,
+            manifest,
+            schema,
+            checksums,
+        })
+    }
+
+    /// Verify every entry listed in `verify/checksums.json` matches its SHA-256 digest.
+    pub fn verify_checksums(&mut self) -> ZqlResult<()> {
+        let entries: Vec<(String, String)> = self
+            .checksums
+            .files
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (path, expected) in entries {
+            let bytes = read_zip_entry(&mut self.archive, &path)?;
+            let actual = hex_sha256(&bytes);
+            if actual != expected {
+                return Err(ZqlError::bad_request(format!(
+                    ".zqlpkg 校验失败 ({path}): 期望 {expected}, 实际 {actual}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Read all rows for a single part path inside the archive.
+    pub fn read_part_rows(&mut self, part_path: &str) -> ZqlResult<Vec<Vec<ZqlbCell>>> {
+        let bytes = read_zip_entry(&mut self.archive, part_path)?;
+        if let Some(expected) = self.checksums.files.get(part_path) {
+            let actual = hex_sha256(&bytes);
+            if actual != *expected {
+                return Err(ZqlError::bad_request(format!(
+                    "数据分片校验失败 ({part_path})"
+                )));
+            }
+        }
+        let mut reader = ZqlbPartReader::new(Cursor::new(bytes))?;
+        let mut rows = Vec::new();
+        while let Some(row) = reader.next_row()? {
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+
+    /// Read all rows across all parts for a given `table_id`.
+    pub fn read_table_rows(&mut self, table_id: &str) -> ZqlResult<Vec<Vec<ZqlbCell>>> {
+        let part_paths: Vec<String> = self
+            .manifest
+            .parts
+            .iter()
+            .filter(|p| p.table_id == table_id)
+            .map(|p| p.path.clone())
+            .collect();
+        let mut all = Vec::new();
+        for path in part_paths {
+            all.extend(self.read_part_rows(&path)?);
+        }
+        Ok(all)
+    }
+}
+
+pub fn hex_sha256(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn read_zip_entry(archive: &mut ZipArchive<File>, name: &str) -> ZqlResult<Vec<u8>> {
+    let mut entry = archive
+        .by_name(name)
+        .map_err(|e| ZqlError::bad_request(format!(".zqlpkg 缺少条目 {name}: {e}")))?;
+    let mut buf = Vec::new();
+    entry.read_to_end(&mut buf).map_err(io_err)?;
+    Ok(buf)
+}
+
+fn utf8_from_bytes(bytes: Vec<u8>) -> ZqlResult<String> {
+    String::from_utf8(bytes)
+        .map_err(|e| ZqlError::bad_request(format!("ZQLB UTF-8 解码失败: {e}")))
+}
+
+fn io_err(err: std::io::Error) -> ZqlError {
+    ZqlError::new(
+        500,
+        ErrorCode::InternalError,
+        format!("迁移包 I/O 错误: {err}"),
+    )
+}
+
+fn json_err(err: serde_json::Error) -> ZqlError {
+    ZqlError::new(
+        500,
+        ErrorCode::InternalError,
+        format!("迁移包 JSON 序列化错误: {err}"),
+    )
+}
+
+fn zip_err(err: zip::result::ZipError) -> ZqlError {
+    ZqlError::new(
+        500,
+        ErrorCode::InternalError,
+        format!("迁移包 ZIP 处理失败: {err}"),
+    )
+}

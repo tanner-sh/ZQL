@@ -1,18 +1,18 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/mdd-core",
-    "crates/mdd-store",
-    "crates/mdd-dialects",
-    "crates/mdd-engine",
-    "crates/mdd-ops",
-    "crates/mdd-server",
-    "crates/mdd-cli",
-    "crates/mdd-ui-shell",
-    "crates/mdd-ui-sql",
-    "crates/mdd-ui-table",
-    "crates/mdd-ui-mgmt",
-    "crates/mdd-app",
+    "crates/zql-core",
+    "crates/zql-store",
+    "crates/zql-dialects",
+    "crates/zql-engine",
+    "crates/zql-ops",
+    "crates/zql-server",
+    "crates/zql-cli",
+    "crates/zql-ui-shell",
+    "crates/zql-ui-sql",
+    "crates/zql-ui-table",
+    "crates/zql-ui-mgmt",
+    "crates/zql-app",
 ]
 
 [workspace.package]
@@ -28,16 +28,16 @@ result_large_err = "allow"
 
 [workspace.dependencies]
 # Internal workspace crates
-mdd-core = { path = "crates/mdd-core" }
-mdd-store = { path = "crates/mdd-store" }
-mdd-dialects = { path = "crates/mdd-dialects" }
-mdd-engine = { path = "crates/mdd-engine" }
-mdd-ops = { path = "crates/mdd-ops" }
-mdd-server = { path = "crates/mdd-server" }
-mdd-ui-shell = { path = "crates/mdd-ui-shell" }
-mdd-ui-sql = { path = "crates/mdd-ui-sql" }
-mdd-ui-table = { path = "crates/mdd-ui-table" }
-mdd-ui-mgmt = { path = "crates/mdd-ui-mgmt" }
+zql-core = { path = "crates/zql-core" }
+zql-store = { path = "crates/zql-store" }
+zql-dialects = { path = "crates/zql-dialects" }
+zql-engine = { path = "crates/zql-engine" }
+zql-ops = { path = "crates/zql-ops" }
+zql-server = { path = "crates/zql-server" }
+zql-ui-shell = { path = "crates/zql-ui-shell" }
+zql-ui-sql = { path = "crates/zql-ui-sql" }
+zql-ui-table = { path = "crates/zql-ui-table" }
+zql-ui-mgmt = { path = "crates/zql-ui-mgmt" }
 
 # GPUI + UI Components (includes runtime_shaders + Tree-sitter SQL & JSON highlighting)
 gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component", "assets", "tree-sitter-sql"] }
@@ -73,7 +73,7 @@ russh = { version = "0.66", default-features = false, features = ["flate2", "rin
 russh-sftp = "4"
 suppaftp = { version = "13.1", default-features = false, features = ["tokio-rustls-ring"] }
 
-# Cryptography & OS keychain (aligned with mdd-core digest 0.10 family)
+# Cryptography & OS keychain (aligned with zql-core digest 0.10 family)
 aes-gcm = "0.10"
 pbkdf2 = { version = "0.12", features = ["hmac"] }
 hmac = "0.12"

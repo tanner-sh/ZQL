@@ -1,0 +1,1580 @@
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    assets::IconName,
+    component::{
+        Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        input::{Input, InputEvent, InputState, Textarea, TextareaState},
+        scroll::ScrollableElement as _,
+    },
+    div, px,
+};
+use zql_core::{ErrorCode, ZqlResult, ScriptEofAction, ScriptTransactionMode};
+use zql_dialects::{SqlParameters, SqlSplitter};
+use zql_engine::{EngineHub, SqlExecuteRequest, SqlScriptRequest};
+use zql_store::{
+    SqlFileExecutionRecord, SqlHistoryQuery, SqlHistoryRecord, SqlHistoryStats, SqlSnippetRecord,
+    SqlSnippetRequest, crypto::CryptoService,
+};
+use zql_ui_shell::{
+    AppState, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, FONT_LG, FONT_SM, FONT_XS, PanelEmpty,
+    ThemeTokens,
+};
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+pub type LoadSqlCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
+pub type InsertSqlCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
+/// Request payload passed to `SqlFileExecutionDrawer::on_submit_file` so `zql-app` can route
+/// large SQL files directly to `OpsHub::sql_files` (streaming, no 500-statement cap).
+#[derive(Clone, Debug)]
+pub struct SqlFileSubmitRequest {
+    pub connection_id: i64,
+    pub schema_name: Option<String>,
+    pub file_path: String,
+    pub transaction_mode: ScriptTransactionMode,
+    pub end_of_file_action: ScriptEofAction,
+    pub production_confirmation: Option<String>,
+    pub unscoped_mutation_confirmed: bool,
+}
+
+pub type SqlFileSubmitHook = Arc<
+    dyn Fn(SqlFileSubmitRequest) -> Pin<Box<dyn Future<Output = ZqlResult<SqlFileExecutionRecord>> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryDrawerTab {
+    Records,
+    Stats,
+}
+
+/// 720px SQL History & Statistics Drawer.
+pub struct SqlHistoryDrawer {
+    engine: Arc<EngineHub>,
+    app_state: Entity<AppState>,
+    open: bool,
+    tab: HistoryDrawerTab,
+    search_input: Entity<InputState>,
+    status_filter: Option<String>,
+    connection_id: Option<i64>,
+    records: Vec<SqlHistoryRecord>,
+    stats: Option<SqlHistoryStats>,
+    pub on_load_sql: Option<LoadSqlCallback>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SqlHistoryDrawer {
+    pub fn new(
+        engine: Arc<EngineHub>,
+        app_state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("按 SQL 关键词搜索历史...")
+                .clean_on_escape()
+        });
+        let input_sub = cx.subscribe_in(&search_input, window, |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.reload(cx);
+            }
+        });
+        let app_obs = cx.observe(&app_state, |_, _, cx| cx.notify());
+        Self {
+            engine,
+            app_state,
+            open: false,
+            tab: HistoryDrawerTab::Records,
+            search_input,
+            status_filter: None,
+            connection_id: None,
+            records: Vec::new(),
+            stats: None,
+            on_load_sql: None,
+            _subscriptions: vec![input_sub, app_obs],
+        }
+    }
+
+    pub fn open(&mut self, connection_id: Option<i64>, cx: &mut Context<Self>) {
+        self.connection_id = connection_id;
+        self.open = true;
+        self.reload(cx);
+    }
+
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.open = false;
+        cx.notify();
+    }
+
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        let kw = self.search_input.read(cx).value().trim().to_string();
+        let query = SqlHistoryQuery {
+            connection_id: self.connection_id,
+            status: self.status_filter.clone(),
+            actor: None,
+            keyword: (!kw.is_empty()).then_some(kw),
+            limit: Some(150),
+            offset: Some(0),
+        };
+        self.records = self.engine.store.list_sql_history(&query).unwrap_or_default();
+        self.stats = self
+            .engine
+            .store
+            .sql_history_stats(self.connection_id, 10)
+            .ok();
+        cx.notify();
+    }
+}
+
+impl Render for SqlHistoryDrawer {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.open {
+            return div().into_any_element();
+        }
+        let tokens = self.app_state.read(cx).tokens();
+
+        let body = match self.tab {
+            HistoryDrawerTab::Records => {
+                if self.records.is_empty() {
+                    PanelEmpty::render(IconName::Clock, "暂无 SQL 执行历史", None, &tokens)
+                        .into_any_element()
+                } else {
+                    div()
+                        .id("sql-hist-list")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .p(px(2.0))
+                                .children(self.records.iter().enumerate().map(|(ix, rec)| {
+                                    let ok = rec.status.eq_ignore_ascii_case("SUCCESS");
+                                    let sql_clone = rec.sql_text.clone();
+                                    let on_load = self.on_load_sql.clone();
+                                    div()
+                                        .p(px(10.0))
+                                        .rounded(ThemeTokens::radius_md())
+                                        .bg(ThemeTokens::color(tokens.surface_subtle))
+                                        .border_1()
+                                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .text_size(px(FONT_XS))
+                                                        .text_color(ThemeTokens::color(if ok {
+                                                            tokens.success
+                                                        } else {
+                                                            tokens.danger
+                                                        }))
+                                                        .child(format!(
+                                                            "{} · {} ms · {}",
+                                                            rec.status, rec.elapsed_ms, rec.actor
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "hist-load-{ix}"
+                                                    )))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("载入编辑器")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            if let Some(ref cb) = on_load {
+                                                                cb(sql_clone.clone(), window, cx);
+                                                            }
+                                                            this.close(cx);
+                                                        },
+                                                    )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_SM))
+                                                .text_color(ThemeTokens::color(tokens.text))
+                                                .truncate()
+                                                .child(rec.sql_text.clone()),
+                                        )
+                                        .children(rec.error_message.clone().map(|e| {
+                                            div()
+                                                .text_size(px(FONT_XS))
+                                                .text_color(ThemeTokens::color(tokens.danger))
+                                                .child(e)
+                                        }))
+                                })),
+                        )
+                        .into_any_element()
+                }
+            }
+            HistoryDrawerTab::Stats => {
+                let Some(ref st) = self.stats else {
+                    return div().into_any_element();
+                };
+                div()
+                    .id("sql-hist-stats")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
+                            .p(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(8.0))
+                                    .child(stat_card("总执行次数", st.total_count, tokens.primary, &tokens))
+                                    .child(stat_card("成功", st.success_count, tokens.success, &tokens))
+                                    .child(stat_card("失败", st.failed_count, tokens.danger, &tokens)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child("最慢查询 TOP 10"),
+                                    )
+                                    .children(st.slowest.iter().map(|r| {
+                                        div()
+                                            .p(px(6.0))
+                                            .rounded(ThemeTokens::radius_sm())
+                                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                                            .flex()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_XS))
+                                                    .text_color(ThemeTokens::color(tokens.text))
+                                                    .truncate()
+                                                    .flex_1()
+                                                    .child(r.sql_text.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_XS))
+                                                    .text_color(ThemeTokens::color(tokens.warning))
+                                                    .child(format!("{} ms", r.elapsed_ms)),
+                                            )
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child("高频失败 SQL"),
+                                    )
+                                    .children(st.most_failed.iter().map(|f| {
+                                        div()
+                                            .p(px(6.0))
+                                            .rounded(ThemeTokens::radius_sm())
+                                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                                            .flex()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_XS))
+                                                    .text_color(ThemeTokens::color(tokens.danger))
+                                                    .truncate()
+                                                    .flex_1()
+                                                    .child(f.sql_text.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_XS))
+                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                    .child(format!("{} 次", f.fail_count)),
+                                            )
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child("活跃执行者"),
+                                    )
+                                    .children(st.top_actors.iter().map(|a| {
+                                        div()
+                                            .p(px(6.0))
+                                            .rounded(ThemeTokens::radius_sm())
+                                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                                            .flex()
+                                            .justify_between()
+                                            .text_size(px(FONT_XS))
+                                            .child(a.actor.clone())
+                                            .child(format!("{} 次", a.count))
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        drawer_shell(
+            "sql-history-drawer",
+            "SQL 执行历史与统计",
+            IconName::Clock,
+            DRAWER_BROWSE_WIDTH,
+            &tokens,
+            cx.listener(|this, _, _, cx| this.close(cx)),
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(4.0))
+                                .child(
+                                    Button::new("hist-tab-records")
+                                        .ghost()
+                                        .small()
+                                        .label("历史记录")
+                                        .bg(if self.tab == HistoryDrawerTab::Records {
+                                            ThemeTokens::color(tokens.primary_soft)
+                                        } else {
+                                            ThemeTokens::color(tokens.surface_subtle)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.tab = HistoryDrawerTab::Records;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("hist-tab-stats")
+                                        .ghost()
+                                        .small()
+                                        .label("SQL 统计")
+                                        .bg(if self.tab == HistoryDrawerTab::Stats {
+                                            ThemeTokens::color(tokens.primary_soft)
+                                        } else {
+                                            ThemeTokens::color(tokens.surface_subtle)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.tab = HistoryDrawerTab::Stats;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .children([
+                                    ("hist-filter-all", "全部", None),
+                                    ("hist-filter-ok", "成功", Some("SUCCESS")),
+                                    ("hist-filter-err", "失败", Some("FAILED")),
+                                ]
+                                .into_iter()
+                                .map(|(id, lbl, val)| {
+                                    let active = self.status_filter.as_deref() == val;
+                                    let next_val = val.map(ToString::to_string);
+                                    Button::new(id)
+                                        .ghost()
+                                        .xsmall()
+                                        .label(lbl)
+                                        .bg(if active {
+                                            ThemeTokens::color(tokens.primary_soft)
+                                        } else {
+                                            ThemeTokens::color(tokens.surface_subtle)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.status_filter = next_val.clone();
+                                            this.reload(cx);
+                                        }))
+                                })),
+                        )
+                        .child(
+                            div()
+                                .w(px(200.0))
+                                .child(Input::new(&self.search_input).small().cleanable(true)),
+                        ),
+                )
+                .child(body),
+        )
+        .into_any_element()
+    }
+}
+
+/// 720px SQL Snippets & Templates Drawer (CRUD, tags, dbType, `:param` preview, `useCount`, insert).
+pub struct SqlSnippetDrawer {
+    engine: Arc<EngineHub>,
+    app_state: Entity<AppState>,
+    open: bool,
+    search_input: Entity<InputState>,
+    name_input: Entity<InputState>,
+    tags_input: Entity<InputState>,
+    sql_input: Entity<TextareaState>,
+    snippets: Vec<SqlSnippetRecord>,
+    editing_id: Option<i64>,
+    error_msg: Option<String>,
+    pub on_insert_sql: Option<InsertSqlCallback>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SqlSnippetDrawer {
+    pub fn new(
+        engine: Arc<EngineHub>,
+        app_state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("搜索 SQL 片段名称/标签/内容...")
+                .clean_on_escape()
+        });
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("片段名称"));
+        let tags_input = cx.new(|cx| InputState::new(window, cx).placeholder("标签 (逗号分隔)"));
+        let sql_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("输入 SQL 模板，支持 :param 命名参数...")
+                .rows(4)
+        });
+        let input_sub = cx.subscribe_in(&search_input, window, |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.reload(cx);
+            }
+        });
+        let app_obs = cx.observe(&app_state, |_, _, cx| cx.notify());
+        Self {
+            engine,
+            app_state,
+            open: false,
+            search_input,
+            name_input,
+            tags_input,
+            sql_input,
+            snippets: Vec::new(),
+            editing_id: None,
+            error_msg: None,
+            on_insert_sql: None,
+            _subscriptions: vec![input_sub, app_obs],
+        }
+    }
+
+    pub fn open(&mut self, cx: &mut Context<Self>) {
+        self.open = true;
+        self.error_msg = None;
+        self.reload(cx);
+    }
+
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.open = false;
+        cx.notify();
+    }
+
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        let kw = self.search_input.read(cx).value().trim().to_string();
+        self.snippets = self
+            .engine
+            .store
+            .list_sql_snippets(None, (!kw.is_empty()).then_some(kw.as_str()))
+            .unwrap_or_default();
+        cx.notify();
+    }
+
+    fn save_snippet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.name_input.read(cx).value().trim().to_string();
+        let tags = self.tags_input.read(cx).value().trim().to_string();
+        let sql_text = self.sql_input.read(cx).value().to_string();
+        let params = SqlParameters::parse(&sql_text);
+        let params_json = (!params.is_empty())
+            .then(|| serde_json::to_string(&params).ok())
+            .flatten();
+        let db_type = self
+            .app_state
+            .read(cx)
+            .active_connection()
+            .map(|c| c.db_type.code().to_string());
+
+        let req = SqlSnippetRequest {
+            name,
+            description: None,
+            sql_text,
+            db_type,
+            tags: (!tags.is_empty()).then_some(tags),
+            parameters_json: params_json,
+            visibility: Some("SHARED".to_string()),
+            owner_user_id: None,
+            actor: Some("desktop".to_string()),
+        };
+
+        let res = match self.editing_id {
+            Some(id) => self.engine.store.update_sql_snippet(id, &req),
+            None => self.engine.store.create_sql_snippet(&req),
+        };
+        match res {
+            Ok(_) => {
+                self.editing_id = None;
+                self.error_msg = None;
+                self.name_input.update(cx, |i, cx| i.set_value("", window, cx));
+                self.tags_input.update(cx, |i, cx| i.set_value("", window, cx));
+                self.sql_input.update(cx, |i, cx| i.set_value("", window, cx));
+                self.reload(cx);
+            }
+            Err(e) => {
+                self.error_msg = Some(format!("[{}] {}", e.code, e.message));
+                cx.notify();
+            }
+        }
+    }
+}
+
+impl Render for SqlSnippetDrawer {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.open {
+            return div().into_any_element();
+        }
+        let tokens = self.app_state.read(cx).tokens();
+
+        let form = div()
+            .p(px(10.0))
+            .rounded(ThemeTokens::radius_md())
+            .bg(ThemeTokens::color(tokens.surface_subtle))
+            .border_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .child(div().flex_1().child(Input::new(&self.name_input).small()))
+                    .child(div().w(px(180.0)).child(Input::new(&self.tags_input).small())),
+            )
+            .child(Textarea::new(&self.sql_input).h(px(86.0)))
+            .children(self.error_msg.clone().map(|e| {
+                div()
+                    .text_size(px(FONT_XS))
+                    .text_color(ThemeTokens::color(tokens.danger))
+                    .child(e)
+            }))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .children(self.editing_id.is_some().then(|| {
+                        Button::new("snip-cancel-edit")
+                            .ghost()
+                            .small()
+                            .label("取消编辑")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.editing_id = None;
+                                this.error_msg = None;
+                                this.name_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                this.tags_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                this.sql_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                cx.notify();
+                            }))
+                    }))
+                    .child(
+                        Button::new("snip-save")
+                            .primary()
+                            .small()
+                            .icon(IconName::Save)
+                            .label(if self.editing_id.is_some() {
+                                "更新片段"
+                            } else {
+                                "保存新片段"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save_snippet(window, cx);
+                            })),
+                    ),
+            );
+
+        let list = if self.snippets.is_empty() {
+            PanelEmpty::render(IconName::BookOpen, "暂无保存的 SQL 片段", None, &tokens)
+                .into_any_element()
+        } else {
+            div()
+                .id("sql-snip-list")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .children(self.snippets.iter().map(|s| {
+                            let sid = s.id;
+                            let s_name = s.name.clone();
+                            let s_tags = s.tags.clone().unwrap_or_default();
+                            let s_sql = s.sql_text.clone();
+                            let sql_for_ins = s.sql_text.clone();
+                            let on_ins = self.on_insert_sql.clone();
+                            div()
+                                .p(px(10.0))
+                                .rounded(ThemeTokens::radius_md())
+                                .bg(ThemeTokens::color(tokens.surface_subtle))
+                                .border_1()
+                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(FONT_SM))
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(ThemeTokens::color(tokens.text))
+                                                        .child(s.name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(FONT_XS))
+                                                        .text_color(ThemeTokens::color(
+                                                            tokens.text_secondary,
+                                                        ))
+                                                        .child(format!("使用 {} 次", s.use_count)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .gap(px(4.0))
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "snip-ins-{sid}"
+                                                    )))
+                                                    .primary()
+                                                    .xsmall()
+                                                    .label("插入")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            let _ = this
+                                                                .engine
+                                                                .store
+                                                                .mark_sql_snippet_used(sid);
+                                                            if let Some(ref cb) = on_ins {
+                                                                cb(sql_for_ins.clone(), window, cx);
+                                                            }
+                                                            this.close(cx);
+                                                        },
+                                                    )),
+                                                )
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "snip-edit-{sid}"
+                                                    )))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Pencil)
+                                                    .label("编辑")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.editing_id = Some(sid);
+                                                            this.error_msg = None;
+                                                            this.name_input.update(cx, |i, cx| {
+                                                                i.set_value(s_name.clone(), window, cx);
+                                                            });
+                                                            this.tags_input.update(cx, |i, cx| {
+                                                                i.set_value(s_tags.clone(), window, cx);
+                                                            });
+                                                            this.sql_input.update(cx, |i, cx| {
+                                                                i.set_value(s_sql.clone(), window, cx);
+                                                            });
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                                )
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "snip-del-{sid}"
+                                                    )))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Trash)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let _ =
+                                                            this.engine.store.delete_sql_snippet(sid);
+                                                        this.reload(cx);
+                                                    })),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_XS))
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .truncate()
+                                        .child(s.sql_text.clone()),
+                                )
+                        })),
+                )
+                .into_any_element()
+        };
+
+        drawer_shell(
+            "sql-snippet-drawer",
+            "SQL 片段与参数模板",
+            IconName::BookOpen,
+            DRAWER_BROWSE_WIDTH,
+            &tokens,
+            cx.listener(|this, _, _, cx| this.close(cx)),
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(Input::new(&self.search_input).small().cleanable(true))
+                .child(form)
+                .child(list),
+        )
+        .into_any_element()
+    }
+}
+
+/// 720px Large SQL File Execution Drawer (non-blocking file inspection & execution,
+/// optional `on_submit_file` hook for `OpsHub::sql_files` streaming without 500-stmt cap,
+/// AUTOCOMMIT/SCRIPT tx mode + COMMIT/ROLLBACK EOF, prod/unscoped confirmation, cancel, history).
+pub struct SqlFileExecutionDrawer {
+    engine: Arc<EngineHub>,
+    app_state: Entity<AppState>,
+    open: bool,
+    connection_id: i64,
+    schema_name: Option<String>,
+    file_path_input: Entity<InputState>,
+    tx_mode: ScriptTransactionMode,
+    eof_action: ScriptEofAction,
+    running: bool,
+    active_exec_id: Option<String>,
+    active_stmt_exec_id: Arc<Mutex<Option<String>>>,
+    recent_jobs: Vec<SqlFileExecutionRecord>,
+    status_msg: Option<String>,
+    /// Optional async hook provided by `zql-app` to delegate directly to `OpsHub::sql_files`
+    /// (streaming large SQL files without the 500-statement interactive script cap).
+    pub on_submit_file: Option<SqlFileSubmitHook>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SqlFileExecutionDrawer {
+    pub fn new(
+        engine: Arc<EngineHub>,
+        app_state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let file_path_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入本地 .sql 脚本文件绝对路径...")
+        });
+        let app_obs = cx.observe(&app_state, |_, _, cx| cx.notify());
+        Self {
+            engine,
+            app_state,
+            open: false,
+            connection_id: 0,
+            schema_name: None,
+            file_path_input,
+            tx_mode: ScriptTransactionMode::Autocommit,
+            eof_action: ScriptEofAction::Rollback,
+            running: false,
+            active_exec_id: None,
+            active_stmt_exec_id: Arc::new(Mutex::new(None)),
+            recent_jobs: Vec::new(),
+            status_msg: None,
+            on_submit_file: None,
+            _subscriptions: vec![app_obs],
+        }
+    }
+
+    pub fn open(&mut self, connection_id: i64, schema_name: Option<String>, cx: &mut Context<Self>) {
+        self.connection_id = connection_id;
+        self.schema_name = schema_name;
+        self.open = true;
+        self.reload(cx);
+    }
+
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.open = false;
+        cx.notify();
+    }
+
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.recent_jobs = self
+            .engine
+            .store
+            .list_sql_file_executions(Some(self.connection_id), 20)
+            .unwrap_or_default();
+        cx.notify();
+    }
+
+    fn execute_file(&mut self, cx: &mut Context<Self>) {
+        self.execute_file_with_confirm(None, false, cx);
+    }
+
+    fn execute_file_with_confirm(
+        &mut self,
+        prod_confirm: Option<String>,
+        unscoped_confirm: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let path_str = self.file_path_input.read(cx).value().trim().to_string();
+        if path_str.is_empty() {
+            self.status_msg = Some("请先输入 .sql 文件路径".to_string());
+            cx.notify();
+            return;
+        }
+
+        let conn_id = self.connection_id;
+        let schema_name = self.schema_name.clone();
+        let tx_mode = self.tx_mode;
+        let eof_action = self.eof_action;
+        let conn_name = self
+            .app_state
+            .read(cx)
+            .connection_by_id(conn_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| format!("conn#{conn_id}"));
+        let app_state = self.app_state.clone();
+
+        // Preferred path: delegate to OpsHub::sql_files via injected hook (fully streaming, no 500-stmt cap)
+        if let Some(hook) = self.on_submit_file.clone() {
+            self.running = true;
+            self.status_msg = Some("正在后台提交大 SQL 文件任务...".to_string());
+            cx.notify();
+
+            let prod_for_req = prod_confirm.clone();
+            let req = SqlFileSubmitRequest {
+                connection_id: conn_id,
+                schema_name,
+                file_path: path_str,
+                transaction_mode: tx_mode,
+                end_of_file_action: eof_action,
+                production_confirmation: prod_for_req,
+                unscoped_mutation_confirmed: unscoped_confirm,
+            };
+
+            cx.spawn(async move |this, cx| {
+                let outcome = tokio::runtime::Handle::current()
+                    .spawn(async move { hook(req).await })
+                    .await;
+                match outcome {
+                    Ok(Ok(rec)) => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.running = false;
+                            this.status_msg = rec
+                                .message
+                                .clone()
+                                .or_else(|| Some(format!("已提交后台任务 #{} ({})", rec.id, rec.status)));
+                            this.reload(cx);
+                        });
+                    }
+                    Ok(Err(err))
+                        if err.code == ErrorCode::ProductionConfirmationRequired
+                            || err.code == ErrorCode::UnscopedMutationConfirmationRequired =>
+                    {
+                        let prompt = if err.code == ErrorCode::ProductionConfirmationRequired {
+                            ConfirmationPrompt::Production {
+                                connection_name: err
+                                    .confirmation_text
+                                    .clone()
+                                    .unwrap_or_else(|| conn_name.clone()),
+                                action_label: "执行 SQL 文件".to_string(),
+                                detail: Some(err.message.clone()),
+                            }
+                        } else {
+                            ConfirmationPrompt::UnscopedMutation {
+                                connection_name: conn_name.clone(),
+                                statements: err.statements.clone(),
+                            }
+                        };
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        let _ = this.update(cx, |this, cx| {
+                            this.running = false;
+                            this.status_msg = Some("等待安全确认...".to_string());
+                            app_state.update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
+                            cx.notify();
+                        });
+                        if let Ok(Some(confirmed)) = rx.await {
+                            let _ = this.update(cx, |this, cx| {
+                                let (next_prod, next_unscoped) =
+                                    if err.code == ErrorCode::ProductionConfirmationRequired {
+                                        (Some(confirmed.typed_text), unscoped_confirm)
+                                    } else {
+                                        (prod_confirm, true)
+                                    };
+                                this.execute_file_with_confirm(next_prod, next_unscoped, cx);
+                            });
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.running = false;
+                            this.status_msg = Some(format!("[{}] {}", e.code, e.message));
+                            this.reload(cx);
+                        });
+                    }
+                    Err(e) => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.running = false;
+                            this.status_msg = Some(format!("执行异常: {e}"));
+                            this.reload(cx);
+                        });
+                    }
+                }
+            })
+            .detach();
+            return;
+        }
+
+        // Standalone fallback: inspect & stream file off the GPUI UI thread via spawn_blocking
+        let exec_id = format!("sqlfile-{}", uuid::Uuid::new_v4().simple());
+        self.running = true;
+        self.active_exec_id = Some(exec_id.clone());
+        if let Ok(mut g) = self.active_stmt_exec_id.lock() {
+            *g = Some(exec_id.clone());
+        }
+        self.status_msg = Some("正在后台读取并执行 SQL 文件...".to_string());
+        cx.notify();
+
+        let engine = self.engine.clone();
+        let active_stmt_slot = self.active_stmt_exec_id.clone();
+
+        cx.spawn(async move |this, cx| {
+            enum FileOutcome {
+                Done(String),
+                NeedsConfirm(zql_core::ZqlError),
+                ReadErr(String),
+            }
+
+            let prod_for_req = prod_confirm.clone();
+            let active_stmt_for_task = active_stmt_slot.clone();
+            let outcome = tokio::runtime::Handle::current()
+                .spawn(async move {
+                    let path_for_read = path_str.clone();
+                    let read_res = tokio::task::spawn_blocking(move || {
+                        let bytes = std::fs::read(&path_for_read)?;
+                        let checksum = CryptoService::sha256_hex(&bytes);
+                        let script = String::from_utf8_lossy(&bytes).to_string();
+                        Ok::<_, std::io::Error>((bytes.len() as i64, checksum, script))
+                    })
+                    .await;
+
+                    let (file_size, checksum, script) = match read_res {
+                        Ok(Ok(tuple)) => tuple,
+                        Ok(Err(e)) => return FileOutcome::ReadErr(format!("读取文件失败: {e}")),
+                        Err(e) => return FileOutcome::ReadErr(format!("读取任务异常: {e}")),
+                    };
+
+                    let file_name = std::path::Path::new(&path_str)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path_str.clone());
+                    let conn_profile = engine.store.get_connection(conn_id).ok();
+                    let db_type = conn_profile
+                        .as_ref()
+                        .map(|c| c.db_type)
+                        .unwrap_or(zql_core::DbType::Sqlite);
+                    let db_code = db_type.code().to_string();
+                    let profile_name = conn_profile
+                        .as_ref()
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| format!("conn#{conn_id}"));
+
+                    let spans = SqlSplitter::split(&script, db_type, None);
+                    let total_stmts = spans.len() as i64;
+
+                    let mut record = engine
+                        .store
+                        .create_sql_file_execution(&SqlFileExecutionRecord {
+                            id: 0,
+                            connection_id: conn_id,
+                            connection_name: profile_name,
+                            target_db_type: db_code,
+                            file_name,
+                            file_path: path_str,
+                            file_size,
+                            checksum_sha256: checksum,
+                            detected_charset: "UTF-8".to_string(),
+                            statement_delimiter: None,
+                            transaction_mode: format!("{tx_mode:?}").to_ascii_uppercase(),
+                            end_of_file_action: format!("{eof_action:?}").to_ascii_uppercase(),
+                            transaction_control_count: 0,
+                            opaque_count: 0,
+                            commit_count: 0,
+                            rollback_count: 0,
+                            last_commit_index: None,
+                            transaction_outcome: None,
+                            status: "RUNNING".to_string(),
+                            phase: Some("EXECUTING".to_string()),
+                            processed_bytes: 0,
+                            statement_total: total_stmts,
+                            statement_done: 0,
+                            failed_start_line: None,
+                            failed_end_line: None,
+                            failed_sql: None,
+                            compilation_errors: None,
+                            message: None,
+                            cancel_requested: false,
+                            actor: "desktop".to_string(),
+                            owner_agent_id: None,
+                            started_at: Some(chrono::Utc::now().to_rfc3339()),
+                            finished_at: None,
+                            created_at: String::new(),
+                        })
+                        .ok();
+
+                    // Small scripts (<= 500 statements) can use execute_script directly (supporting SCRIPT tx mode);
+                    // larger files stream statement-by-statement with no 500-statement hard cap.
+                    if spans.len() <= 500 {
+                        let req = SqlScriptRequest {
+                            connection_id: conn_id,
+                            schema_name: schema_name.clone(),
+                            script,
+                            delimiter: None,
+                            execution_id: Some(exec_id.clone()),
+                            max_rows: Some(100),
+                            timeout_secs: Some(300),
+                            transaction_mode: tx_mode,
+                            end_of_file_action: eof_action,
+                            production_confirmation: prod_for_req,
+                            unscoped_mutation_confirmed: unscoped_confirm,
+                            actor: Some("desktop-file".to_string()),
+                        };
+                        match engine.sql.execute_script(&req).await {
+                            Ok(resp) => {
+                                let msg = if let Some(failed) =
+                                    resp.results.iter().find(|r| r.error.is_some())
+                                {
+                                    if let Some(ref mut rec) = record {
+                                        rec.failed_start_line = Some(failed.start_line as i64);
+                                        rec.failed_end_line = Some(failed.end_line as i64);
+                                        rec.failed_sql = Some(failed.sql.clone());
+                                    }
+                                    failed
+                                        .error
+                                        .clone()
+                                        .unwrap_or_else(|| "脚本执行失败".to_string())
+                                } else {
+                                    format!(
+                                        "执行完成：{} 条语句 ({} ms)",
+                                        resp.executed_count, resp.elapsed_ms
+                                    )
+                                };
+                                if let Some(ref mut rec) = record {
+                                    rec.finished_at = Some(chrono::Utc::now().to_rfc3339());
+                                    rec.processed_bytes = rec.file_size;
+                                    rec.status = resp.status;
+                                    rec.statement_total = resp.results.len() as i64;
+                                    rec.statement_done = resp.executed_count as i64;
+                                    rec.transaction_outcome = resp.transaction_outcome;
+                                    rec.message = Some(msg.clone());
+                                    let _ = engine.store.update_sql_file_execution(rec);
+                                }
+                                FileOutcome::Done(msg)
+                            }
+                            Err(e)
+                                if e.code == ErrorCode::ProductionConfirmationRequired
+                                    || e.code
+                                        == ErrorCode::UnscopedMutationConfirmationRequired =>
+                            {
+                                if let Some(ref mut rec) = record {
+                                    rec.finished_at = Some(chrono::Utc::now().to_rfc3339());
+                                    rec.status = "CANCELLED".to_string();
+                                    rec.message = Some("等待安全确认".to_string());
+                                    let _ = engine.store.update_sql_file_execution(rec);
+                                }
+                                FileOutcome::NeedsConfirm(e)
+                            }
+                            Err(e) => {
+                                let msg = format!("[{}] {}", e.code, e.message);
+                                if let Some(ref mut rec) = record {
+                                    rec.finished_at = Some(chrono::Utc::now().to_rfc3339());
+                                    rec.status = "FAILED".to_string();
+                                    rec.message = Some(msg.clone());
+                                    let _ = engine.store.update_sql_file_execution(rec);
+                                }
+                                FileOutcome::Done(msg)
+                            }
+                        }
+                    } else {
+                        // Streaming execution for > 500 statements
+                        let mut done_count = 0i64;
+                        let mut err_msg: Option<String> = None;
+                        for (idx, span) in spans.into_iter().enumerate() {
+                            let stmt_id = format!("{exec_id}-{idx}");
+                            if let Ok(mut g) = active_stmt_for_task.lock() {
+                                *g = Some(stmt_id.clone());
+                            }
+                            let req = SqlExecuteRequest {
+                                connection_id: conn_id,
+                                schema_name: schema_name.clone(),
+                                sql: span.sql.clone(),
+                                execution_id: Some(stmt_id),
+                                max_rows: Some(100),
+                                timeout_secs: Some(300),
+                                params: None,
+                                production_confirmation: prod_for_req.clone(),
+                                unscoped_mutation_confirmed: unscoped_confirm,
+                                actor: Some("desktop-file".to_string()),
+                            };
+                            match engine.sql.execute(&req, false).await {
+                                Ok(_) => {
+                                    done_count += 1;
+                                }
+                                Err(e)
+                                    if e.code == ErrorCode::ProductionConfirmationRequired
+                                        || e.code
+                                            == ErrorCode::UnscopedMutationConfirmationRequired =>
+                                {
+                                    if let Some(ref mut rec) = record {
+                                        rec.finished_at = Some(chrono::Utc::now().to_rfc3339());
+                                        rec.status = "CANCELLED".to_string();
+                                        rec.statement_done = done_count;
+                                        rec.message = Some("等待安全确认".to_string());
+                                        let _ = engine.store.update_sql_file_execution(rec);
+                                    }
+                                    return FileOutcome::NeedsConfirm(e);
+                                }
+                                Err(e) => {
+                                    let m = format!("[{}] {}", e.code, e.message);
+                                    if let Some(ref mut rec) = record {
+                                        rec.failed_start_line = Some(span.start_line as i64);
+                                        rec.failed_end_line = Some(span.end_line as i64);
+                                        rec.failed_sql = Some(span.sql);
+                                    }
+                                    err_msg = Some(m);
+                                    break;
+                                }
+                            }
+                        }
+                        let msg = err_msg
+                            .clone()
+                            .unwrap_or_else(|| format!("流式执行完成：{done_count} 条语句"));
+                        if let Some(ref mut rec) = record {
+                            rec.finished_at = Some(chrono::Utc::now().to_rfc3339());
+                            rec.processed_bytes = rec.file_size;
+                            rec.statement_done = done_count;
+                            rec.status = if err_msg.is_none() {
+                                "SUCCESS".to_string()
+                            } else {
+                                "FAILED".to_string()
+                            };
+                            rec.message = Some(msg.clone());
+                            let _ = engine.store.update_sql_file_execution(rec);
+                        }
+                        FileOutcome::Done(msg)
+                    }
+                })
+                .await;
+
+            if let Ok(mut g) = active_stmt_slot.lock() {
+                *g = None;
+            }
+            match outcome {
+                Ok(FileOutcome::Done(msg)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.running = false;
+                        this.active_exec_id = None;
+                        this.status_msg = Some(msg);
+                        this.reload(cx);
+                    });
+                }
+                Ok(FileOutcome::ReadErr(msg)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.running = false;
+                        this.active_exec_id = None;
+                        this.status_msg = Some(msg);
+                        cx.notify();
+                    });
+                }
+                Ok(FileOutcome::NeedsConfirm(err)) => {
+                    let prompt = if err.code == ErrorCode::ProductionConfirmationRequired {
+                        ConfirmationPrompt::Production {
+                            connection_name: err
+                                .confirmation_text
+                                .clone()
+                                .unwrap_or_else(|| conn_name.clone()),
+                            action_label: "执行 SQL 文件".to_string(),
+                            detail: Some(err.message.clone()),
+                        }
+                    } else {
+                        ConfirmationPrompt::UnscopedMutation {
+                            connection_name: conn_name.clone(),
+                            statements: err.statements.clone(),
+                        }
+                    };
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let _ = this.update(cx, |this, cx| {
+                        this.running = false;
+                        this.active_exec_id = None;
+                        this.status_msg = Some("等待安全确认...".to_string());
+                        app_state.update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
+                        this.reload(cx);
+                    });
+                    if let Ok(Some(confirmed)) = rx.await {
+                        let _ = this.update(cx, |this, cx| {
+                            let (next_prod, next_unscoped) =
+                                if err.code == ErrorCode::ProductionConfirmationRequired {
+                                    (Some(confirmed.typed_text), unscoped_confirm)
+                                } else {
+                                    (prod_confirm, true)
+                                };
+                            this.execute_file_with_confirm(next_prod, next_unscoped, cx);
+                        });
+                    }
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.running = false;
+                        this.active_exec_id = None;
+                        this.status_msg = Some(format!("执行异常: {e}"));
+                        this.reload(cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        let eid = self
+            .active_stmt_exec_id
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .or_else(|| self.active_exec_id.take());
+        self.active_exec_id = None;
+        if let Some(eid) = eid {
+            let engine = self.engine.clone();
+            tokio::runtime::Handle::current().spawn(async move {
+                let _ = engine.sql.cancel(&eid).await;
+            });
+        }
+        self.running = false;
+        self.status_msg = Some("已请求取消执行".to_string());
+        cx.notify();
+    }
+}
+
+impl Render for SqlFileExecutionDrawer {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.open {
+            return div().into_any_element();
+        }
+        let tokens = self.app_state.read(cx).tokens();
+
+        let controls = div()
+            .p(px(10.0))
+            .rounded(ThemeTokens::radius_md())
+            .bg(ThemeTokens::color(tokens.surface_subtle))
+            .border_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(Input::new(&self.file_path_input).small())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(
+                                Button::new("sqlfile-tx-mode")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(match self.tx_mode {
+                                        ScriptTransactionMode::Autocommit => "事务模式: 自动 (AUTOCOMMIT)",
+                                        ScriptTransactionMode::Script => "事务模式: 单事务 (SCRIPT)",
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.tx_mode = match this.tx_mode {
+                                            ScriptTransactionMode::Autocommit => ScriptTransactionMode::Script,
+                                            ScriptTransactionMode::Script => ScriptTransactionMode::Autocommit,
+                                        };
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("sqlfile-eof-act")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(match self.eof_action {
+                                        ScriptEofAction::Commit => "文件结束: COMMIT",
+                                        ScriptEofAction::Rollback => "文件结束: ROLLBACK",
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.eof_action = match this.eof_action {
+                                            ScriptEofAction::Commit => ScriptEofAction::Rollback,
+                                            ScriptEofAction::Rollback => ScriptEofAction::Commit,
+                                        };
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .children(self.running.then(|| {
+                                Button::new("sqlfile-cancel")
+                                    .danger()
+                                    .small()
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
+                            }))
+                            .child(
+                                Button::new("sqlfile-run")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Play)
+                                    .label("执行 SQL 文件")
+                                    .disabled(self.running)
+                                    .on_click(cx.listener(|this, _, _, cx| this.execute_file(cx))),
+                            ),
+                    ),
+            )
+            .children(self.status_msg.clone().map(|m| {
+                div()
+                    .text_size(px(FONT_XS))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(m)
+            }));
+
+        let jobs_list = if self.recent_jobs.is_empty() {
+            PanelEmpty::render(IconName::FileCode, "暂无大文件执行记录", None, &tokens)
+                .into_any_element()
+        } else {
+            div()
+                .id("sqlfile-jobs-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .children(self.recent_jobs.iter().map(|j| {
+                            let ok = j.status.eq_ignore_ascii_case("SUCCESS");
+                            div()
+                                .p(px(10.0))
+                                .rounded(ThemeTokens::radius_md())
+                                .bg(ThemeTokens::color(tokens.surface_subtle))
+                                .border_1()
+                                .border_color(ThemeTokens::color(if ok {
+                                    tokens.border_subtle
+                                } else {
+                                    tokens.danger
+                                }))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .justify_between()
+                                        .text_size(px(FONT_SM))
+                                        .child(j.file_name.clone())
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_XS))
+                                                .text_color(ThemeTokens::color(if ok {
+                                                    tokens.success
+                                                } else {
+                                                    tokens.danger
+                                                }))
+                                                .child(format!(
+                                                    "{} · {}/{} 语句",
+                                                    j.status, j.statement_done, j.statement_total
+                                                )),
+                                        ),
+                                )
+                                .children(j.message.clone().map(|m| {
+                                    div()
+                                        .text_size(px(FONT_XS))
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .child(m)
+                                }))
+                                .children(j.failed_start_line.map(|ln| {
+                                    div()
+                                        .text_size(px(FONT_XS))
+                                        .text_color(ThemeTokens::color(tokens.danger))
+                                        .child(format!(
+                                            "失败行 {}-{}: {}",
+                                            ln,
+                                            j.failed_end_line.unwrap_or(ln),
+                                            j.failed_sql.as_deref().unwrap_or("")
+                                        ))
+                                }))
+                        })),
+                )
+                .into_any_element()
+        };
+
+        drawer_shell(
+            "sql-file-drawer",
+            "大 SQL 文件执行",
+            IconName::FileCode,
+            DRAWER_BROWSE_WIDTH,
+            &tokens,
+            cx.listener(|this, _, _, cx| this.close(cx)),
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(controls)
+                .child(jobs_list),
+        )
+        .into_any_element()
+    }
+}
+
+fn stat_card(label: &str, value: i64, accent: u32, tokens: &ThemeTokens) -> impl IntoElement {
+    div()
+        .flex_1()
+        .p(px(10.0))
+        .rounded(ThemeTokens::radius_md())
+        .bg(ThemeTokens::color(tokens.surface_subtle))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            div()
+                .text_size(px(FONT_XS))
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child(label.to_string()),
+        )
+        .child(
+            div()
+                .text_size(px(FONT_LG))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(ThemeTokens::color(accent))
+                .child(value.to_string()),
+        )
+}
+
+fn drawer_shell(
+    id: &'static str,
+    title: &'static str,
+    icon: IconName,
+    width: f32,
+    tokens: &ThemeTokens,
+    on_close: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+    body: impl IntoElement,
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(format!("{id}-backdrop")))
+        .absolute()
+        .inset_0()
+        .bg(ThemeTokens::color_alpha(0x000000, 0.35))
+        .flex()
+        .justify_end()
+        .child(
+            div()
+                .id(SharedString::from(id))
+                .w(px(width))
+                .h_full()
+                .bg(ThemeTokens::color(tokens.surface_raised))
+                .border_l_1()
+                .border_color(ThemeTokens::color(tokens.border))
+                .shadow_lg()
+                .p(px(16.0))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    Icon::new(icon)
+                                        .size(px(16.0))
+                                        .text_color(ThemeTokens::color(tokens.primary)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_LG))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(ThemeTokens::color(tokens.text))
+                                        .child(title),
+                                ),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("{id}-close")))
+                                .ghost()
+                                .xsmall()
+                                .icon(ComponentIconName::Close)
+                                .on_click(on_close),
+                        ),
+                )
+                .child(div().flex_1().min_h_0().w_full().child(body)),
+        )
+}

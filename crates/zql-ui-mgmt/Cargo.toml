@@ -1,0 +1,24 @@
+[package]
+name = "zql-ui-mgmt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GPUI unified 18-section management drawer and administration panels"
+
+[dependencies]
+zql-core.workspace = true
+zql-store.workspace = true
+zql-engine.workspace = true
+zql-ops.workspace = true
+zql-ui-shell.workspace = true
+gpui-kit.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+rusqlite.workspace = true
+reqwest.workspace = true
+
+[lints]
+workspace = true

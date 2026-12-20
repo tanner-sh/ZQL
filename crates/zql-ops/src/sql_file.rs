@@ -1,0 +1,971 @@
+use crate::coordinator::{BackgroundTaskCoordinator, OperationKind};
+use chrono::Utc;
+use zql_core::{
+    DbType, ExecutionGuard, ZqlError, ZqlResult, ScriptEofAction, ScriptTransactionMode,
+    StatementKind,
+};
+use zql_dialects::{SqlClassifier, SqlSplitter};
+use zql_engine::EngineHub;
+use zql_store::{
+    NewAuditEvent, SqlCommandJobRecord, SqlCommandLogRecord, SqlFileExecutionRecord, Store,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+use uuid::Uuid;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlFileSubmitRequest {
+    pub connection_id: i64,
+    pub file_name: String,
+    pub file_path: String,
+    pub delimiter: Option<String>,
+    #[serde(default)]
+    pub transaction_mode: ScriptTransactionMode,
+    #[serde(default)]
+    pub end_of_file_action: ScriptEofAction,
+    pub production_confirmation: Option<String>,
+    #[serde(default)]
+    pub unscoped_mutation_confirmed: bool,
+    pub actor: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandWindowRequest {
+    pub connection_id: i64,
+    pub script: String,
+    pub delimiter: Option<String>,
+    /// `STOP` (default) or `CONTINUE`.
+    pub on_error: String,
+    pub production_confirmation: Option<String>,
+    #[serde(default)]
+    pub unscoped_mutation_confirmed: bool,
+    pub actor: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandWindowView {
+    pub execution: SqlFileExecutionRecord,
+    pub job: SqlCommandJobRecord,
+    pub logs: Vec<SqlCommandLogRecord>,
+}
+
+/// A single SQL statement emitted by `StreamingSqlFileReader` without loading the full file into RAM.
+#[derive(Debug, Clone)]
+pub struct StreamedStatement {
+    pub sql: String,
+    pub start_line: i64,
+    pub end_line: i64,
+    pub processed_bytes: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileEncoding {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+}
+
+/// Streaming BOM-aware line reader supporting UTF-8, UTF-8-BOM, UTF-16LE, and UTF-16BE
+/// using bounded 64 KiB chunks.
+struct DecodedLineReader {
+    reader: BufReader<std::fs::File>,
+    encoding: FileEncoding,
+    raw_bytes_read: i64,
+    utf16_buf: Vec<u8>,
+    utf16_eof: bool,
+}
+
+impl DecodedLineReader {
+    fn open(path: &Path) -> ZqlResult<(Self, String)> {
+        let mut file = std::fs::File::open(path)
+            .map_err(|e| ZqlError::bad_request(format!("打开 SQL 文件失败：{e}")))?;
+        let mut bom = [0u8; 3];
+        let n = file
+            .read(&mut bom)
+            .map_err(|e| ZqlError::bad_request(format!("读取 SQL 文件头失败：{e}")))?;
+        let (encoding, charset, skip_bytes) = if n >= 3 && bom == [0xEF, 0xBB, 0xBF] {
+            (FileEncoding::Utf8, "UTF-8-BOM".to_string(), 3u64)
+        } else if n >= 2 && bom[0] == 0xFF && bom[1] == 0xFE {
+            (FileEncoding::Utf16Le, "UTF-16LE".to_string(), 2u64)
+        } else if n >= 2 && bom[0] == 0xFE && bom[1] == 0xFF {
+            (FileEncoding::Utf16Be, "UTF-16BE".to_string(), 2u64)
+        } else {
+            (FileEncoding::Utf8, "UTF-8".to_string(), 0u64)
+        };
+        use std::io::{Seek, SeekFrom};
+        file.seek(SeekFrom::Start(skip_bytes))
+            .map_err(|e| ZqlError::bad_request(format!("定位 SQL 文件失败：{e}")))?;
+
+        Ok((
+            Self {
+                reader: BufReader::with_capacity(64 * 1024, file),
+                encoding,
+                raw_bytes_read: skip_bytes as i64,
+                utf16_buf: Vec::new(),
+                utf16_eof: false,
+            },
+            charset,
+        ))
+    }
+
+    fn next_line(&mut self) -> ZqlResult<Option<String>> {
+        match self.encoding {
+            FileEncoding::Utf8 => {
+                let mut line = String::new();
+                let n = self
+                    .reader
+                    .read_line(&mut line)
+                    .map_err(|e| ZqlError::bad_request(format!("读取 SQL 文件失败：{e}")))?;
+                if n == 0 {
+                    return Ok(None);
+                }
+                self.raw_bytes_read += n as i64;
+                while line.ends_with('\n') || line.ends_with('\r') {
+                    line.pop();
+                }
+                Ok(Some(line))
+            }
+            FileEncoding::Utf16Le | FileEncoding::Utf16Be => {
+                let mut units = Vec::new();
+                let mut saw_any = false;
+                loop {
+                    while self.utf16_buf.len() < 2 && !self.utf16_eof {
+                        let mut tmp = [0u8; 8192];
+                        let n = self
+                            .reader
+                            .read(&mut tmp)
+                            .map_err(|e| ZqlError::bad_request(format!("读取 UTF-16 SQL 文件失败：{e}")))?;
+                        if n == 0 {
+                            self.utf16_eof = true;
+                        } else {
+                            self.raw_bytes_read += n as i64;
+                            self.utf16_buf.extend_from_slice(&tmp[..n]);
+                        }
+                    }
+                    if self.utf16_buf.len() < 2 {
+                        break;
+                    }
+                    saw_any = true;
+                    let b0 = self.utf16_buf[0];
+                    let b1 = self.utf16_buf[1];
+                    self.utf16_buf.drain(..2);
+                    let unit = match self.encoding {
+                        FileEncoding::Utf16Le => u16::from_le_bytes([b0, b1]),
+                        FileEncoding::Utf16Be => u16::from_be_bytes([b0, b1]),
+                        FileEncoding::Utf8 => unreachable!(),
+                    };
+                    if unit == b'\n' as u16 {
+                        break;
+                    }
+                    if unit != b'\r' as u16 {
+                        units.push(unit);
+                    }
+                }
+                if !saw_any {
+                    return Ok(None);
+                }
+                Ok(Some(String::from_utf16_lossy(&units)))
+            }
+        }
+    }
+
+    fn raw_bytes_read(&self) -> i64 {
+        self.raw_bytes_read
+    }
+}
+
+/// Stateful streaming SQL statement splitter that never loads a multi-GB file into memory,
+/// while faithfully handling single/double/backtick quotes, `--`/`#`/`/* ... */` comments,
+/// PostgreSQL `$tag$...$tag$` blocks, Oracle/PLSQL `BEGIN ... END;` blocks, MySQL `DELIMITER`,
+/// SQL Server `GO`, Oracle `/`, and trailing comments after `;`.
+pub struct StreamingSqlFileReader {
+    lines: DecodedLineReader,
+    db_type: DbType,
+    delimiter: String,
+    current_line: i64,
+    stmt_start_line: i64,
+    buf: String,
+    in_single: bool,
+    in_double: bool,
+    in_backtick: bool,
+    in_block_comment: bool,
+    dollar_tag: Option<String>,
+    plsql_depth: usize,
+    in_oracle_plsql: bool,
+    pending: VecDeque<StreamedStatement>,
+    eof: bool,
+}
+
+impl StreamingSqlFileReader {
+    pub fn open(path: &Path, db_type: DbType, custom_delimiter: Option<&str>) -> ZqlResult<(Self, String)> {
+        let (lines, charset) = DecodedLineReader::open(path)?;
+        let delimiter = custom_delimiter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(";")
+            .to_string();
+        Ok((
+            Self {
+                lines,
+                db_type,
+                delimiter,
+                current_line: 0,
+                stmt_start_line: 1,
+                buf: String::new(),
+                in_single: false,
+                in_double: false,
+                in_backtick: false,
+                in_block_comment: false,
+                dollar_tag: None,
+                plsql_depth: 0,
+                in_oracle_plsql: false,
+                pending: VecDeque::new(),
+                eof: false,
+            },
+            charset,
+        ))
+    }
+
+    pub fn next_statement(&mut self) -> ZqlResult<Option<StreamedStatement>> {
+        loop {
+            if let Some(stmt) = self.pending.pop_front() {
+                return Ok(Some(stmt));
+            }
+            if self.eof {
+                return Ok(None);
+            }
+            match self.lines.next_line()? {
+                Some(line) => {
+                    self.current_line += 1;
+                    self.feed_line(&line);
+                }
+                None => {
+                    self.eof = true;
+                    self.flush_buffer();
+                }
+            }
+        }
+    }
+
+    fn is_oracle_family(&self) -> bool {
+        matches!(
+            self.db_type,
+            DbType::Oracle | DbType::OceanBaseOracle | DbType::Dameng
+        )
+    }
+
+    fn at_top_level(&self) -> bool {
+        !self.in_single
+            && !self.in_double
+            && !self.in_backtick
+            && !self.in_block_comment
+            && self.dollar_tag.is_none()
+    }
+
+    fn feed_line(&mut self, line: &str) {
+        let trimmed = line.trim();
+
+        // Handle top-level batch directives (`DELIMITER`, SQL Server `GO`, Oracle `/`)
+        if self.at_top_level() {
+            if self.buf.trim().is_empty()
+                && trimmed.len() >= 10
+                && trimmed[..9].eq_ignore_ascii_case("DELIMITER")
+                && trimmed.as_bytes()[9].is_ascii_whitespace()
+            {
+                let new_delim = trimmed[9..].trim();
+                if !new_delim.is_empty() {
+                    self.delimiter = new_delim.to_string();
+                }
+                return;
+            }
+            if (self.db_type == DbType::SqlServer || self.delimiter.eq_ignore_ascii_case("GO"))
+                && trimmed.eq_ignore_ascii_case("GO")
+                && self.plsql_depth == 0
+            {
+                self.flush_buffer();
+                return;
+            }
+            if (self.is_oracle_family() || self.delimiter == "/") && trimmed == "/" {
+                self.plsql_depth = 0;
+                self.in_oracle_plsql = false;
+                self.flush_buffer();
+                return;
+            }
+        }
+
+        if self.buf.trim().is_empty() && !trimmed.is_empty() {
+            self.stmt_start_line = self.current_line;
+        }
+
+        let bytes = line.as_bytes();
+        let len = bytes.len();
+        let mut i = 0usize;
+        let mut word_buf = String::new();
+
+        while i < len {
+            let ch = line[i..].chars().next().unwrap();
+            let ch_len = ch.len_utf8();
+
+            if self.in_block_comment {
+                self.buf.push(ch);
+                if ch == '*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    self.buf.push('/');
+                    self.in_block_comment = false;
+                    i += 2;
+                    continue;
+                }
+                i += ch_len;
+                continue;
+            }
+
+            if let Some(tag) = self.dollar_tag.clone() {
+                if line[i..].starts_with(&tag) {
+                    self.buf.push_str(&tag);
+                    self.dollar_tag = None;
+                    i += tag.len();
+                    continue;
+                }
+                self.buf.push(ch);
+                i += ch_len;
+                continue;
+            }
+
+            if self.in_single {
+                self.buf.push(ch);
+                if ch == '\\'
+                    && matches!(
+                        self.db_type,
+                        DbType::MySql | DbType::MariaDb | DbType::OceanBaseMySql
+                    )
+                    && i + 1 < len
+                {
+                    let next = line[i + 1..].chars().next().unwrap();
+                    self.buf.push(next);
+                    i += 1 + next.len_utf8();
+                    continue;
+                }
+                if ch == '\'' {
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                        self.buf.push('\'');
+                        i += 2;
+                        continue;
+                    }
+                    self.in_single = false;
+                }
+                i += ch_len;
+                continue;
+            }
+
+            if self.in_double {
+                self.buf.push(ch);
+                if ch == '"' {
+                    if i + 1 < len && bytes[i + 1] == b'"' {
+                        self.buf.push('"');
+                        i += 2;
+                        continue;
+                    }
+                    self.in_double = false;
+                }
+                i += ch_len;
+                continue;
+            }
+
+            if self.in_backtick {
+                self.buf.push(ch);
+                if ch == '`' {
+                    if i + 1 < len && bytes[i + 1] == b'`' {
+                        self.buf.push('`');
+                        i += 2;
+                        continue;
+                    }
+                    self.in_backtick = false;
+                }
+                i += ch_len;
+                continue;
+            }
+
+            // Top-level comments
+            if ch == '-' && i + 1 < len && bytes[i + 1] == b'-' {
+                self.flush_word_for_plsql(&mut word_buf);
+                self.buf.push_str(&line[i..]);
+                break;
+            }
+            if ch == '#'
+                && matches!(
+                    self.db_type,
+                    DbType::MySql | DbType::MariaDb | DbType::OceanBaseMySql
+                )
+            {
+                self.flush_word_for_plsql(&mut word_buf);
+                self.buf.push_str(&line[i..]);
+                break;
+            }
+            if ch == '/' && i + 1 < len && bytes[i + 1] == b'*' {
+                self.flush_word_for_plsql(&mut word_buf);
+                self.buf.push_str("/*");
+                self.in_block_comment = true;
+                i += 2;
+                continue;
+            }
+
+            // Quotes & PG dollar-quoting
+            if ch == '\'' {
+                self.flush_word_for_plsql(&mut word_buf);
+                self.in_single = true;
+                self.buf.push(ch);
+                i += ch_len;
+                continue;
+            }
+            if ch == '"' {
+                self.flush_word_for_plsql(&mut word_buf);
+                self.in_double = true;
+                self.buf.push(ch);
+                i += ch_len;
+                continue;
+            }
+            if ch == '`' {
+                self.flush_word_for_plsql(&mut word_buf);
+                self.in_backtick = true;
+                self.buf.push(ch);
+                i += ch_len;
+                continue;
+            }
+            if ch == '$' && self.db_type == DbType::PostgreSql
+                && let Some(tag) = parse_dollar_tag(&line[i..])
+            {
+                self.flush_word_for_plsql(&mut word_buf);
+                self.buf.push_str(&tag);
+                i += tag.len();
+                self.dollar_tag = Some(tag);
+                continue;
+            }
+
+            // Track standalone keywords for PL/SQL BEGIN/CASE ... END blocks
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                word_buf.push(ch);
+            } else {
+                self.flush_word_for_plsql(&mut word_buf);
+            }
+
+            // Check statement delimiter (when outside PL/SQL block)
+            if self.plsql_depth == 0
+                && !self.in_oracle_plsql
+                && !self.delimiter.eq_ignore_ascii_case("GO")
+                && self.delimiter != "/"
+                && line[i..].starts_with(&self.delimiter)
+            {
+                i += self.delimiter.len();
+                self.flush_buffer();
+                // Reset start line for any remaining statement on this same line
+                if !line[i..].trim().is_empty() {
+                    self.stmt_start_line = self.current_line;
+                }
+                continue;
+            }
+
+            self.buf.push(ch);
+            i += ch_len;
+        }
+
+        self.flush_word_for_plsql(&mut word_buf);
+        if !self.buf.is_empty() {
+            self.buf.push('\n');
+        }
+    }
+
+    fn flush_word_for_plsql(&mut self, word_buf: &mut String) {
+        if word_buf.is_empty() {
+            return;
+        }
+        if self.is_oracle_family() || self.delimiter == ";" {
+            if word_buf.eq_ignore_ascii_case("BEGIN") {
+                // Only treat standalone `BEGIN` inside CREATE PROCEDURE/FUNCTION/TRIGGER/PACKAGE or Oracle anonymous blocks as PL/SQL
+                let upper = self.buf.to_ascii_uppercase();
+                let is_tx_begin = upper.trim().is_empty() && !self.is_oracle_family();
+                if !is_tx_begin
+                    && (self.is_oracle_family()
+                        || upper.contains("PROCEDURE")
+                        || upper.contains("FUNCTION")
+                        || upper.contains("TRIGGER")
+                        || upper.contains("DECLARE"))
+                {
+                    self.plsql_depth += 1;
+                    if self.is_oracle_family() {
+                        self.in_oracle_plsql = true;
+                    }
+                }
+            } else if word_buf.eq_ignore_ascii_case("CASE") && self.plsql_depth > 0 {
+                self.plsql_depth += 1;
+            } else if word_buf.eq_ignore_ascii_case("END") && self.plsql_depth > 0 {
+                self.plsql_depth -= 1;
+            }
+        }
+        word_buf.clear();
+    }
+
+    fn flush_buffer(&mut self) {
+        let trimmed = strip_leading_comments_and_ws(&self.buf).trim().to_string();
+        self.buf.clear();
+        if !trimmed.is_empty() {
+            self.pending.push_back(StreamedStatement {
+                sql: trimmed,
+                start_line: self.stmt_start_line,
+                end_line: self.current_line.max(self.stmt_start_line),
+                processed_bytes: self.lines.raw_bytes_read(),
+            });
+        }
+    }
+}
+
+fn parse_dollar_tag(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'$') {
+        return None;
+    }
+    for (idx, &b) in bytes.iter().enumerate().skip(1) {
+        if b == b'$' {
+            return Some(s[..=idx].to_string());
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+    }
+    None
+}
+
+fn strip_leading_comments_and_ws(s: &str) -> &str {
+    let mut rest = s;
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("--") {
+            match after.find('\n') {
+                Some(nl) => rest = &after[nl + 1..],
+                None => return "",
+            }
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            match after.find("*/") {
+                Some(end) => rest = &after[end + 2..],
+                None => return "",
+            }
+        } else {
+            return rest;
+        }
+    }
+}
+
+/// Streaming large SQL file executor (line-by-line so multi-GB files never load fully into RAM)
+/// plus Command Window background runner writing live `sql_command_log` entries.
+pub struct SqlFileExecutionService {
+    store: Arc<Store>,
+    engine: Arc<EngineHub>,
+    coordinator: Arc<BackgroundTaskCoordinator>,
+}
+
+impl SqlFileExecutionService {
+    pub fn new(
+        store: Arc<Store>,
+        engine: Arc<EngineHub>,
+        coordinator: Arc<BackgroundTaskCoordinator>,
+    ) -> Self {
+        Self {
+            store,
+            engine,
+            coordinator,
+        }
+    }
+
+    /// Execute a large SQL file from disk via streaming chunk reader without holding the entire file in memory.
+    pub async fn execute_file(&self, req: &SqlFileSubmitRequest) -> ZqlResult<SqlFileExecutionRecord> {
+        let profile = self.store.get_connection(req.connection_id)?;
+        ExecutionGuard::check_execution(
+            &profile,
+            StatementKind::Ddl,
+            req.production_confirmation.as_deref(),
+            &[],
+            true,
+        )?;
+
+        let path = Path::new(&req.file_path);
+        let meta = std::fs::metadata(path)
+            .map_err(|e| ZqlError::bad_request(format!("无法访问 SQL 文件「{}」：{e}", req.file_path)))?;
+        let file_size = meta.len() as i64;
+        let (checksum, charset) = compute_file_checksum_and_charset(path)?;
+
+        let actor = req.actor.as_deref().unwrap_or("desktop");
+        let now = Utc::now().to_rfc3339();
+        let initial = SqlFileExecutionRecord {
+            id: 0,
+            connection_id: profile.id,
+            connection_name: profile.name.clone(),
+            target_db_type: profile.db_type.code().into(),
+            file_name: req.file_name.clone(),
+            file_path: req.file_path.clone(),
+            file_size,
+            checksum_sha256: checksum,
+            detected_charset: charset,
+            statement_delimiter: req.delimiter.clone(),
+            transaction_mode: format!("{:?}", req.transaction_mode).to_ascii_uppercase(),
+            end_of_file_action: format!("{:?}", req.end_of_file_action).to_ascii_uppercase(),
+            transaction_control_count: 0,
+            opaque_count: 0,
+            commit_count: 0,
+            rollback_count: 0,
+            last_commit_index: None,
+            transaction_outcome: None,
+            status: "RUNNING".into(),
+            phase: Some("STREAMING".into()),
+            processed_bytes: 0,
+            statement_total: 0,
+            statement_done: 0,
+            failed_start_line: None,
+            failed_end_line: None,
+            failed_sql: None,
+            compilation_errors: None,
+            message: None,
+            cancel_requested: false,
+            actor: actor.into(),
+            owner_agent_id: None,
+            started_at: Some(now.clone()),
+            finished_at: None,
+            created_at: now,
+        };
+        let mut rec = self.store.create_sql_file_execution(&initial)?;
+
+        let op_id = format!("sqlfile:{}", rec.id);
+        let op_guard = self
+            .coordinator
+            .register_guarded(
+                &op_id,
+                OperationKind::SqlFile,
+                Some(profile.id),
+                &req.file_name,
+                file_size.max(1) as u64,
+            )
+            .await?;
+        let cancel = op_guard.cancel_token();
+
+        let (session, _tunnel) = self.engine.pools.open_dedicated(profile.id).await?;
+        let use_tx = req.transaction_mode == ScriptTransactionMode::Script;
+        if use_tx {
+            session.begin_transaction().await?;
+        }
+
+        let (mut stream_reader, _) =
+            StreamingSqlFileReader::open(path, profile.db_type, req.delimiter.as_deref())?;
+
+        let mut processed_bytes: i64 = 0;
+        let mut stmt_done: i64 = 0;
+        let mut failed = false;
+
+        while let Some(stmt) = stream_reader.next_statement()? {
+            if cancel.is_cancelled() {
+                rec.cancel_requested = true;
+                break;
+            }
+            processed_bytes = stmt.processed_bytes;
+
+            // Enforce unscoped mutation guard on EVERY statement (including trailing buffer flush!)
+            let cls = SqlClassifier::classify(&stmt.sql, profile.db_type);
+            if cls.is_unscoped_mutation && !req.unscoped_mutation_confirmed {
+                failed = true;
+                rec.failed_start_line = Some(stmt.start_line);
+                rec.failed_end_line = Some(stmt.end_line);
+                rec.failed_sql = Some(stmt.sql.chars().take(500).collect());
+                rec.message = Some("检测到无 WHERE 的 UPDATE/DELETE，未获得二次确认。".into());
+                break;
+            }
+
+            if let Err(err) = session
+                .execute_update(&stmt.sql, &[], 3600, cancel.clone())
+                .await
+            {
+                failed = true;
+                rec.failed_start_line = Some(stmt.start_line);
+                rec.failed_end_line = Some(stmt.end_line);
+                rec.failed_sql = Some(stmt.sql.chars().take(500).collect());
+                rec.message = Some(err.message);
+                break;
+            }
+            stmt_done += 1;
+            op_guard
+                .update_progress(
+                    Some("EXECUTING"),
+                    processed_bytes.max(0) as u64,
+                    Some(file_size.max(1) as u64),
+                )
+                .await;
+        }
+
+        if use_tx {
+            if failed || cancel.is_cancelled() || req.end_of_file_action == ScriptEofAction::Rollback {
+                let _ = session.rollback_transaction().await;
+                rec.rollback_count += 1;
+                rec.transaction_outcome = Some("ROLLED_BACK".into());
+            } else {
+                session.commit_transaction().await?;
+                rec.commit_count += 1;
+                rec.transaction_outcome = Some("COMMITTED".into());
+            }
+        }
+
+        rec.processed_bytes = processed_bytes.min(file_size);
+        rec.statement_total = stmt_done + i64::from(failed);
+        rec.statement_done = stmt_done;
+        rec.phase = Some("FINISHED".into());
+        rec.finished_at = Some(Utc::now().to_rfc3339());
+        rec.status = if cancel.is_cancelled() {
+            "CANCELLED".into()
+        } else if failed {
+            "FAILED".into()
+        } else {
+            "SUCCESS".into()
+        };
+        if rec.message.is_none() && rec.status == "SUCCESS" {
+            rec.message = Some(format!("已成功执行 {stmt_done} 条语句"));
+        }
+
+        self.store.update_sql_file_execution(&rec)?;
+        op_guard.finish();
+        self.engine.metadata.invalidate_connection(profile.id).await;
+
+        let audit_action = match rec.status.as_str() {
+            "SUCCESS" => "SQL_FILE_SUCCESS",
+            "CANCELLED" => "SQL_FILE_CANCELLED",
+            _ => "SQL_FILE_FAILED",
+        };
+        let _ = self.store.append_audit_log(&NewAuditEvent {
+            actor: actor.into(),
+            action: audit_action.into(),
+            connection_id: Some(profile.id),
+            target: Some(format!("connection:{} file:{}", profile.id, req.file_name)),
+            detail: rec.message.clone(),
+            ..Default::default()
+        });
+
+        Ok(rec)
+    }
+
+    /// Execute a Command Window script writing live `sql_command_log` lines with `STOP` / `CONTINUE` policy.
+    pub async fn run_command_window(&self, req: &CommandWindowRequest) -> ZqlResult<CommandWindowView> {
+        let profile = self.store.get_connection(req.connection_id)?;
+        let spans = SqlSplitter::split(&req.script, profile.db_type, req.delimiter.as_deref());
+        if spans.is_empty() {
+            return Err(ZqlError::bad_request("命令窗口脚本文本不能为空。"));
+        }
+
+        let mut unscoped = Vec::new();
+        let mut worst = StatementKind::Query;
+        for sp in &spans {
+            let c = SqlClassifier::classify(&sp.sql, profile.db_type);
+            if c.kind != StatementKind::Query {
+                worst = c.kind;
+            }
+            if c.is_unscoped_mutation {
+                unscoped.push(sp.sql.clone());
+            }
+        }
+        ExecutionGuard::check_execution(
+            &profile,
+            worst,
+            req.production_confirmation.as_deref(),
+            &unscoped,
+            req.unscoped_mutation_confirmed,
+        )?;
+
+        let sql_dir = self.store.home().sql_files_dir();
+        std::fs::create_dir_all(&sql_dir).ok();
+        let file_path = sql_dir.join(format!("cmd_{}.sql", Uuid::new_v4()));
+        std::fs::write(&file_path, req.script.as_bytes()).ok();
+
+        let actor = req.actor.as_deref().unwrap_or("desktop");
+        let now = Utc::now().to_rfc3339();
+        let mut rec = self.store.create_sql_file_execution(&SqlFileExecutionRecord {
+            id: 0,
+            connection_id: profile.id,
+            connection_name: profile.name.clone(),
+            target_db_type: profile.db_type.code().into(),
+            file_name: "command-window.sql".into(),
+            file_path: file_path.display().to_string(),
+            file_size: req.script.len() as i64,
+            checksum_sha256: format!("{:x}", Sha256::digest(req.script.as_bytes())),
+            detected_charset: "UTF-8".into(),
+            statement_delimiter: req.delimiter.clone(),
+            transaction_mode: "AUTOCOMMIT".into(),
+            end_of_file_action: "COMMIT".into(),
+            transaction_control_count: 0,
+            opaque_count: 0,
+            commit_count: 0,
+            rollback_count: 0,
+            last_commit_index: None,
+            transaction_outcome: None,
+            status: "RUNNING".into(),
+            phase: Some("EXECUTING".into()),
+            processed_bytes: 0,
+            statement_total: spans.len() as i64,
+            statement_done: 0,
+            failed_start_line: None,
+            failed_end_line: None,
+            failed_sql: None,
+            compilation_errors: None,
+            message: None,
+            cancel_requested: false,
+            actor: actor.into(),
+            owner_agent_id: None,
+            started_at: Some(now.clone()),
+            finished_at: None,
+            created_at: now,
+        })?;
+
+        let on_error = if req.on_error.eq_ignore_ascii_case("CONTINUE") {
+            "CONTINUE"
+        } else {
+            "STOP"
+        };
+        let mut cmd_job = self.store.create_sql_command_job(rec.id, on_error)?;
+
+        let op_id = format!("cmd:{}", rec.id);
+        let op_guard = self
+            .coordinator
+            .register_guarded(
+                &op_id,
+                OperationKind::CommandWindow,
+                Some(profile.id),
+                "命令窗口",
+                spans.len() as u64,
+            )
+            .await?;
+        let cancel = op_guard.cancel_token();
+
+        let (session, _tunnel) = self.engine.pools.open_dedicated(profile.id).await?;
+        let mut done = 0i64;
+        let mut failed_count = 0i64;
+
+        for span in &spans {
+            if cancel.is_cancelled() {
+                rec.cancel_requested = true;
+                let _ = self.store.append_sql_command_log(
+                    rec.id,
+                    "WARN",
+                    Some(span.index as i64),
+                    Some(span.start_line as i64),
+                    Some(span.end_line as i64),
+                    None,
+                    "执行已被用户取消",
+                );
+                break;
+            }
+            let st = Instant::now();
+            let c = SqlClassifier::classify(&span.sql, profile.db_type);
+            let res = if c.detailed_kind == zql_dialects::DetailedStatementKind::Query {
+                session
+                    .execute_query(&span.sql, &[], 200, 300, cancel.clone())
+                    .await
+                    .map(|r| format!("返回 {} 行", r.rows.len()))
+            } else {
+                session
+                    .execute_update(&span.sql, &[], 300, cancel.clone())
+                    .await
+                    .map(|n| format!("影响 {n} 行"))
+            };
+            let ms = st.elapsed().as_millis() as i64;
+            match res {
+                Ok(msg) => {
+                    done += 1;
+                    let _ = self.store.append_sql_command_log(
+                        rec.id,
+                        "OK",
+                        Some(span.index as i64),
+                        Some(span.start_line as i64),
+                        Some(span.end_line as i64),
+                        Some(ms),
+                        &format!("[#{} 行 {}-{}] OK ({ms}ms): {msg}", span.index + 1, span.start_line, span.end_line),
+                    );
+                }
+                Err(err) => {
+                    failed_count += 1;
+                    if cmd_job.first_failed_index.is_none() {
+                        cmd_job.first_failed_index = Some(span.index as i64);
+                    }
+                    let _ = self.store.append_sql_command_log(
+                        rec.id,
+                        "ERROR",
+                        Some(span.index as i64),
+                        Some(span.start_line as i64),
+                        Some(span.end_line as i64),
+                        Some(ms),
+                        &format!("[#{} 行 {}-{}] ERROR: {}", span.index + 1, span.start_line, span.end_line, err.message),
+                    );
+                    if on_error == "STOP" {
+                        rec.failed_start_line = Some(span.start_line as i64);
+                        rec.failed_end_line = Some(span.end_line as i64);
+                        rec.failed_sql = Some(span.sql.clone());
+                        rec.message = Some(err.message);
+                        break;
+                    }
+                }
+            }
+            op_guard
+                .update_progress(Some("EXECUTING"), (done + failed_count) as u64, Some(spans.len() as u64))
+                .await;
+        }
+
+        cmd_job.failed_count = failed_count;
+        rec.statement_done = done;
+        rec.status = if cancel.is_cancelled() {
+            "CANCELLED".into()
+        } else if failed_count > 0 {
+            "FAILED".into()
+        } else {
+            "SUCCESS".into()
+        };
+        rec.finished_at = Some(Utc::now().to_rfc3339());
+        self.store.update_sql_file_execution(&rec)?;
+        op_guard.finish();
+        self.engine.metadata.invalidate_connection(profile.id).await;
+
+        let logs = self.store.list_sql_command_logs(rec.id, 0, 1000)?;
+        cmd_job.log_count = logs.len() as i64;
+        Ok(CommandWindowView {
+            execution: rec,
+            job: cmd_job,
+            logs,
+        })
+    }
+}
+
+pub(crate) fn compute_file_checksum_and_charset(path: &Path) -> ZqlResult<(String, String)> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| ZqlError::bad_request(format!("读取 SQL 文件失败：{e}")))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut first = true;
+    let mut charset = "UTF-8".to_string();
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| ZqlError::bad_request(format!("读取 SQL 文件失败：{e}")))?;
+        if n == 0 {
+            break;
+        }
+        if first {
+            first = false;
+            if buf[..n].starts_with(&[0xEF, 0xBB, 0xBF]) {
+                charset = "UTF-8-BOM".into();
+            } else if buf[..n].starts_with(&[0xFF, 0xFE]) {
+                charset = "UTF-16LE".into();
+            } else if buf[..n].starts_with(&[0xFE, 0xFF]) {
+                charset = "UTF-16BE".into();
+            }
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok((format!("{:x}", hasher.finalize()), charset))
+}

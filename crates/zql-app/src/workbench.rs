@@ -1,0 +1,1280 @@
+use crate::menus::{
+    AboutZql, InstallZqlCli, NewCommandWindow, OpenAccessTokens, OpenAuditMgmt,
+    OpenBackupsMgmt, OpenConnectionsMgmt, OpenDataDir, OpenLogsDir, OpenMcpMgmt,
+    OpenMigrationMgmt, OpenSchemaDiffMgmt, QuitApp, install_zql_cli, open_directory_in_os,
+    parse_management_section,
+};
+use crate::runtime::DesktopShutdownHandle;
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
+    IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement as _, Render,
+    Styled as _, Subscription, Window,
+    assets::IconName,
+    component::{
+        Icon,
+        button::{Button, ButtonVariants as _},
+    },
+    div, px,
+};
+use zql_core::{ManagementSection, SchemaObjectKind, StatusKind, WorkspaceStatus};
+use zql_ops::{ActiveOperationItem, AppServices, BackendEvent, OperationKind};
+use zql_ui_mgmt::{AccessTokenModal, ManagementDrawerView};
+use zql_ui_shell::{
+    ActiveOperations, AppHeaderView, AppState, BackgroundTaskSummary, CatalogObjectItem,
+    CommandPaletteModal, ConfirmationPrompt, DocumentTab, DocumentTabId, DocumentTabStripView,
+    ErrorCenterModal, FONT_MD, FONT_SM, FONT_XL, HeaderDockState,
+    ObjectSearchModal, PaneResizer, ResourceExplorerView, SchemaCatalog, ThemeTokens,
+    TypedConfirmationModal, WorkbenchEvent, WorkspaceStatusBarView,
+    shortcuts::{
+        ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
+        ActivateTab7, ActivateTab8, ActivateTab9, CloseActiveTab, CloseModal, ExecuteSql,
+        FormatSql, NewSqlTab, OpenCommandPalette, OpenObjectSearch, RefreshExplorer, SaveActiveTab,
+        ToggleExplorer, ToggleTheme,
+    },
+};
+use zql_ui_sql::{CommandConsoleView, SqlFileSubmitRequest, SqlWorkspaceView};
+use zql_ui_table::{
+    ErDiagramView, ObjectDetailWorkspaceView, SchemaObjectManagerView, TableLifecycleEvent,
+    TableLifecycleMode, TableLifecyclePanel, TableWorkspaceView,
+};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::runtime::Runtime;
+
+/// Cached live GPUI view for an open workbench document tab.
+enum TabView {
+    Sql(Entity<SqlWorkspaceView>),
+    CommandWindow(Entity<CommandConsoleView>),
+    TableData(Entity<TableWorkspaceView>),
+    ObjectDetail(Entity<ObjectDetailWorkspaceView>),
+    SchemaObject(Entity<SchemaObjectManagerView>),
+    ErDiagram(Entity<ErDiagramView>),
+}
+
+impl TabView {
+    fn render_any(&self) -> gpui_kit::AnyElement {
+        match self {
+            Self::Sql(v) => v.clone().into_any_element(),
+            Self::CommandWindow(v) => v.clone().into_any_element(),
+            Self::TableData(v) => v.clone().into_any_element(),
+            Self::ObjectDetail(v) => v.clone().into_any_element(),
+            Self::SchemaObject(v) => v.clone().into_any_element(),
+            Self::ErDiagram(v) => v.clone().into_any_element(),
+        }
+    }
+}
+
+/// Top-level native GPUI workbench root view uniting all 11 workspace crates:
+/// chrome (`zql-ui-shell`), SQL workbench (`zql-ui-sql`), table/designer/ER (`zql-ui-table`),
+/// 18-section management drawer + PAT modal (`zql-ui-mgmt`), and live backend (`zql-ops`/`zql-engine`).
+pub struct WorkbenchRootView {
+    pub app_state: Entity<AppState>,
+    services: Arc<AppServices>,
+    tokio_rt: Arc<Runtime>,
+    shutdown_handle: DesktopShutdownHandle,
+    server_base_url: String,
+    focus_handle: FocusHandle,
+
+    header: Entity<AppHeaderView>,
+    explorer: Entity<ResourceExplorerView>,
+    tab_strip: Entity<DocumentTabStripView>,
+    status_bar: Entity<WorkspaceStatusBarView>,
+
+    management_drawer: Entity<ManagementDrawerView>,
+    command_palette: Entity<CommandPaletteModal>,
+    object_search: Entity<ObjectSearchModal>,
+    confirmation_modal: Entity<TypedConfirmationModal>,
+    error_center: Entity<ErrorCenterModal>,
+    access_token_modal: Entity<AccessTokenModal>,
+    lifecycle_panel: Option<Entity<TableLifecyclePanel>>,
+    _lifecycle_sub: Option<Subscription>,
+
+    tab_views: HashMap<DocumentTabId, TabView>,
+    resizing_explorer: bool,
+    force_quit_confirmed: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Focusable for WorkbenchRootView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl WorkbenchRootView {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        app_state: Entity<AppState>,
+        services: Arc<AppServices>,
+        tokio_rt: Arc<Runtime>,
+        shutdown_handle: DesktopShutdownHandle,
+        server_base_url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        let header = cx.new(|cx| AppHeaderView::new(app_state.clone(), cx));
+        let explorer = cx.new(|cx| ResourceExplorerView::new(app_state.clone(), window, cx));
+        let tab_strip = cx.new(|cx| DocumentTabStripView::new(app_state.clone(), cx));
+        let status_bar = cx.new(|cx| WorkspaceStatusBarView::new(app_state.clone(), cx));
+
+        let management_drawer = cx.new(|cx| {
+            ManagementDrawerView::new(services.clone(), app_state.clone(), window, cx)
+        });
+        let command_palette = cx.new(|cx| CommandPaletteModal::new(app_state.clone(), window, cx));
+        let object_search = cx.new(|cx| ObjectSearchModal::new(app_state.clone(), window, cx));
+        let confirmation_modal =
+            cx.new(|cx| TypedConfirmationModal::new(app_state.clone(), window, cx));
+        let error_center = cx.new(|cx| ErrorCenterModal::new(app_state.clone(), cx));
+        let access_token_modal =
+            cx.new(|cx| AccessTokenModal::new(services.clone(), app_state.clone(), window, cx));
+
+        let app_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                this.handle_workbench_event(ev, window, cx);
+            },
+        );
+        let app_obs = cx.observe(&app_state, |_, _, cx| cx.notify());
+
+        let mut view = Self {
+            app_state: app_state.clone(),
+            services: services.clone(),
+            tokio_rt,
+            shutdown_handle,
+            server_base_url: server_base_url.clone(),
+            focus_handle,
+            header,
+            explorer,
+            tab_strip,
+            status_bar,
+            management_drawer,
+            command_palette,
+            object_search,
+            confirmation_modal,
+            error_center,
+            access_token_modal,
+            lifecycle_panel: None,
+            _lifecycle_sub: None,
+            tab_views: HashMap::new(),
+            resizing_explorer: false,
+            force_quit_confirmed: false,
+            _subscriptions: vec![app_sub, app_obs],
+        };
+
+        // Display local CLI / MCP loopback URL in status bar trailing slot
+        app_state.update(cx, |s, _| {
+            s.trailing_status = Some(format!("MCP/CLI: {server_base_url}"));
+        });
+
+        // Load connections from Store
+        view.reload_connections_from_store(cx);
+
+        // Auto-open default `SQL 1` tab when a connection is selected and no session tabs exist
+        if let Some(cid) = app_state.read(cx).active_connection_id
+            && app_state.read(cx).tabs.is_empty()
+        {
+            let sc = app_state.read(cx).explorer_schema.clone();
+            app_state.update(cx, |s, cx| {
+                s.open_new_sql_tab(cid, sc, Some("SQL 1".to_string()), None, cx);
+            });
+        }
+
+        // Instantiate any restored or default session tabs
+        let restored_tabs = app_state.read(cx).tabs.clone();
+        for tab in &restored_tabs {
+            view.ensure_tab_view(tab, window, cx);
+        }
+
+        // Apply optional ZQL_OPEN_MGMT=<section> override (for automated visual checks)
+        if let Ok(raw) = std::env::var("ZQL_OPEN_MGMT")
+            && let Some(section) = parse_management_section(&raw)
+        {
+            app_state.update(cx, |s, cx| s.open_management(section, cx));
+        }
+
+        // Initial metadata catalog load for active connection
+        if let Some(cid) = app_state.read(cx).active_connection_id {
+            let schema = app_state.read(cx).explorer_schema.clone();
+            view.refresh_catalog(cid, schema, cx);
+        }
+
+        // Subscribe to real-time BackendEvent::OperationsChanged from OpsHub
+        view.start_backend_event_listener(cx);
+
+        view
+    }
+
+    /// Return human-readable guard reasons if closing now could interrupt active work.
+    pub fn quit_guard_reasons(&self, cx: &App) -> Vec<String> {
+        let mut reasons = Vec::new();
+        let state = self.app_state.read(cx);
+
+        let active_ops = state.active_operations.count();
+        if active_ops > 0 {
+            reasons.push(format!("仍有 {active_ops} 个后台任务正在运行"));
+        }
+
+        let open_tx_count = self
+            .tab_views
+            .values()
+            .filter(|tv| match tv {
+                TabView::Sql(sql_view) => sql_view.read(cx).active_tx.is_some(),
+                _ => false,
+            })
+            .count();
+        if open_tx_count > 0 {
+            reasons.push(format!("仍有 {open_tx_count} 个未提交/未回滚的手动 SQL 事务"));
+        }
+
+        let dirty_tabs = state.tabs.iter().filter(|t| t.dirty).count();
+        if dirty_tabs > 0 {
+            reasons.push(format!("仍有 {dirty_tabs} 个标签页包含未保存的修改"));
+        }
+
+        reasons
+    }
+
+    /// Handle window close or Quit action with Quit Guard confirmation when active work exists.
+    /// Returns `true` if the application may close immediately, or `false` if confirmation is shown.
+    pub fn request_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.force_quit_confirmed {
+            self.shutdown_handle.shutdown();
+            return true;
+        }
+        let reasons = self.quit_guard_reasons(cx);
+        if reasons.is_empty() {
+            self.force_quit_confirmed = true;
+            self.shutdown_handle.shutdown();
+            return true;
+        }
+
+        let prompt = ConfirmationPrompt::DangerAction {
+            title: "确认退出 ZQL".to_string(),
+            description: format!(
+                "检测到以下未完成操作：\n• {}\n\n强制退出将中断正在运行的任务并回滚未提交事务。",
+                reasons.join("\n• ")
+            ),
+            confirm_text: "QUIT".to_string(),
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.app_state
+            .update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
+
+        let shutdown_handle = self.shutdown_handle.clone();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(_)) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.force_quit_confirmed = true;
+                    shutdown_handle.shutdown();
+                    cx.quit();
+                });
+            }
+        })
+        .detach();
+        false
+    }
+
+    fn start_backend_event_listener(&mut self, cx: &mut Context<Self>) {
+        let mut rx = self.services.subscribe_events();
+        let app_state = self.app_state.clone();
+        let rt = self.tokio_rt.clone();
+
+        cx.spawn(async move |_, cx| {
+            loop {
+                let next_event = rt
+                    .spawn(async move {
+                        let ev = rx.recv().await;
+                        (rx, ev)
+                    })
+                    .await;
+                let Ok((returned_rx, recv_res)) = next_event else {
+                    break;
+                };
+                rx = returned_rx;
+                match recv_res {
+                    Ok(BackendEvent::OperationsChanged(snapshot)) => {
+                        app_state.update(cx, |state, cx| {
+                            let tasks = snapshot
+                                .items
+                                .iter()
+                                .map(|item| map_active_op_to_summary(item, state))
+                                .collect();
+                            state.set_active_operations(ActiveOperations { tasks }, cx);
+                        });
+                    }
+                    Ok(BackendEvent::MigrationProgress { .. })
+                    | Ok(BackendEvent::CommandLogAppended { .. }) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn reload_connections_from_store(&mut self, cx: &mut Context<Self>) {
+        match self.services.store.list_connections() {
+            Ok(conns) => {
+                self.app_state
+                    .update(cx, |s, cx| s.set_connections(conns, cx));
+            }
+            Err(e) => {
+                self.app_state.update(cx, |s, cx| {
+                    s.push_error("启动加载连接", Some(e.code.to_string()), e.message, cx);
+                });
+            }
+        }
+    }
+
+    fn refresh_catalog(
+        &mut self,
+        connection_id: i64,
+        requested_schema: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.app_state.update(cx, |s, cx| {
+            let entry = s.catalogs.entry(connection_id).or_default();
+            entry.loading = true;
+            entry.error = None;
+            cx.notify();
+        });
+
+        let services = self.services.clone();
+        let app_state = self.app_state.clone();
+        let rt = self.tokio_rt.clone();
+
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(async move {
+                    let schemas = services
+                        .engine
+                        .metadata
+                        .list_namespaces(connection_id)
+                        .await
+                        .unwrap_or_default();
+                    let active_schema = requested_schema
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| schemas.first().cloned());
+                    let objects = services
+                        .engine
+                        .metadata
+                        .list_all_objects(connection_id, active_schema.as_deref())
+                        .await?;
+                    Ok::<_, zql_core::ZqlError>((schemas, active_schema, objects))
+                })
+                .await;
+
+            app_state.update(cx, |state, cx| match res {
+                Ok(Ok((schemas, active_schema, raw_objects))) => {
+                    let mut cat = SchemaCatalog {
+                        schemas,
+                        loading: false,
+                        error: None,
+                        ..Default::default()
+                    };
+                    for obj in raw_objects {
+                        let schema = obj.schema_name.or_else(|| active_schema.clone());
+                        let upper = obj.object_type.to_ascii_uppercase();
+                        let kind = match upper.as_str() {
+                            "VIEW" => Some(SchemaObjectKind::View),
+                            "MATERIALIZED VIEW" | "MATERIALIZED_VIEW" => {
+                                Some(SchemaObjectKind::MaterializedView)
+                            }
+                            "SEQUENCE" => Some(SchemaObjectKind::Sequence),
+                            "TRIGGER" => Some(SchemaObjectKind::Trigger),
+                            "PROCEDURE" => Some(SchemaObjectKind::Procedure),
+                            "FUNCTION" => Some(SchemaObjectKind::Function),
+                            _ => None,
+                        };
+                        let item = CatalogObjectItem {
+                            connection_id,
+                            schema,
+                            name: obj.name,
+                            object_type: obj.object_type,
+                            kind,
+                            comment: obj.remarks,
+                        };
+                        match kind {
+                            None => cat.tables.push(item),
+                            Some(SchemaObjectKind::View) => cat.views.push(item),
+                            Some(SchemaObjectKind::MaterializedView) => {
+                                cat.materialized_views.push(item)
+                            }
+                            Some(SchemaObjectKind::Sequence) => cat.sequences.push(item),
+                            Some(SchemaObjectKind::Trigger) => cat.triggers.push(item),
+                            Some(SchemaObjectKind::Procedure) => cat.procedures.push(item),
+                            Some(SchemaObjectKind::Function) => cat.functions.push(item),
+                        }
+                    }
+                    if state.active_connection_id == Some(connection_id)
+                        && state.explorer_schema.is_none()
+                    {
+                        state.explorer_schema = active_schema;
+                    }
+                    state.set_catalog(connection_id, cat, cx);
+                }
+                Ok(Err(err)) => {
+                    let mut cat = state.catalogs.get(&connection_id).cloned().unwrap_or_default();
+                    cat.loading = false;
+                    cat.error = Some(err.message.clone());
+                    state.set_catalog(connection_id, cat, cx);
+                    state.push_error(
+                        "元数据加载",
+                        Some(err.code.to_string()),
+                        err.message,
+                        cx,
+                    );
+                }
+                Err(e) => {
+                    let mut cat = state.catalogs.get(&connection_id).cloned().unwrap_or_default();
+                    cat.loading = false;
+                    cat.error = Some(format!("元数据任务异常: {e}"));
+                    state.set_catalog(connection_id, cat, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn ensure_tab_view(
+        &mut self,
+        tab: &DocumentTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tab_views.contains_key(&tab.id) {
+            return;
+        }
+        let engine = self.services.engine.clone();
+        let app_state = self.app_state.clone();
+        let tab_view = match &tab.id {
+            DocumentTabId::Sql(_) => {
+                let tid = tab.id.clone();
+                let cid = tab.connection_id;
+                let schema = tab.execution_schema.clone();
+                let init_sql = tab.initial_sql.clone();
+                let ops_for_file = self.services.ops.clone();
+                let view = cx.new(|cx| {
+                    SqlWorkspaceView::new(
+                        tid,
+                        cid,
+                        schema,
+                        init_sql,
+                        engine,
+                        app_state,
+                        window,
+                        cx,
+                    )
+                });
+                // Wire Large SQL File drawer directly to streaming OpsHub::sql_file (no 500-stmt cap)
+                view.update(cx, |ws, cx| {
+                    ws.file_drawer.update(cx, |drawer, _| {
+                        drawer.on_submit_file = Some(Arc::new(move |req: SqlFileSubmitRequest| {
+                            let ops = ops_for_file.clone();
+                            Box::pin(async move {
+                                let file_name = std::path::Path::new(&req.file_path)
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| req.file_path.clone());
+                                let ops_req = zql_ops::SqlFileSubmitRequest {
+                                    connection_id: req.connection_id,
+                                    file_name,
+                                    file_path: req.file_path,
+                                    delimiter: None,
+                                    transaction_mode: req.transaction_mode,
+                                    end_of_file_action: req.end_of_file_action,
+                                    production_confirmation: req.production_confirmation,
+                                    unscoped_mutation_confirmed: req.unscoped_mutation_confirmed,
+                                    actor: Some("desktop".to_string()),
+                                };
+                                ops.sql_file.execute_file(&ops_req).await
+                            })
+                        }));
+                    });
+                });
+                TabView::Sql(view)
+            }
+            DocumentTabId::CommandWindow(_) => {
+                let cid = tab.connection_id;
+                let schema = tab.execution_schema.clone();
+                let view = cx.new(|cx| {
+                    CommandConsoleView::new(cid, schema, engine, app_state, window, cx)
+                });
+                TabView::CommandWindow(view)
+            }
+            DocumentTabId::TableData {
+                connection_id,
+                schema,
+                table,
+            } => {
+                let cid = *connection_id;
+                let sc = schema.clone();
+                let tbl = table.clone();
+                let view = cx.new(|cx| {
+                    TableWorkspaceView::new(engine, app_state, cid, sc, tbl, window, cx)
+                });
+                TabView::TableData(view)
+            }
+            DocumentTabId::ObjectDetail {
+                connection_id,
+                schema,
+                name,
+                ..
+            } => {
+                let cid = *connection_id;
+                let sc = schema.clone();
+                let obj_name = name.clone();
+                let view = cx.new(|cx| {
+                    ObjectDetailWorkspaceView::new(engine, app_state, cid, sc, obj_name, window, cx)
+                });
+                TabView::ObjectDetail(view)
+            }
+            DocumentTabId::SchemaObject {
+                connection_id,
+                schema,
+                kind,
+                name,
+            } => {
+                let cid = *connection_id;
+                let sc = schema.clone();
+                let k = *kind;
+                let obj_name = name.clone();
+                let view = cx.new(|cx| {
+                    SchemaObjectManagerView::new(engine, app_state, cid, sc, k, obj_name, window, cx)
+                });
+                TabView::SchemaObject(view)
+            }
+            DocumentTabId::ErDiagram {
+                connection_id,
+                schema,
+            } => {
+                let cid = *connection_id;
+                let sc = schema.clone();
+                let view = cx.new(|cx| ErDiagramView::new(engine, app_state, cid, sc, window, cx));
+                TabView::ErDiagram(view)
+            }
+        };
+        self.tab_views.insert(tab.id.clone(), tab_view);
+    }
+
+    fn open_lifecycle_panel(
+        &mut self,
+        connection_id: i64,
+        schema: Option<String>,
+        table: String,
+        mode: TableLifecycleMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = self.services.engine.clone();
+        let app_state = self.app_state.clone();
+        let panel = cx.new(|cx| {
+            let mut p = TableLifecyclePanel::new(
+                engine,
+                app_state,
+                connection_id,
+                schema.clone(),
+                table.clone(),
+                mode,
+                window,
+                cx,
+            );
+            p.open_mode(mode, table, window, cx);
+            p
+        });
+        let sub = cx.subscribe_in(
+            &panel,
+            window,
+            move |this, _, ev: &TableLifecycleEvent, _, cx| match ev {
+                TableLifecycleEvent::Closed => {
+                    this.lifecycle_panel = None;
+                    this._lifecycle_sub = None;
+                    cx.notify();
+                }
+                TableLifecycleEvent::Completed { .. } => {
+                    this.lifecycle_panel = None;
+                    this._lifecycle_sub = None;
+                    let sc = this.app_state.read(cx).explorer_schema.clone();
+                    this.invalidate_and_refresh(connection_id, sc, cx);
+                    cx.notify();
+                }
+            },
+        );
+        self.lifecycle_panel = Some(panel);
+        self._lifecycle_sub = Some(sub);
+        cx.notify();
+    }
+
+    fn invalidate_and_refresh(
+        &mut self,
+        connection_id: i64,
+        schema: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let services = self.services.clone();
+        let rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let _ = rt
+                .spawn(async move {
+                    services
+                        .engine
+                        .metadata
+                        .invalidate_connection(connection_id)
+                        .await;
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.refresh_catalog(connection_id, schema, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn open_new_sql_tab_action(&mut self, cx: &mut Context<Self>) {
+        let cid = self.app_state.read(cx).active_connection_id;
+        if let Some(cid) = cid {
+            self.app_state.update(cx, |s, cx| {
+                let sc = s.explorer_schema.clone();
+                s.open_new_sql_tab(cid, sc, None, None, cx);
+            });
+        } else {
+            self.app_state
+                .update(cx, |s, cx| s.open_management(ManagementSection::Connections, cx));
+        }
+    }
+
+    fn open_new_command_window_action(&mut self, cx: &mut Context<Self>) {
+        let (cid, schema) = {
+            let s = self.app_state.read(cx);
+            (s.active_connection_id, s.explorer_schema.clone())
+        };
+        if let Some(cid) = cid {
+            let id = DocumentTabId::CommandWindow(format!("cmd-{}", uuid::Uuid::new_v4().simple()));
+            let tab = DocumentTab {
+                id,
+                title: "命令窗口".to_string(),
+                connection_id: cid,
+                execution_schema: schema,
+                dirty: false,
+                initial_sql: None,
+            };
+            self.app_state
+                .update(cx, |s, cx| s.open_or_activate_tab(tab, cx));
+        } else {
+            self.app_state
+                .update(cx, |s, cx| s.open_management(ManagementSection::Connections, cx));
+        }
+    }
+
+    fn trigger_active_sql_execute(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active_id = self.app_state.read(cx).active_tab_id.clone();
+        if let Some(id) = active_id
+            && let Some(TabView::Sql(sql_view)) = self.tab_views.get(&id).cloned()
+        {
+            sql_view.update(cx, |ws, cx| ws.trigger_execute(false, window, cx));
+        }
+    }
+
+    fn trigger_active_sql_format(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active_id = self.app_state.read(cx).active_tab_id.clone();
+        if let Some(id) = active_id
+            && let Some(TabView::Sql(sql_view)) = self.tab_views.get(&id).cloned()
+        {
+            sql_view.update(cx, |ws, cx| ws.format_sql(window, cx));
+        }
+    }
+
+    fn trigger_active_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active_id = self.app_state.read(cx).active_tab_id.clone();
+        if let Some(id) = active_id
+            && let Some(TabView::TableData(table_view)) = self.tab_views.get(&id).cloned()
+        {
+            table_view.update(cx, |tv, cx| tv.open_commit_preview(window, cx));
+        }
+    }
+
+    fn handle_workbench_event(
+        &mut self,
+        ev: &WorkbenchEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            WorkbenchEvent::SelectConnection(cid) => {
+                let (sc, has_tabs) = {
+                    let s = self.app_state.read(cx);
+                    (s.explorer_schema.clone(), !s.tabs.is_empty())
+                };
+                if !has_tabs {
+                    let sc_for_tab = sc.clone();
+                    self.app_state.update(cx, |s, cx| {
+                        s.open_new_sql_tab(
+                            *cid,
+                            sc_for_tab,
+                            Some("SQL 1".to_string()),
+                            None,
+                            cx,
+                        );
+                    });
+                }
+                self.refresh_catalog(*cid, sc, cx);
+            }
+            WorkbenchEvent::SelectExplorerSchema {
+                connection_id,
+                schema,
+            } => {
+                self.refresh_catalog(*connection_id, schema.clone(), cx);
+            }
+            WorkbenchEvent::OpenTab(tab) => {
+                self.ensure_tab_view(tab, window, cx);
+                cx.notify();
+            }
+            WorkbenchEvent::ActivateTab(id) => {
+                let tab_opt = self
+                    .app_state
+                    .read(cx)
+                    .tabs
+                    .iter()
+                    .find(|t| &t.id == id)
+                    .cloned();
+                if let Some(tab) = tab_opt {
+                    self.ensure_tab_view(&tab, window, cx);
+                }
+                cx.notify();
+            }
+            WorkbenchEvent::CloseTab(id) => {
+                self.tab_views.remove(id);
+                if self.app_state.read(cx).active_tab_id.is_none() {
+                    self.app_state.update(cx, |s, _| {
+                        s.header_dock = HeaderDockState::default();
+                    });
+                }
+                cx.notify();
+            }
+            WorkbenchEvent::OpenSqlWithScript {
+                connection_id,
+                schema,
+                title,
+                sql,
+            } => {
+                self.app_state.update(cx, |s, cx| {
+                    s.open_new_sql_tab(
+                        *connection_id,
+                        schema.clone(),
+                        Some(title.clone()),
+                        Some(sql.clone()),
+                        cx,
+                    );
+                });
+            }
+            WorkbenchEvent::MetadataInvalidated {
+                connection_id,
+                schema,
+            } => {
+                self.invalidate_and_refresh(*connection_id, schema.clone(), cx);
+            }
+            WorkbenchEvent::CancelBackgroundTask(task_id) => {
+                let services = self.services.clone();
+                let tid = task_id.clone();
+                let rt = self.tokio_rt.clone();
+                rt.spawn(async move {
+                    let _ = services.ops.coordinator.cancel(&tid).await;
+                });
+            }
+            WorkbenchEvent::OpenCreateTable {
+                connection_id,
+                schema,
+            } => {
+                self.open_lifecycle_panel(
+                    *connection_id,
+                    schema.clone(),
+                    "new_table".to_string(),
+                    TableLifecycleMode::Create,
+                    window,
+                    cx,
+                );
+            }
+            WorkbenchEvent::OpenTableLifecycle {
+                connection_id,
+                schema,
+                table,
+            } => {
+                self.open_lifecycle_panel(
+                    *connection_id,
+                    schema.clone(),
+                    table.clone(),
+                    TableLifecycleMode::Rename,
+                    window,
+                    cx,
+                );
+            }
+            WorkbenchEvent::OpenDataSearch { .. } => {
+                self.app_state
+                    .update(cx, |s, cx| s.open_management(ManagementSection::DataSearch, cx));
+            }
+            WorkbenchEvent::GenerateDdl {
+                connection_id,
+                schema,
+                object_name,
+                ..
+            } => {
+                let services = self.services.clone();
+                let app_state = self.app_state.clone();
+                let rt = self.tokio_rt.clone();
+                let cid = *connection_id;
+                let sc = schema.clone();
+                let name = object_name.clone();
+                cx.spawn(async move |_, cx| {
+                    let sc_for_req = sc.clone();
+                    let name_for_req = name.clone();
+                    let outcome = rt
+                        .spawn(async move {
+                            services
+                                .engine
+                                .metadata
+                                .object_ddl(cid, sc_for_req.as_deref(), &name_for_req)
+                                .await
+                        })
+                        .await;
+                    app_state.update(cx, |s, cx| match outcome {
+                        Ok(Ok(ddl)) => {
+                            s.open_new_sql_tab(
+                                cid,
+                                sc,
+                                Some(format!("{name} · DDL")),
+                                Some(ddl),
+                                cx,
+                            );
+                        }
+                        Ok(Err(e)) => {
+                            s.push_error("生成 DDL", Some(e.code.to_string()), e.message, cx);
+                        }
+                        Err(e) => {
+                            s.push_error("生成 DDL", None, format!("任务异常: {e}"), cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+            WorkbenchEvent::ExecuteCommand(cmd_id) => match cmd_id.as_str() {
+                "sql.new_tab" => self.open_new_sql_tab_action(cx),
+                "sql.execute" => self.trigger_active_sql_execute(window, cx),
+                "sql.format" => self.trigger_active_sql_format(window, cx),
+                "view.object_search" => self.app_state.update(cx, |s, cx| s.open_object_search(cx)),
+                "view.toggle_explorer" => self.app_state.update(cx, |s, cx| s.toggle_explorer(cx)),
+                "view.toggle_theme" => self.app_state.update(cx, |s, cx| s.toggle_theme(cx)),
+                "mgmt.connections" => self
+                    .app_state
+                    .update(cx, |s, cx| s.open_management(ManagementSection::Connections, cx)),
+                "mgmt.backups" => self
+                    .app_state
+                    .update(cx, |s, cx| s.open_management(ManagementSection::Backups, cx)),
+                "mgmt.migration" => self.app_state.update(cx, |s, cx| {
+                    s.open_management(ManagementSection::DatabaseMigration, cx)
+                }),
+                "mgmt.sessions" => self
+                    .app_state
+                    .update(cx, |s, cx| s.open_management(ManagementSection::Sessions, cx)),
+                "mgmt.mcp" => self
+                    .app_state
+                    .update(cx, |s, cx| s.open_management(ManagementSection::Mcp, cx)),
+                "mgmt.audit" => self
+                    .app_state
+                    .update(cx, |s, cx| s.open_management(ManagementSection::Audit, cx)),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn render_welcome_empty(&self, tokens: &ThemeTokens, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .bg(ThemeTokens::color(tokens.surface))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(14.0))
+            .p(px(24.0))
+            .child(
+                div()
+                    .w(px(48.0))
+                    .h(px(48.0))
+                    .rounded(ThemeTokens::radius_lg())
+                    .bg(ThemeTokens::color(tokens.primary_soft))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new(IconName::Database)
+                            .size(px(24.0))
+                            .text_color(ThemeTokens::color(tokens.primary)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(FONT_XL))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(ThemeTokens::color(tokens.text))
+                            .child("选择数据库连接后加载 SQL 工作台"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child("编辑器和数据库元数据会在连接确定后按需加载。"),
+                    ),
+            )
+            .child(
+                Button::new("welcome-open-conn-mgmt")
+                    .primary()
+                    .icon(IconName::Settings)
+                    .label("打开连接管理")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.app_state.update(cx, |s, cx| {
+                            s.open_management(ManagementSection::Connections, cx);
+                        });
+                    })),
+            )
+    }
+}
+
+impl Clone for TabView {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Sql(v) => Self::Sql(v.clone()),
+            Self::CommandWindow(v) => Self::CommandWindow(v.clone()),
+            Self::TableData(v) => Self::TableData(v.clone()),
+            Self::ObjectDetail(v) => Self::ObjectDetail(v.clone()),
+            Self::SchemaObject(v) => Self::SchemaObject(v.clone()),
+            Self::ErDiagram(v) => Self::ErDiagram(v.clone()),
+        }
+    }
+}
+
+impl Render for WorkbenchRootView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (tokens, explorer_collapsed, explorer_width, has_tabs, active_tab_id, active_tab_opt) = {
+            let s = self.app_state.read(cx);
+            (
+                s.tokens(),
+                s.explorer_collapsed,
+                s.explorer_width,
+                !s.tabs.is_empty(),
+                s.active_tab_id.clone(),
+                s.active_tab().cloned(),
+            )
+        };
+
+        if let Some(ref tab) = active_tab_opt {
+            self.ensure_tab_view(tab, window, cx);
+        }
+
+        let workspace_content = if let Some(ref id) = active_tab_id
+            && let Some(view) = self.tab_views.get(id)
+        {
+            view.render_any()
+        } else {
+            self.render_welcome_empty(&tokens, cx).into_any_element()
+        };
+
+        let mut body_row = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_row()
+            .overflow_hidden();
+
+        if !explorer_collapsed {
+            body_row = body_row
+                .child(
+                    div()
+                        .w(px(explorer_width))
+                        .h_full()
+                        .flex_shrink_0()
+                        .child(self.explorer.clone()),
+                )
+                .child(PaneResizer::vertical(
+                    "workbench-explorer-resizer",
+                    &tokens,
+                    cx.listener(|this, _, _, cx| {
+                        this.resizing_explorer = true;
+                        cx.notify();
+                    }),
+                ));
+        }
+
+        let main_pane = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(ThemeTokens::color(tokens.surface))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .children(has_tabs.then(|| self.tab_strip.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(workspace_content),
+            )
+            .child(self.status_bar.clone());
+
+        body_row = body_row.child(main_pane);
+
+        div()
+            .id("zql-workbench-root")
+            .track_focus(&self.focus_handle)
+            .relative()
+            .size_full()
+            .bg(ThemeTokens::color(tokens.app_bg))
+            .text_color(ThemeTokens::color(tokens.text))
+            .text_size(px(FONT_MD))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            // Draggable Explorer PaneResizer handlers
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.resizing_explorer {
+                    let x: f32 = ev.position.x.into();
+                    this.app_state
+                        .update(cx, |s, cx| s.set_explorer_width(x, cx));
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.resizing_explorer {
+                        this.resizing_explorer = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            // Global workbench keyboard actions
+            .on_action(cx.listener(|this, _: &ToggleExplorer, _, cx| {
+                this.app_state.update(cx, |s, cx| s.toggle_explorer(cx));
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
+                this.app_state.update(cx, |s, cx| s.toggle_theme(cx));
+            }))
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, _, cx| {
+                this.app_state
+                    .update(cx, |s, cx| s.open_command_palette(cx));
+            }))
+            .on_action(cx.listener(|this, _: &OpenObjectSearch, _, cx| {
+                this.app_state.update(cx, |s, cx| s.open_object_search(cx));
+            }))
+            .on_action(cx.listener(|this, _: &NewSqlTab, _, cx| {
+                this.open_new_sql_tab_action(cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewCommandWindow, _, cx| {
+                this.open_new_command_window_action(cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseActiveTab, _, cx| {
+                if let Some(id) = this.app_state.read(cx).active_tab_id.clone() {
+                    this.app_state.update(cx, |s, cx| s.close_tab(&id, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ExecuteSql, window, cx| {
+                this.trigger_active_sql_execute(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FormatSql, window, cx| {
+                this.trigger_active_sql_format(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SaveActiveTab, window, cx| {
+                this.trigger_active_save(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RefreshExplorer, _, cx| {
+                if let Some(cid) = this.app_state.read(cx).active_connection_id {
+                    let sc = this.app_state.read(cx).explorer_schema.clone();
+                    this.invalidate_and_refresh(cid, sc, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+                if let Some(panel) = this.lifecycle_panel.take() {
+                    panel.update(cx, |p, cx| p.close(cx));
+                    this._lifecycle_sub = None;
+                }
+                this.access_token_modal.update(cx, |m, cx| m.close(cx));
+                this.app_state.update(cx, |s, cx| {
+                    if s.command_palette_open
+                        || s.object_search_open
+                        || s.error_center_open
+                        || s.pending_confirmation.is_some()
+                    {
+                        s.close_all_modals(cx);
+                    } else if s.management_open {
+                        s.close_management(cx);
+                    }
+                });
+            }))
+            .on_action(cx.listener(|this, _: &ActivateTab1, _, cx| {
+                this.app_state.update(cx, |s, cx| s.activate_tab_index(0, cx));
+            }))
+            .on_action(cx.listener(|this, _: &ActivateTab2, _, cx| {
+                this.app_state.update(cx, |s, cx| s.activate_tab_index(1, cx));
+            }))
+            .on_action(cx.listener(|this, _: &ActivateTab3, _, cx| {
+                this.app_state.update(cx, |s, cx| s.activate_tab_index(2, cx));
+            }))
+            .on_action(cx.listener(|this, _: &ActivateTab4, _, cx| {
+                this.app_state.update(cx, |s, cx| s.activate_tab_index(3, cx));
+            }))
+            .on_action(cx.listener(|this, _: &ActivateTab5, _, cx| {
+                this.app_state.update(cx, |s, cx| s.activate_tab_index(4, cx));
+            }))
+            .on_action(cx.listener(|this, _: &ActivateTab6, _, cx| {
+                this.app_state.update(cx, |s, cx| s.activate_tab_index(5, cx));
+            }))
+            .on_action(cx.listener(|this, _: &ActivateTab7, _, cx| {
+                this.app_state.update(cx, |s, cx| s.activate_tab_index(6, cx));
+            }))
+            .on_action(cx.listener(|this, _: &ActivateTab8, _, cx| {
+                this.app_state.update(cx, |s, cx| s.activate_tab_index(7, cx));
+            }))
+            .on_action(cx.listener(|this, _: &ActivateTab9, _, cx| {
+                this.app_state.update(cx, |s, cx| s.activate_tab_index(8, cx));
+            }))
+            // Native OS Menu actions
+            .on_action(cx.listener(|this, _: &AboutZql, _, cx| {
+                let msg = format!(
+                    "ZQL v{} (Pure-Rust GPUI · MCP/CLI: {})",
+                    env!("CARGO_PKG_VERSION"),
+                    this.server_base_url
+                );
+                this.app_state.update(cx, |s, cx| {
+                    s.set_status(
+                        WorkspaceStatus {
+                            kind: StatusKind::Info,
+                            text: msg,
+                            detail: None,
+                        },
+                        cx,
+                    );
+                });
+            }))
+            .on_action(cx.listener(|this, _: &OpenDataDir, _, cx| {
+                let dir = this.services.store.home().root().to_path_buf();
+                if let Err(err) = open_directory_in_os(&dir) {
+                    this.app_state
+                        .update(cx, |s, cx| s.push_error("打开数据目录", None, err, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenLogsDir, _, cx| {
+                let dir = this.services.store.home().logs_dir();
+                if let Err(err) = open_directory_in_os(&dir) {
+                    this.app_state
+                        .update(cx, |s, cx| s.push_error("打开日志目录", None, err, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &InstallZqlCli, _, cx| match install_zql_cli() {
+                Ok(msg) => {
+                    this.app_state.update(cx, |s, cx| {
+                        s.set_status(
+                            WorkspaceStatus {
+                                kind: StatusKind::Success,
+                                text: msg,
+                                detail: None,
+                            },
+                            cx,
+                        );
+                    });
+                }
+                Err(err) => {
+                    this.app_state
+                        .update(cx, |s, cx| s.push_error("安装 zql CLI", None, err, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &QuitApp, _, cx| {
+                if this.request_quit(cx) {
+                    cx.quit();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenConnectionsMgmt, _, cx| {
+                this.app_state
+                    .update(cx, |s, cx| s.open_management(ManagementSection::Connections, cx));
+            }))
+            .on_action(cx.listener(|this, _: &OpenBackupsMgmt, _, cx| {
+                this.app_state
+                    .update(cx, |s, cx| s.open_management(ManagementSection::Backups, cx));
+            }))
+            .on_action(cx.listener(|this, _: &OpenSchemaDiffMgmt, _, cx| {
+                this.app_state
+                    .update(cx, |s, cx| s.open_management(ManagementSection::SchemaDiff, cx));
+            }))
+            .on_action(cx.listener(|this, _: &OpenMigrationMgmt, _, cx| {
+                this.app_state.update(cx, |s, cx| {
+                    s.open_management(ManagementSection::DatabaseMigration, cx)
+                });
+            }))
+            .on_action(cx.listener(|this, _: &OpenMcpMgmt, _, cx| {
+                this.app_state
+                    .update(cx, |s, cx| s.open_management(ManagementSection::Mcp, cx));
+            }))
+            .on_action(cx.listener(|this, _: &OpenAuditMgmt, _, cx| {
+                this.app_state
+                    .update(cx, |s, cx| s.open_management(ManagementSection::Audit, cx));
+            }))
+            .on_action(cx.listener(|this, _: &OpenAccessTokens, _, cx| {
+                this.access_token_modal.update(cx, |m, cx| m.open(cx));
+            }))
+            // Main workbench layout (2 rows: 48px Header + flex_1 Body; StatusBar lives inside right main_pane)
+            .child(self.header.clone())
+            .child(body_row)
+            // Overlay stack: Management Drawer, Lifecycle Panel, Palettes, Error Center, PAT Modal, Confirmation Modal (topmost)
+            .child(self.management_drawer.clone())
+            .children(self.lifecycle_panel.clone())
+            .child(self.command_palette.clone())
+            .child(self.object_search.clone())
+            .child(self.error_center.clone())
+            .child(self.access_token_modal.clone())
+            .child(self.confirmation_modal.clone())
+    }
+}
+
+fn map_active_op_to_summary(item: &ActiveOperationItem, state: &AppState) -> BackgroundTaskSummary {
+    let kind = match item.kind {
+        OperationKind::Backup => "BACKUP",
+        OperationKind::Restore => "RESTORE",
+        OperationKind::SqlFile => "SQL_FILE",
+        OperationKind::CommandWindow => "COMMAND_WINDOW",
+        OperationKind::ScheduledQuery => "SCHEDULED_QUERY",
+        OperationKind::DataTransfer => "DATA_TRANSFER",
+        OperationKind::Migration => "MIGRATION",
+    };
+    let connection_name = item
+        .connection_id
+        .and_then(|cid| state.connection_by_id(cid))
+        .map(|c| c.name.clone());
+    let progress_pct = item
+        .progress_current
+        .saturating_mul(100)
+        .checked_div(item.progress_total)
+        .map(|pct| pct.min(100) as u8);
+    let status_text = match item.phase.as_deref() {
+        Some(phase) if !phase.is_empty() => format!("{} · {}", item.status, phase),
+        _ => item.status.clone(),
+    };
+    BackgroundTaskSummary {
+        task_id: item.id.clone(),
+        kind: kind.to_string(),
+        title: item.title.clone(),
+        connection_name,
+        progress_pct,
+        status_text,
+        cancellable: true,
+    }
+}

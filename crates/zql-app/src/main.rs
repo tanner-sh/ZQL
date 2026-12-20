@@ -1,0 +1,131 @@
+#![allow(clippy::result_large_err)]
+
+mod app;
+mod menus;
+mod runtime;
+mod workbench;
+
+use runtime::DesktopRuntime;
+
+fn main() {
+    // Must be installed before any TLS connection (mysql_async / tokio-postgres-rustls / tiberius / suppaftp)
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let runtime = match DesktopRuntime::boot() {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("ZQL 启动失败 [{}]: {}", err.code, err.message);
+            std::process::exit(1);
+        }
+    };
+
+    app::run_desktop_app(runtime);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+    use zql_core::ManagementSection;
+    use zql_store::AppHome;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn cron_due_helper_evaluates_5_and_6_field_schedules_and_timezones() {
+        let start = Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap();
+        let now_due = Utc.with_ymd_and_hms(2026, 6, 1, 10, 5, 10).unwrap();
+        let now_before = Utc.with_ymd_and_hms(2026, 6, 1, 10, 4, 59).unwrap();
+
+        // 5-field cron: every 5 minutes
+        assert!(runtime::is_cron_due("*/5 * * * *", Some("UTC"), None, start, now_due));
+        assert!(!runtime::is_cron_due("*/5 * * * *", Some("UTC"), None, start, now_before));
+
+        // Already ran at 10:05:00 -> should not fire again at 10:05:10
+        let last = Utc.with_ymd_and_hms(2026, 6, 1, 10, 5, 0).unwrap().to_rfc3339();
+        assert!(!runtime::is_cron_due(
+            "*/5 * * * *",
+            Some("UTC"),
+            Some(&last),
+            start,
+            now_due
+        ));
+
+        // Timezone aware: 18:05 Asia/Shanghai == 10:05 UTC
+        assert!(runtime::is_cron_due(
+            "5 18 * * *",
+            Some("Asia/Shanghai"),
+            None,
+            start,
+            now_due
+        ));
+
+        // Invalid cron never fires
+        assert!(!runtime::is_cron_due("not-a-cron", None, None, start, now_due));
+    }
+
+    #[test]
+    fn instance_lock_is_scoped_per_home_and_cleans_up_on_drop() {
+        let dir = std::env::temp_dir().join(format!("zql-app-lock-{}", uuid::Uuid::new_v4()));
+        let home = AppHome::new(&dir);
+        let lock = runtime::InstanceLock::acquire(&home).expect("acquire lock");
+        let lock_path = lock.path().to_path_buf();
+        assert!(lock_path.exists(), "lock file must exist while held");
+        drop(lock);
+        assert!(!lock_path.exists(), "lock file must be removed on drop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_management_section_handles_aliases() {
+        assert_eq!(
+            menus::parse_management_section("connections"),
+            Some(ManagementSection::Connections)
+        );
+        assert_eq!(
+            menus::parse_management_section("migration"),
+            Some(ManagementSection::DatabaseMigration)
+        );
+        assert_eq!(
+            menus::parse_management_section("schema-snapshots"),
+            Some(ManagementSection::SchemaSnapshots)
+        );
+        assert_eq!(
+            menus::parse_management_section("mcp"),
+            Some(ManagementSection::Mcp)
+        );
+        assert_eq!(menus::parse_management_section("unknown"), None);
+    }
+
+    #[test]
+    fn desktop_runtime_boots_writes_cli_endpoint_and_cleans_up_on_shutdown() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("zql-app-boot-{}", uuid::Uuid::new_v4()));
+        // SAFETY: serialized by ENV_LOCK in unit test
+        unsafe {
+            std::env::set_var("ZQL_HOME", &dir);
+            std::env::set_var("ZQL_MASTER_KEY", "zql-app-unit-test-key");
+            std::env::set_var("ZQL_PORT", "0");
+        }
+
+        let rt = DesktopRuntime::boot().expect("desktop runtime boot");
+        let ep_path = rt.home.cli_endpoint_path();
+        assert!(ep_path.exists(), "cli-endpoint.json must exist after boot");
+        assert!(rt.server_port > 0);
+        assert!(rt.home.db_path().exists(), "sqlite db must be initialized");
+
+        rt.shutdown();
+        assert!(
+            !ep_path.exists(),
+            "cli-endpoint.json must be removed after shutdown"
+        );
+        assert!(
+            !rt.home.app_lock_path().exists(),
+            "app.lock must be removed after shutdown"
+        );
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,220 @@
+use crate::{crypto::CryptoService, home::AppHome, migrations};
+use zql_core::{ErrorCode, ZqlError, ZqlResult};
+use rusqlite::Connection;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// Thread-safe SQLite metadata store + crypto service + desktop paths facade.
+#[derive(Clone)]
+pub struct Store {
+    conn: Arc<Mutex<Connection>>,
+    crypto: Arc<CryptoService>,
+    home: AppHome,
+}
+
+impl Store {
+    /// Open or initialize the SQLite WAL database under `home` using Keychain/file master key.
+    pub fn open(home: AppHome) -> ZqlResult<Self> {
+        let crypto = Arc::new(CryptoService::load_or_init(&home, true)?);
+        Self::open_with_crypto(home, crypto)
+    }
+
+    /// Open or initialize the SQLite WAL database with an explicit `CryptoService`.
+    pub fn open_with_crypto(home: AppHome, crypto: Arc<CryptoService>) -> ZqlResult<Self> {
+        home.ensure_dirs()?;
+        let db_path = home.db_path();
+        let mut conn = Connection::open(&db_path).map_err(|e| {
+            ZqlError::new(
+                500,
+                ErrorCode::InternalError,
+                format!("Failed to open SQLite DB {}: {e}", db_path.display()),
+            )
+        })?;
+        configure_connection(&mut conn, true)?;
+        migrations::run_migrations(&mut conn)?;
+        verify_stored_secrets(&conn, &crypto)?;
+
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            crypto,
+            home,
+        })
+    }
+
+    /// Open an isolated in-memory SQLite store (fast, deterministic for unit/integration tests).
+    pub fn open_in_memory(master_key: &str) -> ZqlResult<Self> {
+        let mut conn = Connection::open_in_memory().map_err(|e| {
+            ZqlError::new(
+                500,
+                ErrorCode::InternalError,
+                format!("Failed to open in-memory SQLite DB: {e}"),
+            )
+        })?;
+        configure_connection(&mut conn, false)?;
+        migrations::run_migrations(&mut conn)?;
+        let crypto = Arc::new(CryptoService::new(master_key));
+        let temp_home = AppHome::new(
+            std::env::temp_dir().join(format!("zql-mem-{}", uuid::Uuid::new_v4())),
+        );
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            crypto,
+            home: temp_home,
+        })
+    }
+
+    pub fn crypto(&self) -> &Arc<CryptoService> {
+        &self.crypto
+    }
+
+    pub fn home(&self) -> &AppHome {
+        &self.home
+    }
+
+    /// Acquire the SQLite connection lock.
+    pub fn lock_conn(&self) -> ZqlResult<MutexGuard<'_, Connection>> {
+        self.conn.lock().map_err(|_| {
+            ZqlError::new(
+                500,
+                ErrorCode::InternalError,
+                "SQLite store mutex poisoned",
+            )
+        })
+    }
+
+    /// Execute a closure with exclusive access to the underlying `rusqlite::Connection`.
+    pub fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> ZqlResult<T>) -> ZqlResult<T> {
+        let mut guard = self.lock_conn()?;
+        f(&mut guard)
+    }
+
+    /// Verify all encrypted secrets in `db_connection` and `storage_profile` decrypt cleanly.
+    pub fn verify_secrets(&self) -> ZqlResult<()> {
+        let guard = self.lock_conn()?;
+        verify_stored_secrets(&guard, &self.crypto)
+    }
+
+    /// List all user table names present in SQLite (excluding internal `sqlite_*` tables).
+    pub fn list_table_names(&self) -> ZqlResult<Vec<String>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(sqlite_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sqlite_err)?);
+        }
+        Ok(out)
+    }
+}
+
+fn configure_connection(conn: &mut Connection, wal: bool) -> ZqlResult<()> {
+    let mut pragmas = String::from("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+    if wal {
+        pragmas.push_str(" PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+    }
+    conn.execute_batch(&pragmas).map_err(sqlite_err)
+}
+
+/// Startup invariant: verify every existing encrypted secret can be decrypted with the active master key.
+fn verify_stored_secrets(conn: &Connection, crypto: &CryptoService) -> ZqlResult<()> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, encrypted_password, ssh_encrypted_password, ssh_encrypted_private_key, ssh_encrypted_passphrase
+             FROM db_connection",
+        )
+        .map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })
+        .map_err(sqlite_err)?;
+
+    for row in rows {
+        let (id, pw, ssh_pw, ssh_key, ssh_pass) = row.map_err(sqlite_err)?;
+        for (field, val) in [
+            ("password", pw),
+            ("ssh_password", ssh_pw),
+            ("ssh_private_key", ssh_key),
+            ("ssh_passphrase", ssh_pass),
+        ] {
+            if let Some(ct) = val.as_deref()
+                && !ct.is_empty()
+            {
+                crypto.decrypt(ct).map_err(|_| {
+                    ZqlError::new(
+                        500,
+                        ErrorCode::InternalError,
+                        format!(
+                            "Startup secret check failed: cannot decrypt db_connection#{id}.{field} with current master key"
+                        ),
+                    )
+                })?;
+            }
+        }
+    }
+
+    let mut sp_stmt = conn
+        .prepare(
+            "SELECT id, encrypted_password, encrypted_private_key, encrypted_private_key_passphrase
+             FROM storage_profile",
+        )
+        .map_err(sqlite_err)?;
+    let sp_rows = sp_stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .map_err(sqlite_err)?;
+
+    for row in sp_rows {
+        let (id, pw, pk, pp) = row.map_err(sqlite_err)?;
+        for (field, val) in [
+            ("password", pw),
+            ("private_key", pk),
+            ("private_key_passphrase", pp),
+        ] {
+            if let Some(ct) = val.as_deref()
+                && !ct.is_empty()
+            {
+                crypto.decrypt(ct).map_err(|_| {
+                    ZqlError::new(
+                        500,
+                        ErrorCode::InternalError,
+                        format!(
+                            "Startup secret check failed: cannot decrypt storage_profile#{id}.{field} with current master key"
+                        ),
+                    )
+                })?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn sqlite_err(err: rusqlite::Error) -> ZqlError {
+    ZqlError::new(500, ErrorCode::InternalError, format!("SQLite error: {err}"))
+}
+
+pub(crate) fn bool_to_int(v: bool) -> i64 {
+    if v { 1 } else { 0 }
+}
+
+pub(crate) fn int_to_bool(v: i64) -> bool {
+    v != 0
+}

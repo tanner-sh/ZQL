@@ -1,7 +1,7 @@
-# MyDataDev Functional & Architectural Specification (`ORIGINAL_SPEC.md`)
+# ZQL Functional & Architectural Specification (`ORIGINAL_SPEC.md`)
 
-> Source analyzed: `/Users/tanner/Documents/projects/MyDataDev` (v1.0.3, Apache-2.0)  
-> Target rewrite: Pure Rust + GPUI native desktop workbench in `/Users/tanner/Documents/projects/NewDataDev`
+> Original baseline analyzed: `/Users/tanner/Documents/projects/MyDataDev` (v1.0.3, Apache-2.0)  
+> Target product: **ZQL** — Pure Rust + GPUI native desktop workbench (ground-up rewrite of MyDataDev)
 
 ---
 
@@ -28,7 +28,7 @@
    - **Row-level edit safety**: Edits use HMAC-signed opaque row locators (`RowLocatorCodec`) and optimistic concurrency checking (`DATA_EDIT_CONFLICT` with live conflict row fetch).
 3. **Dialect-first abstraction**: All database quirks (identifier quoting, namespace kind, pagination, EXPLAIN, DDL generation, column comments, multi-row `VALUES`, implicit DDL commit, import conflict syntax, cast-to-text, active/blocking sessions, compilation errors, `DBMS_OUTPUT`, script delimiters) live behind a single `DatabaseDialect` trait/interface resolved in deterministic priority order.
 4. **AI Assistant was explicitly removed** (Flyway `V34__RemoveAiAssistant`): Do **not** implement the removed built-in AI assistant tables or UI; only preserve legacy audit action labels if displaying historical audit logs. AI integration is strictly via the **MCP Server**.
-5. **Dual Deployment / Local Services**: In Desktop mode, the app listens on `127.0.0.1:5173` (configurable) to serve MCP (`/mcp`) and CLI (`mdd`) discovery (`runtime/cli-endpoint.json`). In the Rust+GPUI rewrite, the GPUI native app embeds the core Rust engine directly in-process (zero JVM/Electron/HTTP overhead for UI calls!) while optionally exposing a local loopback HTTP server for `/mcp` and `mdd` CLI compatibility.
+5. **Dual Deployment / Local Services**: In legacy Desktop mode, MyDataDev listened on `127.0.0.1:5173` (configurable) to serve MCP (`/mcp`) and CLI (`mdd`) discovery (`runtime/cli-endpoint.json`). In the **ZQL** Rust+GPUI rewrite, the GPUI native app embeds the core Rust engine directly in-process (zero JVM/Electron/HTTP overhead for UI calls!) while exposing a local loopback HTTP server on `127.0.0.1:15173` (configurable via `ZQL_PORT`) for `/mcp` and `zql` CLI compatibility (`runtime/cli-endpoint.json`).
 
 ---
 
@@ -83,7 +83,7 @@
   - Multi-result tabs + Script Execution Log tab.
   - Error banner overlaid above stale previous results (with Retry button) when a re-run fails.
   - **Server-Side Result Paging, Sorting & Column Filtering (`SqlResultPushdown`)**:
-    - Wraps query as `SELECT * FROM (<sql>) mdd_view WHERE ... ORDER BY ...` with parameterized filter values, dialect `castToText`, and `NULL` + `""` unified under "empty".
+    - Wraps query as `SELECT * FROM (<sql>) zql_view WHERE ... ORDER BY ...` with parameterized filter values, dialect `castToText`, and `NULL` + `""` unified under "empty".
     - Falls back to client-side local filter/sort (explicitly badged in UI) when duplicate column names exist or query is non-pageable.
   - **Inline Editing on SQL Results** (`ResultEditability` + `ResultColumnSourceResolver`): When a SELECT targets a single editable table with primary key/row locator, supports editing cells directly in the result grid, previewing SQL, and committing changes!
   - **Result Chart View (`ResultChart`)**:
@@ -158,7 +158,7 @@ In the original app, all administrative and cross-cutting workflows live inside 
 | **数据与结构** | 导出与传输 (Export) | `schema-export` | `VIEW_METADATA` | Batch export DDL definitions of selected tables/views/routines/sequences in topological FK dependency order (`SchemaExportOrdering`), download or open in SQL Workbench (`SchemaExportPanel`) |
 | **数据与结构** | 导出与传输 | `scheduled-exports` | `EXPORT` | Cron-scheduled single-SELECT query exports (CSV/JSON/SQL/XML/Markdown/XLSX), prod confirmation at creation time, run now, cancel, run history, download files, auto-prune keeping last 30 files (`ScheduledExportPanel`) |
 | **数据与结构** | 导出与传输 | `data-transfer` | `EXPORT` | Cross-connection transfer (source table or SQL query → target table) without CSV intermediate (`ResultSetRowSource` preserves NULL vs `""`, rejects binary columns explicitly, writes booleans as `'1'`/`'0'`), generates SQL file job on target with full progress/cancel/audit on both ends (`DataTransferPanel`) |
-| **数据与结构** | 导出与传输 | `database-migration` | `EXPORT` | Full **Heterogeneous Database Migration Engine** across all 11 dialects: (1) Wizard: Direct online migration OR Export to portable `.mddpkg` artifact OR Import from `.mddpkg` artifact (local or remote storage profile); (2) Assessment (`assess`): canonical type normalization, column type mapping overrides, DDL preview, program object translation warnings, identifier case policy, timezone/empty-string/NUL-byte/unbounded-NUMBER policies, Oracle SCN snapshot option; (3) Concurrent multi-table execution with resumable checkpoints (`retry-failed`), LOB-aware batch writer; (4) Verification (`L1`/`L2`/`L3_FULL_HASH` row digest accumulator) + Markdown verification report download (`MigrationPanel`) |
+| **数据与结构** | 导出与传输 | `database-migration` | `EXPORT` | Full **Heterogeneous Database Migration Engine** across all 11 dialects: (1) Wizard: Direct online migration OR Export to portable `.zqlpkg` artifact OR Import from `.zqlpkg` artifact (local or remote storage profile); (2) Assessment (`assess`): canonical type normalization, column type mapping overrides, DDL preview, program object translation warnings, identifier case policy, timezone/empty-string/NUL-byte/unbounded-NUMBER policies, Oracle SCN snapshot option; (3) Concurrent multi-table execution with resumable checkpoints (`retry-failed`), LOB-aware batch writer; (4) Verification (`L1`/`L2`/`L3_FULL_HASH` row digest accumulator) + Markdown verification report download (`MigrationPanel`) |
 | **数据与结构** | 表关系 | `table-relations` | `QUERY` | Review mined JOIN relations & naming inferences; confirm or reject pairs per connection to tune SQL autocomplete (`TableRelationsPanel`) |
 | **数据与结构** | 数据检索 | `data-search` | `QUERY` | Full-schema value search across all base tables (skips views & binary/LOB columns); uses same `textExpression`/`LIKE` semantics as grid filters; enforces 3 hard limits (table count, sample rows/table, total time budget) and explicitly reports `complete=false` + `stopReason`; returns clickable ready-to-run SELECT per hit table (`DataSearchPanel`) |
 | **外部集成** (Integrations) | MCP Server | `mcp` | Admin | Enable/disable MCP server, configure allowed Origins & resource limits (default/max rows, cells, text chars, SQL chars, query timeout, execute timeout, export max KB, per-connection script concurrency 1–16, session TTL), CRUD MCP Agents, rotate API keys, per-connection access levels (`READ_ONLY` / `DATA_WRITE` / `FULL`), `allowProduction`, `allowConnectionManagement`, interactive client setup guides (Claude Desktop, Cursor, etc.) (`McpSettingsPanel`, `McpClientGuideTabs`, `McpHelpPanel`) |
@@ -173,7 +173,7 @@ In the original app, all administrative and cross-cutting workflows live inside 
 
 ### 2.8 Security, Authentication, Access Control & Audit
 - [ ] **Auth Modes**: `DISABLED` (default for Desktop & local dev), `LOCAL` (username/password with PBKDF2/bcrypt hash, lockout after 5 failed attempts for 30s, HttpOnly session cookie + CSRF token), `OIDC` (standard OIDC SSO mapping username, display name, admin groups, and user groups).
-- [ ] **Personal Access Tokens (PAT, `mdd_pat_*`)**: User modal (`AccessTokenModal`) to create, scope to specific connections, list, and revoke PATs for CLI/CI access. Admin can list/revoke all PATs. PATs are strictly blocked from admin APIs and token management endpoints.
+- [ ] **Personal Access Tokens (PAT, `zql_pat_*`)**: User modal (`AccessTokenModal`) to create, scope to specific connections, list, and revoke PATs for CLI/CI access. Admin can list/revoke all PATs. PATs are strictly blocked from admin APIs and token management endpoints.
 - [ ] **Audit Log + Tamper-Evident SHA-256 Chain (`AuditChain`)**: Records actor, action (100+ categorized action codes), `connection_id`, human-readable target, detail, source IP, User-Agent, request ID, timestamp, `prev_hash`, `event_hash`, anchored in `audit_chain_state`.
 - [ ] **Audit Webhook Alerts (`AuditAlertService`)**: Async bounded queue with HMAC-SHA256 signature, cooldown (30s), rate limit (60/min), configurable dangerous action whitelist.
 
@@ -184,12 +184,12 @@ In the original app, all administrative and cross-cutting workflows live inside 
   - *Metadata & Read (`READ_ONLY`)*: `db_list_connections`, `db_list_namespaces`, `db_search_objects`, `db_describe_object`, `db_get_object_ddl`, `db_list_schema_objects`, `db_get_schema_object`, `db_browse_table`, `db_query`, `db_explain`, `db_export_query`
   - *Write & Scripts (`DATA_WRITE` / `FULL`)*: `db_execute`, `db_execute_script`, `db_list_script_tasks`, `db_script_status` (supports long-poll `waitSeconds <= 60`), `db_cancel_script`
 
-### 2.10 Companion CLI (`mdd`) & Desktop Shell Integration
-- [ ] **Desktop OS Integration**: Single-instance lock, system tray (macOS monochrome template icon `trayTemplate.png` + colored icon on Win/Linux) with menu: Show Window, MCP status, Open Data Dir, Open Logs Dir, Install CLI `mdd`, Quit. Hide-to-tray on window close. Update check against GitHub Releases.
-- [ ] **CLI (`mdd`)**:
-  - Auto-discovers running Desktop instance via `<desktopHome>/runtime/cli-endpoint.json`, or connects to remote server via named profiles (`~/.config/mdd/...`) with PAT, custom headers (`env:VAR`), Basic Auth, custom CA / mTLS certs.
+### 2.10 Companion CLI (`zql`) & Desktop Shell Integration
+- [ ] **Desktop OS Integration**: Single-instance lock, system tray (macOS monochrome template icon `trayTemplate.png` + colored icon on Win/Linux) with menu: Show Window, MCP status, Open Data Dir, Open Logs Dir, Install CLI `zql` (`~/.local/bin/zql`), Quit. Hide-to-tray on window close. Update check against GitHub Releases.
+- [ ] **CLI (`zql`)**:
+  - Auto-discovers running Desktop instance via `<desktopHome>/runtime/cli-endpoint.json`, or connects to remote server via named profiles (`~/.config/zql/profiles.json`) with PAT (`zql_pat_*`), custom headers (`env:VAR`), Basic Auth, custom CA / mTLS certs.
   - Output formats: `table` (TTY default), `json`, `ndjson`, `csv`.
-  - Commands: `mdd` / `mdd repl` (interactive SQL/metadata REPL), `status`, `login`, `logout`, `profile ls|use|rm|set`, `conn ls|info|test`, `sql query|exec|explain`, `sql tx begin|status|exec|commit|rollback`, `sql script submit|status|cancel`, `meta namespaces|objects|describe|ddl|search`, `export`, `api <METHOD> <PATH>`.
+  - Commands: `zql` / `zql repl` (interactive SQL/metadata REPL), `status`, `login`, `logout`, `profile ls|use|rm|set`, `conn ls|info|test`, `sql query|exec|explain`, `sql tx begin|status|exec|commit|rollback`, `sql script submit|status|cancel`, `meta namespaces|objects|describe|ddl|search`, `export`, `api <METHOD> <PATH>`.
 
 ---
 
@@ -205,17 +205,17 @@ Originally H2 (PostgreSQL compatibility mode); in Rust this maps cleanly to **SQ
 | **SQL Dev** | `sql_history`, `sql_snippet`, `sql_file_execution`, `sql_command_job`, `sql_command_log`, `table_relation` | `sql_history` (connection_id, sql_text, sql_type, status, elapsed_ms, error_message, actor). `sql_snippet` (+ template parameter JSON). `sql_file_execution` (file metadata, checksum, charset, delimiter, transaction_mode, end_of_file_action, progress, failed_start/end_line, compilation_errors). `sql_command_job` / `sql_command_log` (on_error, seq, kind, statement_index, start/end_line, elapsed_ms, text). `table_relation` (connection_id, relation_key, left/right table & column, status: CONFIRMED/REJECTED, source). |
 | **Backup & Restore** | `storage_profile`, `backup_task`, `backup_task_table`, `backup_history`, `restore_upload`, `restore_job` | `storage_profile` (SMB/NFS/FTP/SFTP settings + encrypted creds + fingerprint). `backup_task` (scope, method, tool_path, extra_args, cron, schedule_zone, retention, storage_profile_id). `backup_history` (status, checksum, file_size, remote_path, staging status). `restore_upload` (owner_user_id, ttl). `restore_job` (source_kind, conflict_mode, namespace_mapping, progress, phase). |
 | **Snapshots & Scheduled** | `schema_snapshot`, `schema_snapshot_target`, `scheduled_query`, `scheduled_query_run` | `schema_snapshot` (connection_id FK cascade, schema_name, table_count, checksum_sha256, content JSON, captured_at, last_seen_at). `scheduled_query` (sql_text, export_format, cron, schedule_zone, production_confirmed). `scheduled_query_run` (status, file_path, file_size). |
-| **Migration Engine** | `migration_artifact`, `migration_job`, `migration_item` | `migration_artifact` (`.mddpkg` path, storage_profile_id, checksum, source_db_type/version/schema, table_count, total_rows/bytes, manifest_json, expires_at). `migration_job` (mode, source/target, options_json, assessment_json, snapshot_token, phase, counts, verify_status, verify_report_json). `migration_item` (per-table/object order, status, parts, checkpoint_json, ddl_json, warnings_json, verify_detail_json). |
+| **Migration Engine** | `migration_artifact`, `migration_job`, `migration_item` | `migration_artifact` (`.zqlpkg` path, storage_profile_id, checksum, source_db_type/version/schema, table_count, total_rows/bytes, manifest_json, expires_at). `migration_job` (mode, source/target, options_json, assessment_json, snapshot_token, phase, counts, verify_status, verify_report_json). `migration_item` (per-table/object order, status, parts, checkpoint_json, ddl_json, warnings_json, verify_detail_json). |
 | **MCP** | `mcp_settings`, `mcp_agent`, `mcp_agent_connection`, `mcp_allowed_origin` | `mcp_settings` (enabled, query/cell/text/sql/export/concurrency/timeout/page/session limits). `mcp_agent` (agent_id, key_hash, enabled, allow_production, allow_connection_management). `mcp_agent_connection` (agent_id, connection_id, access_level). |
 | **Auth, RBAC & Audit** | `app_user`, `app_user_group`, `app_user_group_member`, `connection_access_policy`, `connection_access_grant`, `app_access_token`, `app_access_token_connection`, `audit_log`, `audit_chain_state` | `app_user` (provider, subject, username, display_name, password_hash, role, enabled, auth_version). `connection_access_policy` (access_mode, owner_user_id) & `connection_access_grant` (grantee_type, grantee_id, permission). `app_access_token` (secret_hash, connection_scope, expires_at, revoked_at). `audit_log` (+ `connection_id`, ip, user_agent, request_id, prev_hash, event_hash) + `audit_chain_state`. |
 
 ### 3.2 Filesystem Layout & User Preferences
 
-- **Desktop Home** (`MYDATADEV_DESKTOP_HOME` override):
-  - macOS: `~/Library/Application Support/MyDataDev`
-  - Windows: `%LOCALAPPDATA%\MyDataDev`
-  - Linux: `$XDG_DATA_HOME/MyDataDev` (default `~/.local/share/MyDataDev`)
-- **Subdirectories**: `data/` (embedded metadata DB), `backups/`, `exports/` (scheduled query outputs, keep last 30/task), `sql-files/`, `migrations/` (`.mddpkg` artifacts), `logs/`, `runtime/` (`cli-endpoint.json`), `desktop-secret.json` (OS-Keychain-wrapped master key blob) or `secrets/mydatadev-master.key` (Web/headless mode).
+- **Desktop Home** (`ZQL_HOME` override):
+  - macOS: `~/Library/Application Support/ZQL`
+  - Windows: `%LOCALAPPDATA%\ZQL`
+  - Linux: `$XDG_DATA_HOME/zql` (default `~/.local/share/zql`)
+- **Subdirectories**: `data/` (embedded SQLite metadata DB `data/zql.db`), `backups/`, `exports/` (scheduled query outputs, keep last 30/task), `sql-files/`, `migrations/` (`.zqlpkg` artifacts), `logs/` (`logs/zql.log`), `runtime/` (`cli-endpoint.json`, `app.lock`), OS Keychain service `"ZQL"` / `secrets/zql-master.key`.
 - **UI Preferences (originally `localStorage`, in Rust+GPUI persisted in `<home>/preferences.json`)**:
   - Theme (`light` | `dark`), Explorer collapsed & width, SQL split ratio, SQL session tabs (`v3` global tabs + recently closed tabs), selected connection ID, favorite connection IDs, favorite object keys, recent objects (max 16), recent command palette IDs (max 5).
 
@@ -227,11 +227,11 @@ Originally H2 (PostgreSQL compatibility mode); in Rust this maps cleanly to **SQ
    - Startup invariant: validate master key against all existing encrypted secrets before serving; abort with clear error if decryption fails (never corrupt DB).
    - Signing (`RowLocatorCodec`, `TableCursorCodec`): `HMAC-SHA256` with the derived 32-byte key.
 2. **Portable Config Archive (`ConfigArchiveCrypto`)**:
-   - Format `mydatadev-config-archive` v1.
+   - Format `zql-config-archive` v1 (default export filename `zql-connections.zql.json`).
    - `PBKDF2-HMAC-SHA256`, default 210,000 iterations (accepted range 100,000–5,000,000), 16-byte salt, min passphrase length 12.
    - `AES-256-GCM` (12-byte IV, 128-bit tag) with JSON header bound as AAD.
-3. **Migration Standard Package (`.mddpkg`, `MddPackageFormat`)**:
-   - ZIP container containing `manifest.json`, `schema.json`, `verify/checksums.json`, and binary data part files (magic `MDDB`, format v1, max 128 MiB or 200,000 rows per part).
+3. **Migration Standard Package (`.zqlpkg`, `.zqlb`, `ZqlPackageFormat`)**:
+   - ZIP container containing `manifest.json`, `schema.json`, `verify/checksums.json`, and binary data part files (`.zqlb`, magic `ZQLB`, format v1, max 128 MiB or 200,000 rows per part).
    - Row framing: `0x01` (row present) / `0x00` (EOF); 13 typed cell tags (`0=NULL`, `1=BOOLEAN`, `2=INT64`, `3=FLOAT64`, `4=DECIMAL`, `5=STRING`, `6=DATE`, `7=TIME`, `8=DATETIME`, `9=TIMESTAMP_TZ`, `10=BYTES`, `11=STREAM_BLOB`, `12=STREAM_CLOB`).
    - Smart binary compression (`CODEC_RAW=0`, `CODEC_GZIP=1`): skips GZIP for pre-compressed magic headers (JPEG, PNG, GIF, ZIP/DOCX/XLSX, GZIP, PDF, MP4, ZSTD, 7z, XZ) or payloads `< 512` bytes. Inline LOB max 64 KiB.
 4. **Excel OOXML (`.xlsx`, `XlsxWriter` & `XlsxStreamReader`)**:
@@ -279,10 +279,10 @@ Priority resolution order (`DialectRegistry`):
 
 ### 4.1 Window Chrome & Shell Layout
 
-- **Default Window**: `1440 × 920` (min `1040 × 700`), title `MyDataDev`.
+- **Default Window**: `1440 × 920` (min `1040 × 700`), title `ZQL`.
 - **Primary 4-Region Workbench Layout**:
   1. **Top Application Header (`AppHeader`)**:
-     - *Left*: Explorer collapse toggle (`Ctrl/Cmd+B`), brand icon + "MyDataDev / 数据库工作台".
+     - *Left*: Explorer collapse toggle (`Ctrl/Cmd+B`), brand icon + "ZQL / 数据库工作台".
      - *Center (`HeaderDock` toolbar slot on wide viewports ≥1200px)*: Contextual action toolbar for whichever document tab is active (SQL / Table / Object Detail / Schema Object / ER Diagram). On narrow viewports (`<1200px`), each workspace renders its own internal toolbar row.
      - *Right-Center (`AppHeader` context)*: Connection switcher dropdown (favorites + selected sorted first, status dot red for `prod`, green for active, DB type tag, environment tag, orange `只读` tag) + docked per-tab Schema selector (`HeaderDock` context slot).
      - *Far Right*: Running background tasks indicator badge + dropdown, **"管理"** (Management Drawer button), Light/Dark theme toggle, (Web auth mode only: PAT Access Tokens button + User/Logout button).
@@ -381,23 +381,23 @@ Priority resolution order (`DialectRegistry`):
 
 ## 5. Proposed Pure Rust + GPUI Modular Crate Architecture
 
-To enable **conflict-free parallel development** across multiple workers and fast incremental compilation on macOS, organize `/Users/tanner/Documents/projects/NewDataDev` as a clean **Cargo Workspace** with strict acyclic dependencies:
+To enable **conflict-free parallel development** across multiple workers and fast incremental compilation on macOS, organize the `ZQL` repository as a clean **Cargo Workspace** with strict acyclic dependencies:
 
 ```mermaid
 flowchart TD
-    app[crates/mdd-app<br/>GPUI Binary + Window/Tray/Bootstrap]
-    ui_shell[crates/mdd-ui-shell<br/>Header, Tabs, Explorer, StatusBar, Palettes, Theme]
-    ui_sql[crates/mdd-ui-sql<br/>SQL Editor, Results Grid, Chart, Explain, History/Snippets]
-    ui_table[crates/mdd-ui-table<br/>Editable Table, Query Builder, Object Detail, Designer, ER]
-    ui_mgmt[crates/mdd-ui-mgmt<br/>Management Drawer: Connections, Backups, Diff, Migration, MCP, Audit]
-    server[crates/mdd-server<br/>Embedded Axum HTTP: /mcp Streamable HTTP + /api for CLI]
-    cli[crates/mdd-cli<br/>mdd Binary + REPL]
+    app[crates/zql-app<br/>GPUI Binary + Window/Tray/Bootstrap]
+    ui_shell[crates/zql-ui-shell<br/>Header, Tabs, Explorer, StatusBar, Palettes, Theme]
+    ui_sql[crates/zql-ui-sql<br/>SQL Editor, Results Grid, Chart, Explain, History/Snippets]
+    ui_table[crates/zql-ui-table<br/>Editable Table, Query Builder, Object Detail, Designer, ER]
+    ui_mgmt[crates/zql-ui-mgmt<br/>Management Drawer: Connections, Backups, Diff, Migration, MCP, Audit]
+    server[crates/zql-server<br/>Embedded Axum HTTP: /mcp Streamable HTTP + /api for CLI]
+    cli[crates/zql-cli<br/>zql Binary + REPL]
 
-    ops[crates/mdd-ops<br/>Backup/Restore, Storage, Migration .mddpkg, Diff, Snapshots, Transfer, Search]
-    engine[crates/mdd-engine<br/>Pool Registry, SSH Tunnel, SQL Exec/Tx, Metadata Cache, Data Edit, Export/Import]
-    dialects[crates/mdd-dialects<br/>DatabaseDialect Trait + 11 Dialects + SQL Splitter/Classifier/Formatter]
-    storage[crates/mdd-store<br/>SQLite Metadata Repo, Migrations, Crypto/Keychain, Audit Chain, RBAC]
-    core[crates/mdd-core<br/>Domain Models, Error Codes, Permissions, ExecutionGuard, Pure Logic]
+    ops[crates/zql-ops<br/>Backup/Restore, Storage, Migration .zqlpkg, Diff, Snapshots, Transfer, Search]
+    engine[crates/zql-engine<br/>Pool Registry, SSH Tunnel, SQL Exec/Tx, Metadata Cache, Data Edit, Export/Import]
+    dialects[crates/zql-dialects<br/>DatabaseDialect Trait + 11 Dialects + SQL Splitter/Classifier/Formatter]
+    storage[crates/zql-store<br/>SQLite Metadata Repo, Migrations, Crypto/Keychain, Audit Chain, RBAC]
+    core[crates/zql-core<br/>Domain Models, Error Codes, Permissions, ExecutionGuard, Pure Logic]
 
     app --> ui_shell
     app --> ui_sql
@@ -423,18 +423,18 @@ flowchart TD
 
 | Crate | Path | Responsibility & Parallel Ownership |
 | --- | --- | --- |
-| `mdd-core` | `crates/mdd-core/` | Pure domain types (`Connection`, `SqlResult`, `TableQuery`, `ObjectDetail`, `SchemaObjectKind`, `MigrationOptions`, etc.), all ~90 error codes (`MddError`), `ExecutionGuard`, `RowLocator`/`Cursor` codecs, pure frontend-equivalent logic (JOIN inference, unknown object detector, blocking chain graph analyzer, chart modeler, ER layered layout, command palette scorer, OOXML `.xlsx` writer/reader). Zero I/O, fast unit tests. |
-| `mdd-store` | `crates/mdd-store/` | Local SQLite metadata database (all 30 tables + migrations), AES-256-GCM + HMAC-SHA256 `CryptoService`, OS Keychain/DPAPI/SecretService integration, `ConfigArchiveCrypto` (PBKDF2+AES-GCM), `AuditChain` (SHA-256 hash chain + verification + Webhook alerts), RBAC/users/groups/PATs, user preferences persistence. |
-| `mdd-dialects` | `crates/mdd-dialects/` | `DatabaseDialect` & `SchemaObjectSql` traits, all 11 dialect implementations + `DialectRegistry`, SQL script parser/splitter/delimiter detector, statement classifier (including unscoped `UPDATE`/`DELETE` AST/token check), SQL formatter, `SqlParameters` parser, `SqlResultPushdown` query wrapper, `SqlJoinMining`. |
-| `mdd-engine` | `crates/mdd-engine/` | Live database driver adapters (`DbDriver` trait with pooling, timeouts, cancellation, streaming), `SshTunnel` (`russh` local port forward), `MetadataCacheService` (`moka`), `SqlService` (single/script/parameterized/paging/explain/transactions), `DataEditService` (cursor paging, filter/sort, preview, optimistic commit, conflict row), `RoutineInvocationService`, `ExportService` (6 formats), `DataImportService` (CSV/XLSX/JSON/SQL), `TableDesignService`, `SchemaObjectService`, `DatabaseSessionService`. |
-| `mdd-ops` | `crates/mdd-ops/` | Long-running & cross-connection orchestration: `BackgroundTaskCoordinator` (bounded queues, per-connection limits, progress broadcast, cancellation), `BackupService` + `NativeToolLocator` + `BackupStorage` (Local/SFTP/FTP/SMB/NFS), `RestoreService`, `SqlFileExecutionService` + Command Window, `ScheduledQueryService` + `CronSweep`, `SchemaDiffService`, `DataDiffService`, `SchemaSnapshotService`, `SchemaExportService`, `DataSearchService`, `DataTransferService`, and the full `MigrationEngine` (`.mddpkg` reader/writer, type mapping, LOB batch copier, L3 hash verifier). |
-| `mdd-server` | `crates/mdd-server/` | Embedded loopback HTTP server (`axum`) exposing `/mcp` (Streamable HTTP JSON-RPC + all 20 MCP tools + null-preserving serialization + `[CODE]` errors + API key/Origin auth) and `/api/*` (for `mdd` CLI & optional headless Web/CI use), plus `runtime/cli-endpoint.json` lifecycle. |
-| `mdd-cli` | `crates/mdd-cli/` | Standalone Rust `mdd` binary (`clap` + `rustyline` REPL + `reqwest`), 100% command parity with original Node CLI (`status`, `login`, `profile`, `conn`, `sql`, `tx`, `script`, `meta`, `export`, `api`, `repl`). |
-| `mdd-ui-shell` | `crates/mdd-ui-shell/` | GPUI Theme system (exact Light/Dark tokens + chart palette), shared UI primitives (buttons, tags, modals, drawers, split `PaneResizer`, `PanelEmpty`/`PanelLoading`, `TypedConfirmationModal`), `AppHeader` + wide-screen `HeaderDock`, `DocumentTabStrip`, `ResourceExplorer` + `ObjectTree`, `WorkspaceStatusBar`, `CommandPalette`, `ObjectSearchPalette`, global shortcut dispatcher. |
-| `mdd-ui-sql` | `crates/mdd-ui-sql/` | GPUI SQL Workbench: syntax-highlighted SQL editor with autocomplete popup, unknown-table diagnostics & go-to-definition, execution toolbar & transaction controls, virtualized `ResultGrid` (paging, sort/filter, inline edit, export, cell menu), custom GPUI-painted `ResultChart` (Bar/Line/Pie), `ExplainInsightsPanel`, `CommandConsole`, plus `SqlHistoryDrawer`, `SqlSnippetDrawer`, `SqlFileExecutionDrawer`, parameter prompt modal. |
-| `mdd-ui-table` | `crates/mdd-ui-table/` | GPUI Table & Object Workspaces: `TableWorkspace` + virtualized `EditableTable` (staging, batch edit bar, undo/redo, cell editor modal, conflict modal, `TableQueryBuilder`), `ObjectDetailWorkspace` (columns, indexes, relations, DDL, `TableDefinitionEditor`, MySQL properties, Oracle storage), `TableLifecyclePanel`, `SchemaObjectManager` (source editor, routine invoke modal, compilation errors), custom GPUI-painted `ErDiagram` (layered FK graph with pan/zoom). |
-| `mdd-ui-mgmt` | `crates/mdd-ui-mgmt/` | GPUI Unified Management Drawer + all 18 sections (`ConnectionList`/`ConnectionFormPanel`/`ConnectionArchivePanel`, `BackupPanel`/`RestoreCenter`/`StorageProfilePanel`, `SessionPanel` with lock-chain tree, `DatabaseServerInfoPanel`, `ConnectionPoolPanel`, `SchemaDiffPanel`, `SchemaSnapshotPanel`, `DataDiffPanel`, `SchemaExportPanel`, `ScheduledExportPanel`, `DataTransferPanel`, `MigrationPanel`, `TableRelationsPanel`, `DataSearchPanel`, `McpSettingsPanel`, `AuditLogPanel`, `UserManagementPanel`, `AccessManagementPanel`, `AccessTokenModal`). |
-| `mdd-app` | `crates/mdd-app/` | Final macOS/cross-platform GPUI desktop binary: window creation (`1440×920`, min `1040×700`), single-instance lock, macOS menu bar & tray icon, bootstrap of `mdd-store`/`mdd-engine`/`mdd-ops`/`mdd-server`, graceful quit guard (active tasks + dirty tabs/transactions), update check. |
+| `zql-core` | `crates/zql-core/` | Pure domain types (`Connection`, `SqlResult`, `TableQuery`, `ObjectDetail`, `SchemaObjectKind`, `MigrationOptions`, etc.), all ~90 error codes (`ZqlError`, `ZqlResult`), `ExecutionGuard`, `RowLocator`/`Cursor` codecs, pure frontend-equivalent logic (JOIN inference, unknown object detector, blocking chain graph analyzer, chart modeler, ER layered layout, command palette scorer, OOXML `.xlsx` writer/reader). Zero I/O, fast unit tests. |
+| `zql-store` | `crates/zql-store/` | Local SQLite metadata database (all 30 tables + migrations), AES-256-GCM + HMAC-SHA256 `CryptoService`, OS Keychain/DPAPI/SecretService integration (`"ZQL"`), `ConfigArchiveCrypto` (PBKDF2+AES-GCM), `AuditChain` (SHA-256 hash chain + verification + Webhook alerts), RBAC/users/groups/PATs, user preferences persistence. |
+| `zql-dialects` | `crates/zql-dialects/` | `DatabaseDialect` & `SchemaObjectSql` traits, all 11 dialect implementations + `DialectRegistry`, SQL script parser/splitter/delimiter detector, statement classifier (including unscoped `UPDATE`/`DELETE` AST/token check), SQL formatter, `SqlParameters` parser, `SqlResultPushdown` query wrapper, `SqlJoinMining`. |
+| `zql-engine` | `crates/zql-engine/` | Live database driver adapters (`DbDriver` trait with pooling, timeouts, cancellation, streaming), `SshTunnel` (`russh` local port forward), `MetadataCacheService` (`moka`), `SqlService` (single/script/parameterized/paging/explain/transactions), `DataEditService` (cursor paging, filter/sort, preview, optimistic commit, conflict row), `RoutineInvocationService`, `ExportService` (6 formats), `DataImportService` (CSV/XLSX/JSON/SQL), `TableDesignService`, `SchemaObjectService`, `DatabaseSessionService`. |
+| `zql-ops` | `crates/zql-ops/` | Long-running & cross-connection orchestration: `BackgroundTaskCoordinator` (bounded queues, per-connection limits, progress broadcast, cancellation), `BackupService` + `NativeToolLocator` + `BackupStorage` (Local/SFTP/FTP/SMB/NFS), `RestoreService`, `SqlFileExecutionService` + Command Window, `ScheduledQueryService` + `CronSweep`, `SchemaDiffService`, `DataDiffService`, `SchemaSnapshotService`, `SchemaExportService`, `DataSearchService`, `DataTransferService`, and the full `MigrationEngine` (`.zqlpkg` reader/writer, type mapping, LOB batch copier, L3 hash verifier). |
+| `zql-server` | `crates/zql-server/` | Embedded loopback HTTP server (`axum`, `ZqlServer` / `ZqlServerConfig`, default port `15173`) exposing `/mcp` (Streamable HTTP JSON-RPC + all 20 MCP tools + null-preserving serialization + `[CODE]` errors + API key/Origin auth) and `/api/*` (for `zql` CLI & optional headless Web/CI use), plus `runtime/cli-endpoint.json` lifecycle. |
+| `zql-cli` | `crates/zql-cli/` | Standalone Rust `zql` binary (`clap` + `rustyline` REPL + `reqwest`), 100% command parity with original Node CLI (`status`, `login`, `profile`, `conn`, `sql`, `tx`, `script`, `meta`, `export`, `api`, `repl`). |
+| `zql-ui-shell` | `crates/zql-ui-shell/` | GPUI Theme system (exact Light/Dark tokens + chart palette), shared UI primitives (buttons, tags, modals, drawers, split `PaneResizer`, `PanelEmpty`/`PanelLoading`, `TypedConfirmationModal`), `AppHeader` + wide-screen `HeaderDock`, `DocumentTabStrip`, `ResourceExplorer` + `ObjectTree`, `WorkspaceStatusBar`, `CommandPalette`, `ObjectSearchPalette`, global shortcut dispatcher. |
+| `zql-ui-sql` | `crates/zql-ui-sql/` | GPUI SQL Workbench: syntax-highlighted SQL editor with autocomplete popup, unknown-table diagnostics & go-to-definition, execution toolbar & transaction controls, virtualized `ResultGrid` (paging, sort/filter, inline edit, export, cell menu), custom GPUI-painted `ResultChart` (Bar/Line/Pie), `ExplainInsightsPanel`, `CommandConsole`, plus `SqlHistoryDrawer`, `SqlSnippetDrawer`, `SqlFileExecutionDrawer`, parameter prompt modal. |
+| `zql-ui-table` | `crates/zql-ui-table/` | GPUI Table & Object Workspaces: `TableWorkspace` + virtualized `EditableTable` (staging, batch edit bar, undo/redo, cell editor modal, conflict modal, `TableQueryBuilder`), `ObjectDetailWorkspace` (columns, indexes, relations, DDL, `TableDefinitionEditor`, MySQL properties, Oracle storage), `TableLifecyclePanel`, `SchemaObjectManager` (source editor, routine invoke modal, compilation errors), custom GPUI-painted `ErDiagram` (layered FK graph with pan/zoom). |
+| `zql-ui-mgmt` | `crates/zql-ui-mgmt/` | GPUI Unified Management Drawer + all 18 sections (`ConnectionList`/`ConnectionFormPanel`/`ConnectionArchivePanel`, `BackupPanel`/`RestoreCenter`/`StorageProfilePanel`, `SessionPanel` with lock-chain tree, `DatabaseServerInfoPanel`, `ConnectionPoolPanel`, `SchemaDiffPanel`, `SchemaSnapshotPanel`, `DataDiffPanel`, `SchemaExportPanel`, `ScheduledExportPanel`, `DataTransferPanel`, `MigrationPanel`, `TableRelationsPanel`, `DataSearchPanel`, `McpSettingsPanel`, `AuditLogPanel`, `UserManagementPanel`, `AccessManagementPanel`, `AccessTokenModal`). |
+| `zql-app` | `crates/zql-app/` | Final macOS/cross-platform GPUI desktop binary: window creation (`1440×920`, min `1040×700`), single-instance lock, macOS menu bar & tray icon, bootstrap of `zql-store`/`zql-engine`/`zql-ops`/`zql-server`, graceful quit guard (active tasks + dirty tabs/transactions), update check. |
 
 ---
 
@@ -446,7 +446,7 @@ flowchart TD
 | --- | --- | --- |
 | **PostgreSQL** | `tokio-postgres` / `sqlx-postgres` | Mature, pure Rust, TLS (`rustls`), supports `COPY`, `NOTICE` notifications, query cancel tokens. |
 | **MySQL / MariaDB / OceanBase (MySQL)** | `mysql_async` or `sqlx-mysql` | Mature, pure Rust, supports streaming cursors, multi-result sets, TLS. Verify OceanBase MySQL protocol handshake compatibility. |
-| **SQLite** | `rusqlite` (bundled) or `sqlx-sqlite` | Mature, zero external runtime dependencies. Also powers local `mdd-store`. |
+| **SQLite** | `rusqlite` (bundled) or `sqlx-sqlite` | Mature, zero external runtime dependencies. Also powers local `zql-store`. |
 | **SQL Server (MSSQL)** | `tiberius` (pure Rust TDS) | Solid pure Rust TDS implementation; needs careful handling of `SHOWPLAN_XML`, `GO` batch splitting, and dynamic column types. |
 | **ClickHouse** | `clickhouse` / HTTP interface (`reqwest`) | ClickHouse HTTP protocol (`:8123`) is officially first-class and trivial in pure Rust with streaming JSONCompact/RowBinary. |
 | **Oracle / OceanBase (Oracle)** | `oracle` crate (wraps ODPI-C / Oracle Instant Client) OR pure-Rust TNS (`sibyl`/custom) | **High risk**: No battle-tested pure-Rust TNS driver exists covering all Oracle 11g–23c auth/LOB/DBMS_OUTPUT features. Recommend feature-gated `oracle` (ODPI-C dynamic load at runtime so the binary still runs without Instant Client installed, showing a clear install hint when an Oracle connection is attempted) — and keep the `DbDriver` trait cleanly isolated so a pure-Rust TNS driver can drop in later. |
@@ -466,7 +466,7 @@ flowchart TD
   - SMB 2/3: `smb` / `pavao` (note: pure Rust SMB2/3 crate maturity should be verified; fallback to OS mount / `libsmbclient` behind trait if needed)
   - NFSv3: Pure Rust NFSv3 client crate is rare — isolate behind `BackupStorage` trait (implement via lightweight ONC-RPC/NFSv3 client or OS mount helper).
 - **Cron & Timezones**: `cron` / `croner` + `chrono` + `chrono-tz` (exact IANA timezone support matching Java `ZoneId`).
-- **Compression & Archives**: `zip`, `flate2` (for `.mddpkg` and `.xlsx` OOXML), `quick-xml` (safe XML reader with no DTD/XXE), `csv`.
+- **Compression & Archives**: `zip`, `flate2` (for `.zqlpkg` and `.xlsx` OOXML), `quick-xml` (safe XML reader with no DTD/XXE), `csv`.
 - **Embedded HTTP & MCP Server**: `axum`, `tower-http`, `serde`, `serde_json`, `reqwest` (audit webhooks + update check + ClickHouse HTTP + CLI).
 - **CLI**: `clap`, `rustyline` (REPL), `comfy-table` / custom table formatter.
 
@@ -475,5 +475,5 @@ flowchart TD
 1. **CodeMirror 6 Parity (SQL Editor)**: GPUI has no drop-in CodeMirror 6. Build or adopt a GPUI multi-line code editor (`gpui-component` `Input`/`CodeEditor` or custom GPUI `Entity` with `tree-sitter-sql` / lexer syntax highlighting) supporting: line numbers, selection, undo/redo, find/replace, floating autocomplete popover anchored to cursor coordinates, squiggly diagnostic underlines (`unknownObjects`), and `Cmd+Click` go-to-definition.
 2. **High-Density Virtualized Data Grids**: `ResultGrid` and `EditableTable` must handle 10,000 rows × 100+ columns at 60 FPS with resizable columns, sticky headers/row numbers, inline cell editors, multi-row selection, and right-click context menus. Use GPUI `uniform_list` / `gpui-component` virtualized `Table` with horizontal + vertical virtualization.
 3. **Custom Vector Visualizations (`ResultChart` & `ErDiagram`)**: Implement directly with GPUI `canvas` / `PathBuilder` (bars, polylines, pie arcs, hover hit-testing tooltips, layered orthogonal/bezier FK edges, pan/zoom transform matrix) — zero external charting bloat and instant native 60 FPS rendering.
-4. **System Tray & Window Lifecycle on macOS**: GPUI handles native macOS windows and app menus (`cx.set_menus`); for menu-bar system tray (`tray-icon` crate) and single-instance lock (`single-instance` / Unix domain socket lockfile), wire cleanly in `mdd-app` alongside GPUI's macOS NSApplication event loop.
-5. **Strict Parity Verification**: Every pure logic module in `mdd-core` and `mdd-dialects` should mirror the original frontend/backend unit tests (completion ranking, JOIN inference, unknown object squiggles, blocking chain cycle detection, chart modeling, cursor/row-locator HMAC, config archive PBKDF2/AES-GCM, `.mddpkg` framing, OOXML `.xlsx` >15-digit IDs, audit SHA-256 chain verification, production/unscoped-mutation guards).
+4. **System Tray & Window Lifecycle on macOS**: GPUI handles native macOS windows and app menus (`cx.set_menus`); for menu-bar system tray (`tray-icon` crate) and single-instance lock (`single-instance` / Unix domain socket lockfile), wire cleanly in `zql-app` alongside GPUI's macOS NSApplication event loop.
+5. **Strict Parity Verification**: Every pure logic module in `zql-core` and `zql-dialects` should mirror the original frontend/backend unit tests (completion ranking, JOIN inference, unknown object squiggles, blocking chain cycle detection, chart modeling, cursor/row-locator HMAC, config archive PBKDF2/AES-GCM, `.zqlpkg` framing, OOXML `.xlsx` >15-digit IDs, audit SHA-256 chain verification, production/unscoped-mutation guards).

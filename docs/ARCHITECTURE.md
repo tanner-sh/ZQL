@@ -1,6 +1,6 @@
-# MyDataDev Rust + GPUI Cross-Crate Architecture Contract (`ARCHITECTURE.md`)
+# ZQL Rust + GPUI Cross-Crate Architecture Contract (`ARCHITECTURE.md`)
 
-> Authoritative interface specification for `/Users/tanner/Documents/projects/NewDataDev`.  
+> Authoritative interface specification for the `ZQL` workspace.  
 > Every worker implementing one of the 12 workspace crates **must adhere verbatim** to the types, enums, error codes, trait methods, SQLite tables, MCP schemas, and GPUI entrypoints defined here so parallel implementations compose without signature mismatches.
 
 ---
@@ -12,43 +12,43 @@ All crates use **Rust Edition `2024`** (`rustc 1.100+`), pinned `gpui-kit = "1.0
 ### 1.1 Exact 12-Crate Topology
 
 ```text
-NewDataDev/
+ZQL/
 ├── Cargo.toml                  # Workspace root (members = ["crates/*"])
 └── crates/
-    ├── mdd-core/               # Zero-I/O domain types, ~90 ErrorCodes, guards, codecs, pure logic
-    ├── mdd-store/              # SQLite 30-table metadata repo, Crypto/Keychain, AuditChain, RBAC, Prefs
-    ├── mdd-dialects/           # DatabaseDialect trait, 11 dialects + Default, SQL parser/splitter/pushdown
-    ├── mdd-engine/             # DB drivers, pools, SSH tunnel, metadata cache, SQL/data/routine/session/export/import
-    ├── mdd-ops/                # Background coordinator, backup/restore/storage, diff, snapshots, transfer, search, .mddpkg migration
-    ├── mdd-server/             # Embedded Axum HTTP loopback server: /mcp (20 tools) + /api/* + cli-endpoint.json
-    ├── mdd-cli/                # Standalone `mdd` CLI binary + REPL
-    ├── mdd-ui-shell/           # GPUI ThemeTokens, shared widgets/modals, AppHeader, Tabs, Explorer, Palettes, AppState
-    ├── mdd-ui-sql/             # GPUI SQL Workbench: editor, completion, results grid, GPUI canvas charts, drawers
-    ├── mdd-ui-table/           # GPUI Table Data editor, QueryBuilder, ObjectDetail/Designer, SchemaObjects, ER canvas
-    ├── mdd-ui-mgmt/            # GPUI Unified Management Drawer (all 18 sections across 4 groups)
-    └── mdd-app/                # Final desktop binary: GPUI bootstrap, window, tray, quit guard, server spawn
+    ├── zql-core/               # Zero-I/O domain types, ~90 ErrorCodes, guards, codecs, pure logic
+    ├── zql-store/              # SQLite 30-table metadata repo, Crypto/Keychain, AuditChain, RBAC, Prefs
+    ├── zql-dialects/           # DatabaseDialect trait, 11 dialects + Default, SQL parser/splitter/pushdown
+    ├── zql-engine/             # DB drivers, pools, SSH tunnel, metadata cache, SQL/data/routine/session/export/import
+    ├── zql-ops/                # Background coordinator, backup/restore/storage, diff, snapshots, transfer, search, .zqlpkg migration
+    ├── zql-server/             # Embedded Axum HTTP loopback server: /mcp (20 tools) + /api/* + cli-endpoint.json
+    ├── zql-cli/                # Standalone `zql` CLI binary + REPL
+    ├── zql-ui-shell/           # GPUI ThemeTokens, shared widgets/modals, AppHeader, Tabs, Explorer, Palettes, AppState
+    ├── zql-ui-sql/             # GPUI SQL Workbench: editor, completion, results grid, GPUI canvas charts, drawers
+    ├── zql-ui-table/           # GPUI Table Data editor, QueryBuilder, ObjectDetail/Designer, SchemaObjects, ER canvas
+    ├── zql-ui-mgmt/            # GPUI Unified Management Drawer (all 18 sections across 4 groups)
+    └── zql-app/                # Final desktop binary: GPUI bootstrap, window, tray, quit guard, server spawn
 ```
 
 ### 1.2 Acyclic Dependency Rules (Strict)
 
 | Crate | Allowed Workspace Dependencies | Primary Exports |
 | --- | --- | --- |
-| `mdd-core` | *(none)* | Domain models, enums, `ErrorCode`, `MddError`, `ExecutionGuard`, `RowLocatorCodec`, `TableCursorCodec`, `ChartModel`, `ErLayout`, `BlockingAnalysis`, `JoinInference`, `UnknownObjectDetector`, `CommandPaletteEngine`, `XlsxCodec` |
-| `mdd-store` | `mdd-core` | `Store`, `CryptoService`, `ConfigArchiveCrypto`, `AuditChain`, `AuditAlertDispatcher`, `PreferencesStore`, `DesktopPaths` |
-| `mdd-dialects` | `mdd-core` | `DatabaseDialect`, `SchemaObjectSql`, `DialectRegistry`, 11 dialect structs + `DefaultDialect`, `SqlSplitter`, `SqlClassifier`, `SqlFormatter`, `SqlParameters`, `SqlResultPushdown`, `SqlJoinMiner` |
-| `mdd-engine` | `mdd-core`, `mdd-store`, `mdd-dialects` | `EngineHub`, `DbDriver`, `RemotePoolRegistry`, `SshTunnelManager`, `MetadataCache`, `SqlService`, `TransactionRegistry`, `DataEditService`, `RoutineService`, `TableDesignService`, `SchemaObjectService`, `SessionService`, `ExportService`, `ImportService` |
-| `mdd-ops` | `mdd-core`, `mdd-store`, `mdd-dialects`, `mdd-engine` | `OpsHub`, `BackgroundCoordinator`, `BackupService`, `RestoreService`, `StorageRegistry`, `NativeToolLocator`, `SqlFileService`, `ScheduledQueryService`, `SchemaDiffService`, `DataDiffService`, `SchemaSnapshotService`, `SchemaExportService`, `DataSearchService`, `DataTransferService`, `MigrationEngine` |
-| `mdd-server` | `mdd-core`, `mdd-store`, `mdd-engine`, `mdd-ops` | `LocalHttpServer`, `McpRouter` (`/mcp` Streamable HTTP), `ApiRouter` (`/api/*`), `CliEndpointFile` |
-| `mdd-cli` | `mdd-core` | `mdd` binary (`run_cli`, REPL, profile store, HTTP client) |
-| `mdd-ui-shell` | `mdd-core`, `mdd-store`, `mdd-engine`, `mdd-ops` | `AppState`, `WorkbenchEvent`, `ThemeTokens`, `DocumentTab`, `HeaderDockState`, `AppHeaderView`, `DocumentTabStripView`, `ResourceExplorerView`, `WorkspaceStatusBarView`, `CommandPaletteModal`, `ObjectSearchModal`, `TypedConfirmationModal`, `PanelEmpty`, `PanelLoading`, `PaneResizer` |
-| `mdd-ui-sql` | `mdd-core`, `mdd-dialects`, `mdd-engine`, `mdd-ops`, `mdd-ui-shell` | `SqlWorkspaceView`, `CommandConsoleView`, `ResultGridView`, `ResultChartView`, `ExplainInsightsView`, `SqlHistoryDrawer`, `SqlSnippetDrawer`, `SqlFileDrawer`, `SqlParameterModal` |
-| `mdd-ui-table` | `mdd-core`, `mdd-engine`, `mdd-ui-shell` | `TableWorkspaceView`, `EditableTableView`, `TableQueryBuilderDrawer`, `ObjectDetailView`, `TableDefinitionEditorView`, `TableLifecycleView`, `SchemaObjectView`, `ErDiagramView` |
-| `mdd-ui-mgmt` | `mdd-core`, `mdd-store`, `mdd-engine`, `mdd-ops`, `mdd-ui-shell` | `ManagementDrawerView` (unified 18-section drawer + all 18 panel views + `AccessTokenModal`) |
-| `mdd-app` | All `mdd-*` crates except `mdd-cli` | `main()` binary wiring `AppServices`, `LocalHttpServer`, GPUI `RootWorkbenchView`, tray, quit guard |
+| `zql-core` | *(none)* | Domain models, enums, `ErrorCode`, `ZqlError`, `ZqlResult`, `ExecutionGuard`, `RowLocatorCodec`, `TableCursorCodec`, `ChartModel`, `ErLayout`, `BlockingAnalysis`, `JoinInference`, `UnknownObjectDetector`, `CommandPaletteEngine`, `XlsxCodec` |
+| `zql-store` | `zql-core` | `Store`, `CryptoService`, `ConfigArchiveCrypto`, `AuditChain`, `AuditAlertDispatcher`, `PreferencesStore`, `AppHome` |
+| `zql-dialects` | `zql-core` | `DatabaseDialect`, `SchemaObjectSql`, `DialectRegistry`, 11 dialect structs + `DefaultDialect`, `SqlSplitter`, `SqlClassifier`, `SqlFormatter`, `SqlParameters`, `SqlResultPushdown`, `SqlJoinMiner` |
+| `zql-engine` | `zql-core`, `zql-store`, `zql-dialects` | `EngineHub`, `DbDriver`, `RemotePoolRegistry`, `SshTunnelManager`, `MetadataCache`, `SqlService`, `TransactionRegistry`, `DataEditService`, `RoutineService`, `TableDesignService`, `SchemaObjectService`, `SessionService`, `ExportService`, `ImportService` |
+| `zql-ops` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine` | `OpsHub`, `BackgroundCoordinator`, `BackupService`, `RestoreService`, `StorageRegistry`, `NativeToolLocator`, `SqlFileService`, `ScheduledQueryService`, `SchemaDiffService`, `DataDiffService`, `SchemaSnapshotService`, `SchemaExportService`, `DataSearchService`, `DataTransferService`, `MigrationEngine` |
+| `zql-server` | `zql-core`, `zql-store`, `zql-engine`, `zql-ops` | `ZqlServer`, `ZqlServerConfig`, `McpRouter` (`/mcp` Streamable HTTP), `ApiRouter` (`/api/*`), `CliEndpointFile` |
+| `zql-cli` | `zql-core` | `zql` binary (`run_cli`, REPL, profile store, HTTP client) |
+| `zql-ui-shell` | `zql-core`, `zql-store`, `zql-engine`, `zql-ops` | `AppState`, `WorkbenchEvent`, `ThemeTokens`, `DocumentTab`, `HeaderDockState`, `AppHeaderView`, `DocumentTabStripView`, `ResourceExplorerView`, `WorkspaceStatusBarView`, `CommandPaletteModal`, `ObjectSearchModal`, `TypedConfirmationModal`, `PanelEmpty`, `PanelLoading`, `PaneResizer` |
+| `zql-ui-sql` | `zql-core`, `zql-dialects`, `zql-engine`, `zql-ops`, `zql-ui-shell` | `SqlWorkspaceView`, `CommandConsoleView`, `ResultGridView`, `ResultChartView`, `ExplainInsightsView`, `SqlHistoryDrawer`, `SqlSnippetDrawer`, `SqlFileDrawer`, `SqlParameterModal` |
+| `zql-ui-table` | `zql-core`, `zql-engine`, `zql-ui-shell` | `TableWorkspaceView`, `EditableTableView`, `TableQueryBuilderDrawer`, `ObjectDetailView`, `TableDefinitionEditorView`, `TableLifecycleView`, `SchemaObjectView`, `ErDiagramView` |
+| `zql-ui-mgmt` | `zql-core`, `zql-store`, `zql-engine`, `zql-ops`, `zql-ui-shell` | `ManagementDrawerView` (unified 18-section drawer + all 18 panel views + `AccessTokenModal`) |
+| `zql-app` | All `zql-*` crates except `zql-cli` | `main()` binary wiring `AppServices`, `ZqlServer`, GPUI `RootWorkbenchView`, tray, quit guard |
 
 ---
 
-## 2. `mdd-core` Exact Contracts
+## 2. `zql-core` Exact Contracts
 
 ### 2.1 Core Enums (All `Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash`)
 
@@ -145,7 +145,7 @@ pub enum ScriptTransactionMode { Autocommit, Script }
 pub enum ScriptEofAction { Commit, Rollback }
 ```
 
-### 2.2 Complete `ErrorCode` Enum (All 90 MyDataDev Codes) & `MddError`
+### 2.2 Complete `ErrorCode` Enum (All 90 ZQL Codes) & `ZqlError`
 
 ```rust
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -184,7 +184,7 @@ pub enum ErrorCode {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct MddError {
+pub struct ZqlError {
     pub status: u16,
     pub code: ErrorCode,
     pub message: String,
@@ -195,7 +195,7 @@ pub struct MddError {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<serde_json::Value>,
 }
-pub type MddResult<T> = Result<T, MddError>;
+pub type ZqlResult<T> = Result<T, ZqlError>;
 ```
 
 ### 2.3 Core Domain DTO Structs
@@ -423,15 +423,15 @@ pub struct ObjectDetail {
 }
 ```
 
-### 2.4 `ExecutionGuard` & Codec Contracts (in `mdd-core`)
+### 2.4 `ExecutionGuard` & Codec Contracts (in `zql-core`)
 
-- `ExecutionGuard::check_write(conn: &ConnectionProfile, kind: StatementKind, prod_confirm: Option<&str>, unscoped_stmts: &[String], unscoped_confirmed: bool) -> MddResult<()>`
+- `ExecutionGuard::check_write(conn: &ConnectionProfile, kind: StatementKind, prod_confirm: Option<&str>, unscoped_stmts: &[String], unscoped_confirmed: bool) -> ZqlResult<()>`
   1. If `conn.readonly && kind != StatementKind::Query` → `Err(ErrorCode::ReadonlyConnection, 403)`
   2. If `conn.environment == Environment::Prod && prod_confirm != Some(conn.name.as_str())` → `Err(ErrorCode::ProductionConfirmationRequired, 409, confirmation_text = conn.name)`
   3. If `!unscoped_stmts.is_empty() && !unscoped_confirmed` → `Err(ErrorCode::UnscopedMutationConfirmationRequired, 409, statements = unscoped_stmts)`
-- `RowLocatorCodec`: `encode(key_values: &[(String, CellValue)], hmac_key: &[u8; 32]) -> String` and `decode(token: &str, hmac_key: &[u8; 32]) -> MddResult<Vec<(String, CellValue)>>`.
+- `RowLocatorCodec`: `encode(key_values: &[(String, CellValue)], hmac_key: &[u8; 32]) -> String` and `decode(token: &str, hmac_key: &[u8; 32]) -> ZqlResult<Vec<(String, CellValue)>>`.
 - `TableCursorCodec`: `encode` / `decode` HMAC-signed keyset pagination cursors.
-- Pure UI/Algorithmic Modules in `mdd-core`:
+- Pure UI/Algorithmic Modules in `zql-core`:
   - `chart`: `chartable_columns`, `suggest_chart_config`, `build_chart_model` (limits: `MAX_SERIES=8`, `MAX_CATEGORIES=200`, `MAX_PIE_SLICES=6`, `SCALE_MISMATCH_RATIO=20`).
   - `er_layout`: topological layered graph layout (parent/referenced tables left, child tables right, edge routing).
   - `blocking`: `analyze_blocking(sessions, blocks) -> BlockingAnalysis` (root blockers, tree nodes with `downstream_blocked_count`, cycle/deadlock detection).
@@ -442,11 +442,11 @@ pub struct ObjectDetail {
 
 ---
 
-## 3. `mdd-store` SQLite Schema, Crypto & Audit Chain
+## 3. `zql-store` SQLite Schema, Crypto & Audit Chain
 
 ### 3.1 SQLite Runtime Settings & 30-Table Schema
 
-SQLite database file: `<desktop_home>/data/mydatadev.db` with `PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 10000;`.
+SQLite database file: `<desktop_home>/data/zql.db` with `PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 10000;`.
 
 ```sql
 -- 1. Connections & Pool Settings
@@ -768,7 +768,7 @@ CREATE TABLE IF NOT EXISTS schema_snapshot_target (
     UNIQUE (connection_id, schema_name)
 );
 
--- 5. Heterogeneous Migration Engine (.mddpkg)
+-- 5. Heterogeneous Migration Engine (.zqlpkg)
 CREATE TABLE IF NOT EXISTS migration_artifact (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -994,15 +994,15 @@ Encoding per field:
 
 ### 3.3 `CryptoService` & `ConfigArchiveCrypto`
 - `CryptoService::new(master_key_material: &str)` derives `key = SHA-256(master_key_material.as_bytes())` (32 bytes).
-  - `encrypt(&self, plaintext: &str) -> MddResult<String>`: random 12-byte IV + `AES-256-GCM` → `Base64(IV || ciphertext || tag)`.
-  - `decrypt(&self, b64: &str) -> MddResult<String>`.
+  - `encrypt(&self, plaintext: &str) -> ZqlResult<String>`: random 12-byte IV + `AES-256-GCM` → `Base64(IV || ciphertext || tag)`.
+  - `decrypt(&self, b64: &str) -> ZqlResult<String>`.
   - `sign(&self, value: &str) -> [u8; 32]`: `HMAC-SHA256(key, value)`.
-  - Startup check: loads master key from macOS Keychain (`keyring` service `"MyDataDev"`) or `<home>/secrets/mydatadev-master.key`, validates decryption of all stored ciphertexts before returning `Store`.
-- `ConfigArchiveCrypto`: `format = "mydatadev-config-archive"`, `version = 1`, `PBKDF2-HMAC-SHA256` (210,000 iterations; valid 100k–5M), 16-byte salt, min passphrase length 12, `AES-256-GCM` with serialized header as AAD.
+  - Startup check: loads master key from macOS Keychain (`keyring` service `"ZQL"`) or `<home>/secrets/zql-master.key`, validates decryption of all stored ciphertexts before returning `Store`.
+- `ConfigArchiveCrypto`: `format = "zql-config-archive"`, `version = 1`, `PBKDF2-HMAC-SHA256` (210,000 iterations; valid 100k–5M), 16-byte salt, min passphrase length 12, `AES-256-GCM` with serialized header as AAD.
 
 ---
 
-## 4. `mdd-dialects` Exact Trait Contract
+## 4. `zql-dialects` Exact Trait Contract
 
 ```rust
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1054,8 +1054,8 @@ pub trait DatabaseDialect: Send + Sync {
     fn supports_column_comments(&self) -> bool { true }
     fn supports_multi_row_values(&self) -> bool { true }
     fn ddl_commits_implicitly(&self) -> bool { false }
-    fn create_table_sql(&self, ns: Option<&str>, table: &str, design: &TableDesignRequest) -> MddResult<Vec<String>>;
-    fn alter_table_sql(&self, ns: Option<&str>, table: &str, original: &ObjectDetail, design: &TableDesignRequest) -> MddResult<Vec<String>>;
+    fn create_table_sql(&self, ns: Option<&str>, table: &str, design: &TableDesignRequest) -> ZqlResult<Vec<String>>;
+    fn alter_table_sql(&self, ns: Option<&str>, table: &str, original: &ObjectDetail, design: &TableDesignRequest) -> ZqlResult<Vec<String>>;
     fn rename_table_sql(&self, ns: Option<&str>, old: &str, new: &str) -> String;
     fn drop_table_sql(&self, ns: Option<&str>, table: &str) -> String;
     fn import_conflict_style(&self, mode: ImportConflictMode, cols: &[String], keys: &[String]) -> Option<ImportConflictStyle>;
@@ -1085,7 +1085,7 @@ pub trait SchemaObjectSql: Send + Sync {
 **`DialectRegistry` Resolution Priority (Exact Order)**:
 `OceanBaseMySql` → `OceanBaseOracle` → `Oracle` → `MariaDb` → `MySql` → `Dameng` → `PostgreSql` → `SqlServer` → `Sqlite` → `ClickHouse` → `H2` → `DefaultDialect`.
 
-**Other `mdd-dialects` Exports**:
+**Other `zql-dialects` Exports**:
 - `SqlSplitter::split(sql: &str, db_type: DbType, custom_delimiter: Option<&str>) -> Vec<SqlStatementSpan>` (tracks `start_line`, `end_line`, raw text, handles string literals, comments, `$$`, `DELIMITER`, `GO`, PL/SQL `/`).
 - `SqlClassifier::classify(sql: &str) -> ClassifiedStatement` (`kind: StatementKind`, `is_unscoped_mutation: bool`, `creates_routine: Option<RoutineHeader>`).
 - `SqlFormatter::format(sql: &str, db_type: DbType) -> String`.
@@ -1095,9 +1095,9 @@ pub trait SchemaObjectSql: Send + Sync {
 
 ---
 
-## 5. `mdd-engine` & `mdd-ops` Async Service Facades
+## 5. `zql-engine` & `zql-ops` Async Service Facades
 
-UI crates and `mdd-server` depend ONLY on a single shared `Arc<AppServices>` handle:
+UI crates and `zql-server` depend ONLY on a single shared `Arc<AppServices>` handle:
 
 ```rust
 pub struct AppServices {
@@ -1109,74 +1109,74 @@ pub struct AppServices {
 }
 ```
 
-### 5.1 `EngineHub` (`mdd-engine`) Methods
+### 5.1 `EngineHub` (`zql-engine`) Methods
 
 - **Connections & Pools**:
-  - `list_connections(&self, actor: &ActorContext) -> MddResult<Vec<ConnectionProfile>>`
-  - `create_connection(&self, actor: &ActorContext, req: ConnectionRequest) -> MddResult<ConnectionProfile>`
-  - `update_connection(&self, actor: &ActorContext, id: i64, req: ConnectionRequest) -> MddResult<ConnectionProfile>`
-  - `delete_connection(&self, actor: &ActorContext, id: i64) -> MddResult<()>`
-  - `test_connection(&self, req: TestConnectionRequest) -> MddResult<ConnectionTestResponse>`
-  - `pool_overview(&self) -> ConnectionPoolOverview`, `close_pool(&self, id: i64) -> MddResult<()>`, `update_pool_settings(&self, max_size: u32) -> MddResult<()>`
-  - `server_info(&self, conn_id: i64) -> MddResult<DatabaseServerInfo>`, `capability_report(&self, conn_id: i64) -> MddResult<CapabilityReport>`
+  - `list_connections(&self, actor: &ActorContext) -> ZqlResult<Vec<ConnectionProfile>>`
+  - `create_connection(&self, actor: &ActorContext, req: ConnectionRequest) -> ZqlResult<ConnectionProfile>`
+  - `update_connection(&self, actor: &ActorContext, id: i64, req: ConnectionRequest) -> ZqlResult<ConnectionProfile>`
+  - `delete_connection(&self, actor: &ActorContext, id: i64) -> ZqlResult<()>`
+  - `test_connection(&self, req: TestConnectionRequest) -> ZqlResult<ConnectionTestResponse>`
+  - `pool_overview(&self) -> ConnectionPoolOverview`, `close_pool(&self, id: i64) -> ZqlResult<()>`, `update_pool_settings(&self, max_size: u32) -> ZqlResult<()>`
+  - `server_info(&self, conn_id: i64) -> ZqlResult<DatabaseServerInfo>`, `capability_report(&self, conn_id: i64) -> ZqlResult<CapabilityReport>`
 - **Metadata & Schema Objects**:
-  - `list_namespaces(&self, conn_id: i64) -> MddResult<Vec<String>>`
-  - `list_objects(&self, conn_id: i64, schema: Option<&str>, keyword: Option<&str>, page: usize, page_size: usize) -> MddResult<ObjectPage>`
-  - `completion_catalog(&self, conn_id: i64, schema: Option<&str>) -> MddResult<CompletionCatalog>`
-  - `search_objects(&self, conn_id: i64, schema: Option<&str>, keyword: &str, limit: usize) -> MddResult<Vec<ObjectSearchHit>>`
-  - `object_detail(&self, conn_id: i64, schema: Option<&str>, name: &str) -> MddResult<ObjectDetail>`
-  - `object_ddl(&self, conn_id: i64, schema: Option<&str>, name: &str) -> MddResult<String>`
-  - `object_row_count(&self, conn_id: i64, schema: Option<&str>, name: &str) -> MddResult<i64>`
-  - `schema_diagram(&self, conn_id: i64, schema: Option<&str>) -> MddResult<SchemaDiagram>`
+  - `list_namespaces(&self, conn_id: i64) -> ZqlResult<Vec<String>>`
+  - `list_objects(&self, conn_id: i64, schema: Option<&str>, keyword: Option<&str>, page: usize, page_size: usize) -> ZqlResult<ObjectPage>`
+  - `completion_catalog(&self, conn_id: i64, schema: Option<&str>) -> ZqlResult<CompletionCatalog>`
+  - `search_objects(&self, conn_id: i64, schema: Option<&str>, keyword: &str, limit: usize) -> ZqlResult<Vec<ObjectSearchHit>>`
+  - `object_detail(&self, conn_id: i64, schema: Option<&str>, name: &str) -> ZqlResult<ObjectDetail>`
+  - `object_ddl(&self, conn_id: i64, schema: Option<&str>, name: &str) -> ZqlResult<String>`
+  - `object_row_count(&self, conn_id: i64, schema: Option<&str>, name: &str) -> ZqlResult<i64>`
+  - `schema_diagram(&self, conn_id: i64, schema: Option<&str>) -> ZqlResult<SchemaDiagram>`
   - `preview_table_design` / `execute_table_design` / `preview_table_lifecycle` / `execute_table_lifecycle`
   - `list_schema_objects` / `schema_object_detail` / `schema_object_template` / `preview_schema_object_lifecycle` / `execute_schema_object_lifecycle`
-  - `invoke_routine(&self, req: RoutineInvokeRequest) -> MddResult<RoutineInvokeResponse>`
+  - `invoke_routine(&self, req: RoutineInvokeRequest) -> ZqlResult<RoutineInvokeResponse>`
   - `mysql_table_properties` / `oracle_table_storage` / `table_relations_view` / `decide_table_relation` / `remove_table_relation`
 - **SQL & Transactions**:
-  - `execute_sql(&self, actor: &ActorContext, req: SqlExecuteRequest) -> MddResult<SqlResult>`
-  - `execute_query_readonly(&self, actor: &ActorContext, req: SqlExecuteRequest) -> MddResult<SqlResult>`
-  - `execute_script(&self, actor: &ActorContext, req: SqlScriptRequest) -> MddResult<SqlScriptResponse>`
-  - `query_page(&self, actor: &ActorContext, req: SqlPageRequest) -> MddResult<SqlResult>`
-  - `explain(&self, actor: &ActorContext, req: SqlExecuteRequest) -> MddResult<SqlResult>`
-  - `cancel_execution(&self, execution_id: &str) -> MddResult<()>`
+  - `execute_sql(&self, actor: &ActorContext, req: SqlExecuteRequest) -> ZqlResult<SqlResult>`
+  - `execute_query_readonly(&self, actor: &ActorContext, req: SqlExecuteRequest) -> ZqlResult<SqlResult>`
+  - `execute_script(&self, actor: &ActorContext, req: SqlScriptRequest) -> ZqlResult<SqlScriptResponse>`
+  - `query_page(&self, actor: &ActorContext, req: SqlPageRequest) -> ZqlResult<SqlResult>`
+  - `explain(&self, actor: &ActorContext, req: SqlExecuteRequest) -> ZqlResult<SqlResult>`
+  - `cancel_execution(&self, execution_id: &str) -> ZqlResult<()>`
   - `begin_transaction` / `active_transaction` / `execute_in_transaction` / `commit_transaction` / `rollback_transaction`
 - **Table Data, Export, Import & Sessions**:
-  - `query_table(&self, actor: &ActorContext, req: TableDataRequest) -> MddResult<TablePage>`
+  - `query_table(&self, actor: &ActorContext, req: TableDataRequest) -> ZqlResult<TablePage>`
   - `preview_data_edits` / `conflict_row` / `commit_data_edits`
-  - `export_query(&self, actor: &ActorContext, req: ExportRequest) -> MddResult<ExportArtifact>`
-  - `export_table(&self, actor: &ActorContext, req: TableExportRequest) -> MddResult<ExportArtifact>`
-  - `list_sessions(&self, conn_id: i64) -> MddResult<DatabaseSessionPage>`
-  - `kill_session(&self, actor: &ActorContext, conn_id: i64, session_id: &str, prod_confirm: Option<&str>) -> MddResult<()>`
+  - `export_query(&self, actor: &ActorContext, req: ExportRequest) -> ZqlResult<ExportArtifact>`
+  - `export_table(&self, actor: &ActorContext, req: TableExportRequest) -> ZqlResult<ExportArtifact>`
+  - `list_sessions(&self, conn_id: i64) -> ZqlResult<DatabaseSessionPage>`
+  - `kill_session(&self, actor: &ActorContext, conn_id: i64, session_id: &str, prod_confirm: Option<&str>) -> ZqlResult<()>`
 
-### 5.2 `OpsHub` (`mdd-ops`) Methods
+### 5.2 `OpsHub` (`zql-ops`) Methods
 
 - `active_operations(&self, conn_id: Option<i64>) -> ActiveOperations` + real-time broadcast over `AppServices.events` (`BackendEvent::BackgroundTaskUpdated`).
 - **Backup, Storage & Restore**: `list_backup_tasks`, `save_backup_task`, `delete_backup_task`, `run_backup`, `cancel_backup`, `verify_backup`, `retry_backup_upload`, `backup_history`, `list_storage_profiles`, `save_storage_profile`, `test_storage_profile`, `detect_native_tools`, `preflight_restore`, `start_restore`, `cancel_restore`, `list_restores`.
 - **SQL Files & Command Window**: `submit_sql_file`, `submit_command_window`, `submit_csv_import`, `submit_xlsx_import`, `start_sql_file`, `cancel_sql_file`, `command_log`, `list_sql_files`.
 - **Scheduled Queries**: `list_scheduled_queries`, `save_scheduled_query`, `run_scheduled_query`, `cancel_scheduled_query`, `scheduled_query_runs`, `delete_scheduled_query`.
 - **Diff, Snapshots, Export, Search, Transfer**:
-  - `compare_schema(&self, req: SchemaDiffRequest) -> MddResult<SchemaDiffResponse>`
-  - `compare_data(&self, req: DataDiffRequest) -> MddResult<DataDiffResponse>`
+  - `compare_schema(&self, req: SchemaDiffRequest) -> ZqlResult<SchemaDiffResponse>`
+  - `compare_data(&self, req: DataDiffRequest) -> ZqlResult<DataDiffResponse>`
   - `capture_snapshot` / `snapshot_timeline` / `snapshot_drift` / `save_snapshot_target` / `delete_snapshot_target`
   - `schema_export_candidates` / `schema_export_script`
-  - `search_data(&self, req: DataSearchRequest) -> MddResult<DataSearchResponse>`
-  - `start_data_transfer(&self, req: DataTransferRequest) -> MddResult<SqlFileExecution>`
+  - `search_data(&self, req: DataSearchRequest) -> ZqlResult<DataSearchResponse>`
+  - `start_data_transfer(&self, req: DataTransferRequest) -> ZqlResult<SqlFileExecution>`
 - **Heterogeneous Migration Engine**:
   - `migration_dialects`, `assess_migration`, `start_migration`, `cancel_migration`, `retry_failed_migration`, `verify_migration`, `migration_report_markdown`, `list_migration_jobs`, `get_migration_job`, `list_migration_artifacts`, `delete_migration_artifact`.
 - **Config Archive**: `export_connection_archive(ids, include_mcp, passphrase)` / `import_connection_archive(envelope, passphrase)`.
 
 ---
 
-## 6. `mdd-server` & `mdd-cli` Contracts
+## 6. `zql-server` & `zql-cli` Contracts
 
 ### 6.1 Local Runtime Endpoint Discovery (`<desktop_home>/runtime/cli-endpoint.json`)
 
-Written atomically (mode `0600` on Unix) when `mdd-server` binds `127.0.0.1:<port>` (default `5173`), removed on shutdown:
+Written atomically (mode `0600` on Unix) when `zql-server` binds `127.0.0.1:<port>` (default `15173`), removed on shutdown:
 
 ```json
 {
   "pid": 12345,
-  "port": 5173,
+  "port": 15173,
   "version": "1.0.3",
   "startedAt": "2026-12-19T15:35:00.000Z"
 }
@@ -1212,10 +1212,10 @@ Written atomically (mode `0600` on Unix) when `mdd-server` binds `127.0.0.1:<por
 | `db_update_connection` | `allowConnectionManagement` | `connectionId` | `name`, `dbType`, `jdbcUrl`, `username`, `password`, `environment`, `readonly`, `groupName`, `tags`, `defaultSchema`, `description`, `productionConfirmation` |
 | `db_delete_connection` | `allowConnectionManagement` | `connectionId`, `confirmName` | *(none)* |
 
-### 6.3 Core `/api/*` Endpoints for `mdd-cli` Parity
+### 6.3 Core `/api/*` Endpoints for `zql-cli` Parity
 
-`mdd-server` exposes the REST contract consumed by `mdd-cli`:
-- `GET /api/system/info` (`{ mode: "desktop", version, apiVersion: 1 }`), `GET /api/auth/status`, `GET /api/auth/whoami`
+`zql-server` exposes the REST contract consumed by `zql-cli`:
+- `GET /api/system/info` (`{ product: "ZQL", mode: "desktop", version, apiVersion: 1 }`), `GET /api/auth/status`, `GET /api/auth/whoami`
 - `GET /api/connections`, `GET /api/connections/{id}/server-info`, `POST /api/connections/{id}/test`
 - `POST /api/sql/query`, `POST /api/sql/execute`, `POST /api/sql/execute-script`, `POST /api/sql/explain`, `POST /api/sql/export`
 - `POST /api/sql/transactions`, `GET /api/sql/transactions/active`, `POST /api/sql/transactions/{id}/execute`, `POST /api/sql/transactions/{id}/commit`, `POST /api/sql/transactions/{id}/rollback`
@@ -1227,7 +1227,7 @@ Written atomically (mode `0600` on Unix) when `mdd-server` binds `127.0.0.1:<por
 
 ## 7. GPUI State & UI Integration Contract
 
-### 7.1 Theme Tokens (`mdd-ui-shell::theme::ThemeTokens`)
+### 7.1 Theme Tokens (`zql-ui-shell::theme::ThemeTokens`)
 
 Exact light & dark tokens synchronized with `gpui-kit` `Theme`:
 
@@ -1265,7 +1265,7 @@ pub struct ThemeTokens {
 
 Typography scale: `xs = 11.0`, `sm = 12.0`, `md = 13.0` (base), `lg = 14.0`, `xl = 17.0` (never `< 11px` for CJK legibility). Drawer widths: `form = 480.0`, `browse = 720.0`, `workspace = 1100.0`. Modal widths: `form = 640.0`, `wide = 880.0`.
 
-### 7.2 Shared GPUI `AppState` Entity & `DocumentTab` Model (`mdd-ui-shell`)
+### 7.2 Shared GPUI `AppState` Entity & `DocumentTab` Model (`zql-ui-shell`)
 
 All UI crates communicate through a single GPUI `Entity<AppState>` and `cx.emit(WorkbenchEvent)` — no cross-sibling UI crate dependencies!
 
@@ -1310,24 +1310,24 @@ pub enum WorkbenchEvent {
 }
 ```
 
-### 7.3 View Entrypoints Exported to `mdd-app`
+### 7.3 View Entrypoints Exported to `zql-app`
 
 Each UI crate exposes clean GPUI `Entity<V>` constructors taking `(services: Arc<AppServices>, app_state: Entity<AppState>, window: &mut Window, cx: &mut Context<V>)`:
 
-- **`mdd-ui-shell`**:
+- **`zql-ui-shell`**:
   - `AppHeaderView::new(...)` (renders brand, docked active-tab actions on wide ≥1200px, connection picker + docked schema picker, background tasks badge, Management button, theme toggle)
   - `DocumentTabStripView::new(...)` (flat multi-connection tab strip with overflow scroll, dirty markers, prod badges, `+` button)
   - `ResourceExplorerView::new(...)` (schema selector, search, favorites/recent, `ObjectTree`, context menus)
   - `WorkspaceStatusBarView::new(...)` (status icon/text + trailing slot)
   - `CommandPaletteModal::new(...)` (`Ctrl/Cmd+K`), `ObjectSearchModal::new(...)` (`Ctrl/Cmd+P`), `TypedConfirmationModal::new(...)`
-- **`mdd-ui-sql`**:
+- **`zql-ui-sql`**:
   - `SqlWorkspaceView::new(tab_id, ...)` (SQL editor + completion + diagnostics + toolbar + split `ResultGridView` / `ResultChartView` / `ExplainInsightsView` / `CommandConsoleView` + drawers: `SqlHistoryDrawer`, `SqlSnippetDrawer`, `SqlFileDrawer`)
-- **`mdd-ui-table`**:
+- **`zql-ui-table`**:
   - `TableWorkspaceView::new(conn_id, schema, table, ...)` (`EditableTableView`, `TableQueryBuilderDrawer`, batch edit bar, undo/redo, import/export, conflict modal)
   - `ObjectDetailView::new(conn_id, schema, name, ...)` (columns, indexes, MySQL props, Oracle storage, relations, DDL, `TableDefinitionEditorView`)
   - `SchemaObjectView::new(conn_id, schema, kind, name, ...)` (source editor, compilation errors, routine invoke modal)
   - `ErDiagramView::new(conn_id, schema, ...)` (GPUI canvas FK graph with pan/zoom)
-- **`mdd-ui-mgmt`**:
+- **`zql-ui-mgmt`**:
   - `ManagementDrawerView::new(...)` (left 4-group nav + top merged entry tabs + all 18 management panels + `AccessTokenModal`)
-- **`mdd-app`**:
+- **`zql-app`**:
   - `RootWorkbenchView` composes `AppHeaderView` + horizontal split (`ResourceExplorerView` | `DocumentTabStripView` + active tab view) + `WorkspaceStatusBarView` + overlay stack (`ManagementDrawerView`, palettes, confirmation modals), registers global keybindings (`Ctrl/Cmd+Enter`, `Ctrl/Cmd+Shift+F`, `Ctrl/Cmd+B`, `Ctrl/Cmd+P`, `Ctrl/Cmd+K`, `Ctrl/Cmd+S`, `Alt+N`, `Alt+1..9`), and guards window close/quit against active jobs, dirty edits, or open transactions.

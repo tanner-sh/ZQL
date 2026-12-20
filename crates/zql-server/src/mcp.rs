@@ -1,0 +1,1811 @@
+use axum::Json;
+use axum::extract::State;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::Router;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use zql_core::{
+    CellValue, ConnectionRequest, DbType, Environment, ErrorCode, ExecutionGuard, McpAccessLevel,
+    ZqlError, ZqlResult, SchemaObjectKind, ScriptEofAction, ScriptTransactionMode, StatementKind,
+    TableFilterRule, TableQuery, TableSortRule,
+};
+use zql_dialects::{SqlClassifier, SqlSplitter};
+use zql_engine::{
+    QueryExportRequest, SqlExecuteRequest, SqlPageRequest, TableDataRequest, TestConnectionRequest,
+};
+use zql_store::{McpAgentRecord, McpSettings, SqlFileExecutionRecord};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+use crate::api::{BackgroundScriptSpec, parse_export_format, spawn_background_script};
+use crate::auth::{ServerState, extract_bearer_token};
+use crate::lifecycle::SERVER_VERSION;
+
+pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+pub const MCP_SESSION_HEADER: &str = "mcp-session-id";
+
+pub fn mcp_router() -> Router<ServerState> {
+    Router::new().route(
+        "/mcp",
+        post(handle_mcp_post).delete(handle_mcp_delete),
+    )
+}
+
+#[derive(Deserialize)]
+struct JsonRpcRequest {
+    #[allow(dead_code)]
+    jsonrpc: Option<String>,
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+fn jsonrpc_ok(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+fn jsonrpc_error(id: Value, code: i32, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message.into(),
+        },
+    })
+}
+
+fn mcp_http_error(err: ZqlError) -> Response {
+    let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let body = json!({
+        "code": err.code,
+        "message": err.to_mcp_message(),
+    });
+    (status, Json(body)).into_response()
+}
+
+fn authenticate_mcp(
+    state: &ServerState,
+    headers: &HeaderMap,
+) -> Result<(McpAgentRecord, McpSettings), ZqlError> {
+    let settings = state.services.store.get_mcp_settings()?;
+    if !settings.enabled {
+        return Err(ZqlError::new(
+            503,
+            ErrorCode::AccessDenied,
+            "MCP 服务当前已禁用。",
+        ));
+    }
+
+    // Validate Origin header against mcp_allowed_origin when Origin is present
+    if let Some(origin_raw) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let origin = origin_raw.trim();
+        let allowed = state.services.store.list_mcp_allowed_origins()?;
+        if !allowed.iter().any(|a| a.eq_ignore_ascii_case(origin)) {
+            return Err(ZqlError::forbidden(
+                ErrorCode::AccessDenied,
+                format!("来源 Origin「{origin}」未在 MCP 允许列表中。"),
+            ));
+        }
+    }
+
+    let api_key = extract_bearer_token(headers).ok_or_else(|| {
+        ZqlError::new(
+            401,
+            ErrorCode::AuthRequired,
+            "缺少 MCP Bearer API Key。",
+        )
+    })?;
+
+    let agent = state
+        .services
+        .store
+        .verify_mcp_agent_key(api_key)?
+        .ok_or_else(|| {
+            ZqlError::new(
+                401,
+                ErrorCode::AuthRequired,
+                "MCP API Key 无效或对应代理已禁用。",
+            )
+        })?;
+
+    Ok((agent, settings))
+}
+
+async fn handle_mcp_delete(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Response {
+    let (agent, settings) = match authenticate_mcp(&state, &headers) {
+        Ok(pair) => pair,
+        Err(err) => return mcp_http_error(err),
+    };
+    if let Some(sid) = headers
+        .get(MCP_SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Err(err) = state
+            .mcp_sessions
+            .touch(sid, &agent.agent_id, settings.session_ttl_minutes)
+        {
+            return mcp_http_error(err);
+        }
+        state.mcp_sessions.remove(sid);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn handle_mcp_post(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<JsonRpcRequest>,
+) -> Response {
+    let (agent, settings) = match authenticate_mcp(&state, &headers) {
+        Ok(pair) => pair,
+        Err(err) => return mcp_http_error(err),
+    };
+
+    let session_hdr = headers
+        .get(MCP_SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    // Handle notifications (no id)
+    if req.method == "notifications/initialized" {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    if req.method == "notifications/cancelled" {
+        if let Some(rid) = req.params.get("requestId") {
+            let key = rpc_id_key(rid);
+            if let Some(token) = state.mcp_inflight.lock().await.remove(&key) {
+                token.cancel();
+            }
+            let _ = state.services.engine.executions.cancel(&key).await;
+        }
+        return StatusCode::ACCEPTED.into_response();
+    }
+
+    let rpc_id = req.id.clone().unwrap_or(Value::Null);
+
+    match req.method.as_str() {
+        "initialize" => {
+            let session = state.mcp_sessions.create(&agent.agent_id);
+            let result = json!({
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {
+                    "tools": {
+                        "listChanged": false
+                    }
+                },
+                "serverInfo": {
+                    "name": "ZQL",
+                    "version": SERVER_VERSION
+                }
+            });
+            let mut resp = (StatusCode::OK, Json(jsonrpc_ok(rpc_id, result))).into_response();
+            if let Ok(hv) = HeaderValue::from_str(&session.id) {
+                resp.headers_mut().insert(MCP_SESSION_HEADER, hv);
+            }
+            resp
+        }
+        "ping" => {
+            if let Some(ref sid) = session_hdr
+                && let Err(err) =
+                    state
+                        .mcp_sessions
+                        .touch(sid, &agent.agent_id, settings.session_ttl_minutes)
+            {
+                return mcp_http_error(err);
+            }
+            (StatusCode::OK, Json(jsonrpc_ok(rpc_id, json!({})))).into_response()
+        }
+        "tools/list" => {
+            if let Some(ref sid) = session_hdr
+                && let Err(err) =
+                    state
+                        .mcp_sessions
+                        .touch(sid, &agent.agent_id, settings.session_ttl_minutes)
+            {
+                return mcp_http_error(err);
+            }
+            let tools = mcp_tool_definitions();
+            (
+                StatusCode::OK,
+                Json(jsonrpc_ok(rpc_id, json!({ "tools": tools }))),
+            )
+                .into_response()
+        }
+        "tools/call" => {
+            if let Some(ref sid) = session_hdr
+                && let Err(err) =
+                    state
+                        .mcp_sessions
+                        .touch(sid, &agent.agent_id, settings.session_ttl_minutes)
+            {
+                return mcp_http_error(err);
+            }
+
+            let tool_name = req
+                .params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let args = req
+                .params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+
+            let req_key = rpc_id_key(&rpc_id);
+            let cancel = CancellationToken::new();
+            state
+                .mcp_inflight
+                .lock()
+                .await
+                .insert(req_key.clone(), cancel.clone());
+
+            let outcome = dispatch_mcp_tool(
+                &state,
+                &agent,
+                &settings,
+                tool_name,
+                &args,
+                &req_key,
+                cancel,
+            )
+            .await;
+            state.mcp_inflight.lock().await.remove(&req_key);
+
+            let tool_result = match outcome {
+                Ok(structured) => {
+                    // Strict null-preserving JSON serialization
+                    let text = serde_json::to_string(&structured).unwrap_or_else(|_| "{}".into());
+                    json!({
+                        "content": [{ "type": "text", "text": text }],
+                        "structuredContent": structured,
+                        "isError": false,
+                    })
+                }
+                Err(err) => {
+                    json!({
+                        "content": [{ "type": "text", "text": err.to_mcp_message() }],
+                        "isError": true,
+                    })
+                }
+            };
+            (StatusCode::OK, Json(jsonrpc_ok(rpc_id, tool_result))).into_response()
+        }
+        other => (
+            StatusCode::OK,
+            Json(jsonrpc_error(
+                rpc_id,
+                -32601,
+                format!("Unsupported MCP method: {other}"),
+            )),
+        )
+            .into_response(),
+    }
+}
+
+fn rpc_id_key(id: &Value) -> String {
+    match id {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => uuid::Uuid::new_v4().to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Access Control & Resource Limit Helpers
+// ---------------------------------------------------------------------------
+
+fn agent_access_level(agent: &McpAgentRecord, connection_id: i64) -> ZqlResult<McpAccessLevel> {
+    agent
+        .connections
+        .iter()
+        .find(|g| g.connection_id == connection_id)
+        .map(|g| g.access_level)
+        .ok_or_else(|| {
+            ZqlError::forbidden(
+                ErrorCode::ConnectionAccessDenied,
+                format!(
+                    "MCP 代理「{}」未获授权访问连接 #{connection_id}。",
+                    agent.agent_id
+                ),
+            )
+        })
+}
+
+fn require_connection_level(
+    state: &ServerState,
+    agent: &McpAgentRecord,
+    connection_id: i64,
+    required: McpAccessLevel,
+) -> ZqlResult<zql_core::ConnectionProfile> {
+    let granted = agent_access_level(agent, connection_id)?;
+    if granted < required {
+        return Err(ZqlError::forbidden(
+            ErrorCode::ConnectionAccessDenied,
+            format!(
+                "MCP 代理「{}」对连接 #{connection_id} 的权限为 {:?}，需要 {:?}。",
+                agent.agent_id, granted, required
+            ),
+        ));
+    }
+    let profile = state.services.engine.get_connection(connection_id)?;
+    if profile.environment == Environment::Prod && !agent.allow_production {
+        return Err(ZqlError::forbidden(
+            ErrorCode::ProductionAccessDenied,
+            format!(
+                "MCP 代理「{}」禁止访问生产环境连接「{}」。",
+                agent.agent_id, profile.name
+            ),
+        ));
+    }
+    Ok(profile)
+}
+
+fn require_connection_management(agent: &McpAgentRecord) -> ZqlResult<()> {
+    if !agent.allow_connection_management {
+        return Err(ZqlError::forbidden(
+            ErrorCode::ConnectionManagementDenied,
+            format!("MCP 代理「{}」未开启连接管理权限。", agent.agent_id),
+        ));
+    }
+    Ok(())
+}
+
+fn check_sql_len(sql: &str, settings: &McpSettings) -> ZqlResult<()> {
+    let max_chars = settings.max_sql_chars.max(1) as usize;
+    if sql.chars().count() > max_chars {
+        return Err(ZqlError::bad_request(format!(
+            "SQL 长度超过 MCP 限制（上限 {max_chars} 字符）。"
+        )));
+    }
+    Ok(())
+}
+
+fn arg_i64(args: &Value, key: &str) -> ZqlResult<i64> {
+    args.get(key)
+        .and_then(Value::as_i64)
+        .ok_or_else(|| ZqlError::bad_request(format!("缺少必填整数字段 `{key}`。")))
+}
+
+fn arg_str<'a>(args: &'a Value, key: &str) -> ZqlResult<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ZqlError::bad_request(format!("缺少必填字符串字段 `{key}`。")))
+}
+
+fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn opt_usize(args: &Value, key: &str) -> Option<usize> {
+    args.get(key)
+        .and_then(Value::as_u64)
+        .map(|v| v as usize)
+}
+
+fn opt_bool(args: &Value, key: &str) -> Option<bool> {
+    args.get(key).and_then(Value::as_bool)
+}
+
+/// Apply MCP `max_result_cells`, `max_cell_text_chars`, and `max_result_text_chars` caps.
+/// Preserves explicit `null` values verbatim.
+fn apply_mcp_result_limits(
+    rows: &[Vec<CellValue>],
+    col_count: usize,
+    settings: &McpSettings,
+) -> (Vec<Vec<Value>>, bool, Option<String>) {
+    let max_cells = settings.max_result_cells.max(1) as usize;
+    let max_cell_chars = settings.max_cell_text_chars.max(1) as usize;
+    let max_text_chars = settings.max_result_text_chars.max(1) as usize;
+
+    let mut out_rows = Vec::with_capacity(rows.len());
+    let mut cell_total = 0usize;
+    let mut char_total = 0usize;
+    let mut truncated = false;
+    let mut reason: Option<String> = None;
+
+    for row in rows {
+        if col_count > 0 && cell_total + col_count > max_cells {
+            truncated = true;
+            reason = Some(format!("达到 MCP 单元格上限 ({max_cells})"));
+            break;
+        }
+        let mut json_row = Vec::with_capacity(row.len());
+        let mut row_chars = 0usize;
+        for cell in row {
+            let v = match cell {
+                CellValue::Null => Value::Null,
+                CellValue::Bool(b) => {
+                    row_chars += if *b { 4 } else { 5 };
+                    Value::Bool(*b)
+                }
+                CellValue::Int(n) => {
+                    row_chars += n.to_string().len();
+                    json!(n)
+                }
+                CellValue::Float(f) => {
+                    row_chars += f.to_string().len();
+                    json!(f)
+                }
+                CellValue::String(s) => {
+                    if s.chars().count() > max_cell_chars {
+                        let clipped: String = s.chars().take(max_cell_chars).collect();
+                        row_chars += clipped.len();
+                        truncated = true;
+                        if reason.is_none() {
+                            reason = Some(format!("部分单元格超过上限 ({max_cell_chars} 字符) 已截断"));
+                        }
+                        Value::String(clipped)
+                    } else {
+                        row_chars += s.len();
+                        Value::String(s.clone())
+                    }
+                }
+            };
+            json_row.push(v);
+        }
+        if char_total + row_chars > max_text_chars && !out_rows.is_empty() {
+            truncated = true;
+            reason = Some(format!("达到 MCP 结果文本上限 ({max_text_chars} 字符)"));
+            break;
+        }
+        char_total += row_chars;
+        cell_total += row.len().max(col_count);
+        out_rows.push(json_row);
+    }
+
+    (out_rows, truncated, reason)
+}
+
+// ---------------------------------------------------------------------------
+// Dispatcher for All 20 MCP Tools (Strict Null-Preserving Responses)
+// ---------------------------------------------------------------------------
+
+async fn dispatch_mcp_tool(
+    state: &ServerState,
+    agent: &McpAgentRecord,
+    settings: &McpSettings,
+    tool: &str,
+    args: &Value,
+    exec_id: &str,
+    cancel: CancellationToken,
+) -> ZqlResult<Value> {
+    match tool {
+        // 1. db_list_connections
+        "db_list_connections" => {
+            let all = state.services.engine.list_connections()?;
+            let mut items = Vec::new();
+            for c in all {
+                let Some(grant) = agent.connections.iter().find(|g| g.connection_id == c.id) else {
+                    continue;
+                };
+                if c.environment == Environment::Prod && !agent.allow_production {
+                    continue;
+                }
+                items.push(json!({
+                    "connectionId": c.id,
+                    "name": c.name,
+                    "dbType": c.db_type,
+                    "environment": c.environment,
+                    "readonly": c.readonly,
+                    "accessLevel": grant.access_level,
+                    "defaultSchema": c.default_schema,
+                    "groupName": c.group_name,
+                    "description": c.description,
+                }));
+            }
+            Ok(json!({
+                "agentId": agent.agent_id,
+                "allowProduction": agent.allow_production,
+                "allowConnectionManagement": agent.allow_connection_management,
+                "connections": items,
+                "total": items.len(),
+            }))
+        }
+
+        // 2. db_list_namespaces
+        "db_list_namespaces" => {
+            let conn_id = arg_i64(args, "connectionId")?;
+            let profile = require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
+            let mut ns = state.services.engine.metadata.list_namespaces(conn_id).await?;
+            if let Some(kw) = opt_str(args, "keyword") {
+                let kwl = kw.to_lowercase();
+                ns.retain(|n| n.to_lowercase().contains(&kwl));
+            }
+            let total = ns.len();
+            let page = opt_usize(args, "page").unwrap_or(0);
+            let page_size = opt_usize(args, "pageSize")
+                .unwrap_or(settings.metadata_page_size.max(1) as usize)
+                .clamp(1, settings.max_metadata_page_size.max(1) as usize);
+            let start = page.saturating_mul(page_size);
+            let items: Vec<String> = ns.into_iter().skip(start).take(page_size).collect();
+            let has_more = start + items.len() < total;
+            Ok(json!({
+                "connectionId": conn_id,
+                "currentSchema": profile.default_schema,
+                "namespaces": items,
+                "total": total,
+                "page": page,
+                "pageSize": page_size,
+                "hasMore": has_more,
+            }))
+        }
+
+        // 3. db_search_objects
+        "db_search_objects" => {
+            let conn_id = arg_i64(args, "connectionId")?;
+            require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
+            let schema = opt_str(args, "schemaName");
+            let keyword = opt_str(args, "keyword");
+            let page = opt_usize(args, "page").unwrap_or(0);
+            let page_size = opt_usize(args, "pageSize")
+                .unwrap_or(settings.metadata_page_size.max(1) as usize)
+                .clamp(1, settings.max_metadata_page_size.max(1) as usize);
+            let obj_page = state
+                .services
+                .engine
+                .metadata
+                .list_objects_page(conn_id, schema, keyword, None, page, page_size)
+                .await?;
+            let objects: Vec<Value> = obj_page
+                .items
+                .into_iter()
+                .map(|o| {
+                    json!({
+                        "schemaName": o.schema_name,
+                        "name": o.name,
+                        "type": o.object_type,
+                        "remarks": o.remarks,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "connectionId": conn_id,
+                "schemaName": obj_page.schema_name,
+                "keyword": keyword,
+                "objects": objects,
+                "total": obj_page.total,
+                "page": obj_page.page,
+                "pageSize": obj_page.page_size,
+                "hasMore": obj_page.has_more,
+            }))
+        }
+
+        // 4. db_describe_object
+        "db_describe_object" => {
+            let conn_id = arg_i64(args, "connectionId")?;
+            let object_name = arg_str(args, "objectName")?;
+            let schema_name = opt_str(args, "schemaName");
+            require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
+            let detail = state
+                .services
+                .engine
+                .metadata
+                .object_detail(conn_id, schema_name, object_name)
+                .await?;
+            Ok(json!({
+                "connectionId": conn_id,
+                "schemaName": detail.schema_name,
+                "name": detail.name,
+                "objectType": detail.object_type,
+                "remarks": detail.remarks,
+                "primaryKeys": detail.primary_keys,
+                "columns": detail.columns,
+                "indexes": detail.indexes,
+                "foreignKeys": detail.foreign_keys,
+                "incomingForeignKeys": detail.incoming_foreign_keys,
+                "structureVersion": detail.structure_version,
+            }))
+        }
+
+        // 5. db_get_object_ddl
+        "db_get_object_ddl" => {
+            let conn_id = arg_i64(args, "connectionId")?;
+            let object_name = arg_str(args, "objectName")?;
+            let schema_name = opt_str(args, "schemaName");
+            require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
+            let ddl = state
+                .services
+                .engine
+                .metadata
+                .object_ddl(conn_id, schema_name, object_name)
+                .await?;
+            Ok(json!({
+                "connectionId": conn_id,
+                "schemaName": schema_name,
+                "objectName": object_name,
+                "ddl": ddl,
+            }))
+        }
+
+        // 6. db_browse_table
+        "db_browse_table" => {
+            let conn_id = arg_i64(args, "connectionId")?;
+            let table_name = arg_str(args, "tableName")?;
+            let schema_name = opt_str(args, "schemaName").map(ToOwned::to_owned);
+            let cursor = opt_str(args, "cursor").map(ToOwned::to_owned);
+            require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
+
+            let page_size = opt_usize(args, "pageSize")
+                .unwrap_or(settings.table_page_size.max(1) as usize)
+                .clamp(1, settings.max_table_page_size.max(1) as usize);
+            let filters: Vec<TableFilterRule> = args
+                .get("filters")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let sorts: Vec<TableSortRule> = args
+                .get("sorts")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+
+            let page = state
+                .services
+                .engine
+                .data_edit
+                .browse_table(&TableDataRequest {
+                    connection_id: conn_id,
+                    schema_name,
+                    table_name: table_name.to_string(),
+                    page_size: Some(page_size),
+                    cursor,
+                    offset: None,
+                    query: TableQuery {
+                        filters,
+                        sorts,
+                        filter_logic: zql_core::FilterLogic::And,
+                    },
+                    actor: Some(format!("mcp:{}", agent.agent_id)),
+                })
+                .await?;
+
+            let (rows, clipped, reason) =
+                apply_mcp_result_limits(&page.rows, page.columns.len(), settings);
+            Ok(json!({
+                "connectionId": conn_id,
+                "schemaName": page.schema_name,
+                "tableName": page.table_name,
+                "columns": page.columns,
+                "rows": rows,
+                "primaryKeys": page.primary_keys,
+                "nextCursor": page.next_cursor,
+                "prevCursor": page.prev_cursor,
+                "hasMore": page.has_more,
+                "truncated": clipped,
+                "truncationReason": reason,
+                "elapsedMs": page.elapsed_ms,
+            }))
+        }
+
+        // 7. db_query
+        "db_query" => {
+            let conn_id = arg_i64(args, "connectionId")?;
+            let query = arg_str(args, "query")?;
+            check_sql_len(query, settings)?;
+            let profile = require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
+            let schema_name = opt_str(args, "schemaName").map(ToOwned::to_owned);
+            let max_rows = opt_usize(args, "maxRows")
+                .unwrap_or(settings.default_query_rows.max(1) as usize)
+                .clamp(1, settings.max_query_rows.max(1) as usize);
+            let offset = opt_usize(args, "offset").unwrap_or(0);
+            let prod_confirm = if profile.environment == Environment::Prod && agent.allow_production {
+                Some(profile.name.clone())
+            } else {
+                None
+            };
+
+            let res = if offset > 0 {
+                state
+                    .services
+                    .engine
+                    .sql
+                    .query_page(&SqlPageRequest {
+                        connection_id: conn_id,
+                        sql: query.to_string(),
+                        schema_name,
+                        offset,
+                        page_size: max_rows,
+                        query: TableQuery::default(),
+                        params: None,
+                        execution_id: Some(exec_id.to_string()),
+                        production_confirmation: prod_confirm,
+                        actor: Some(format!("mcp:{}", agent.agent_id)),
+                    })
+                    .await?
+            } else {
+                state
+                    .services
+                    .engine
+                    .sql
+                    .execute(
+                        &SqlExecuteRequest {
+                            connection_id: conn_id,
+                            sql: query.to_string(),
+                            schema_name,
+                            max_rows: Some(max_rows),
+                            timeout_secs: Some(settings.query_timeout_seconds.max(1) as u64),
+                            execution_id: Some(exec_id.to_string()),
+                            params: None,
+                            production_confirmation: prod_confirm,
+                            unscoped_mutation_confirmed: false,
+                            actor: Some(format!("mcp:{}", agent.agent_id)),
+                        },
+                        true,
+                    )
+                    .await?
+            };
+
+            let (rows, clipped, reason) =
+                apply_mcp_result_limits(&res.rows, res.columns.len(), settings);
+            Ok(json!({
+                "connectionId": conn_id,
+                "columns": res.columns,
+                "rows": rows,
+                "rowCount": rows.len(),
+                "offset": res.offset,
+                "maxRows": max_rows,
+                "hasMore": res.has_more,
+                "truncated": clipped || res.has_more,
+                "truncationReason": reason,
+                "elapsedMs": res.elapsed_ms,
+                "warnings": res.warnings,
+            }))
+        }
+
+        // 8. db_explain
+        "db_explain" => {
+            let conn_id = arg_i64(args, "connectionId")?;
+            let query = arg_str(args, "query")?;
+            check_sql_len(query, settings)?;
+            let profile = require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
+            let prod_confirm = if profile.environment == Environment::Prod && agent.allow_production {
+                Some(profile.name.clone())
+            } else {
+                None
+            };
+            let explain = state
+                .services
+                .engine
+                .sql
+                .explain(&SqlExecuteRequest {
+                    connection_id: conn_id,
+                    sql: query.to_string(),
+                    schema_name: opt_str(args, "schemaName").map(ToOwned::to_owned),
+                    max_rows: Some(settings.max_query_rows.max(1) as usize),
+                    timeout_secs: Some(settings.query_timeout_seconds.max(1) as u64),
+                    execution_id: Some(exec_id.to_string()),
+                    params: None,
+                    production_confirmation: prod_confirm,
+                    unscoped_mutation_confirmed: false,
+                    actor: Some(format!("mcp:{}", agent.agent_id)),
+                })
+                .await?;
+            let (rows, clipped, reason) = apply_mcp_result_limits(
+                &explain.result.rows,
+                explain.result.columns.len(),
+                settings,
+            );
+            Ok(json!({
+                "connectionId": conn_id,
+                "columns": explain.result.columns,
+                "rows": rows,
+                "insights": explain.insights,
+                "truncated": clipped,
+                "truncationReason": reason,
+                "elapsedMs": explain.result.elapsed_ms,
+            }))
+        }
+
+        // 9. db_export_query
+        "db_export_query" => {
+            let conn_id = arg_i64(args, "connectionId")?;
+            let query = arg_str(args, "query")?;
+            let fmt_raw = arg_str(args, "format")?;
+            check_sql_len(query, settings)?;
+            let format = parse_export_format(fmt_raw)?;
+            let profile = require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
+            let max_rows = opt_usize(args, "maxRows")
+                .unwrap_or(settings.default_query_rows.max(1) as usize)
+                .clamp(1, settings.max_query_rows.max(1) as usize);
+            let prod_confirm = if profile.environment == Environment::Prod && agent.allow_production {
+                Some(profile.name.clone())
+            } else {
+                None
+            };
+
+            let artifact = state
+                .services
+                .engine
+                .data_edit
+                .export_query(&QueryExportRequest {
+                    connection_id: conn_id,
+                    schema_name: opt_str(args, "schemaName").map(ToOwned::to_owned),
+                    sql: query.to_string(),
+                    format,
+                    target_table: opt_str(args, "targetTableName").map(ToOwned::to_owned),
+                    csv_bom: false,
+                    max_rows: Some(max_rows),
+                    production_confirmation: prod_confirm,
+                    actor: Some(format!("mcp:{}", agent.agent_id)),
+                })
+                .await?;
+
+            let max_bytes = (settings.export_max_kilobytes.max(1) as usize) * 1024;
+            if artifact.bytes.len() > max_bytes {
+                return Err(ZqlError::bad_request(format!(
+                    "导出结果大小（{} 字节）超过 MCP 上限（{} KB）。",
+                    artifact.bytes.len(),
+                    settings.export_max_kilobytes
+                )));
+            }
+
+            let is_binary = format == zql_core::ExportFormat::Xlsx;
+            let (content, encoding) = if is_binary {
+                (BASE64.encode(&artifact.bytes), "base64")
+            } else {
+                (
+                    String::from_utf8_lossy(&artifact.bytes).into_owned(),
+                    "utf-8",
+                )
+            };
+
+            Ok(json!({
+                "connectionId": conn_id,
+                "format": format,
+                "fileName": artifact.file_name,
+                "contentType": artifact.content_type,
+                "encoding": encoding,
+                "byteLength": artifact.bytes.len(),
+                "rowCount": artifact.row_count,
+                "content": content,
+            }))
+        }
+
+        // 10. db_list_schema_objects
+        "db_list_schema_objects" => {
+            let conn_id = arg_i64(args, "connectionId")?;
+            let kind_raw = arg_str(args, "kind")?;
+            let kind = parse_schema_object_kind(kind_raw)?;
+            require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
+
+            let schema = opt_str(args, "schemaName");
+            let keyword = opt_str(args, "keyword");
+            let status_filter = opt_str(args, "statusFilter");
+            let all = state
+                .services
+                .engine
+                .schema_objects
+                .list(conn_id, kind, schema, keyword, status_filter)
+                .await?;
+            let total = all.len();
+            let page = opt_usize(args, "page").unwrap_or(0);
+            let page_size = opt_usize(args, "pageSize")
+                .unwrap_or(settings.metadata_page_size.max(1) as usize)
+                .clamp(1, settings.max_metadata_page_size.max(1) as usize);
+            let start = page.saturating_mul(page_size);
+            let items: Vec<_> = all.into_iter().skip(start).take(page_size).collect();
+            let has_more = start + items.len() < total;
+            Ok(json!({
+                "connectionId": conn_id,
+                "kind": kind,
+                "schemaName": schema,
+                "items": items,
+                "total": total,
+                "page": page,
+                "pageSize": page_size,
+                "hasMore": has_more,
+            }))
+        }
+
+        // 11. db_get_schema_object
+        "db_get_schema_object" => {
+            let conn_id = arg_i64(args, "connectionId")?;
+            let object_key = arg_str(args, "objectKey")?;
+            require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
+
+            let (kind, schema_opt, name) = parse_object_key(object_key)?;
+            let detail = state
+                .services
+                .engine
+                .schema_objects
+                .detail(conn_id, kind, schema_opt.as_deref(), &name)
+                .await?;
+
+            let source_version = format!("{:x}", Sha256::digest(detail.source.as_bytes()));
+            if let Some(expected) = opt_str(args, "expectedSourceVersion")
+                && expected != source_version
+            {
+                return Err(ZqlError::conflict(
+                    ErrorCode::StaleSchemaObject,
+                    "对象源码版本已发生变化，请重新读取后再操作。",
+                ));
+            }
+
+            let chars: Vec<char> = detail.source.chars().collect();
+            let total_chars = chars.len();
+            let offset = opt_usize(args, "sourceOffset").unwrap_or(0).min(total_chars);
+            let max_chars = opt_usize(args, "sourceMaxChars")
+                .unwrap_or(settings.max_result_text_chars.max(1) as usize)
+                .clamp(1, settings.max_result_text_chars.max(1) as usize);
+            let slice: String = chars.iter().skip(offset).take(max_chars).collect();
+            let has_more = offset + slice.chars().count() < total_chars;
+
+            Ok(json!({
+                "connectionId": conn_id,
+                "objectKey": object_key,
+                "kind": detail.kind,
+                "schemaName": detail.schema_name,
+                "name": detail.name,
+                "source": slice,
+                "sourceOffset": offset,
+                "sourceTotalChars": total_chars,
+                "sourceHasMore": has_more,
+                "sourceVersion": source_version,
+                "compilationErrors": detail.compilation_errors,
+                "dependencies": detail.dependencies,
+            }))
+        }
+
+        // 12. db_execute
+        "db_execute" => {
+            let conn_id = arg_i64(args, "connectionId")?;
+            let statement = arg_str(args, "statement")?;
+            check_sql_len(statement, settings)?;
+
+            let profile_probe = state.services.engine.get_connection(conn_id)?;
+            let classified = SqlClassifier::classify(statement, profile_probe.db_type);
+            let needed = match classified.kind {
+                StatementKind::Query => McpAccessLevel::ReadOnly,
+                StatementKind::Mutation => McpAccessLevel::DataWrite,
+                StatementKind::Ddl | StatementKind::Unknown => McpAccessLevel::Full,
+            };
+            require_connection_level(state, agent, conn_id, needed)?;
+
+            let res = state
+                .services
+                .engine
+                .sql
+                .execute(
+                    &SqlExecuteRequest {
+                        connection_id: conn_id,
+                        sql: statement.to_string(),
+                        schema_name: opt_str(args, "schemaName").map(ToOwned::to_owned),
+                        max_rows: Some(settings.default_query_rows.max(1) as usize),
+                        timeout_secs: Some(settings.execute_timeout_seconds.max(1) as u64),
+                        execution_id: Some(exec_id.to_string()),
+                        params: None,
+                        production_confirmation: opt_str(args, "productionConfirmation")
+                            .map(ToOwned::to_owned),
+                        unscoped_mutation_confirmed: opt_bool(args, "unscopedMutationConfirmed")
+                            .unwrap_or(false),
+                        actor: Some(format!("mcp:{}", agent.agent_id)),
+                    },
+                    false,
+                )
+                .await?;
+
+            let (rows, clipped, reason) =
+                apply_mcp_result_limits(&res.rows, res.columns.len(), settings);
+            Ok(json!({
+                "connectionId": conn_id,
+                "columns": res.columns,
+                "rows": rows,
+                "affectedRows": res.affected_rows,
+                "elapsedMs": res.elapsed_ms,
+                "truncated": clipped || res.has_more,
+                "truncationReason": reason,
+                "warnings": res.warnings,
+                "compilationErrors": res.compilation_errors,
+            }))
+        }
+
+        // 13. db_execute_script
+        "db_execute_script" => {
+            let conn_id = arg_i64(args, "connectionId")?;
+            let script = arg_str(args, "script")?;
+            let tx_mode_raw = arg_str(args, "transactionMode")?;
+            let eof_raw = arg_str(args, "endOfFileAction")?;
+            check_sql_len(script, settings)?;
+
+            let profile_probe = state.services.engine.get_connection(conn_id)?;
+            let spans = SqlSplitter::split(script, profile_probe.db_type, None);
+            let mut needed = McpAccessLevel::DataWrite;
+            for sp in &spans {
+                let c = SqlClassifier::classify(&sp.sql, profile_probe.db_type);
+                if matches!(c.kind, StatementKind::Ddl | StatementKind::Unknown) {
+                    needed = McpAccessLevel::Full;
+                    break;
+                }
+            }
+            require_connection_level(state, agent, conn_id, needed)?;
+
+            let tx_mode = match tx_mode_raw.to_ascii_uppercase().as_str() {
+                "SCRIPT" => ScriptTransactionMode::Script,
+                "AUTOCOMMIT" => ScriptTransactionMode::Autocommit,
+                other => {
+                    return Err(ZqlError::bad_request(format!(
+                        "无效的 transactionMode「{other}」（支持 AUTOCOMMIT | SCRIPT）。"
+                    )));
+                }
+            };
+            let eof_action = match eof_raw.to_ascii_uppercase().as_str() {
+                "COMMIT" => ScriptEofAction::Commit,
+                "ROLLBACK" => ScriptEofAction::Rollback,
+                other => {
+                    return Err(ZqlError::bad_request(format!(
+                        "无效的 endOfFileAction「{other}」（支持 COMMIT | ROLLBACK）。"
+                    )));
+                }
+            };
+
+            let rec = spawn_background_script(
+                state,
+                BackgroundScriptSpec {
+                    connection_id: conn_id,
+                    sql: script.to_string(),
+                    delimiter: None,
+                    tx_mode,
+                    eof_action,
+                    on_error: "STOP".to_string(),
+                    prod_confirm: opt_str(args, "productionConfirmation").map(ToOwned::to_owned),
+                    unscoped_confirmed: opt_bool(args, "unscopedMutationConfirmed").unwrap_or(false),
+                    actor: format!("mcp:{}", agent.agent_id),
+                    owner_agent_id: Some(agent.agent_id.clone()),
+                },
+            )
+            .await?;
+
+            Ok(serialize_mcp_script_task(&rec))
+        }
+
+        // 14. db_list_script_tasks
+        "db_list_script_tasks" => {
+            let conn_id = arg_i64(args, "connectionId")?;
+            require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
+            let active_only = opt_bool(args, "activeOnly").unwrap_or(false);
+            let page = opt_usize(args, "page").unwrap_or(0);
+            let page_size = opt_usize(args, "pageSize")
+                .unwrap_or(settings.metadata_page_size.max(1) as usize)
+                .clamp(1, settings.max_metadata_page_size.max(1) as usize);
+
+            let mut all = state
+                .services
+                .store
+                .list_sql_file_executions(Some(conn_id), 1000)?;
+            if active_only {
+                all.retain(|r| r.status.eq_ignore_ascii_case("RUNNING") || r.status.eq_ignore_ascii_case("QUEUED"));
+            }
+            let total = all.len();
+            let start = page.saturating_mul(page_size);
+            let tasks: Vec<Value> = all
+                .iter()
+                .skip(start)
+                .take(page_size)
+                .map(serialize_mcp_script_task)
+                .collect();
+            let has_more = start + tasks.len() < total;
+            Ok(json!({
+                "connectionId": conn_id,
+                "tasks": tasks,
+                "total": total,
+                "page": page,
+                "pageSize": page_size,
+                "hasMore": has_more,
+            }))
+        }
+
+        // 15. db_script_status (supports long-poll waitSeconds 0..=60)
+        "db_script_status" => {
+            let task_id = arg_i64(args, "taskId")?;
+            let wait_secs = args
+                .get("waitSeconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(60);
+
+            let mut rec = state.services.store.get_sql_file_execution(task_id)?;
+            require_connection_level(state, agent, rec.connection_id, McpAccessLevel::ReadOnly)?;
+
+            if wait_secs > 0 && !is_script_terminal(&rec.status) {
+                let deadline = Instant::now() + Duration::from_secs(wait_secs);
+                while !is_script_terminal(&rec.status) && Instant::now() < deadline {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                        _ = cancel.cancelled() => {
+                            return Err(ZqlError::new(
+                                409,
+                                ErrorCode::SqlCancelled,
+                                "MCP 脚本状态轮询已被取消。",
+                            ));
+                        }
+                    }
+                    rec = state.services.store.get_sql_file_execution(task_id)?;
+                }
+            }
+            Ok(serialize_mcp_script_task(&rec))
+        }
+
+        // 16. db_cancel_script
+        "db_cancel_script" => {
+            let task_id = arg_i64(args, "taskId")?;
+            let mut rec = state.services.store.get_sql_file_execution(task_id)?;
+            require_connection_level(state, agent, rec.connection_id, McpAccessLevel::DataWrite)?;
+            if rec.owner_agent_id.as_deref() != Some(agent.agent_id.as_str()) {
+                return Err(ZqlError::forbidden(
+                    ErrorCode::AccessDenied,
+                    format!(
+                        "MCP 代理「{}」无权取消非本代理提交的脚本任务 #{task_id}。",
+                        agent.agent_id
+                    ),
+                ));
+            }
+            let mapped_op = state
+                .script_op_ids
+                .read()
+                .ok()
+                .and_then(|g| g.get(&task_id).cloned());
+            if let Some(op_id) = mapped_op {
+                let _ = state.services.ops.coordinator.cancel(&op_id).await;
+            }
+            let _ = state
+                .services
+                .ops
+                .coordinator
+                .cancel(&format!("script:{task_id}"))
+                .await;
+            rec.cancel_requested = true;
+            if rec.status == "RUNNING" {
+                rec.status = "CANCELLED".into();
+                rec.phase = Some("CANCELLED".into());
+                rec.finished_at = Some(chrono::Utc::now().to_rfc3339());
+            }
+            let _ = state.services.store.update_sql_file_execution(&rec);
+            Ok(serialize_mcp_script_task(&rec))
+        }
+
+        // 17. db_test_connection
+        "db_test_connection" => {
+            require_connection_management(agent)?;
+            let resp = if let Some(conn_id) = args.get("connectionId").and_then(Value::as_i64) {
+                let profile = state.services.engine.get_connection(conn_id)?;
+                if profile.environment == Environment::Prod && !agent.allow_production {
+                    return Err(ZqlError::forbidden(
+                        ErrorCode::ProductionAccessDenied,
+                        "禁止测试未授权的生产连接。",
+                    ));
+                }
+                state.services.engine.test_saved_connection(conn_id).await?
+            } else {
+                let jdbc_url = arg_str(args, "jdbcUrl")?;
+                let db_type = match opt_str(args, "dbType") {
+                    Some(raw) => DbType::from_str(raw)
+                        .map_err(|_| ZqlError::bad_request(format!("不支持的 dbType「{raw}」。")))?,
+                    None => infer_db_type_from_url(jdbc_url),
+                };
+                let env_val = opt_str(args, "environment")
+                    .map(parse_env)
+                    .transpose()?
+                    .unwrap_or(Environment::Dev);
+                if env_val == Environment::Prod && !agent.allow_production {
+                    return Err(ZqlError::forbidden(
+                        ErrorCode::ProductionAccessDenied,
+                        "当前 MCP 代理禁止操作生产环境连接。",
+                    ));
+                }
+                state
+                    .services
+                    .engine
+                    .test_draft_connection(&TestConnectionRequest {
+                        db_type,
+                        jdbc_url: jdbc_url.to_string(),
+                        username: opt_str(args, "username").unwrap_or("").to_string(),
+                        password: opt_str(args, "password").map(ToOwned::to_owned),
+                        ssh: None,
+                    })
+                    .await
+            };
+
+            Ok(json!({
+                "ok": resp.ok,
+                "elapsedMs": resp.elapsed_ms,
+                "message": resp.message,
+                "serverInfo": resp.server_info,
+            }))
+        }
+
+        // 18. db_create_connection
+        "db_create_connection" => {
+            require_connection_management(agent)?;
+            let name = arg_str(args, "name")?;
+            let db_type_raw = arg_str(args, "dbType")?;
+            let jdbc_url = arg_str(args, "jdbcUrl")?;
+            let db_type = DbType::from_str(db_type_raw)
+                .map_err(|_| ZqlError::bad_request(format!("不支持的 dbType「{db_type_raw}」。")))?;
+            let environment = opt_str(args, "environment")
+                .map(parse_env)
+                .transpose()?
+                .unwrap_or(Environment::Dev);
+            if environment == Environment::Prod {
+                if !agent.allow_production {
+                    return Err(ZqlError::forbidden(
+                        ErrorCode::ProductionAccessDenied,
+                        "当前 MCP 代理禁止创建生产环境连接。",
+                    ));
+                }
+                let confirm = opt_str(args, "productionConfirmation");
+                if confirm != Some(name) {
+                    return Err(ZqlError::conflict(
+                        ErrorCode::ProductionConfirmationRequired,
+                        format!("创建生产连接「{name}」需要传入 productionConfirmation=\"{name}\"。"),
+                    )
+                    .with_confirmation_text(name));
+                }
+            }
+            let readonly = opt_bool(args, "readonly").unwrap_or(true);
+            let auto_grant = opt_bool(args, "autoGrant").unwrap_or(true);
+
+            let created = state.services.engine.create_connection(
+                &ConnectionRequest {
+                    name: name.to_string(),
+                    db_type,
+                    jdbc_url: jdbc_url.to_string(),
+                    username: opt_str(args, "username").unwrap_or("").to_string(),
+                    password: opt_str(args, "password").map(ToOwned::to_owned),
+                    environment,
+                    readonly,
+                    group_name: opt_str(args, "groupName").map(ToOwned::to_owned),
+                    tags: opt_str(args, "tags").map(ToOwned::to_owned),
+                    default_schema: opt_str(args, "defaultSchema").map(ToOwned::to_owned),
+                    init_sql: None,
+                    description: opt_str(args, "description").map(ToOwned::to_owned),
+                    ssh: None,
+                },
+                &format!("mcp:{}", agent.agent_id),
+            )?;
+
+            if auto_grant {
+                let mut grants: Vec<(i64, McpAccessLevel)> = agent
+                    .connections
+                    .iter()
+                    .map(|g| (g.connection_id, g.access_level))
+                    .collect();
+                let level = if readonly {
+                    McpAccessLevel::ReadOnly
+                } else {
+                    McpAccessLevel::Full
+                };
+                grants.push((created.id, level));
+                let _ = state
+                    .services
+                    .store
+                    .set_mcp_agent_connections(&agent.agent_id, &grants);
+            }
+
+            Ok(json!({
+                "connectionId": created.id,
+                "name": created.name,
+                "dbType": created.db_type,
+                "jdbcUrl": created.jdbc_url,
+                "environment": created.environment,
+                "readonly": created.readonly,
+                "defaultSchema": created.default_schema,
+                "groupName": created.group_name,
+                "description": created.description,
+                "autoGranted": auto_grant,
+            }))
+        }
+
+        // 19. db_update_connection
+        "db_update_connection" => {
+            require_connection_management(agent)?;
+            let conn_id = arg_i64(args, "connectionId")?;
+            let existing = state.services.engine.get_connection(conn_id)?;
+            let next_env = opt_str(args, "environment")
+                .map(parse_env)
+                .transpose()?
+                .unwrap_or(existing.environment);
+            let next_name = opt_str(args, "name")
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| existing.name.clone());
+            if existing.environment == Environment::Prod || next_env == Environment::Prod {
+                if !agent.allow_production {
+                    return Err(ZqlError::forbidden(
+                        ErrorCode::ProductionAccessDenied,
+                        "当前 MCP 代理禁止修改生产环境连接。",
+                    ));
+                }
+                let confirm = opt_str(args, "productionConfirmation");
+                if existing.environment == Environment::Prod {
+                    ExecutionGuard::check_production(&existing, confirm)?;
+                }
+                if next_env == Environment::Prod && confirm != Some(next_name.as_str()) {
+                    return Err(ZqlError::conflict(
+                        ErrorCode::ProductionConfirmationRequired,
+                        format!(
+                            "修改或提升为生产连接「{next_name}」需要传入 productionConfirmation=\"{next_name}\"。"
+                        ),
+                    )
+                    .with_confirmation_text(&next_name));
+                }
+            }
+
+            let next_db_type = match opt_str(args, "dbType") {
+                Some(raw) => DbType::from_str(raw)
+                    .map_err(|_| ZqlError::bad_request(format!("不支持的 dbType「{raw}」。")))?,
+                None => existing.db_type,
+            };
+
+            let preserved_tags = if existing.tags.is_empty() {
+                None
+            } else {
+                Some(existing.tags.join(","))
+            };
+            let req = ConnectionRequest {
+                name: next_name,
+                db_type: next_db_type,
+                jdbc_url: opt_str(args, "jdbcUrl")
+                    .map(ToOwned::to_owned)
+                    .unwrap_or(existing.jdbc_url),
+                username: opt_str(args, "username")
+                    .map(ToOwned::to_owned)
+                    .unwrap_or(existing.username),
+                password: opt_str(args, "password").map(ToOwned::to_owned),
+                environment: next_env,
+                readonly: opt_bool(args, "readonly").unwrap_or(existing.readonly),
+                group_name: opt_str(args, "groupName")
+                    .map(ToOwned::to_owned)
+                    .or(existing.group_name),
+                tags: opt_str(args, "tags")
+                    .map(ToOwned::to_owned)
+                    .or(preserved_tags),
+                default_schema: opt_str(args, "defaultSchema")
+                    .map(ToOwned::to_owned)
+                    .or(existing.default_schema),
+                init_sql: existing.init_sql,
+                description: opt_str(args, "description")
+                    .map(ToOwned::to_owned)
+                    .or(existing.description),
+                ssh: None,
+            };
+
+            let updated = state
+                .services
+                .engine
+                .update_connection(conn_id, &req, &format!("mcp:{}", agent.agent_id))
+                .await?;
+            Ok(json!({
+                "connectionId": updated.id,
+                "name": updated.name,
+                "dbType": updated.db_type,
+                "jdbcUrl": updated.jdbc_url,
+                "environment": updated.environment,
+                "readonly": updated.readonly,
+                "defaultSchema": updated.default_schema,
+                "groupName": updated.group_name,
+                "description": updated.description,
+            }))
+        }
+
+        // 20. db_delete_connection
+        "db_delete_connection" => {
+            require_connection_management(agent)?;
+            let conn_id = arg_i64(args, "connectionId")?;
+            let confirm_name = arg_str(args, "confirmName")?;
+            let existing = state.services.engine.get_connection(conn_id)?;
+            if existing.environment == Environment::Prod && !agent.allow_production {
+                return Err(ZqlError::forbidden(
+                    ErrorCode::ProductionAccessDenied,
+                    "当前 MCP 代理禁止删除生产环境连接。",
+                ));
+            }
+            if confirm_name != existing.name {
+                return Err(ZqlError::conflict(
+                    ErrorCode::DeleteConfirmationRequired,
+                    format!(
+                        "删除连接需要 confirmName 与连接名「{}」完全一致。",
+                        existing.name
+                    ),
+                )
+                .with_confirmation_text(&existing.name));
+            }
+            state
+                .services
+                .engine
+                .delete_connection(conn_id, false, &format!("mcp:{}", agent.agent_id))
+                .await?;
+            Ok(json!({
+                "deleted": true,
+                "connectionId": conn_id,
+                "name": existing.name,
+            }))
+        }
+
+        unknown => Err(ZqlError::not_found(
+            ErrorCode::NotFound,
+            format!("未知的 MCP 工具「{unknown}」。"),
+        )),
+    }
+}
+
+fn serialize_mcp_script_task(r: &SqlFileExecutionRecord) -> Value {
+    json!({
+        "taskId": r.id,
+        "connectionId": r.connection_id,
+        "connectionName": r.connection_name,
+        "status": r.status,
+        "phase": r.phase,
+        "transactionMode": r.transaction_mode,
+        "endOfFileAction": r.end_of_file_action,
+        "statementTotal": r.statement_total,
+        "statementDone": r.statement_done,
+        "failedStartLine": r.failed_start_line,
+        "failedEndLine": r.failed_end_line,
+        "failedSql": r.failed_sql,
+        "message": r.message,
+        "cancelRequested": r.cancel_requested,
+        "startedAt": r.started_at,
+        "finishedAt": r.finished_at,
+    })
+}
+
+fn is_script_terminal(status: &str) -> bool {
+    matches!(
+        status.to_ascii_uppercase().as_str(),
+        "SUCCESS" | "COMPLETED" | "FAILED" | "CANCELLED" | "PARTIAL_SUCCESS"
+    )
+}
+
+fn parse_schema_object_kind(raw: &str) -> ZqlResult<SchemaObjectKind> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "VIEW" => Ok(SchemaObjectKind::View),
+        "MATERIALIZED_VIEW" | "MATERIALIZEDVIEW" | "MATERIALIZED VIEW" => {
+            Ok(SchemaObjectKind::MaterializedView)
+        }
+        "SEQUENCE" => Ok(SchemaObjectKind::Sequence),
+        "TRIGGER" => Ok(SchemaObjectKind::Trigger),
+        "PROCEDURE" => Ok(SchemaObjectKind::Procedure),
+        "FUNCTION" => Ok(SchemaObjectKind::Function),
+        other => Err(ZqlError::new(
+            400,
+            ErrorCode::SchemaObjectKindUnsupported,
+            format!("不支持的对象类型「{other}」。"),
+        )),
+    }
+}
+
+fn parse_object_key(key: &str) -> ZqlResult<(SchemaObjectKind, Option<String>, String)> {
+    let parts: Vec<&str> = key.splitn(3, ':').collect();
+    if parts.len() != 3 || parts[2].trim().is_empty() {
+        return Err(ZqlError::bad_request(format!(
+            "无效的 objectKey「{key}」（格式应为 KIND:SCHEMA:NAME）。"
+        )));
+    }
+    let kind = parse_schema_object_kind(parts[0])?;
+    let schema = if parts[1].trim().is_empty() {
+        None
+    } else {
+        Some(parts[1].trim().to_string())
+    };
+    Ok((kind, schema, parts[2].trim().to_string()))
+}
+
+fn parse_env(raw: &str) -> ZqlResult<Environment> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "dev" | "development" => Ok(Environment::Dev),
+        "test" | "staging" => Ok(Environment::Test),
+        "prod" | "production" => Ok(Environment::Prod),
+        other => Err(ZqlError::bad_request(format!(
+            "无效的环境名称「{other}」（支持 dev | test | prod）。"
+        ))),
+    }
+}
+
+fn infer_db_type_from_url(url: &str) -> DbType {
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("sqlite") {
+        DbType::Sqlite
+    } else if lower.contains("postgresql") || lower.starts_with("postgres://") {
+        DbType::PostgreSql
+    } else if lower.contains("mariadb") {
+        DbType::MariaDb
+    } else if lower.contains("mysql") {
+        DbType::MySql
+    } else if lower.contains("sqlserver") {
+        DbType::SqlServer
+    } else if lower.contains("clickhouse") {
+        DbType::ClickHouse
+    } else if lower.contains("oracle") {
+        DbType::Oracle
+    } else if lower.contains(":dm:") {
+        DbType::Dameng
+    } else {
+        DbType::H2
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exact 20 MCP Tool Definitions (`tools/list`)
+// ---------------------------------------------------------------------------
+
+fn tool_def(name: &str, description: &str, required: &[&str], props: Value) -> Value {
+    let mut schema = Map::new();
+    schema.insert("type".into(), json!("object"));
+    schema.insert("properties".into(), props);
+    schema.insert("required".into(), json!(required));
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": Value::Object(schema),
+    })
+}
+
+/// Complete catalog of all 20 ZQL MCP tools matching `docs/ARCHITECTURE.md` §6.2.
+pub fn mcp_tool_definitions() -> Vec<Value> {
+    vec![
+        tool_def(
+            "db_list_connections",
+            "List database connections accessible to the authenticated MCP agent.",
+            &[],
+            json!({}),
+        ),
+        tool_def(
+            "db_list_namespaces",
+            "List schemas/catalogs in a database connection.",
+            &["connectionId"],
+            json!({
+                "connectionId": { "type": "integer" },
+                "keyword": { "type": "string" },
+                "page": { "type": "integer" },
+                "pageSize": { "type": "integer" }
+            }),
+        ),
+        tool_def(
+            "db_search_objects",
+            "Search or list tables and views in a database connection.",
+            &["connectionId"],
+            json!({
+                "connectionId": { "type": "integer" },
+                "schemaName": { "type": "string" },
+                "keyword": { "type": "string" },
+                "page": { "type": "integer" },
+                "pageSize": { "type": "integer" }
+            }),
+        ),
+        tool_def(
+            "db_describe_object",
+            "Inspect columns, primary keys, indexes, and foreign keys of a table or view.",
+            &["connectionId", "objectName"],
+            json!({
+                "connectionId": { "type": "integer" },
+                "objectName": { "type": "string" },
+                "schemaName": { "type": "string" }
+            }),
+        ),
+        tool_def(
+            "db_get_object_ddl",
+            "Retrieve native or synthesized DDL for a database object.",
+            &["connectionId", "objectName"],
+            json!({
+                "connectionId": { "type": "integer" },
+                "objectName": { "type": "string" },
+                "schemaName": { "type": "string" }
+            }),
+        ),
+        tool_def(
+            "db_browse_table",
+            "Browse table rows with cursor pagination, filters, and sorting.",
+            &["connectionId", "tableName"],
+            json!({
+                "connectionId": { "type": "integer" },
+                "tableName": { "type": "string" },
+                "schemaName": { "type": "string" },
+                "cursor": { "type": "string" },
+                "pageSize": { "type": "integer" },
+                "filters": { "type": "array" },
+                "sorts": { "type": "array" }
+            }),
+        ),
+        tool_def(
+            "db_query",
+            "Execute a read-only SQL query with server-enforced row and cell caps.",
+            &["connectionId", "query"],
+            json!({
+                "connectionId": { "type": "integer" },
+                "query": { "type": "string" },
+                "schemaName": { "type": "string" },
+                "maxRows": { "type": "integer" },
+                "offset": { "type": "integer" }
+            }),
+        ),
+        tool_def(
+            "db_explain",
+            "Run EXPLAIN on a read-only SQL query and return execution plan insights.",
+            &["connectionId", "query"],
+            json!({
+                "connectionId": { "type": "integer" },
+                "query": { "type": "string" },
+                "schemaName": { "type": "string" }
+            }),
+        ),
+        tool_def(
+            "db_export_query",
+            "Export a read-only SQL query result in csv, json, sql, xml, markdown, or xlsx format.",
+            &["connectionId", "query", "format"],
+            json!({
+                "connectionId": { "type": "integer" },
+                "query": { "type": "string" },
+                "format": { "type": "string" },
+                "schemaName": { "type": "string" },
+                "maxRows": { "type": "integer" },
+                "targetTableName": { "type": "string" }
+            }),
+        ),
+        tool_def(
+            "db_list_schema_objects",
+            "List programmable/schema objects (VIEW, MATERIALIZED_VIEW, SEQUENCE, TRIGGER, PROCEDURE, FUNCTION).",
+            &["connectionId", "kind"],
+            json!({
+                "connectionId": { "type": "integer" },
+                "kind": { "type": "string" },
+                "schemaName": { "type": "string" },
+                "keyword": { "type": "string" },
+                "statusFilter": { "type": "string" },
+                "page": { "type": "integer" },
+                "pageSize": { "type": "integer" }
+            }),
+        ),
+        tool_def(
+            "db_get_schema_object",
+            "Retrieve source code, compilation errors, and dependencies for a schema object.",
+            &["connectionId", "objectKey"],
+            json!({
+                "connectionId": { "type": "integer" },
+                "objectKey": { "type": "string" },
+                "sourceOffset": { "type": "integer" },
+                "sourceMaxChars": { "type": "integer" },
+                "expectedSourceVersion": { "type": "string" }
+            }),
+        ),
+        tool_def(
+            "db_execute",
+            "Execute a single DML or DDL statement (requires DATA_WRITE or FULL access).",
+            &["connectionId", "statement"],
+            json!({
+                "connectionId": { "type": "integer" },
+                "statement": { "type": "string" },
+                "schemaName": { "type": "string" },
+                "productionConfirmation": { "type": "string" },
+                "unscopedMutationConfirmed": { "type": "boolean" }
+            }),
+        ),
+        tool_def(
+            "db_execute_script",
+            "Submit a multi-statement background SQL script with AUTOCOMMIT or SCRIPT transaction mode.",
+            &["connectionId", "script", "transactionMode", "endOfFileAction"],
+            json!({
+                "connectionId": { "type": "integer" },
+                "script": { "type": "string" },
+                "transactionMode": { "type": "string" },
+                "endOfFileAction": { "type": "string" },
+                "productionConfirmation": { "type": "string" },
+                "unscopedMutationConfirmed": { "type": "boolean" }
+            }),
+        ),
+        tool_def(
+            "db_list_script_tasks",
+            "List background SQL script tasks for a connection.",
+            &["connectionId"],
+            json!({
+                "connectionId": { "type": "integer" },
+                "activeOnly": { "type": "boolean" },
+                "page": { "type": "integer" },
+                "pageSize": { "type": "integer" }
+            }),
+        ),
+        tool_def(
+            "db_script_status",
+            "Inspect background SQL script status with optional long-polling (waitSeconds <= 60).",
+            &["taskId"],
+            json!({
+                "taskId": { "type": "integer" },
+                "waitSeconds": { "type": "integer" }
+            }),
+        ),
+        tool_def(
+            "db_cancel_script",
+            "Request cancellation of a running background SQL script task.",
+            &["taskId"],
+            json!({
+                "taskId": { "type": "integer" }
+            }),
+        ),
+        tool_def(
+            "db_test_connection",
+            "Test a saved connection by connectionId or a draft connection by jdbcUrl.",
+            &[],
+            json!({
+                "connectionId": { "type": "integer" },
+                "dbType": { "type": "string" },
+                "jdbcUrl": { "type": "string" },
+                "username": { "type": "string" },
+                "password": { "type": "string" },
+                "environment": { "type": "string" }
+            }),
+        ),
+        tool_def(
+            "db_create_connection",
+            "Create a new database connection (requires allowConnectionManagement).",
+            &["name", "dbType", "jdbcUrl"],
+            json!({
+                "name": { "type": "string" },
+                "dbType": { "type": "string" },
+                "jdbcUrl": { "type": "string" },
+                "username": { "type": "string" },
+                "password": { "type": "string" },
+                "environment": { "type": "string" },
+                "readonly": { "type": "boolean" },
+                "groupName": { "type": "string" },
+                "tags": { "type": "string" },
+                "defaultSchema": { "type": "string" },
+                "description": { "type": "string" },
+                "autoGrant": { "type": "boolean" },
+                "productionConfirmation": { "type": "string" }
+            }),
+        ),
+        tool_def(
+            "db_update_connection",
+            "Update an existing database connection (requires allowConnectionManagement).",
+            &["connectionId"],
+            json!({
+                "connectionId": { "type": "integer" },
+                "name": { "type": "string" },
+                "dbType": { "type": "string" },
+                "jdbcUrl": { "type": "string" },
+                "username": { "type": "string" },
+                "password": { "type": "string" },
+                "environment": { "type": "string" },
+                "readonly": { "type": "boolean" },
+                "groupName": { "type": "string" },
+                "tags": { "type": "string" },
+                "defaultSchema": { "type": "string" },
+                "description": { "type": "string" },
+                "productionConfirmation": { "type": "string" }
+            }),
+        ),
+        tool_def(
+            "db_delete_connection",
+            "Delete a database connection with exact confirmName confirmation.",
+            &["connectionId", "confirmName"],
+            json!({
+                "connectionId": { "type": "integer" },
+                "confirmName": { "type": "string" }
+            }),
+        ),
+    ]
+}

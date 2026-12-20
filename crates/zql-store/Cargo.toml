@@ -1,0 +1,28 @@
+[package]
+name = "zql-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SQLite metadata repository, crypto/keychain, audit chain, RBAC, and preferences for ZQL"
+
+[dependencies]
+zql-core.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+aes-gcm.workspace = true
+pbkdf2.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+argon2.workspace = true
+keyring.workspace = true
+base64.workspace = true
+rand.workspace = true
+uuid.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

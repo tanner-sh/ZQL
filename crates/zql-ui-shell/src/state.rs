@@ -1,0 +1,775 @@
+use crate::theme::{ThemeMode, ThemeTokens, sync_gpui_theme};
+use chrono::Utc;
+use gpui_kit::{Context, EventEmitter};
+use zql_core::{
+    ConnectionProfile, ManagementSection, SchemaObjectKind, StatusKind, WorkspaceStatus,
+};
+use zql_store::{
+    MAX_RECENT_COMMANDS, MAX_RECENT_OBJECTS, ObjectRef, PreferencesStore, SqlSessionTab,
+};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use tokio::sync::oneshot;
+
+/// Unique identifier for a flat multi-connection workbench document tab.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DocumentTabId {
+    Sql(String),
+    CommandWindow(String),
+    TableData {
+        connection_id: i64,
+        schema: Option<String>,
+        table: String,
+    },
+    ObjectDetail {
+        connection_id: i64,
+        schema: Option<String>,
+        name: String,
+        object_type: String,
+    },
+    SchemaObject {
+        connection_id: i64,
+        schema: Option<String>,
+        kind: SchemaObjectKind,
+        name: String,
+    },
+    ErDiagram {
+        connection_id: i64,
+        schema: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct DocumentTab {
+    pub id: DocumentTabId,
+    pub title: String,
+    pub connection_id: i64,
+    pub execution_schema: Option<String>,
+    pub dirty: bool,
+    pub initial_sql: Option<String>,
+}
+
+/// Contextual toolbar item rendered inside the wide-screen `HeaderDock` (viewport >= 1200px).
+#[derive(Clone, Debug)]
+pub struct HeaderDockAction {
+    pub id: String,
+    pub label: String,
+    pub shortcut: Option<String>,
+    pub primary: bool,
+    pub danger: bool,
+    pub disabled: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HeaderDockState {
+    pub actions: Vec<HeaderDockAction>,
+    pub badge_text: Option<String>,
+}
+
+/// Summary of a running background operation (backup, restore, SQL file, migration, export).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackgroundTaskSummary {
+    pub task_id: String,
+    pub kind: String,
+    pub title: String,
+    pub connection_name: Option<String>,
+    pub progress_pct: Option<u8>,
+    pub status_text: String,
+    pub cancellable: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActiveOperations {
+    pub tasks: Vec<BackgroundTaskSummary>,
+}
+
+impl ActiveOperations {
+    pub fn count(&self) -> usize {
+        self.tasks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
+}
+
+/// Cached database object entry for `ResourceExplorer` and `ObjectSearchModal`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogObjectItem {
+    pub connection_id: i64,
+    pub schema: Option<String>,
+    pub name: String,
+    pub object_type: String,
+    pub kind: Option<SchemaObjectKind>,
+    pub comment: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SchemaCatalog {
+    pub schemas: Vec<String>,
+    pub tables: Vec<CatalogObjectItem>,
+    pub views: Vec<CatalogObjectItem>,
+    pub materialized_views: Vec<CatalogObjectItem>,
+    pub sequences: Vec<CatalogObjectItem>,
+    pub triggers: Vec<CatalogObjectItem>,
+    pub procedures: Vec<CatalogObjectItem>,
+    pub functions: Vec<CatalogObjectItem>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+impl SchemaCatalog {
+    pub fn all_items(&self) -> Vec<&CatalogObjectItem> {
+        let mut out = Vec::new();
+        out.extend(self.tables.iter());
+        out.extend(self.views.iter());
+        out.extend(self.materialized_views.iter());
+        out.extend(self.sequences.iter());
+        out.extend(self.triggers.iter());
+        out.extend(self.procedures.iter());
+        out.extend(self.functions.iter());
+        out
+    }
+}
+
+/// Aggregated error entry displayed in `ErrorCenterModal`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ErrorLogEntry {
+    pub id: String,
+    pub timestamp: String,
+    pub source: String,
+    pub code: Option<String>,
+    pub message: String,
+}
+
+/// Prompt payload for `TypedConfirmationModal`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfirmationPrompt {
+    /// Production environment exact-name confirmation.
+    Production {
+        connection_name: String,
+        action_label: String,
+        detail: Option<String>,
+    },
+    /// Unscoped `UPDATE`/`DELETE` (missing WHERE clause) confirmation.
+    UnscopedMutation {
+        connection_name: String,
+        statements: Vec<String>,
+    },
+    /// Generic destructive confirmation requiring typed confirmation text.
+    DangerAction {
+        title: String,
+        description: String,
+        confirm_text: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfirmationResult {
+    pub typed_text: String,
+}
+
+/// Active confirmation request with reply channel wrapped in `Arc<Mutex<Option<...>>>` so UI state stays `Clone`-friendly.
+#[derive(Clone)]
+pub struct PendingConfirmation {
+    pub prompt: ConfirmationPrompt,
+    reply: Arc<Mutex<Option<oneshot::Sender<Option<ConfirmationResult>>>>>,
+}
+
+impl std::fmt::Debug for PendingConfirmation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingConfirmation")
+            .field("prompt", &self.prompt)
+            .finish()
+    }
+}
+
+impl PendingConfirmation {
+    pub fn new(
+        prompt: ConfirmationPrompt,
+        reply: oneshot::Sender<Option<ConfirmationResult>>,
+    ) -> Self {
+        Self {
+            prompt,
+            reply: Arc::new(Mutex::new(Some(reply))),
+        }
+    }
+
+    pub fn resolve(&self, result: Option<ConfirmationResult>) {
+        if let Ok(mut guard) = self.reply.lock()
+            && let Some(tx) = guard.take()
+        {
+            let _ = tx.send(result);
+        }
+    }
+}
+
+/// Events emitted by `AppState` and shell views for `zql-app` and sibling UI crates.
+#[derive(Debug)]
+pub enum WorkbenchEvent {
+    SelectConnection(i64),
+    SelectExplorerSchema {
+        connection_id: i64,
+        schema: Option<String>,
+    },
+    SelectTabSchema {
+        tab_id: DocumentTabId,
+        schema: Option<String>,
+    },
+    OpenTab(DocumentTab),
+    CloseTab(DocumentTabId),
+    ActivateTab(DocumentTabId),
+    OpenSqlWithScript {
+        connection_id: i64,
+        schema: Option<String>,
+        title: String,
+        sql: String,
+    },
+    OpenManagement(ManagementSection),
+    CloseManagement,
+    OpenCommandPalette,
+    OpenObjectSearch,
+    ToggleExplorer,
+    ToggleTheme,
+    RequestConfirmation {
+        prompt: ConfirmationPrompt,
+        reply: oneshot::Sender<Option<ConfirmationResult>>,
+    },
+    NotifyStatus(WorkspaceStatus),
+    MetadataInvalidated {
+        connection_id: i64,
+        schema: Option<String>,
+    },
+    ConnectionsChanged,
+    BackgroundTasksUpdated(ActiveOperations),
+    HeaderDockActionClicked(String),
+    ExecuteCommand(String),
+    OpenCreateTable {
+        connection_id: i64,
+        schema: Option<String>,
+    },
+    OpenDataSearch {
+        connection_id: i64,
+        schema: Option<String>,
+        table: Option<String>,
+    },
+    GenerateDdl {
+        connection_id: i64,
+        schema: Option<String>,
+        object_name: String,
+        object_type: String,
+    },
+    OpenTableLifecycle {
+        connection_id: i64,
+        schema: Option<String>,
+        table: String,
+    },
+    CancelBackgroundTask(String),
+}
+
+/// Central shared GPUI state entity across `zql-ui-shell`, `zql-ui-sql`, `zql-ui-table`, `zql-ui-mgmt`, and `zql-app`.
+pub struct AppState {
+    pub theme_mode: ThemeMode,
+    pub connections: Vec<ConnectionProfile>,
+    pub active_connection_id: Option<i64>,
+    pub favorite_connection_ids: HashSet<i64>,
+
+    pub explorer_collapsed: bool,
+    pub explorer_width: f32,
+    pub explorer_schema: Option<String>,
+    pub catalogs: HashMap<i64, SchemaCatalog>,
+
+    pub favorite_objects: Vec<ObjectRef>,
+    pub recent_objects: Vec<ObjectRef>,
+    pub recent_commands: Vec<String>,
+
+    pub tabs: Vec<DocumentTab>,
+    pub active_tab_id: Option<DocumentTabId>,
+    pub closed_tabs: Vec<DocumentTab>,
+    next_sql_tab_seq: usize,
+
+    pub header_dock: HeaderDockState,
+    pub active_operations: ActiveOperations,
+    pub status: WorkspaceStatus,
+    pub trailing_status: Option<String>,
+    pub error_logs: Vec<ErrorLogEntry>,
+
+    pub management_open: bool,
+    pub management_section: ManagementSection,
+    pub command_palette_open: bool,
+    pub object_search_open: bool,
+    pub error_center_open: bool,
+    pub pending_confirmation: Option<PendingConfirmation>,
+
+    prefs_store: Option<PreferencesStore>,
+}
+
+impl EventEmitter<WorkbenchEvent> for AppState {}
+
+impl AppState {
+    pub fn new(prefs_store: Option<PreferencesStore>) -> Self {
+        let prefs = prefs_store
+            .as_ref()
+            .and_then(|s| s.load().ok())
+            .unwrap_or_default();
+
+        let theme_mode = ThemeMode::from_pref(&prefs.theme);
+        let favorite_connection_ids = prefs.favorite_connection_ids.iter().copied().collect();
+
+        let mut tabs = Vec::new();
+        for st in &prefs.sql_session_tabs {
+            if let Some(cid) = st.connection_id {
+                tabs.push(DocumentTab {
+                    id: DocumentTabId::Sql(st.id.clone()),
+                    title: st.title.clone(),
+                    connection_id: cid,
+                    execution_schema: st.schema_name.clone(),
+                    dirty: false,
+                    initial_sql: Some(st.sql.clone()),
+                });
+            }
+        }
+        let active_tab_id = prefs
+            .active_sql_tab_id
+            .map(DocumentTabId::Sql)
+            .filter(|id| tabs.iter().any(|t| &t.id == id))
+            .or_else(|| tabs.first().map(|t| t.id.clone()));
+
+        Self {
+            theme_mode,
+            connections: Vec::new(),
+            active_connection_id: prefs.selected_connection_id,
+            favorite_connection_ids,
+            explorer_collapsed: prefs.explorer_collapsed,
+            explorer_width: prefs.explorer_width.clamp(180.0, 560.0),
+            explorer_schema: None,
+            catalogs: HashMap::new(),
+            favorite_objects: prefs.favorite_objects,
+            recent_objects: prefs.recent_objects,
+            recent_commands: prefs.recent_commands,
+            tabs,
+            active_tab_id,
+            closed_tabs: Vec::new(),
+            next_sql_tab_seq: 1,
+            header_dock: HeaderDockState::default(),
+            active_operations: ActiveOperations::default(),
+            status: WorkspaceStatus {
+                kind: StatusKind::Info,
+                text: "就绪".to_string(),
+                detail: None,
+            },
+            trailing_status: None,
+            error_logs: Vec::new(),
+            management_open: false,
+            management_section: ManagementSection::Connections,
+            command_palette_open: false,
+            object_search_open: false,
+            error_center_open: false,
+            pending_confirmation: None,
+            prefs_store,
+        }
+    }
+
+    pub fn tokens(&self) -> ThemeTokens {
+        ThemeTokens::for_mode(self.theme_mode)
+    }
+
+    pub fn active_connection(&self) -> Option<&ConnectionProfile> {
+        let id = self.active_connection_id?;
+        self.connections.iter().find(|c| c.id == id)
+    }
+
+    pub fn connection_by_id(&self, id: i64) -> Option<&ConnectionProfile> {
+        self.connections.iter().find(|c| c.id == id)
+    }
+
+    /// Connections ordered with selected first, then favorites, then alphabetical name.
+    pub fn sorted_connections(&self) -> Vec<&ConnectionProfile> {
+        let mut list: Vec<&ConnectionProfile> = self.connections.iter().collect();
+        list.sort_by(|a, b| {
+            let a_sel = Some(a.id) == self.active_connection_id;
+            let b_sel = Some(b.id) == self.active_connection_id;
+            let a_fav = self.favorite_connection_ids.contains(&a.id);
+            let b_fav = self.favorite_connection_ids.contains(&b.id);
+            b_sel
+                .cmp(&a_sel)
+                .then_with(|| b_fav.cmp(&a_fav))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        list
+    }
+
+    pub fn active_tab(&self) -> Option<&DocumentTab> {
+        let id = self.active_tab_id.as_ref()?;
+        self.tabs.iter().find(|t| &t.id == id)
+    }
+
+    pub fn has_multiple_tab_connections(&self) -> bool {
+        let mut seen: Option<i64> = None;
+        for t in &self.tabs {
+            match seen {
+                None => seen = Some(t.connection_id),
+                Some(prev) if prev != t.connection_id => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    pub fn active_catalog(&self) -> Option<&SchemaCatalog> {
+        self.active_connection_id
+            .and_then(|cid| self.catalogs.get(&cid))
+    }
+
+    pub fn set_connections(&mut self, connections: Vec<ConnectionProfile>, cx: &mut Context<Self>) {
+        self.connections = connections;
+        if let Some(active) = self.active_connection_id
+            && !self.connections.iter().any(|c| c.id == active)
+        {
+            self.active_connection_id = self.connections.first().map(|c| c.id);
+        } else if self.active_connection_id.is_none() {
+            self.active_connection_id = self.connections.first().map(|c| c.id);
+        }
+        if self.explorer_schema.is_none()
+            && let Some(conn) = self.active_connection()
+        {
+            self.explorer_schema = conn.default_schema.clone();
+        }
+        cx.emit(WorkbenchEvent::ConnectionsChanged);
+        cx.notify();
+    }
+
+    pub fn select_connection(&mut self, connection_id: i64, cx: &mut Context<Self>) {
+        self.active_connection_id = Some(connection_id);
+        self.explorer_schema = self
+            .connection_by_id(connection_id)
+            .and_then(|c| c.default_schema.clone());
+        self.persist_preferences();
+        cx.emit(WorkbenchEvent::SelectConnection(connection_id));
+        cx.notify();
+    }
+
+    pub fn toggle_favorite_connection(&mut self, connection_id: i64, cx: &mut Context<Self>) {
+        if !self.favorite_connection_ids.remove(&connection_id) {
+            self.favorite_connection_ids.insert(connection_id);
+        }
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    pub fn set_explorer_schema(&mut self, schema: Option<String>, cx: &mut Context<Self>) {
+        self.explorer_schema = schema.clone();
+        if let Some(cid) = self.active_connection_id {
+            cx.emit(WorkbenchEvent::SelectExplorerSchema {
+                connection_id: cid,
+                schema,
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn set_catalog(&mut self, connection_id: i64, catalog: SchemaCatalog, cx: &mut Context<Self>) {
+        if self.active_connection_id == Some(connection_id) && self.explorer_schema.is_none() {
+            self.explorer_schema = catalog.schemas.first().cloned();
+        }
+        self.catalogs.insert(connection_id, catalog);
+        cx.notify();
+    }
+
+    pub fn toggle_explorer(&mut self, cx: &mut Context<Self>) {
+        self.explorer_collapsed = !self.explorer_collapsed;
+        self.persist_preferences();
+        cx.emit(WorkbenchEvent::ToggleExplorer);
+        cx.notify();
+    }
+
+    pub fn set_explorer_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        self.explorer_width = width.clamp(200.0, 480.0);
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.theme_mode = self.theme_mode.toggle();
+        sync_gpui_theme(self.theme_mode, cx);
+        self.persist_preferences();
+        cx.emit(WorkbenchEvent::ToggleTheme);
+        cx.notify();
+    }
+
+    pub fn open_or_activate_tab(&mut self, tab: DocumentTab, cx: &mut Context<Self>) {
+        if let Some(existing) = self.tabs.iter_mut().find(|t| t.id == tab.id) {
+            existing.title = tab.title.clone();
+            self.active_tab_id = Some(existing.id.clone());
+            self.active_connection_id = Some(existing.connection_id);
+            cx.emit(WorkbenchEvent::ActivateTab(existing.id.clone()));
+        } else {
+            let id = tab.id.clone();
+            self.active_connection_id = Some(tab.connection_id);
+            self.tabs.push(tab.clone());
+            self.active_tab_id = Some(id);
+            self.persist_preferences();
+            cx.emit(WorkbenchEvent::OpenTab(tab));
+        }
+        cx.notify();
+    }
+
+    pub fn open_new_sql_tab(
+        &mut self,
+        connection_id: i64,
+        schema: Option<String>,
+        title: Option<String>,
+        initial_sql: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> DocumentTabId {
+        let seq = self.next_sql_tab_seq;
+        self.next_sql_tab_seq += 1;
+        let id = DocumentTabId::Sql(format!("sql-{seq}-{}", uuid::Uuid::new_v4().simple()));
+        let tab = DocumentTab {
+            id: id.clone(),
+            title: title.unwrap_or_else(|| format!("查询 {seq}")),
+            connection_id,
+            execution_schema: schema.or_else(|| self.explorer_schema.clone()),
+            dirty: false,
+            initial_sql,
+        };
+        self.open_or_activate_tab(tab, cx);
+        id
+    }
+
+    pub fn activate_tab(&mut self, id: &DocumentTabId, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter().find(|t| &t.id == id) {
+            self.active_tab_id = Some(tab.id.clone());
+            self.active_connection_id = Some(tab.connection_id);
+            self.persist_preferences();
+            cx.emit(WorkbenchEvent::ActivateTab(tab.id.clone()));
+            cx.notify();
+        }
+    }
+
+    pub fn activate_tab_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(id) = self.tabs.get(index).map(|t| t.id.clone()) {
+            self.activate_tab(&id, cx);
+        }
+    }
+
+    pub fn close_tab(&mut self, id: &DocumentTabId, cx: &mut Context<Self>) {
+        let Some(pos) = self.tabs.iter().position(|t| &t.id == id) else {
+            return;
+        };
+        let removed = self.tabs.remove(pos);
+        self.closed_tabs.insert(0, removed);
+        self.closed_tabs.truncate(20);
+
+        if self.active_tab_id.as_ref() == Some(id) {
+            let next_id = if pos < self.tabs.len() {
+                self.tabs.get(pos).map(|t| t.id.clone())
+            } else {
+                self.tabs.last().map(|t| t.id.clone())
+            };
+            self.active_tab_id = next_id;
+        }
+        self.persist_preferences();
+        cx.emit(WorkbenchEvent::CloseTab(id.clone()));
+        cx.notify();
+    }
+
+    pub fn reopen_closed_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.closed_tabs.len() {
+            let tab = self.closed_tabs.remove(index);
+            self.open_or_activate_tab(tab, cx);
+        }
+    }
+
+    pub fn set_tab_dirty(&mut self, id: &DocumentTabId, dirty: bool, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| &t.id == id) {
+            tab.dirty = dirty;
+            cx.notify();
+        }
+    }
+
+    pub fn set_tab_execution_schema(
+        &mut self,
+        id: &DocumentTabId,
+        schema: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| &t.id == id) {
+            tab.execution_schema = schema.clone();
+            cx.emit(WorkbenchEvent::SelectTabSchema {
+                tab_id: id.clone(),
+                schema,
+            });
+            cx.notify();
+        }
+    }
+
+    pub fn record_recent_object(&mut self, obj: ObjectRef, cx: &mut Context<Self>) {
+        self.recent_objects.retain(|o| o != &obj);
+        self.recent_objects.insert(0, obj);
+        self.recent_objects.truncate(MAX_RECENT_OBJECTS);
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    pub fn toggle_favorite_object(&mut self, obj: ObjectRef, cx: &mut Context<Self>) {
+        if let Some(pos) = self.favorite_objects.iter().position(|o| o == &obj) {
+            self.favorite_objects.remove(pos);
+        } else {
+            self.favorite_objects.insert(0, obj);
+        }
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    pub fn is_favorite_object(&self, connection_id: i64, schema: Option<&str>, name: &str) -> bool {
+        self.favorite_objects.iter().any(|o| {
+            o.connection_id == connection_id
+                && o.schema_name.as_deref() == schema
+                && o.object_name.eq_ignore_ascii_case(name)
+        })
+    }
+
+    pub fn record_recent_command(&mut self, command_id: impl Into<String>, cx: &mut Context<Self>) {
+        let id = command_id.into();
+        self.recent_commands.retain(|c| c != &id);
+        self.recent_commands.insert(0, id);
+        self.recent_commands.truncate(MAX_RECENT_COMMANDS);
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    pub fn set_status(&mut self, status: WorkspaceStatus, cx: &mut Context<Self>) {
+        self.status = status.clone();
+        cx.emit(WorkbenchEvent::NotifyStatus(status));
+        cx.notify();
+    }
+
+    pub fn push_error(
+        &mut self,
+        source: impl Into<String>,
+        code: Option<String>,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let msg = message.into();
+        self.error_logs.insert(
+            0,
+            ErrorLogEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                timestamp: Utc::now().format("%H:%M:%S").to_string(),
+                source: source.into(),
+                code,
+                message: msg.clone(),
+            },
+        );
+        self.error_logs.truncate(100);
+        self.status = WorkspaceStatus {
+            kind: StatusKind::Error,
+            text: msg,
+            detail: None,
+        };
+        cx.notify();
+    }
+
+    pub fn clear_errors(&mut self, cx: &mut Context<Self>) {
+        self.error_logs.clear();
+        cx.notify();
+    }
+
+    pub fn set_header_dock(&mut self, dock: HeaderDockState, cx: &mut Context<Self>) {
+        self.header_dock = dock;
+        cx.notify();
+    }
+
+    pub fn set_active_operations(&mut self, ops: ActiveOperations, cx: &mut Context<Self>) {
+        self.active_operations = ops.clone();
+        cx.emit(WorkbenchEvent::BackgroundTasksUpdated(ops));
+        cx.notify();
+    }
+
+    pub fn open_management(&mut self, section: ManagementSection, cx: &mut Context<Self>) {
+        self.management_open = true;
+        self.management_section = section;
+        cx.emit(WorkbenchEvent::OpenManagement(section));
+        cx.notify();
+    }
+
+    pub fn close_management(&mut self, cx: &mut Context<Self>) {
+        self.management_open = false;
+        cx.emit(WorkbenchEvent::CloseManagement);
+        cx.notify();
+    }
+
+    pub fn open_command_palette(&mut self, cx: &mut Context<Self>) {
+        self.object_search_open = false;
+        self.command_palette_open = true;
+        cx.emit(WorkbenchEvent::OpenCommandPalette);
+        cx.notify();
+    }
+
+    pub fn open_object_search(&mut self, cx: &mut Context<Self>) {
+        self.command_palette_open = false;
+        self.object_search_open = true;
+        cx.emit(WorkbenchEvent::OpenObjectSearch);
+        cx.notify();
+    }
+
+    pub fn open_confirmation(
+        &mut self,
+        prompt: ConfirmationPrompt,
+        reply: oneshot::Sender<Option<ConfirmationResult>>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(prev) = self.pending_confirmation.take() {
+            prev.resolve(None);
+        }
+        self.pending_confirmation = Some(PendingConfirmation::new(prompt, reply));
+        cx.notify();
+    }
+
+    pub fn close_all_modals(&mut self, cx: &mut Context<Self>) {
+        self.command_palette_open = false;
+        self.object_search_open = false;
+        self.error_center_open = false;
+        if let Some(pending) = self.pending_confirmation.take() {
+            pending.resolve(None);
+        }
+        cx.notify();
+    }
+
+    pub fn persist_preferences(&self) {
+        let Some(ref store) = self.prefs_store else {
+            return;
+        };
+        let mut prefs = store.load().unwrap_or_default();
+        prefs.theme = self.theme_mode.as_str().to_string();
+        prefs.explorer_collapsed = self.explorer_collapsed;
+        prefs.explorer_width = self.explorer_width;
+        prefs.selected_connection_id = self.active_connection_id;
+        prefs.favorite_connection_ids = self.favorite_connection_ids.iter().copied().collect();
+        prefs.favorite_objects = self.favorite_objects.clone();
+        prefs.recent_objects = self.recent_objects.clone();
+        prefs.recent_commands = self.recent_commands.clone();
+        prefs.sql_session_tabs = self
+            .tabs
+            .iter()
+            .filter_map(|t| match &t.id {
+                DocumentTabId::Sql(id) => Some(SqlSessionTab {
+                    id: id.clone(),
+                    title: t.title.clone(),
+                    connection_id: Some(t.connection_id),
+                    schema_name: t.execution_schema.clone(),
+                    sql: t.initial_sql.clone().unwrap_or_default(),
+                    pinned: false,
+                }),
+                _ => None,
+            })
+            .collect();
+        prefs.active_sql_tab_id = match &self.active_tab_id {
+            Some(DocumentTabId::Sql(id)) => Some(id.clone()),
+            _ => None,
+        };
+        let _ = store.save(&prefs);
+    }
+}

@@ -48,7 +48,7 @@ fn main() {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("NewDataDev".into()),
+                        title: Some("ZQL".into()),
                         appears_transparent: true,
                         ..Default::default()
                     }),
@@ -478,7 +478,7 @@ Button::new("export-btn")
 ### Actions & Keybindings
 - **ALWAYS use `gpui_kit::actions!`** (not `gpui::actions!`) when depending only on `gpui-kit`, because `gpui_kit::actions!` expands to `$crate::Action` instead of `::gpui::Action`:
   ```rust
-  gpui_kit::actions!(new_data_dev, [RunQuery, NewQueryTab, ToggleSidebar, FocusSearch, Quit]);
+  gpui_kit::actions!(zql_app, [RunQuery, NewQueryTab, ToggleSidebar, FocusSearch, Quit]);
 
   // Register global/scoped bindings inside application().run(|cx| { ... })
   cx.bind_keys([

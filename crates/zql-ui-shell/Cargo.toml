@@ -1,0 +1,18 @@
+[package]
+name = "zql-ui-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GPUI workbench shell, theme tokens, explorer, document tabs, command palette, and shared modals"
+
+[dependencies]
+zql-core.workspace = true
+zql-store.workspace = true
+gpui-kit.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

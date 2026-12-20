@@ -1,0 +1,2515 @@
+use crate::runtime::{
+    delete_scheduled_query, delete_snapshot_target, ensure_production_confirmation,
+    list_scheduled_queries, list_scheduled_query_runs, list_snapshot_targets, run_on_tokio,
+    update_weak,
+};
+use gpui_kit::{
+    AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, Styled as _, Subscription, Window,
+    assets::IconName,
+    component::{
+        Icon, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        input::{Editor, EditorState, Input, InputState},
+        scroll::ScrollableElement as _,
+    },
+    div, px,
+};
+use zql_core::{ExportFormat, ImportConflictMode, StatusKind, WorkspaceStatus};
+use zql_engine::TableRelationsView;
+use zql_ops::{
+    AppServices, DataDiffRequest, DataDiffResponse, DataSearchRequest, DataSearchResponse,
+    DataTransferRequest, DataTransferResult, ScheduledQueryCreateRequest, SchemaDiffRequest,
+    SchemaDiffResponse, SchemaDriftResponse, SchemaExportResponse, preview_cron_schedule,
+};
+use zql_store::{
+    ScheduledQueryRecord, ScheduledQueryRunRecord, SchemaSnapshotRecord,
+    SchemaSnapshotTargetRecord,
+};
+use zql_ui_shell::{
+    AppState, FONT_MD, FONT_SM, FONT_XS, PanelEmpty, ThemeTokens, WorkbenchEvent, pill_badge,
+};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+fn send_sql_to_workbench(
+    app_state: &Entity<AppState>,
+    conn_id: i64,
+    schema: Option<String>,
+    title: String,
+    sql: String,
+    cx: &mut gpui_kit::App,
+) {
+    app_state.update(cx, |s, cx| {
+        s.close_management(cx);
+        cx.emit(WorkbenchEvent::OpenSqlWithScript {
+            connection_id: conn_id,
+            schema,
+            title,
+            sql,
+        });
+    });
+}
+
+fn conn_picker_row<V: 'static>(
+    id_prefix: &'static str,
+    label: &'static str,
+    selected_id: Option<i64>,
+    connections: &[zql_core::ConnectionProfile],
+    tokens: &ThemeTokens,
+    on_pick: impl Fn(i64, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    cx: &mut Context<V>,
+) -> gpui_kit::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .flex_wrap()
+        .child(
+            div()
+                .text_size(px(FONT_XS))
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child(label),
+        )
+        .children(connections.iter().map(|c| {
+            let cid = c.id;
+            let active = selected_id == Some(cid);
+            let cb = on_pick.clone();
+            Button::new((id_prefix, cid as usize))
+                .xsmall()
+                .label(c.name.clone())
+                .when(active, |b| b.primary())
+                .when(!active, |b| b.ghost())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cb(cid, this, window, cx);
+                }))
+        }))
+}
+
+// ---------------------------------------------------------------------------
+// 1. Schema Diff Panel (`ManagementSection::SchemaDiff`)
+// ---------------------------------------------------------------------------
+
+pub struct SchemaDiffPanelView {
+    services: Arc<AppServices>,
+    app_state: Entity<AppState>,
+    source_conn_id: Option<i64>,
+    target_conn_id: Option<i64>,
+    source_schema_input: Entity<InputState>,
+    target_schema_input: Entity<InputState>,
+    result: Option<SchemaDiffResponse>,
+    ddl_editor: Option<Entity<EditorState>>,
+    busy: bool,
+    error: Option<String>,
+    _app_state_sub: Subscription,
+}
+
+impl SchemaDiffPanelView {
+    pub fn new(
+        services: Arc<AppServices>,
+        app_state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let active = app_state.read(cx).active_connection_id;
+        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        Self {
+            services,
+            app_state,
+            source_conn_id: active,
+            target_conn_id: active,
+            source_schema_input: cx.new(|cx| InputState::new(window, cx).placeholder("源 Schema（可选）")),
+            target_schema_input: cx.new(|cx| InputState::new(window, cx).placeholder("目标 Schema（可选）")),
+            result: None,
+            ddl_editor: None,
+            busy: false,
+            error: None,
+            _app_state_sub,
+        }
+    }
+
+    fn compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(src), Some(dst)) = (self.source_conn_id, self.target_conn_id) else {
+            self.error = Some("请选择源连接和目标连接。".into());
+            cx.notify();
+            return;
+        };
+        let opt = |e: &Entity<InputState>| {
+            let v = e.read(cx).value().trim().to_string();
+            if v.is_empty() { None } else { Some(v) }
+        };
+        let req = SchemaDiffRequest {
+            source_connection_id: src,
+            source_schema: opt(&self.source_schema_input),
+            target_connection_id: dst,
+            target_schema: opt(&self.target_schema_input),
+            actor: Some("desktop".into()),
+        };
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+
+        let services = self.services.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res = run_on_tokio(async move { services.ops.schema_diff.compare(&req).await }).await;
+            update_weak(&weak, cx, |this, window, cx| {
+                this.busy = false;
+                match res {
+                    Ok(resp) => {
+                        let script = resp.migration_script.clone();
+                        this.ddl_editor = Some(cx.new(|cx| {
+                            EditorState::new(window, cx)
+                                .language("sql")
+                                .line_number(true)
+                                .default_value(script)
+                        }));
+                        this.result = Some(resp);
+                    }
+                    Err(err) => this.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+impl Render for SchemaDiffPanelView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (tokens, connections) = {
+            let st = self.app_state.read(cx);
+            (st.tokens(), st.connections.clone())
+        };
+        let src_picker = conn_picker_row(
+            "sd-src",
+            "源连接：",
+            self.source_conn_id,
+            &connections,
+            &tokens,
+            |id, this: &mut Self, _, cx| {
+                this.source_conn_id = Some(id);
+                cx.notify();
+            },
+            cx,
+        );
+        let dst_picker = conn_picker_row(
+            "sd-dst",
+            "目标连接：",
+            self.target_conn_id,
+            &connections,
+            &tokens,
+            |id, this: &mut Self, _, cx| {
+                this.target_conn_id = Some(id);
+                cx.notify();
+            },
+            cx,
+        );
+
+        div()
+            .id("sd-scroll")
+            .size_full()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .p(px(12.0))
+                            .rounded(ThemeTokens::radius_md())
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(src_picker)
+                            .child(dst_picker)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(div().flex_1().child(Input::new(&self.source_schema_input).xsmall()))
+                                    .child(div().flex_1().child(Input::new(&self.target_schema_input).xsmall()))
+                                    .child(
+                                        Button::new("sd-compare-btn")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::Play)
+                                            .label("开始结构对比")
+                                            .loading(self.busy)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.compare(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .when_some(self.error.clone(), |d, e| {
+                        d.child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(ThemeTokens::radius_sm())
+                                .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(tokens.danger))
+                                .child(e),
+                        )
+                    })
+                    .when_some(self.result.clone(), |d, res| {
+                        let script = res.migration_script.clone();
+                        let dst_cid = self.target_conn_id.unwrap_or(0);
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(pill_badge(format!("新增 {}", res.added_tables), tokens.success, tokens.surface_subtle))
+                                        .child(pill_badge(format!("修改 {}", res.modified_tables), tokens.warning, tokens.surface_subtle))
+                                        .child(pill_badge(format!("删除 {}", res.removed_tables), tokens.danger, tokens.surface_subtle))
+                                        .child(pill_badge(format!("一致 {}", res.identical_tables), tokens.text_secondary, tokens.surface_subtle)),
+                                )
+                                .when(!script.trim().is_empty(), |d2| {
+                                    d2.child(
+                                        Button::new("sd-send-sql")
+                                            .primary()
+                                            .xsmall()
+                                            .icon(IconName::FileCode)
+                                            .label("发送到 SQL 工作台")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let sc = {
+                                                    let v = this.target_schema_input.read(cx).value().trim().to_string();
+                                                    if v.is_empty() { None } else { Some(v) }
+                                                };
+                                                send_sql_to_workbench(
+                                                    &this.app_state,
+                                                    dst_cid,
+                                                    sc,
+                                                    "结构差异迁移 DDL".into(),
+                                                    script.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                }),
+                        )
+                        .children(
+                            res.items
+                                .into_iter()
+                                .filter(|i| i.status != "IDENTICAL")
+                                .map(|item| {
+                                    div()
+                                        .p(px(8.0))
+                                        .rounded(ThemeTokens::radius_sm())
+                                        .bg(ThemeTokens::color(tokens.surface_subtle))
+                                        .border_1()
+                                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(pill_badge(item.status, tokens.primary, tokens.primary_soft))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(FONT_SM))
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(ThemeTokens::color(tokens.text))
+                                                        .child(item.table_name),
+                                                ),
+                                        )
+                                        .children(item.column_diffs.into_iter().chain(item.index_diffs).map(|diff| {
+                                            div()
+                                                .text_size(px(FONT_XS))
+                                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                .child(format!("• {diff}"))
+                                        }))
+                                }),
+                        )
+                    })
+                    .when_some(self.ddl_editor.clone(), |d, ed| {
+                        d.child(div().h(px(200.0)).child(Editor::new(&ed).h_full().bordered(true).readonly(true)))
+                    }),
+            )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Schema Snapshots & Drift Panel (`ManagementSection::SchemaSnapshots`)
+// ---------------------------------------------------------------------------
+
+pub struct SchemaSnapshotsPanelView {
+    services: Arc<AppServices>,
+    app_state: Entity<AppState>,
+    schema_input: Entity<InputState>,
+    label_input: Entity<InputState>,
+    cron_input: Entity<InputState>,
+    keep_input: Entity<InputState>,
+    snapshots: Vec<SchemaSnapshotRecord>,
+    targets: Vec<SchemaSnapshotTargetRecord>,
+    drift: Option<SchemaDriftResponse>,
+    busy: bool,
+    status_msg: Option<(bool, String)>,
+    _app_state_sub: Subscription,
+}
+
+impl SchemaSnapshotsPanelView {
+    pub fn new(
+        services: Arc<AppServices>,
+        app_state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let default_sc = app_state
+            .read(cx)
+            .explorer_schema
+            .clone()
+            .unwrap_or_else(|| "public".into());
+        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let mut view = Self {
+            services,
+            app_state,
+            schema_input: cx.new(|cx| InputState::new(window, cx).placeholder("Schema 名称").default_value(default_sc)),
+            label_input: cx.new(|cx| InputState::new(window, cx).placeholder("快照标签（可选，如 v1.2 发布前）")),
+            cron_input: cx.new(|cx| InputState::new(window, cx).placeholder("定时 Cron").default_value("0 3 * * *")),
+            keep_input: cx.new(|cx| InputState::new(window, cx).placeholder("保留份数").default_value("30")),
+            snapshots: Vec::new(),
+            targets: Vec::new(),
+            drift: None,
+            busy: false,
+            status_msg: None,
+            _app_state_sub,
+        };
+        view.reload(cx);
+        view
+    }
+
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        let Some(cid) = self.app_state.read(cx).active_connection_id else {
+            return;
+        };
+        self.snapshots = self
+            .services
+            .ops
+            .snapshots
+            .timeline(cid, None, 100)
+            .unwrap_or_default();
+        self.targets = list_snapshot_targets(&self.services.store, cid).unwrap_or_default();
+        cx.notify();
+    }
+
+    fn capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cid) = self.app_state.read(cx).active_connection_id else {
+            return;
+        };
+        let schema = self.schema_input.read(cx).value().trim().to_string();
+        let label = {
+            let v = self.label_input.read(cx).value().trim().to_string();
+            if v.is_empty() { None } else { Some(v) }
+        };
+        self.busy = true;
+        self.status_msg = None;
+        cx.notify();
+
+        let services = self.services.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res = run_on_tokio(async move {
+                services
+                    .ops
+                    .snapshots
+                    .capture(cid, &schema, label.as_deref(), "desktop")
+                    .await
+            })
+            .await;
+            update_weak(&weak, cx, |this, _, cx| {
+                this.busy = false;
+                match res {
+                    Ok((cap, _)) => {
+                        this.status_msg = Some((
+                            true,
+                            if cap.deduplicated {
+                                format!("结构未变化，已推进快照 #{} 最近观测时间 (last_seen_at)", cap.snapshot.id)
+                            } else {
+                                format!(
+                                    "已捕获新快照 #{}（{} 张表）",
+                                    cap.snapshot.id, cap.snapshot.table_count
+                                )
+                            },
+                        ));
+                        this.reload(cx);
+                    }
+                    Err(err) => this.status_msg = Some((false, err.message)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_target(&mut self, cx: &mut Context<Self>) {
+        let Some(cid) = self.app_state.read(cx).active_connection_id else {
+            return;
+        };
+        let schema = self.schema_input.read(cx).value().trim().to_string();
+        let cron = self.cron_input.read(cx).value().trim().to_string();
+        let keep = self.keep_input.read(cx).value().trim().parse::<i32>().unwrap_or(30);
+        match self.services.ops.snapshots.save_target(
+            cid, &schema, &cron, "Asia/Shanghai", true, keep, "desktop",
+        ) {
+            Ok(_) => {
+                self.status_msg = Some((true, format!("已保存定时快照策略：{schema} ({cron})")));
+                self.reload(cx);
+            }
+            Err(err) => {
+                self.status_msg = Some((false, err.message));
+                cx.notify();
+            }
+        }
+    }
+
+    fn compare_drift(&mut self, baseline_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cid) = self.app_state.read(cx).active_connection_id else {
+            return;
+        };
+        self.busy = true;
+        self.drift = None;
+        cx.notify();
+        let services = self.services.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res = run_on_tokio(async move {
+                services.ops.snapshots.drift(cid, baseline_id, "desktop").await
+            })
+            .await;
+            update_weak(&weak, cx, |this, _, cx| {
+                this.busy = false;
+                match res {
+                    Ok(dr) => this.drift = Some(dr),
+                    Err(err) => this.status_msg = Some((false, err.message)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+impl Render for SchemaSnapshotsPanelView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = self.app_state.read(cx).tokens();
+        div()
+            .id("snap-scroll")
+            .size_full()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .p(px(12.0))
+                            .rounded(ThemeTokens::radius_md())
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(div().w(px(150.0)).child(Input::new(&self.schema_input).xsmall()))
+                                    .child(div().flex_1().child(Input::new(&self.label_input).xsmall()))
+                                    .child(
+                                        Button::new("snap-capture-btn")
+                                            .primary()
+                                            .xsmall()
+                                            .icon(IconName::Save)
+                                            .label("手动捕获快照")
+                                            .loading(self.busy)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.capture(window, cx);
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(div().w(px(150.0)).child(Input::new(&self.cron_input).xsmall()))
+                                    .child(div().w(px(90.0)).child(Input::new(&self.keep_input).xsmall()))
+                                    .child(
+                                        Button::new("snap-save-target")
+                                            .secondary()
+                                            .xsmall()
+                                            .icon(IconName::Clock)
+                                            .label("保存定时快照目标")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.save_target(cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .when_some(self.status_msg.clone(), |d, (ok, msg)| {
+                        let c = if ok { tokens.success } else { tokens.danger };
+                        d.child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(ThemeTokens::radius_sm())
+                                .bg(ThemeTokens::color_alpha(c, 0.12))
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(c))
+                                .child(msg),
+                        )
+                    })
+                    .when(!self.targets.is_empty(), |d| {
+                        d.child(
+                            div().flex().flex_wrap().gap(px(6.0)).children(self.targets.iter().map(|t| {
+                                let tid = t.id;
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(ThemeTokens::radius_sm())
+                                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                                    .border_1()
+                                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_XS))
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child(format!("定时: {} ({}) 保留{}", t.schema_name, t.cron, t.keep_snapshots)),
+                                    )
+                                    .child(
+                                        Button::new(("snap-tdel", tid as usize))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Trash)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let _ = delete_snapshot_target(&this.services.store, tid);
+                                                this.reload(cx);
+                                            })),
+                                    )
+                            })),
+                        )
+                    })
+                    .when_some(self.drift.clone(), |d, dr| {
+                        d.child(
+                            div()
+                                .p(px(10.0))
+                                .rounded(ThemeTokens::radius_md())
+                                .bg(ThemeTokens::color_alpha(tokens.primary, 0.08))
+                                .border_1()
+                                .border_color(ThemeTokens::color_alpha(tokens.primary, 0.35))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_SM))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(ThemeTokens::color(tokens.text))
+                                        .child(format!(
+                                            "漂移对比（基线 #{} · 新增 {} / 修改 {} / 删除 {} — 仅审计诊断，不生成回滚 DDL）",
+                                            dr.baseline_id,
+                                            dr.diff.added_tables,
+                                            dr.diff.modified_tables,
+                                            dr.diff.removed_tables
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_XS))
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .child(dr.audit_notice),
+                                )
+                                .children(dr.audit_events.into_iter().take(5).map(|ev| {
+                                    div()
+                                        .text_size(px(FONT_XS))
+                                        .text_color(ThemeTokens::color(tokens.text))
+                                        .child(format!("[{}] {} — {}", ev.created_at, ev.action, ev.actor))
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(FONT_SM))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(ThemeTokens::color(tokens.text))
+                            .child(format!("去重快照时间线 ({})", self.snapshots.len())),
+                    )
+                    .children(self.snapshots.iter().map(|s| {
+                        let sid = s.id;
+                        div()
+                            .p(px(10.0))
+                            .rounded(ThemeTokens::radius_md())
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(pill_badge(format!("#{sid}"), tokens.primary, tokens.primary_soft))
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_SM))
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(ThemeTokens::color(tokens.text))
+                                                    .child(format!(
+                                                        "{} · {} 张表 {}",
+                                                        s.schema_name,
+                                                        s.table_count,
+                                                        s.label.as_deref().unwrap_or("")
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_XS))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child(format!(
+                                                "首次捕获: {} · 最近观测: {} · SHA256: {}",
+                                                s.captured_at,
+                                                s.last_seen_at,
+                                                &s.checksum_sha256[..s.checksum_sha256.len().min(12)]
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                Button::new(("snap-drift", sid as usize))
+                                    .secondary()
+                                    .xsmall()
+                                    .label("与当前漂移对比")
+                                    .loading(self.busy)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.compare_drift(sid, window, cx);
+                                    })),
+                            )
+                    })),
+            )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Data Diff Panel (`ManagementSection::DataDiff`)
+// ---------------------------------------------------------------------------
+
+pub struct DataDiffPanelView {
+    services: Arc<AppServices>,
+    app_state: Entity<AppState>,
+    source_conn_id: Option<i64>,
+    target_conn_id: Option<i64>,
+    src_schema: Entity<InputState>,
+    src_table: Entity<InputState>,
+    dst_schema: Entity<InputState>,
+    dst_table: Entity<InputState>,
+    include_delete: bool,
+    result: Option<DataDiffResponse>,
+    sync_editor: Option<Entity<EditorState>>,
+    busy: bool,
+    error: Option<String>,
+    _app_state_sub: Subscription,
+}
+
+impl DataDiffPanelView {
+    pub fn new(
+        services: Arc<AppServices>,
+        app_state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let active = app_state.read(cx).active_connection_id;
+        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        Self {
+            services,
+            app_state,
+            source_conn_id: active,
+            target_conn_id: active,
+            src_schema: cx.new(|cx| InputState::new(window, cx).placeholder("源 Schema（可选）")),
+            src_table: cx.new(|cx| InputState::new(window, cx).placeholder("源表名 *")),
+            dst_schema: cx.new(|cx| InputState::new(window, cx).placeholder("目标 Schema（可选）")),
+            dst_table: cx.new(|cx| InputState::new(window, cx).placeholder("目标表名 *")),
+            include_delete: false,
+            result: None,
+            sync_editor: None,
+            busy: false,
+            error: None,
+            _app_state_sub,
+        }
+    }
+
+    fn compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(src), Some(dst)) = (self.source_conn_id, self.target_conn_id) else {
+            self.error = Some("请选择源连接和目标连接。".into());
+            cx.notify();
+            return;
+        };
+        let opt = |e: &Entity<InputState>| {
+            let v = e.read(cx).value().trim().to_string();
+            if v.is_empty() { None } else { Some(v) }
+        };
+        let st = self.src_table.read(cx).value().trim().to_string();
+        let dt = self.dst_table.read(cx).value().trim().to_string();
+        if st.is_empty() || dt.is_empty() {
+            self.error = Some("请填写源表名和目标表名。".into());
+            cx.notify();
+            return;
+        }
+        let req = DataDiffRequest {
+            source_connection_id: src,
+            source_schema: opt(&self.src_schema),
+            source_table: st,
+            target_connection_id: dst,
+            target_schema: opt(&self.dst_schema),
+            target_table: dt,
+            include_delete: self.include_delete,
+            max_rows: Some(50_000),
+            actor: Some("desktop".into()),
+        };
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+
+        let services = self.services.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res =
+                run_on_tokio(async move { services.ops.data_diff.compare_data(&req).await }).await;
+            update_weak(&weak, cx, |this, window, cx| {
+                this.busy = false;
+                match res {
+                    Ok(resp) => {
+                        let sql = resp.sync_script.clone();
+                        this.sync_editor = Some(cx.new(|cx| {
+                            EditorState::new(window, cx)
+                                .language("sql")
+                                .line_number(true)
+                                .default_value(sql)
+                        }));
+                        this.result = Some(resp);
+                    }
+                    Err(err) => this.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+impl Render for DataDiffPanelView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (tokens, connections) = {
+            let st = self.app_state.read(cx);
+            (st.tokens(), st.connections.clone())
+        };
+        let src_picker = conn_picker_row(
+            "dd-src",
+            "源连接：",
+            self.source_conn_id,
+            &connections,
+            &tokens,
+            |id, this: &mut Self, _, cx| {
+                this.source_conn_id = Some(id);
+                cx.notify();
+            },
+            cx,
+        );
+        let dst_picker = conn_picker_row(
+            "dd-dst",
+            "目标连接：",
+            self.target_conn_id,
+            &connections,
+            &tokens,
+            |id, this: &mut Self, _, cx| {
+                this.target_conn_id = Some(id);
+                cx.notify();
+            },
+            cx,
+        );
+
+        div()
+            .id("dd-scroll")
+            .size_full()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .p(px(12.0))
+                            .rounded(ThemeTokens::radius_md())
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(src_picker)
+                            .child(dst_picker)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(div().w(px(120.0)).child(Input::new(&self.src_schema).xsmall()))
+                                    .child(div().flex_1().child(Input::new(&self.src_table).xsmall()))
+                                    .child(div().w(px(120.0)).child(Input::new(&self.dst_schema).xsmall()))
+                                    .child(div().flex_1().child(Input::new(&self.dst_table).xsmall())),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        Button::new("dd-inc-del")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(if self.include_delete {
+                                                IconName::CircleCheck
+                                            } else {
+                                                IconName::Square
+                                            })
+                                            .label("同步脚本包含 DELETE 语句（默认关闭以防误删）")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.include_delete = !this.include_delete;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("dd-go")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::Play)
+                                            .label("执行主键哈希对比")
+                                            .loading(self.busy)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.compare(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .when_some(self.error.clone(), |d, e| {
+                        d.child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(ThemeTokens::radius_sm())
+                                .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(tokens.danger))
+                                .child(e),
+                        )
+                    })
+                    .when_some(self.result.clone(), |d, res| {
+                        let script = res.sync_script.clone();
+                        let dst_cid = self.target_conn_id.unwrap_or(0);
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(pill_badge(format!("仅源表 {}", res.source_only_count), tokens.success, tokens.surface_subtle))
+                                        .child(pill_badge(format!("差异行 {}", res.modified_count), tokens.warning, tokens.surface_subtle))
+                                        .child(pill_badge(format!("仅目标 {}", res.target_only_count), tokens.danger, tokens.surface_subtle))
+                                        .child(pill_badge(format!("一致 {}", res.identical_count), tokens.text_secondary, tokens.surface_subtle)),
+                                )
+                                .when(!script.trim().is_empty(), |d2| {
+                                    d2.child(
+                                        Button::new("dd-send-sql")
+                                            .primary()
+                                            .xsmall()
+                                            .icon(IconName::FileCode)
+                                            .label("发送同步脚本至 SQL 工作台")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                send_sql_to_workbench(
+                                                    &this.app_state,
+                                                    dst_cid,
+                                                    None,
+                                                    "数据差异同步脚本".into(),
+                                                    script.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                }),
+                        )
+                        .when(!res.skipped_columns.is_empty(), |d2| {
+                            d2.child(
+                                div()
+                                    .p(px(8.0))
+                                    .rounded(ThemeTokens::radius_sm())
+                                    .bg(ThemeTokens::color_alpha(tokens.warning, 0.12))
+                                    .text_size(px(FONT_XS))
+                                    .text_color(ThemeTokens::color(tokens.warning))
+                                    .child(format!("已跳过二进制/LOB 列：{}", res.skipped_columns.join(", "))),
+                            )
+                        })
+                    })
+                    .when_some(self.sync_editor.clone(), |d, ed| {
+                        d.child(div().h(px(210.0)).child(Editor::new(&ed).h_full().bordered(true).readonly(true)))
+                    }),
+            )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Schema Export Panel (`ManagementSection::SchemaExport`)
+// ---------------------------------------------------------------------------
+
+pub struct SchemaExportPanelView {
+    services: Arc<AppServices>,
+    app_state: Entity<AppState>,
+    schema_input: Entity<InputState>,
+    candidates: Vec<String>,
+    selected: HashSet<String>,
+    result: Option<SchemaExportResponse>,
+    ddl_editor: Option<Entity<EditorState>>,
+    busy: bool,
+    status_msg: Option<(bool, String)>,
+    _app_state_sub: Subscription,
+}
+
+impl SchemaExportPanelView {
+    pub fn new(
+        services: Arc<AppServices>,
+        app_state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let default_sc = app_state.read(cx).explorer_schema.clone().unwrap_or_default();
+        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let mut view = Self {
+            services,
+            app_state,
+            schema_input: cx.new(|cx| InputState::new(window, cx).placeholder("Schema 名称（留空默认）").default_value(default_sc)),
+            candidates: Vec::new(),
+            selected: HashSet::new(),
+            result: None,
+            ddl_editor: None,
+            busy: false,
+            status_msg: None,
+            _app_state_sub,
+        };
+        view.load_candidates(window, cx);
+        view
+    }
+
+    fn load_candidates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cid) = self.app_state.read(cx).active_connection_id else {
+            return;
+        };
+        let sc = {
+            let v = self.schema_input.read(cx).value().trim().to_string();
+            if v.is_empty() { None } else { Some(v) }
+        };
+        let services = self.services.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let objs = run_on_tokio(async move {
+                services
+                    .engine
+                    .metadata
+                    .list_all_objects(cid, sc.as_deref())
+                    .await
+                    .unwrap_or_default()
+            })
+            .await;
+            update_weak(&weak, cx, |this, _, cx| {
+                this.candidates = objs.into_iter().map(|o| o.name).collect();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cid) = self.app_state.read(cx).active_connection_id else {
+            return;
+        };
+        let sc = {
+            let v = self.schema_input.read(cx).value().trim().to_string();
+            if v.is_empty() { None } else { Some(v) }
+        };
+        let sel: Option<Vec<String>> = if self.selected.is_empty() {
+            None
+        } else {
+            Some(self.selected.iter().cloned().collect())
+        };
+        self.busy = true;
+        self.status_msg = None;
+        cx.notify();
+
+        let services = self.services.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res = run_on_tokio(async move {
+                services
+                    .ops
+                    .schema_export
+                    .export_schema_ddl(cid, sc.as_deref(), sel.as_deref(), "desktop")
+                    .await
+            })
+            .await;
+            update_weak(&weak, cx, |this, window, cx| {
+                this.busy = false;
+                match res {
+                    Ok(resp) => {
+                        let script = resp.script.clone();
+                        this.status_msg = Some((
+                            true,
+                            format!(
+                                "已按外键拓扑序导出 {} 个对象（循环依赖组 {}）",
+                                resp.items.len(),
+                                resp.cycles.len()
+                            ),
+                        ));
+                        this.ddl_editor = Some(cx.new(|cx| {
+                            EditorState::new(window, cx)
+                                .language("sql")
+                                .line_number(true)
+                                .default_value(script)
+                        }));
+                        this.result = Some(resp);
+                    }
+                    Err(err) => this.status_msg = Some((false, err.message)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+impl Render for SchemaExportPanelView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = self.app_state.read(cx).tokens();
+        div()
+            .id("se-scroll")
+            .size_full()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().w(px(180.0)).child(Input::new(&self.schema_input).xsmall()))
+                            .child(
+                                Button::new("se-load-cands")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::RefreshCw)
+                                    .label("加载对象")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.load_candidates(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("se-export-btn")
+                                    .primary()
+                                    .xsmall()
+                                    .icon(IconName::Download)
+                                    .label("生成拓扑序 DDL")
+                                    .loading(self.busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.run_export(window, cx);
+                                    })),
+                            ),
+                    )
+                    .when(!self.candidates.is_empty(), |d| {
+                        d.child(div().flex().flex_wrap().gap(px(4.0)).children(
+                            self.candidates.iter().take(60).enumerate().map(|(i, name)| {
+                                let nm = name.clone();
+                                let sel = self.selected.contains(name);
+                                Button::new(("se-obj", i))
+                                    .xsmall()
+                                    .label(name.clone())
+                                    .when(sel, |b| b.primary())
+                                    .when(!sel, |b| b.ghost())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.selected.remove(&nm) {
+                                            this.selected.insert(nm.clone());
+                                        }
+                                        cx.notify();
+                                    }))
+                            }),
+                        ))
+                    })
+                    .when_some(self.status_msg.clone(), |d, (ok, msg)| {
+                        let c = if ok { tokens.success } else { tokens.danger };
+                        d.child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(ThemeTokens::radius_sm())
+                                .bg(ThemeTokens::color_alpha(c, 0.12))
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(c))
+                                .child(msg),
+                        )
+                    })
+                    .when_some(self.result.clone(), |d, res| {
+                        let script = res.script.clone();
+                        let script_save = script.clone();
+                        let cid = self.app_state.read(cx).active_connection_id.unwrap_or(0);
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    Button::new("se-open-sql")
+                                        .primary()
+                                        .xsmall()
+                                        .icon(IconName::FileCode)
+                                        .label("在 SQL 工作台打开")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            send_sql_to_workbench(
+                                                &this.app_state,
+                                                cid,
+                                                None,
+                                                "Schema 批量导出 DDL".into(),
+                                                script.clone(),
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("se-save-file")
+                                        .secondary()
+                                        .xsmall()
+                                        .icon(IconName::Download)
+                                        .label("保存 .sql 文件")
+                                        .on_click(cx.listener(move |_this, _, window, cx| {
+                                            let data = script_save.clone();
+                                            let weak = cx.entity().downgrade();
+                                            cx.spawn_in(window, async move |_, cx| {
+                                                let dir = std::env::var("HOME")
+                                                    .map(|h| PathBuf::from(h).join("Downloads"))
+                                                    .unwrap_or_else(|_| std::env::temp_dir());
+                                                let path = dir.join("schema-export.sql");
+                                                let res = run_on_tokio(async move {
+                                                    let _ = tokio::fs::create_dir_all(&dir).await;
+                                                    tokio::fs::write(&path, data).await.map(|_| path)
+                                                })
+                                                .await;
+                                                update_weak(&weak, cx, |this, _, cx| {
+                                                    match res {
+                                                        Ok(p) => this.status_msg = Some((true, format!("已保存至 {}", p.display()))),
+                                                        Err(e) => this.status_msg = Some((false, e.to_string())),
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .detach();
+                                        })),
+                                ),
+                        )
+                    })
+                    .when_some(self.ddl_editor.clone(), |d, ed| {
+                        d.child(div().h(px(240.0)).child(Editor::new(&ed).h_full().bordered(true).readonly(true)))
+                    }),
+            )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Scheduled Exports Panel (`ManagementSection::ScheduledExports`)
+// ---------------------------------------------------------------------------
+
+pub struct ScheduledExportsPanelView {
+    services: Arc<AppServices>,
+    app_state: Entity<AppState>,
+    name_input: Entity<InputState>,
+    cron_input: Entity<InputState>,
+    sql_editor: Entity<EditorState>,
+    format: ExportFormat,
+    tasks: Vec<ScheduledQueryRecord>,
+    runs: Vec<ScheduledQueryRunRecord>,
+    busy: bool,
+    status_msg: Option<(bool, String)>,
+    _app_state_sub: Subscription,
+}
+
+impl ScheduledExportsPanelView {
+    pub fn new(
+        services: Arc<AppServices>,
+        app_state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let mut view = Self {
+            services,
+            app_state,
+            name_input: cx.new(|cx| InputState::new(window, cx).placeholder("定时导出任务名称")),
+            cron_input: cx.new(|cx| InputState::new(window, cx).placeholder("Cron 表达式").default_value("0 8 * * *")),
+            sql_editor: cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .language("sql")
+                    .line_number(true)
+                    .default_value("SELECT * FROM users LIMIT 1000")
+            }),
+            format: ExportFormat::Csv,
+            tasks: Vec::new(),
+            runs: Vec::new(),
+            busy: false,
+            status_msg: None,
+            _app_state_sub,
+        };
+        view.reload(cx);
+        view
+    }
+
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        let cid = self.app_state.read(cx).active_connection_id;
+        self.tasks = list_scheduled_queries(&self.services.store, cid).unwrap_or_default();
+        self.runs = list_scheduled_query_runs(&self.services.store, None, 50).unwrap_or_default();
+        cx.notify();
+    }
+
+    fn create_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cid) = self.app_state.read(cx).active_connection_id else {
+            return;
+        };
+        let name = self.name_input.read(cx).value().trim().to_string();
+        let cron = self.cron_input.read(cx).value().trim().to_string();
+        let sql_text = self.sql_editor.read(cx).value().trim().to_string();
+        if name.is_empty() || sql_text.is_empty() {
+            self.status_msg = Some((false, "任务名称和只读 SELECT 语句不能为空。".into()));
+            cx.notify();
+            return;
+        }
+        if let Err(e) = preview_cron_schedule(&cron, Some("Asia/Shanghai"), 1) {
+            self.status_msg = Some((false, e.message));
+            cx.notify();
+            return;
+        }
+        let profile = self.app_state.read(cx).connection_by_id(cid).cloned();
+        let format = self.format;
+        let services = self.services.clone();
+        let app_state = self.app_state.clone();
+        let weak = cx.entity().downgrade();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let prod_confirm = match ensure_production_confirmation(
+                app_state,
+                profile,
+                format!("创建定时导出任务 ({name})"),
+                Some("生产环境定时导出需在创建时完成名称确认。".into()),
+                cx,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+
+            let res = run_on_tokio(async move {
+                services.ops.scheduled_query.create(&ScheduledQueryCreateRequest {
+                    connection_id: cid,
+                    name,
+                    sql_text,
+                    export_format: format,
+                    cron,
+                    schedule_zone: Some("Asia/Shanghai".into()),
+                    enabled: true,
+                    production_confirmation: prod_confirm,
+                    actor: Some("desktop".into()),
+                })
+            })
+            .await;
+
+            update_weak(&weak, cx, |this, _, cx| {
+                match res {
+                    Ok(rec) => {
+                        this.status_msg = Some((true, format!("已创建定时导出「{}」", rec.name)));
+                        this.reload(cx);
+                    }
+                    Err(err) => this.status_msg = Some((false, err.message)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_now(&mut self, task: ScheduledQueryRecord, window: &mut Window, cx: &mut Context<Self>) {
+        self.busy = true;
+        cx.notify();
+        let services = self.services.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res = run_on_tokio(async move {
+                services.ops.scheduled_query.run_now(&task, "desktop").await
+            })
+            .await;
+            update_weak(&weak, cx, |this, _, cx| {
+                this.busy = false;
+                match res {
+                    Ok(run) => {
+                        this.status_msg = Some((
+                            run.status == "SUCCESS",
+                            format!(
+                                "导出完成：{}（{}）",
+                                run.file_path.as_deref().unwrap_or("-"),
+                                run.status
+                            ),
+                        ));
+                        this.reload(cx);
+                    }
+                    Err(err) => this.status_msg = Some((false, err.message)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+impl Render for ScheduledExportsPanelView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = self.app_state.read(cx).tokens();
+        let fmts = [
+            ExportFormat::Csv,
+            ExportFormat::Json,
+            ExportFormat::Sql,
+            ExportFormat::Xml,
+            ExportFormat::Markdown,
+            ExportFormat::Xlsx,
+        ];
+        div()
+            .id("sq-scroll")
+            .size_full()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .p(px(12.0))
+                            .rounded(ThemeTokens::radius_md())
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(div().flex_1().child(Input::new(&self.name_input).xsmall()))
+                                    .child(div().w(px(140.0)).child(Input::new(&self.cron_input).xsmall())),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(div().flex().gap(px(4.0)).children(fmts.into_iter().enumerate().map(
+                                        |(i, f)| {
+                                            let active = self.format == f;
+                                            Button::new(("sq-fmt", i))
+                                                .xsmall()
+                                                .label(f.extension().to_uppercase())
+                                                .when(active, |b| b.primary())
+                                                .when(!active, |b| b.ghost())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.format = f;
+                                                    cx.notify();
+                                                }))
+                                        },
+                                    )))
+                                    .child(
+                                        Button::new("sq-create")
+                                            .primary()
+                                            .xsmall()
+                                            .icon(IconName::Plus)
+                                            .label("创建定时导出")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.create_task(window, cx);
+                                            })),
+                                    ),
+                            )
+                            .child(div().h(px(90.0)).child(Editor::new(&self.sql_editor).h_full().bordered(true))),
+                    )
+                    .when_some(self.status_msg.clone(), |d, (ok, msg)| {
+                        let c = if ok { tokens.success } else { tokens.danger };
+                        d.child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(ThemeTokens::radius_sm())
+                                .bg(ThemeTokens::color_alpha(c, 0.12))
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(c))
+                                .child(msg),
+                        )
+                    })
+                    .children(self.tasks.iter().map(|t| {
+                        let tid = t.id;
+                        let task_run = t.clone();
+                        div()
+                            .p(px(10.0))
+                            .rounded(ThemeTokens::radius_md())
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_SM))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(ThemeTokens::color(tokens.text))
+                                                    .child(t.name.clone()),
+                                            )
+                                            .child(pill_badge(t.export_format.to_uppercase(), tokens.primary, tokens.primary_soft)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_XS))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child(format!("Cron: {} · 上次: {}", t.cron, t.last_status.as_deref().unwrap_or("未运行"))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        Button::new(("sq-run", tid as usize))
+                                            .primary()
+                                            .xsmall()
+                                            .icon(IconName::Play)
+                                            .label("立即执行")
+                                            .loading(self.busy)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.run_now(task_run.clone(), window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("sq-del", tid as usize))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Trash)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let _ = delete_scheduled_query(&this.services.store, tid);
+                                                this.reload(cx);
+                                            })),
+                                    ),
+                            )
+                    }))
+                    .when(!self.runs.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(px(FONT_SM))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(tokens.text))
+                                .child(format!("最近导出记录 ({}，单任务自动保留最近 30 份)", self.runs.len())),
+                        )
+                        .children(self.runs.iter().take(15).map(|r| {
+                            let fp = r.file_path.clone().unwrap_or_default();
+                            let fp_copy = fp.clone();
+                            div()
+                                .p(px(8.0))
+                                .rounded(ThemeTokens::radius_sm())
+                                .bg(ThemeTokens::color(tokens.surface_subtle))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_XS))
+                                        .text_color(ThemeTokens::color(tokens.text))
+                                        .child(format!(
+                                            "{} · {} · {} B · {}",
+                                            r.task_name,
+                                            r.status,
+                                            r.file_size.unwrap_or(0),
+                                            fp
+                                        )),
+                                )
+                                .child(
+                                    Button::new(("sqr-cp", r.id as usize))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Copy)
+                                        .on_click(move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(fp_copy.clone()));
+                                        }),
+                                )
+                        }))
+                    }),
+            )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Data Transfer Panel (`ManagementSection::DataTransfer`)
+// ---------------------------------------------------------------------------
+
+pub struct DataTransferPanelView {
+    services: Arc<AppServices>,
+    app_state: Entity<AppState>,
+    source_conn_id: Option<i64>,
+    target_conn_id: Option<i64>,
+    use_sql_source: bool,
+    src_schema: Entity<InputState>,
+    src_table: Entity<InputState>,
+    src_sql: Entity<EditorState>,
+    dst_schema: Entity<InputState>,
+    dst_table: Entity<InputState>,
+    conflict_mode: ImportConflictMode,
+    result: Option<DataTransferResult>,
+    busy: bool,
+    error: Option<String>,
+    _app_state_sub: Subscription,
+}
+
+impl DataTransferPanelView {
+    pub fn new(
+        services: Arc<AppServices>,
+        app_state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let active = app_state.read(cx).active_connection_id;
+        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        Self {
+            services,
+            app_state,
+            source_conn_id: active,
+            target_conn_id: active,
+            use_sql_source: false,
+            src_schema: cx.new(|cx| InputState::new(window, cx).placeholder("源 Schema（可选）")),
+            src_table: cx.new(|cx| InputState::new(window, cx).placeholder("源表名")),
+            src_sql: cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .language("sql")
+                    .line_number(true)
+                    .default_value("SELECT * FROM source_table")
+            }),
+            dst_schema: cx.new(|cx| InputState::new(window, cx).placeholder("目标 Schema（可选）")),
+            dst_table: cx.new(|cx| InputState::new(window, cx).placeholder("目标表名 *")),
+            conflict_mode: ImportConflictMode::Insert,
+            result: None,
+            busy: false,
+            error: None,
+            _app_state_sub,
+        }
+    }
+
+    fn execute(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(src), Some(dst)) = (self.source_conn_id, self.target_conn_id) else {
+            self.error = Some("请选择源连接和目标连接。".into());
+            cx.notify();
+            return;
+        };
+        let opt = |e: &Entity<InputState>| {
+            let v = e.read(cx).value().trim().to_string();
+            if v.is_empty() { None } else { Some(v) }
+        };
+        let dst_table = self.dst_table.read(cx).value().trim().to_string();
+        if dst_table.is_empty() {
+            self.error = Some("目标表名不能为空。".into());
+            cx.notify();
+            return;
+        }
+        let source_table = if self.use_sql_source { None } else { opt(&self.src_table) };
+        let source_sql = if self.use_sql_source {
+            let s = self.src_sql.read(cx).value().trim().to_string();
+            if s.is_empty() { None } else { Some(s) }
+        } else {
+            None
+        };
+        let src_profile = self.app_state.read(cx).connection_by_id(src).cloned();
+        let dst_profile = self.app_state.read(cx).connection_by_id(dst).cloned();
+        let src_schema = opt(&self.src_schema);
+        let dst_schema = opt(&self.dst_schema);
+        let conflict_mode = self.conflict_mode;
+
+        self.busy = true;
+        self.error = None;
+        self.result = None;
+        cx.notify();
+
+        let services = self.services.clone();
+        let app_state = self.app_state.clone();
+        let weak = cx.entity().downgrade();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let src_prod_confirm = match ensure_production_confirmation(
+                app_state.clone(),
+                src_profile,
+                "跨连接数据传输（读取生产源库）".to_string(),
+                None,
+                cx,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(_) => {
+                    update_weak(&weak, cx, |this, _, cx| {
+                        this.busy = false;
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let dst_prod_confirm = match ensure_production_confirmation(
+                app_state,
+                dst_profile,
+                format!("跨连接数据传输 → {dst_table}"),
+                None,
+                cx,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(_) => {
+                    update_weak(&weak, cx, |this, _, cx| {
+                        this.busy = false;
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            let res = run_on_tokio(async move {
+                services
+                    .ops
+                    .data_transfer
+                    .transfer(&DataTransferRequest {
+                        source_connection_id: src,
+                        source_schema: src_schema,
+                        source_table,
+                        source_sql,
+                        target_connection_id: dst,
+                        target_schema: dst_schema,
+                        target_table: dst_table,
+                        conflict_mode,
+                        source_production_confirmation: src_prod_confirm,
+                        target_production_confirmation: dst_prod_confirm,
+                        actor: Some("desktop".into()),
+                    })
+                    .await
+            })
+            .await;
+
+            update_weak(&weak, cx, |this, _, cx| {
+                this.busy = false;
+                match res {
+                    Ok(r) => this.result = Some(r),
+                    Err(err) => this.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+impl Render for DataTransferPanelView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (tokens, connections) = {
+            let st = self.app_state.read(cx);
+            (st.tokens(), st.connections.clone())
+        };
+        let src_picker = conn_picker_row(
+            "dt-src",
+            "源连接：",
+            self.source_conn_id,
+            &connections,
+            &tokens,
+            |id, this: &mut Self, _, cx| {
+                this.source_conn_id = Some(id);
+                cx.notify();
+            },
+            cx,
+        );
+        let dst_picker = conn_picker_row(
+            "dt-dst",
+            "目标连接：",
+            self.target_conn_id,
+            &connections,
+            &tokens,
+            |id, this: &mut Self, _, cx| {
+                this.target_conn_id = Some(id);
+                cx.notify();
+            },
+            cx,
+        );
+
+        div()
+            .id("dt-scroll")
+            .size_full()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .p(px(12.0))
+                            .rounded(ThemeTokens::radius_md())
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(src_picker)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        Button::new("dt-mode-tbl")
+                                            .xsmall()
+                                            .label("源表直传")
+                                            .when(!self.use_sql_source, |b| b.primary())
+                                            .when(self.use_sql_source, |b| b.ghost())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.use_sql_source = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("dt-mode-sql")
+                                            .xsmall()
+                                            .label("自定义 SELECT 查询")
+                                            .when(self.use_sql_source, |b| b.primary())
+                                            .when(!self.use_sql_source, |b| b.ghost())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.use_sql_source = true;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .when(!self.use_sql_source, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .gap(px(8.0))
+                                        .child(div().w(px(140.0)).child(Input::new(&self.src_schema).xsmall()))
+                                        .child(div().flex_1().child(Input::new(&self.src_table).xsmall())),
+                                )
+                            })
+                            .when(self.use_sql_source, |d| {
+                                d.child(div().h(px(90.0)).child(Editor::new(&self.src_sql).h_full().bordered(true)))
+                            })
+                            .child(dst_picker)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(div().w(px(140.0)).child(Input::new(&self.dst_schema).xsmall()))
+                                    .child(div().flex_1().child(Input::new(&self.dst_table).xsmall()))
+                                    .children(
+                                        [
+                                            (ImportConflictMode::Insert, "INSERT"),
+                                            (ImportConflictMode::Skip, "SKIP"),
+                                            (ImportConflictMode::Upsert, "UPSERT"),
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, (cm, lbl))| {
+                                            let active = self.conflict_mode == cm;
+                                            Button::new(("dt-cm", i))
+                                                .xsmall()
+                                                .label(lbl)
+                                                .when(active, |b| b.primary())
+                                                .when(!active, |b| b.ghost())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.conflict_mode = cm;
+                                                    cx.notify();
+                                                }))
+                                        }),
+                                    )
+                                    .child(
+                                        Button::new("dt-go")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::Play)
+                                            .label("开始传输")
+                                            .loading(self.busy)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.execute(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .when_some(self.error.clone(), |d, e| {
+                        d.child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(ThemeTokens::radius_sm())
+                                .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(tokens.danger))
+                                .child(e),
+                        )
+                    })
+                    .when_some(self.result.clone(), |d, r| {
+                        d.child(
+                            div()
+                                .p(px(10.0))
+                                .rounded(ThemeTokens::radius_md())
+                                .bg(ThemeTokens::color_alpha(tokens.success, 0.12))
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(tokens.success))
+                                .child(format!(
+                                    "传输完成：共写入 {} 行（耗时 {} ms）· 匹配列: {} · 跳过列: {}",
+                                    r.rows_transferred,
+                                    r.elapsed_ms,
+                                    r.matched_columns.join(", "),
+                                    if r.skipped_source_columns.is_empty() {
+                                        "无".into()
+                                    } else {
+                                        r.skipped_source_columns.join(", ")
+                                    }
+                                )),
+                        )
+                    }),
+            )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Table Relations Panel (`ManagementSection::TableRelations`)
+// ---------------------------------------------------------------------------
+
+pub struct TableRelationsPanelView {
+    services: Arc<AppServices>,
+    app_state: Entity<AppState>,
+    view_data: Option<TableRelationsView>,
+    status_msg: Option<(bool, String)>,
+    _app_state_sub: Subscription,
+}
+
+impl TableRelationsPanelView {
+    pub fn new(
+        services: Arc<AppServices>,
+        app_state: Entity<AppState>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let mut view = Self {
+            services,
+            app_state,
+            view_data: None,
+            status_msg: None,
+            _app_state_sub,
+        };
+        view.reload(cx);
+        view
+    }
+
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        let Some(cid) = self.app_state.read(cx).active_connection_id else {
+            self.view_data = None;
+            cx.notify();
+            return;
+        };
+        match self.services.engine.table_relations_view(cid) {
+            Ok(v) => self.view_data = Some(v),
+            Err(e) => self.status_msg = Some((false, e.message)),
+        }
+        cx.notify();
+    }
+
+    fn decide(
+        &mut self,
+        lt: &str,
+        lc: &str,
+        rt: &str,
+        rc: &str,
+        status: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cid) = self.app_state.read(cx).active_connection_id else {
+            return;
+        };
+        match self
+            .services
+            .engine
+            .decide_table_relation(cid, lt, lc, rt, rc, status, "desktop")
+        {
+            Ok(_) => {
+                self.status_msg = Some((true, format!("已标记关系 {lt}.{lc} = {rt}.{rc} 为 {status}")));
+                self.reload(cx);
+            }
+            Err(e) => {
+                self.status_msg = Some((false, e.message));
+                cx.notify();
+            }
+        }
+    }
+}
+
+impl Render for TableRelationsPanelView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = self.app_state.read(cx).tokens();
+        let Some(data) = self.view_data.clone() else {
+            return PanelEmpty::render(IconName::Link, "暂无表关系数据", None, &tokens)
+                .into_any_element();
+        };
+
+        div()
+            .id("tr-scroll")
+            .size_full()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(FONT_MD))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(ThemeTokens::color(tokens.text))
+                                    .child(format!(
+                                        "智能 JOIN 表关系（扫描 {} 条历史 SQL）",
+                                        data.scanned_statements
+                                    )),
+                            )
+                            .child(
+                                Button::new("tr-refresh")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::RefreshCw)
+                                    .label("重新挖掘")
+                                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                            ),
+                    )
+                    .when_some(self.status_msg.clone(), |d, (ok, msg)| {
+                        let c = if ok { tokens.success } else { tokens.danger };
+                        d.child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(ThemeTokens::radius_sm())
+                                .bg(ThemeTokens::color_alpha(c, 0.12))
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(c))
+                                .child(msg),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(FONT_SM))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(ThemeTokens::color(tokens.text))
+                            .child(format!("已决策关系 ({})", data.decided.len())),
+                    )
+                    .children(data.decided.into_iter().map(|r| {
+                        let rid = r.id;
+                        let cid = r.connection_id;
+                        div()
+                            .p(px(8.0))
+                            .rounded(ThemeTokens::radius_sm())
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(pill_badge(
+                                        r.status.clone(),
+                                        if r.status == "CONFIRMED" {
+                                            tokens.success
+                                        } else {
+                                            tokens.danger
+                                        },
+                                        tokens.surface,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child(format!(
+                                                "{}.{}  =  {}.{}",
+                                                r.left_table, r.left_column, r.right_table, r.right_column
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                Button::new(("tr-rm", rid as usize))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Trash)
+                                    .label("移除")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = this.services.engine.remove_table_relation(cid, rid, "desktop");
+                                        this.reload(cx);
+                                    })),
+                            )
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(FONT_SM))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(ThemeTokens::color(tokens.text))
+                            .child(format!("从 SQL 历史挖掘的候选 JOIN ({})", data.mined.len())),
+                    )
+                    .children(data.mined.into_iter().enumerate().map(|(i, m)| {
+                        let (lt, lc, rt, rc) = (
+                            m.left_table.clone(),
+                            m.left_column.clone(),
+                            m.right_table.clone(),
+                            m.right_column.clone(),
+                        );
+                        let (lt2, lc2, rt2, rc2) = (lt.clone(), lc.clone(), rt.clone(), rc.clone());
+                        div()
+                            .p(px(8.0))
+                            .rounded(ThemeTokens::radius_sm())
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(pill_badge(format!("命中 {} 次", m.hits), tokens.primary, tokens.primary_soft))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child(format!("{lt}.{lc}  =  {rt}.{rc}")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        Button::new(("tr-conf", i))
+                                            .primary()
+                                            .xsmall()
+                                            .label("确认")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.decide(&lt, &lc, &rt, &rc, "CONFIRMED", cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("tr-rej", i))
+                                            .danger()
+                                            .xsmall()
+                                            .label("拒绝")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.decide(&lt2, &lc2, &rt2, &rc2, "REJECTED", cx);
+                                            })),
+                                    ),
+                            )
+                    })),
+            )
+            .into_any_element()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Full-Schema Data Search Panel (`ManagementSection::DataSearch`)
+// ---------------------------------------------------------------------------
+
+pub struct DataSearchPanelView {
+    services: Arc<AppServices>,
+    app_state: Entity<AppState>,
+    keyword_input: Entity<InputState>,
+    schema_input: Entity<InputState>,
+    max_tables_input: Entity<InputState>,
+    max_rows_input: Entity<InputState>,
+    time_budget_input: Entity<InputState>,
+    response: Option<DataSearchResponse>,
+    busy: bool,
+    error: Option<String>,
+    _app_state_sub: Subscription,
+}
+
+impl DataSearchPanelView {
+    pub fn new(
+        services: Arc<AppServices>,
+        app_state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let default_sc = app_state.read(cx).explorer_schema.clone().unwrap_or_default();
+        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        Self {
+            services,
+            app_state,
+            keyword_input: cx.new(|cx| InputState::new(window, cx).placeholder("输入要检索的字段值关键字...")),
+            schema_input: cx.new(|cx| InputState::new(window, cx).placeholder("Schema（可选）").default_value(default_sc)),
+            max_tables_input: cx.new(|cx| InputState::new(window, cx).placeholder("表上限").default_value("100")),
+            max_rows_input: cx.new(|cx| InputState::new(window, cx).placeholder("每表采样行数").default_value("20")),
+            time_budget_input: cx.new(|cx| InputState::new(window, cx).placeholder("超时秒数").default_value("30")),
+            response: None,
+            busy: false,
+            error: None,
+            _app_state_sub,
+        }
+    }
+
+    fn run_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cid) = self.app_state.read(cx).active_connection_id else {
+            return;
+        };
+        let keyword = self.keyword_input.read(cx).value().trim().to_string();
+        if keyword.is_empty() {
+            self.error = Some("检索关键字不能为空。".into());
+            cx.notify();
+            return;
+        }
+        let schema = {
+            let v = self.schema_input.read(cx).value().trim().to_string();
+            if v.is_empty() { None } else { Some(v) }
+        };
+        let max_tables = self.max_tables_input.read(cx).value().trim().parse().ok();
+        let max_rows = self.max_rows_input.read(cx).value().trim().parse().ok();
+        let time_budget = self.time_budget_input.read(cx).value().trim().parse().ok();
+        let profile = self.app_state.read(cx).connection_by_id(cid).cloned();
+
+        self.busy = true;
+        self.error = None;
+        self.response = None;
+        cx.notify();
+
+        let services = self.services.clone();
+        let app_state = self.app_state.clone();
+        let weak = cx.entity().downgrade();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let prod_confirm = match ensure_production_confirmation(
+                app_state,
+                profile,
+                format!("全库数据检索 ({keyword})"),
+                Some("将在目标 Schema 下扫描多张基础表以检索匹配值。".into()),
+                cx,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(_) => {
+                    update_weak(&weak, cx, |this, _, cx| {
+                        this.busy = false;
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            let res = run_on_tokio(async move {
+                services
+                    .ops
+                    .data_search
+                    .search(&DataSearchRequest {
+                        connection_id: cid,
+                        schema_name: schema,
+                        keyword,
+                        max_tables,
+                        max_rows_per_table: max_rows,
+                        time_budget_secs: time_budget,
+                        production_confirmation: prod_confirm,
+                        actor: Some("desktop".into()),
+                    })
+                    .await
+            })
+            .await;
+
+            update_weak(&weak, cx, |this, _, cx| {
+                this.busy = false;
+                match res {
+                    Ok(resp) => {
+                        this.app_state.update(cx, |s, cx| {
+                            s.set_status(
+                                WorkspaceStatus {
+                                    kind: StatusKind::Info,
+                                    text: format!(
+                                        "数据检索完成：扫描 {}/{} 张表，命中 {} 张表（{} ms）",
+                                        resp.scanned_tables,
+                                        resp.total_tables,
+                                        resp.hits.len(),
+                                        resp.elapsed_ms
+                                    ),
+                                    detail: None,
+                                },
+                                cx,
+                            );
+                        });
+                        this.response = Some(resp);
+                    }
+                    Err(err) => this.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+impl Render for DataSearchPanelView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = self.app_state.read(cx).tokens();
+        let cid = self.app_state.read(cx).active_connection_id.unwrap_or(0);
+        div()
+            .id("ds-scroll")
+            .size_full()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .p(px(12.0))
+                            .rounded(ThemeTokens::radius_md())
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(div().flex_1().child(Input::new(&self.keyword_input).small()))
+                                    .child(div().w(px(140.0)).child(Input::new(&self.schema_input).small()))
+                                    .child(
+                                        Button::new("ds-go")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::Search)
+                                            .label("开始检索")
+                                            .loading(self.busy)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.run_search(window, cx);
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(div().w(px(110.0)).child(Input::new(&self.max_tables_input).xsmall()))
+                                    .child(div().w(px(110.0)).child(Input::new(&self.max_rows_input).xsmall()))
+                                    .child(div().w(px(110.0)).child(Input::new(&self.time_budget_input).xsmall()))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_XS))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child("（表数上限 / 每表采样行数 / 时间预算秒数；自动跳过视图与二进制列）"),
+                                    ),
+                            ),
+                    )
+                    .when_some(self.error.clone(), |d, e| {
+                        d.child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(ThemeTokens::radius_sm())
+                                .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(tokens.danger))
+                                .child(e),
+                        )
+                    })
+                    .when_some(self.response.clone(), |d, resp| {
+                        d.when(!resp.complete, |d2| {
+                            d2.child(
+                                div()
+                                    .p(px(10.0))
+                                    .rounded(ThemeTokens::radius_md())
+                                    .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
+                                    .border_1()
+                                    .border_color(ThemeTokens::color_alpha(tokens.warning, 0.45))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        Icon::new(IconName::TriangleAlert)
+                                            .size(px(15.0))
+                                            .text_color(ThemeTokens::color(tokens.warning)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .text_color(ThemeTokens::color(tokens.warning))
+                                            .child(format!(
+                                                "检索未覆盖全部数据 (complete=false)：{}",
+                                                resp.stop_reason
+                                                    .as_deref()
+                                                    .unwrap_or("已达到保护阈值上限")
+                                            )),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(FONT_SM))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(tokens.text))
+                                .child(format!(
+                                    "命中 {} 张表（已扫描 {}/{} 张表，{} ms）",
+                                    resp.hits.len(),
+                                    resp.scanned_tables,
+                                    resp.total_tables,
+                                    resp.elapsed_ms
+                                )),
+                        )
+                        .children(resp.hits.into_iter().enumerate().map(|(i, hit)| {
+                            let sql = hit.drill_down_sql.clone();
+                            let tbl_title = format!("检索命中: {}", hit.table_name);
+                            div()
+                                .p(px(10.0))
+                                .rounded(ThemeTokens::radius_md())
+                                .bg(ThemeTokens::color(tokens.surface_subtle))
+                                .border_1()
+                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(FONT_SM))
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(ThemeTokens::color(tokens.text))
+                                                        .child(hit.table_name),
+                                                )
+                                                .child(pill_badge(
+                                                    format!("{} 样本行", hit.sample_rows.len()),
+                                                    tokens.primary,
+                                                    tokens.primary_soft,
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_XS))
+                                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                .child(format!("命中列：{}", hit.matched_columns.join(", "))),
+                                        ),
+                                )
+                                .child(
+                                    Button::new(("ds-open-sql", i))
+                                        .primary()
+                                        .xsmall()
+                                        .icon(IconName::FileCode)
+                                        .label("打开查询")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            send_sql_to_workbench(
+                                                &this.app_state,
+                                                cid,
+                                                None,
+                                                tbl_title.clone(),
+                                                sql.clone(),
+                                                cx,
+                                            );
+                                        })),
+                                )
+                        }))
+                    }),
+            )
+    }
+}
+
+trait DataWhenExt: Sized {
+    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
+        if cond { f(self) } else { self }
+    }
+    fn when_some<T>(self, opt: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
+        match opt {
+            Some(v) => f(self, v),
+            None => self,
+        }
+    }
+}
+
+impl DataWhenExt for gpui_kit::Div {}
+impl DataWhenExt for Button {}

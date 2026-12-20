@@ -1,0 +1,1317 @@
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use clap::Parser;
+use zql_cli::cli::{
+    Cli, Command, ConnCommand, MetaCommand, ProfileCommand, ProfileSetArgs, ScriptCommand,
+    ScriptEofArg, ScriptOnErrorArg, ScriptTxModeArg, SqlCommand, TxCommand,
+};
+use zql_cli::client::{ApiClient, RequestOptions, map_error_response, minor_mismatch};
+use zql_cli::commands::api::{
+    parse_allowed_method, parse_typed_field_value, validate_relative_api_path,
+};
+use zql_cli::commands::auth::{
+    handle_logout, handle_profile_rm, handle_profile_set, handle_profile_use,
+};
+use zql_cli::commands::meta::split_object_name;
+use zql_cli::commands::{
+    bind_sql_params, parse_sql_params, resolve_conn_and_target, resolve_conn_arg,
+};
+use zql_cli::config::desktop::{
+    DesktopRuntimeEndpoint, DiscoveredDesktop, discover_desktop_from_file,
+    resolve_desktop_home_with, resolve_desktop_runtime_file_with,
+};
+use zql_cli::config::instance::{
+    TargetOptions, normalize_server_url, resolve_instance_with, same_server_url,
+};
+use zql_cli::config::profiles::{
+    derive_profile_name, expand_header_value, load_profiles, parse_header_spec,
+    resolve_profiles_path_with, save_profiles, validate_profile_name,
+};
+use zql_cli::errors::{CliError, ExitCode};
+use zql_cli::format::{
+    display_width, format_csv, format_error_output, format_key_value, format_table, format_tabular,
+    resolve_output_format,
+};
+use zql_cli::repl::{
+    ReplCommand, ReplState, is_readonly_sql_statement, parse_repl_command, split_shell_args,
+    sql_statement_complete,
+};
+use zql_cli::types::{
+    CliExportFormat, ConnectionDto, InstanceSource, OutputFormat, ProfileBasicAuth, ProfileConfig,
+    ProfilesFile, ResolvedInstance, SqlTransactionDto,
+};
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+fn temp_dir(prefix: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("zql-cli-test-{prefix}-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+// ===========================================================================
+// 1. CLI Argument Parsing Tests (All Subcommands)
+// ===========================================================================
+
+#[test]
+fn parse_root_and_repl_subcommand() {
+    let bare = Cli::try_parse_from(["zql"]).unwrap();
+    assert!(bare.command.is_none());
+    assert_eq!(bare.timeout, 60);
+
+    let repl = Cli::try_parse_from([
+        "zql",
+        "--profile",
+        "staging",
+        "--format",
+        "table",
+        "repl",
+        "--connection",
+        "pg-main",
+        "--schema",
+        "public",
+    ])
+    .unwrap();
+    assert_eq!(repl.profile.as_deref(), Some("staging"));
+    assert_eq!(repl.format.as_deref(), Some("table"));
+    match repl.command {
+        Some(Command::Repl(args)) => {
+            assert_eq!(args.connection.as_deref(), Some("pg-main"));
+            assert_eq!(args.schema.as_deref(), Some("public"));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+}
+
+#[test]
+fn parse_status_login_logout_profile() {
+    let status = Cli::try_parse_from(["zql", "status", "--format", "json"]).unwrap();
+    assert!(matches!(status.command, Some(Command::Status)));
+    assert_eq!(status.format.as_deref(), Some("json"));
+
+    let login = Cli::try_parse_from([
+        "zql",
+        "login",
+        "--server",
+        "https://db.example.com",
+        "--profile",
+        "corp",
+        "--token-stdin",
+    ])
+    .unwrap();
+    assert_eq!(login.server.as_deref(), Some("https://db.example.com"));
+    assert_eq!(login.profile.as_deref(), Some("corp"));
+    match login.command {
+        Some(Command::Login(args)) => assert!(args.token_stdin),
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    let logout = Cli::try_parse_from(["zql", "logout", "--profile", "corp"]).unwrap();
+    assert!(matches!(logout.command, Some(Command::Logout)));
+    assert_eq!(logout.profile.as_deref(), Some("corp"));
+
+    let prof_ls = Cli::try_parse_from(["zql", "profile", "ls"]).unwrap();
+    assert!(matches!(
+        prof_ls.command,
+        Some(Command::Profile {
+            action: ProfileCommand::Ls
+        })
+    ));
+
+    let prof_use = Cli::try_parse_from(["zql", "profile", "use", "local"]).unwrap();
+    match prof_use.command {
+        Some(Command::Profile {
+            action: ProfileCommand::Use { name },
+        }) => assert_eq!(name, "local"),
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    let prof_rm = Cli::try_parse_from(["zql", "profile", "rm", "old"]).unwrap();
+    match prof_rm.command {
+        Some(Command::Profile {
+            action: ProfileCommand::Rm { name },
+        }) => assert_eq!(name, "old"),
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    let prof_set = Cli::try_parse_from([
+        "zql",
+        "profile",
+        "set",
+        "corp",
+        "--url",
+        "https://corp.internal",
+        "--header",
+        "X-Api-Key=env:GW_KEY",
+        "--header",
+        "X-Tenant=acme",
+        "--ca",
+        "/etc/ca.pem",
+        "--cert",
+        "/etc/client.pem",
+        "--key",
+        "/etc/client.key",
+        "--basic-user",
+        "gwuser",
+        "--basic-pass-env",
+        "GW_PASS",
+    ])
+    .unwrap();
+    match prof_set.command {
+        Some(Command::Profile {
+            action: ProfileCommand::Set(args),
+        }) => {
+            assert_eq!(args.name, "corp");
+            assert_eq!(args.url.as_deref(), Some("https://corp.internal"));
+            assert_eq!(args.headers, vec!["X-Api-Key=env:GW_KEY", "X-Tenant=acme"]);
+            assert_eq!(args.ca.as_deref(), Some("/etc/ca.pem"));
+            assert_eq!(args.cert.as_deref(), Some("/etc/client.pem"));
+            assert_eq!(args.key.as_deref(), Some("/etc/client.key"));
+            assert_eq!(args.basic_user.as_deref(), Some("gwuser"));
+            assert_eq!(args.basic_pass_env.as_deref(), Some("GW_PASS"));
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[test]
+fn parse_conn_subcommands() {
+    assert!(matches!(
+        Cli::try_parse_from(["zql", "conn", "ls"]).unwrap().command,
+        Some(Command::Conn {
+            action: ConnCommand::Ls
+        })
+    ));
+    match Cli::try_parse_from(["zql", "conn", "info", "prod-pg"])
+        .unwrap()
+        .command
+    {
+        Some(Command::Conn {
+            action: ConnCommand::Info { conn },
+        }) => assert_eq!(conn, "prod-pg"),
+        other => panic!("unexpected: {other:?}"),
+    }
+    match Cli::try_parse_from(["zql", "conn", "test", "42"])
+        .unwrap()
+        .command
+    {
+        Some(Command::Conn {
+            action: ConnCommand::Test { conn },
+        }) => assert_eq!(conn, "42"),
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[test]
+fn parse_sql_query_exec_explain_tx_script() {
+    // sql query with --connection, --param, --page, --size, --confirm-prod
+    let q = Cli::try_parse_from([
+        "zql",
+        "sql",
+        "query",
+        "--connection",
+        "prod-pg",
+        "--schema",
+        "analytics",
+        "-c",
+        "SELECT * FROM orders WHERE status = :status AND id > :min_id",
+        "--param",
+        "status=paid",
+        "--param",
+        "min_id=100",
+        "--page",
+        "2",
+        "--size",
+        "50",
+        "--confirm-prod",
+        "prod-pg",
+    ])
+    .unwrap();
+    match q.command {
+        Some(Command::Sql {
+            action: SqlCommand::Query(args),
+        }) => {
+            assert_eq!(args.connection.as_deref(), Some("prod-pg"));
+            assert_eq!(args.schema.as_deref(), Some("analytics"));
+            assert_eq!(args.params, vec!["status=paid", "min_id=100"]);
+            assert_eq!(args.page, Some(2));
+            assert_eq!(args.size, Some(50));
+            assert_eq!(args.confirm_prod.as_deref(), Some("prod-pg"));
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    // sql exec with positional conn, --confirm-unscoped, --confirm-production alias
+    let ex = Cli::try_parse_from([
+        "zql",
+        "sql",
+        "exec",
+        "dev-mysql",
+        "-c",
+        "DELETE FROM temp_cache",
+        "--confirm-unscoped",
+        "--confirm-production",
+        "dev-mysql",
+    ])
+    .unwrap();
+    match ex.command {
+        Some(Command::Sql {
+            action: SqlCommand::Exec(args),
+        }) => {
+            assert_eq!(args.conn.as_deref(), Some("dev-mysql"));
+            assert!(args.confirm_unscoped);
+            assert_eq!(args.confirm_prod.as_deref(), Some("dev-mysql"));
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    // sql explain
+    let exp = Cli::try_parse_from([
+        "zql",
+        "sql",
+        "explain",
+        "dev-pg",
+        "-c",
+        "SELECT 1",
+        "--schema",
+        "public",
+    ])
+    .unwrap();
+    assert!(matches!(
+        exp.command,
+        Some(Command::Sql {
+            action: SqlCommand::Explain(_)
+        })
+    ));
+
+    // sql tx begin/status/exec/commit/rollback
+    let tx_b = Cli::try_parse_from([
+        "zql",
+        "sql",
+        "tx",
+        "begin",
+        "--connection",
+        "dev-pg",
+        "--schema",
+        "public",
+    ])
+    .unwrap();
+    assert!(matches!(
+        tx_b.command,
+        Some(Command::Sql {
+            action: SqlCommand::Tx {
+                action: TxCommand::Begin { .. }
+            }
+        })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["zql", "sql", "tx", "status", "dev-pg"])
+            .unwrap()
+            .command,
+        Some(Command::Sql {
+            action: SqlCommand::Tx {
+                action: TxCommand::Status { .. }
+            }
+        })
+    ));
+    let tx_id = "11111111-2222-3333-4444-555555555555";
+    assert!(matches!(
+        Cli::try_parse_from([
+            "zql",
+            "sql",
+            "tx",
+            "exec",
+            tx_id,
+            "-c",
+            "INSERT INTO t VALUES (1)",
+            "--confirm-unscoped"
+        ])
+        .unwrap()
+        .command,
+        Some(Command::Sql {
+            action: SqlCommand::Tx {
+                action: TxCommand::Exec { .. }
+            }
+        })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["zql", "sql", "tx", "commit", tx_id])
+            .unwrap()
+            .command,
+        Some(Command::Sql {
+            action: SqlCommand::Tx {
+                action: TxCommand::Commit { .. }
+            }
+        })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["zql", "sql", "tx", "rollback", tx_id])
+            .unwrap()
+            .command,
+        Some(Command::Sql {
+            action: SqlCommand::Tx {
+                action: TxCommand::Rollback { .. }
+            }
+        })
+    ));
+
+    // sql script submit/status/cancel
+    let sc = Cli::try_parse_from([
+        "zql",
+        "sql",
+        "script",
+        "submit",
+        "--connection",
+        "dev-pg",
+        "-f",
+        "migration.sql",
+        "--wait",
+        "--on-error",
+        "continue",
+        "--tx-mode",
+        "script",
+        "--end-of-file",
+        "commit",
+    ])
+    .unwrap();
+    match sc.command {
+        Some(Command::Sql {
+            action: SqlCommand::Script {
+                action: ScriptCommand::Submit(args),
+            },
+        }) => {
+            assert_eq!(args.connection.as_deref(), Some("dev-pg"));
+            assert_eq!(args.file.as_deref(), Some("migration.sql"));
+            assert!(args.wait);
+            assert_eq!(args.on_error, Some(ScriptOnErrorArg::Continue));
+            assert_eq!(args.tx_mode, Some(ScriptTxModeArg::Script));
+            assert_eq!(args.end_of_file, Some(ScriptEofArg::Commit));
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    assert!(matches!(
+        Cli::try_parse_from(["zql", "sql", "script", "status", "99", "--wait"])
+            .unwrap()
+            .command,
+        Some(Command::Sql {
+            action: SqlCommand::Script {
+                action: ScriptCommand::Status { id, wait: true, .. }
+            }
+        }) if id == "99"
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["zql", "sql", "script", "cancel", "99"])
+            .unwrap()
+            .command,
+        Some(Command::Sql {
+            action: SqlCommand::Script {
+                action: ScriptCommand::Cancel { id }
+            }
+        }) if id == "99"
+    ));
+}
+
+#[test]
+fn parse_meta_export_and_api_subcommands() {
+    assert!(matches!(
+        Cli::try_parse_from(["zql", "meta", "namespaces", "dev-pg"])
+            .unwrap()
+            .command,
+        Some(Command::Meta {
+            action: MetaCommand::Namespaces { .. }
+        })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from([
+            "zql",
+            "meta",
+            "objects",
+            "--connection",
+            "dev-pg",
+            "--schema",
+            "public",
+            "--type",
+            "table",
+            "--keyword",
+            "user",
+            "--page",
+            "0",
+            "--size",
+            "25"
+        ])
+        .unwrap()
+        .command,
+        Some(Command::Meta {
+            action: MetaCommand::Objects { .. }
+        })
+    ));
+    // Describe supports both `<conn> <object>` and `--connection <conn> <object>`
+    match Cli::try_parse_from(["zql", "meta", "describe", "dev-pg", "public.users"])
+        .unwrap()
+        .command
+    {
+        Some(Command::Meta {
+            action: MetaCommand::Describe {
+                first,
+                second,
+                connection,
+                ..
+            },
+        }) => {
+            let (conn, obj) =
+                resolve_conn_and_target(&first, second.as_deref(), connection.as_deref(), "object")
+                    .unwrap();
+            assert_eq!(conn, "dev-pg");
+            assert_eq!(obj, "public.users");
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    match Cli::try_parse_from([
+        "zql",
+        "meta",
+        "ddl",
+        "--connection",
+        "dev-pg",
+        "orders",
+        "--schema",
+        "shop",
+    ])
+    .unwrap()
+    .command
+    {
+        Some(Command::Meta {
+            action: MetaCommand::Ddl {
+                first,
+                second,
+                connection,
+                schema,
+            },
+        }) => {
+            let (conn, obj) =
+                resolve_conn_and_target(&first, second.as_deref(), connection.as_deref(), "object")
+                    .unwrap();
+            assert_eq!(conn, "dev-pg");
+            assert_eq!(obj, "orders");
+            assert_eq!(schema.as_deref(), Some("shop"));
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    assert!(matches!(
+        Cli::try_parse_from(["zql", "meta", "search", "dev-pg", "order", "--limit", "10"])
+            .unwrap()
+            .command,
+        Some(Command::Meta {
+            action: MetaCommand::Search { limit: Some(10), .. }
+        })
+    ));
+
+    // Export all 6 formats
+    for fmt in ["csv", "json", "sql", "xml", "markdown", "md", "xlsx"] {
+        assert!(CliExportFormat::parse(fmt).is_ok());
+    }
+    assert!(CliExportFormat::parse("parquet").is_err());
+
+    let exp = Cli::try_parse_from([
+        "zql",
+        "export",
+        "dev-pg",
+        "--table",
+        "public.users",
+        "--format",
+        "xlsx",
+        "--out",
+        "users.xlsx",
+        "--bom",
+    ])
+    .unwrap();
+    assert_eq!(exp.format.as_deref(), Some("xlsx"));
+    match exp.command {
+        Some(Command::Export(args)) => {
+            assert_eq!(args.conn.as_deref(), Some("dev-pg"));
+            assert_eq!(args.table.as_deref(), Some("public.users"));
+            assert_eq!(args.out.as_deref(), Some("users.xlsx"));
+            assert!(args.bom);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    // Raw API escape hatch
+    let api = Cli::try_parse_from([
+        "zql",
+        "api",
+        "POST",
+        "/api/sql/query",
+        "--data",
+        r#"{"connectionId":1}"#,
+        "--header",
+        "X-Trace: env:TRACE_ID",
+    ])
+    .unwrap();
+    match api.command {
+        Some(Command::Api(args)) => {
+            assert_eq!(args.method, "POST");
+            assert_eq!(args.path, "/api/sql/query");
+            assert_eq!(args.data.as_deref(), Some(r#"{"connectionId":1}"#));
+            assert_eq!(args.headers, vec!["X-Trace: env:TRACE_ID"]);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+// ===========================================================================
+// 2. Endpoint Discovery & Profile Resolution Tests
+// ===========================================================================
+
+#[test]
+fn desktop_home_and_endpoint_discovery() {
+    let mut env = HashMap::new();
+    env.insert("HOME".into(), "/Users/alice".into());
+
+    assert_eq!(
+        resolve_desktop_home_with("macos", &env, None),
+        PathBuf::from("/Users/alice/Library/Application Support/ZQL")
+    );
+    assert_eq!(
+        resolve_desktop_runtime_file_with("macos", &env, None),
+        PathBuf::from("/Users/alice/Library/Application Support/ZQL/runtime/cli-endpoint.json")
+    );
+    assert_eq!(
+        resolve_desktop_home_with("linux", &env, None),
+        PathBuf::from("/Users/alice/.local/share/zql")
+    );
+    let win_local = HashMap::from([("LOCALAPPDATA".into(), r"C:\Users\alice\AppData\Local".into())]);
+    assert_eq!(
+        resolve_desktop_home_with("windows", &win_local, None),
+        PathBuf::from(r"C:\Users\alice\AppData\Local").join("ZQL")
+    );
+    let win_fallback = HashMap::from([("USERPROFILE".into(), r"C:\Users\alice".into())]);
+    assert_eq!(
+        resolve_desktop_home_with("windows", &win_fallback, None),
+        PathBuf::from(r"C:\Users\alice").join("ZQL")
+    );
+
+    env.insert("ZQL_HOME".into(), "/custom/desktop-home".into());
+    assert_eq!(
+        resolve_desktop_runtime_file_with("macos", &env, None),
+        PathBuf::from("/custom/desktop-home/runtime/cli-endpoint.json")
+    );
+
+    // Live vs dead PID discovery from actual file
+    let dir = temp_dir("desktop");
+    let ep_file = dir.join("cli-endpoint.json");
+    let ep = DesktopRuntimeEndpoint {
+        pid: 4242,
+        port: 15173,
+        version: Some("1.0.3".into()),
+        started_at: Some("2026-12-19T15:35:00.000Z".into()),
+    };
+    fs::write(&ep_file, serde_json::to_string(&ep).unwrap()).unwrap();
+
+    let found = discover_desktop_from_file(&ep_file, |pid| pid == 4242).unwrap();
+    assert_eq!(found.url, "http://127.0.0.1:15173");
+    assert_eq!(found.port, 15173);
+    assert_eq!(found.version.as_deref(), Some("1.0.3"));
+
+    assert!(discover_desktop_from_file(&ep_file, |_| false).is_none());
+
+    // Port 0 rejected
+    fs::write(&ep_file, r#"{"pid":100,"port":0}"#).unwrap();
+    assert!(discover_desktop_from_file(&ep_file, |_| true).is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn profile_persistence_and_commands_roundtrip() {
+    let dir = temp_dir("profiles");
+    let path = dir.join("profiles.json");
+
+    // Empty when missing
+    let empty = load_profiles(&path).unwrap();
+    assert!(empty.profiles.is_empty());
+    assert!(empty.default_profile.is_none());
+
+    // Create via `profile set --url`
+    let set_args = ProfileSetArgs {
+        name: "team".into(),
+        url: Some("https://team.example.com/".into()),
+        token: Some("zql_pat_secret123".into()),
+        headers: vec!["X-Gateway=env:GW_SECRET".into(), "X-Team: core".into()],
+        clear_headers: false,
+        ca: Some("/tmp/ca.pem".into()),
+        cert: Some("/tmp/client.pem".into()),
+        key: Some("/tmp/client.key".into()),
+        basic_user: Some("proxy".into()),
+        basic_pass_env: Some("PROXY_PASS".into()),
+        clear_basic_auth: false,
+    };
+    handle_profile_set(&set_args, &path, true).unwrap();
+    handle_profile_use("team", &path, true).unwrap();
+
+    let loaded = load_profiles(&path).unwrap();
+    assert_eq!(loaded.default_profile.as_deref(), Some("team"));
+    let team = loaded.profiles.get("team").unwrap();
+    assert_eq!(team.url, "https://team.example.com");
+    assert_eq!(team.token.as_deref(), Some("zql_pat_secret123"));
+    assert_eq!(
+        team.headers.as_ref().unwrap().get("X-Gateway").map(String::as_str),
+        Some("env:GW_SECRET")
+    );
+    assert_eq!(
+        team.headers.as_ref().unwrap().get("X-Team").map(String::as_str),
+        Some("core")
+    );
+    assert_eq!(
+        team.basic_auth,
+        Some(ProfileBasicAuth {
+            username: "proxy".into(),
+            password_env: "PROXY_PASS".into()
+        })
+    );
+
+    // Logout clears token but keeps profile
+    handle_logout(Some("team"), &path, true).unwrap();
+    let after_logout = load_profiles(&path).unwrap();
+    assert!(after_logout.profiles["team"].token.is_none());
+
+    // `profile use local` resets default_profile
+    handle_profile_use("local", &path, true).unwrap();
+    assert!(load_profiles(&path).unwrap().default_profile.is_none());
+
+    // `profile rm` deletes profile
+    handle_profile_rm("team", &path, true).unwrap();
+    assert!(load_profiles(&path).unwrap().profiles.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn instance_resolution_priority_and_security_guards() {
+    let mut profiles = ProfilesFile {
+        default_profile: Some("prod".into()),
+        profiles: BTreeMap::new(),
+    };
+    profiles.profiles.insert(
+        "prod".into(),
+        ProfileConfig {
+            url: "https://prod.example.com".into(),
+            token: Some("zql_pat_prod".into()),
+            headers: Some(BTreeMap::from([("X-Env".into(), "prod".into())])),
+            basic_auth: None,
+            ca_file: None,
+            cert_file: None,
+            key_file: None,
+            auth_mode: Some("LOCAL".into()),
+        },
+    );
+
+    let desktop_stub = || {
+        Some(DiscoveredDesktop {
+            url: "http://127.0.0.1:15173".into(),
+            pid: 999,
+            port: 15173,
+            version: Some("1.0.3".into()),
+            endpoint_file: PathBuf::from("/tmp/cli-endpoint.json"),
+        })
+    };
+
+    // Conflict: --profile + --server
+    let err = resolve_instance_with(
+        &TargetOptions {
+            profile: Some("prod".into()),
+            server: Some("https://other.example.com".into()),
+        },
+        &HashMap::new(),
+        None,
+        Some(&profiles),
+        desktop_stub,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "CONFLICTING_TARGET");
+    assert_eq!(err.exit_code, ExitCode::UsageError);
+
+    // Token without server rejected
+    let env_only_tok = HashMap::from([("ZQL_TOKEN".into(), "zql_pat_x".into())]);
+    let err = resolve_instance_with(
+        &TargetOptions::default(),
+        &env_only_tok,
+        None,
+        Some(&profiles),
+        desktop_stub,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "TOKEN_WITHOUT_SERVER");
+
+    // --server + mismatched ZQL_SERVER with ZQL_TOKEN rejected
+    let env_mismatch = HashMap::from([
+        ("ZQL_SERVER".into(), "https://a.example.com".into()),
+        ("ZQL_TOKEN".into(), "zql_pat_x".into()),
+    ]);
+    let err = resolve_instance_with(
+        &TargetOptions {
+            profile: None,
+            server: Some("https://b.example.com".into()),
+        },
+        &env_mismatch,
+        None,
+        Some(&profiles),
+        desktop_stub,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "TOKEN_SERVER_MISMATCH");
+
+    // Default profile wins over Desktop discovery
+    let res = resolve_instance_with(
+        &TargetOptions::default(),
+        &HashMap::new(),
+        None,
+        Some(&profiles),
+        desktop_stub,
+    )
+    .unwrap();
+    assert_eq!(res.source, InstanceSource::Profile);
+    assert_eq!(res.label, "prod");
+    assert_eq!(res.token.as_deref(), Some("zql_pat_prod"));
+
+    // Falls back to Desktop when no default profile
+    let empty_profiles = ProfilesFile::default();
+    let res = resolve_instance_with(
+        &TargetOptions::default(),
+        &HashMap::new(),
+        None,
+        Some(&empty_profiles),
+        desktop_stub,
+    )
+    .unwrap();
+    assert_eq!(res.source, InstanceSource::Desktop);
+    assert_eq!(res.url, "http://127.0.0.1:15173");
+
+    // No desktop and no profile => DESKTOP_NOT_RUNNING (exit 5)
+    let err = resolve_instance_with(
+        &TargetOptions::default(),
+        &HashMap::new(),
+        None,
+        Some(&empty_profiles),
+        || None,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "DESKTOP_NOT_RUNNING");
+    assert_eq!(err.exit_code, ExitCode::Unreachable);
+}
+
+#[test]
+fn profiles_path_and_url_helpers() {
+    let env = HashMap::from([("HOME".into(), "/Users/bob".into())]);
+    assert_eq!(
+        resolve_profiles_path_with(&env, None),
+        PathBuf::from("/Users/bob/.config/zql/profiles.json")
+    );
+    let env_xdg = HashMap::from([("XDG_CONFIG_HOME".into(), "/opt/cfg".into())]);
+    assert_eq!(
+        resolve_profiles_path_with(&env_xdg, None),
+        PathBuf::from("/opt/cfg/zql/profiles.json")
+    );
+    let env_override = HashMap::from([("ZQL_CONFIG".into(), "/tmp/custom.json".into())]);
+    assert_eq!(
+        resolve_profiles_path_with(&env_override, None),
+        PathBuf::from("/tmp/custom.json")
+    );
+
+    assert_eq!(
+        normalize_server_url("https://db.example.com///").unwrap(),
+        "https://db.example.com"
+    );
+    assert!(normalize_server_url("ftp://db.example.com").is_err());
+    assert!(same_server_url("https://db.example.com/", "https://db.example.com"));
+    assert_eq!(derive_profile_name("https://db-prod.corp.local:8443"), "db-prod.corp.local");
+    assert!(validate_profile_name("valid_name-1.0").is_ok());
+    assert!(validate_profile_name("bad name/!").is_err());
+    assert!(minor_mismatch("1.0.3", "1.1.0"));
+    assert!(!minor_mismatch("1.0.3", "1.0.9"));
+}
+
+// ===========================================================================
+// 3. Header `env:VAR` Expansion & ApiClient Header Construction Tests
+// ===========================================================================
+
+#[test]
+fn env_var_header_expansion_and_client_headers() {
+    let env = HashMap::from([
+        ("GW_TOKEN".into(), "s3cr3t-gw".into()),
+        ("BASIC_PW".into(), "hunter2".into()),
+        ("REQ_HDR".into(), "trace-999".into()),
+    ]);
+
+    assert_eq!(expand_header_value("env:GW_TOKEN", &env), "s3cr3t-gw");
+    assert_eq!(expand_header_value("env:UNSET_VAR", &env), "");
+    assert_eq!(expand_header_value("literal-val", &env), "literal-val");
+
+    assert_eq!(
+        parse_header_spec("X-Auth=env:GW_TOKEN").unwrap(),
+        ("X-Auth".into(), "env:GW_TOKEN".into())
+    );
+    assert_eq!(
+        parse_header_spec("X-Auth: env:GW_TOKEN").unwrap(),
+        ("X-Auth".into(), "env:GW_TOKEN".into())
+    );
+    assert!(parse_header_spec("InvalidNoDelimiter").is_err());
+
+    let instance = ResolvedInstance {
+        label: "corp".into(),
+        url: "https://corp.example.com".into(),
+        token: Some("zql_pat_abc".into()),
+        headers: BTreeMap::from([("X-Gateway".into(), "env:GW_TOKEN".into())]),
+        basic_auth: Some(ProfileBasicAuth {
+            username: "alice".into(),
+            password_env: "BASIC_PW".into(),
+        }),
+        ca_file: None,
+        cert_file: None,
+        key_file: None,
+        source: InstanceSource::Profile,
+    };
+    let client = ApiClient::new(instance, Duration::from_secs(10), true, env).unwrap();
+
+    // Probe request (include_auth = false): Basic Auth preserved for gateway, PAT NOT sent!
+    let probe_hdrs = client
+        .build_headers(&RequestOptions {
+            method: Method::GET,
+            include_auth: false,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(probe_hdrs.get("x-gateway").unwrap(), "s3cr3t-gw");
+    assert_eq!(
+        probe_hdrs.get("authorization").unwrap(),
+        &format!("Basic {}", BASE64.encode("alice:hunter2"))
+    );
+
+    // Authenticated request with production confirmation & per-request env header
+    let mut auth_opts = RequestOptions::post();
+    auth_opts.production_confirmation = Some("prod db".into());
+    auth_opts
+        .headers
+        .insert("X-Trace".into(), "env:REQ_HDR".into());
+    let auth_hdrs = client.build_headers(&auth_opts).unwrap();
+    assert_eq!(auth_hdrs.get("authorization").unwrap(), "Bearer zql_pat_abc");
+    assert_eq!(auth_hdrs.get("x-zql-client").unwrap(), "cli");
+    assert!(auth_hdrs.contains_key("x-zql-client-host"));
+    assert!(
+        auth_hdrs
+            .get("user-agent")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("zql-cli/")
+    );
+    assert_eq!(auth_hdrs.get("x-trace").unwrap(), "trace-999");
+    assert_eq!(
+        auth_hdrs.get("x-production-confirmation").unwrap(),
+        "prod%20db"
+    );
+}
+
+// ===========================================================================
+// 4. Output Formatters & Error Mapping Tests
+// ===========================================================================
+
+#[test]
+fn output_formatters_table_json_ndjson_csv_and_errors() {
+    assert_eq!(resolve_output_format(None, true), OutputFormat::Table);
+    assert_eq!(resolve_output_format(None, false), OutputFormat::Json);
+    assert_eq!(
+        resolve_output_format(Some(OutputFormat::Csv), true),
+        OutputFormat::Csv
+    );
+
+    // CJK width calculation
+    assert_eq!(display_width("hello"), 5);
+    assert_eq!(display_width("用户表"), 6);
+    assert_eq!(display_width("id编号"), 6);
+
+    let headers = vec!["id".into(), "name".into(), "name".into()];
+    let rows = vec![
+        vec![json!(1), json!("Alice"), json!(null)],
+        vec![json!(2), json!("张三, \"VIP\""), json!("line1\nline2")],
+    ];
+
+    // Table with Unicode box borders
+    let tbl = format_table(&headers, &rows);
+    assert!(tbl.starts_with('┌'));
+    assert!(tbl.contains("│ id │ name"));
+    assert!(tbl.contains("NULL"));
+    assert!(tbl.contains("line1 line2"));
+    assert!(tbl.ends_with('┘'));
+
+    // JSON with duplicate column header deduplication (`name`, `name_2`)
+    let js = format_tabular(OutputFormat::Json, &headers, &rows, None);
+    let parsed: Value = serde_json::from_str(&js).unwrap();
+    assert_eq!(parsed[0]["name"], json!("Alice"));
+    assert_eq!(parsed[0]["name_2"], Value::Null);
+
+    // NDJSON: one compact JSON object per line
+    let nd = format_tabular(OutputFormat::Ndjson, &headers, &rows, None);
+    let lines: Vec<&str> = nd.lines().collect();
+    assert_eq!(lines.len(), 2);
+    let line2: Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(line2["id"], json!(2));
+
+    // CSV: RFC 4180 quoting
+    let csv_out = format_csv(&headers, &rows);
+    assert!(csv_out.contains("\"张三, \"\"VIP\"\"\""));
+
+    // KeyValue formatting
+    let kv = format_key_value(
+        OutputFormat::Table,
+        &[("Target".into(), json!("local")), ("Mode".into(), json!("desktop"))],
+        None,
+    );
+    assert!(kv.contains("Target  local"));
+    assert!(kv.contains("Mode    desktop"));
+
+    // Error formatting
+    let err = CliError::auth("INVALID_ACCESS_TOKEN", "Token expired");
+    assert_eq!(
+        format_error_output(&err, OutputFormat::Table),
+        "[INVALID_ACCESS_TOKEN] Token expired"
+    );
+    let err_json: Value =
+        serde_json::from_str(&format_error_output(&err, OutputFormat::Json)).unwrap();
+    assert_eq!(err_json["ok"], json!(false));
+    assert_eq!(err_json["code"], json!("INVALID_ACCESS_TOKEN"));
+
+    // HTTP error response mapping
+    let mapped_auth = map_error_response(
+        StatusCode::UNAUTHORIZED,
+        br#"{"code":"AUTH_REQUIRED","message":"Login required"}"#,
+    );
+    assert_eq!(mapped_auth.exit_code, ExitCode::AuthError);
+    assert_eq!(mapped_auth.code, "AUTH_REQUIRED");
+
+    let mapped_prod = map_error_response(
+        StatusCode::CONFLICT,
+        br#"{"code":"PRODUCTION_CONFIRMATION_REQUIRED","message":"Prod guard","confirmationText":"prod-db"}"#,
+    );
+    assert_eq!(mapped_prod.code, "PRODUCTION_CONFIRMATION_REQUIRED");
+    assert!(mapped_prod.message.contains("--confirm-prod prod-db"));
+
+    let mapped_unscoped = map_error_response(
+        StatusCode::CONFLICT,
+        br#"{"code":"UNSCOPED_MUTATION_CONFIRMATION_REQUIRED","message":"No WHERE clause"}"#,
+    );
+    assert_eq!(mapped_unscoped.exit_code, ExitCode::UsageError);
+    assert!(mapped_unscoped.message.contains("--confirm-unscoped"));
+}
+
+// ===========================================================================
+// 5. SQL Parameter Binding, API Validation & Connection Resolution Helpers
+// ===========================================================================
+
+#[test]
+fn sql_param_binding_and_api_validation() {
+    let params = parse_sql_params(&[
+        "status=active".into(),
+        "min_id=42".into(),
+        "note=O'Reilly".into(),
+        "flag=true".into(),
+        "empty=null".into(),
+    ])
+    .unwrap();
+
+    let sql = "SELECT id::text, ':status' AS lit -- :min_id\nFROM users /* :note */ WHERE status = :status AND id > :min_id AND note = :note AND active = :flag AND deleted_at IS :empty";
+    let bound = bind_sql_params(sql, &params);
+    assert!(bound.contains("id::text"));
+    assert!(bound.contains("':status' AS lit"));
+    assert!(bound.contains("-- :min_id"));
+    assert!(bound.contains("/* :note */"));
+    assert!(bound.contains("status = 'active'"));
+    assert!(bound.contains("id > 42"));
+    assert!(bound.contains("note = 'O''Reilly'"));
+    assert!(bound.contains("active = TRUE"));
+    assert!(bound.contains("deleted_at IS NULL"));
+
+    // API validation
+    assert!(validate_relative_api_path("/api/connections").is_ok());
+    assert!(validate_relative_api_path("https://evil.com/api/connections").is_err());
+    assert!(validate_relative_api_path("//evil.com/api/connections").is_err());
+    assert!(validate_relative_api_path("/health").is_err());
+    assert_eq!(parse_allowed_method("post").unwrap(), Method::POST);
+    assert!(parse_allowed_method("TRACE").is_err());
+
+    assert_eq!(parse_typed_field_value("true"), json!(true));
+    assert_eq!(parse_typed_field_value("null"), Value::Null);
+    assert_eq!(parse_typed_field_value("42"), json!(42));
+    assert_eq!(parse_typed_field_value(r#"{"a":1}"#), json!({"a": 1}));
+    assert_eq!(parse_typed_field_value("hello"), json!("hello"));
+
+    // Connection helpers & object splitting
+    assert_eq!(resolve_conn_arg(Some("db1"), None).unwrap(), "db1");
+    assert_eq!(resolve_conn_arg(None, Some("db1")).unwrap(), "db1");
+    assert!(resolve_conn_arg(Some("db1"), Some("db2")).is_err());
+    assert!(resolve_conn_arg(None, None).is_err());
+    assert_eq!(
+        split_object_name("public.users", None),
+        (Some("public".into()), "users".into())
+    );
+    assert_eq!(
+        split_object_name("users", Some("sales")),
+        (Some("sales".into()), "users".into())
+    );
+}
+
+// ===========================================================================
+// 6. REPL Meta-Command Parsing, Multi-Line SQL & Prompt Tests
+// ===========================================================================
+
+#[test]
+fn repl_meta_commands_multiline_sql_and_prompt() {
+    assert_eq!(parse_repl_command("").unwrap(), ReplCommand::Empty);
+    assert_eq!(parse_repl_command("\\q").unwrap(), ReplCommand::Quit);
+    assert_eq!(parse_repl_command("exit").unwrap(), ReplCommand::Quit);
+    assert_eq!(parse_repl_command("\\help").unwrap(), ReplCommand::Help);
+    assert_eq!(parse_repl_command("\\status").unwrap(), ReplCommand::Status);
+    assert_eq!(parse_repl_command("\\conn").unwrap(), ReplCommand::ConnLs);
+    assert_eq!(parse_repl_command("\\conn ls").unwrap(), ReplCommand::ConnLs);
+    assert_eq!(
+        parse_repl_command("\\conn prod-pg").unwrap(),
+        ReplCommand::ConnUse("prod-pg".into())
+    );
+    assert_eq!(
+        parse_repl_command("\\conn use \"my db\"").unwrap(),
+        ReplCommand::ConnUse("my db".into())
+    );
+    assert_eq!(
+        parse_repl_command("\\conn info").unwrap(),
+        ReplCommand::ConnInfo(None)
+    );
+    assert_eq!(
+        parse_repl_command("\\conn test 5").unwrap(),
+        ReplCommand::ConnTest(Some("5".into()))
+    );
+    assert_eq!(
+        parse_repl_command("\\schema").unwrap(),
+        ReplCommand::SchemaShow
+    );
+    assert_eq!(
+        parse_repl_command("\\schema ls").unwrap(),
+        ReplCommand::SchemaList
+    );
+    assert_eq!(
+        parse_repl_command("\\schema public").unwrap(),
+        ReplCommand::SchemaSet("public".into())
+    );
+    assert_eq!(
+        parse_repl_command("\\schema clear").unwrap(),
+        ReplCommand::SchemaClear
+    );
+    assert_eq!(
+        parse_repl_command("\\tables public user").unwrap(),
+        ReplCommand::Tables {
+            schema: Some("public".into()),
+            keyword: Some("user".into())
+        }
+    );
+    assert_eq!(
+        parse_repl_command("\\describe users").unwrap(),
+        ReplCommand::Describe("users".into())
+    );
+    assert_eq!(
+        parse_repl_command("\\d public.users").unwrap(),
+        ReplCommand::Describe("public.users".into())
+    );
+    assert_eq!(
+        parse_repl_command("\\ddl users").unwrap(),
+        ReplCommand::Ddl("users".into())
+    );
+    assert_eq!(
+        parse_repl_command("\\search order").unwrap(),
+        ReplCommand::Search("order".into())
+    );
+    assert_eq!(
+        parse_repl_command("\\format").unwrap(),
+        ReplCommand::FormatShow
+    );
+    assert_eq!(
+        parse_repl_command("\\format ndjson").unwrap(),
+        ReplCommand::FormatSet(OutputFormat::Ndjson)
+    );
+    assert_eq!(parse_repl_command("\\tx begin").unwrap(), ReplCommand::TxBegin);
+    assert_eq!(parse_repl_command("\\tx").unwrap(), ReplCommand::TxStatus);
+    assert_eq!(parse_repl_command("\\tx commit").unwrap(), ReplCommand::TxCommit);
+    assert_eq!(
+        parse_repl_command("\\tx rollback").unwrap(),
+        ReplCommand::TxRollback
+    );
+    assert_eq!(
+        parse_repl_command("sql query SELECT 1;").unwrap(),
+        ReplCommand::SqlQuery("SELECT 1".into())
+    );
+    assert_eq!(
+        parse_repl_command("SELECT * FROM users").unwrap(),
+        ReplCommand::RawSql("SELECT * FROM users".into())
+    );
+    assert!(parse_repl_command("\\nonexistent").is_err());
+
+    // Shell arg splitting
+    assert_eq!(
+        split_shell_args("\\conn use 'prod db' \"arg 2\""),
+        vec!["\\conn", "use", "prod db", "arg 2"]
+    );
+
+    // Multi-line SQL completion detection
+    assert!(!sql_statement_complete("SELECT 1"));
+    assert!(sql_statement_complete("SELECT 1;"));
+    assert!(sql_statement_complete("SELECT 1; -- trailing comment"));
+    assert!(!sql_statement_complete("SELECT 'a;b'"));
+    assert!(sql_statement_complete("SELECT 'a;b';"));
+    assert!(!sql_statement_complete("SELECT /* comment ; */ 1"));
+    assert!(sql_statement_complete("SELECT /* comment */ 1;"));
+    assert!(!sql_statement_complete("SELECT 'unterminated;"));
+
+    assert!(is_readonly_sql_statement("  SELECT * FROM t"));
+    assert!(is_readonly_sql_statement("WITH cte AS (SELECT 1) SELECT * FROM cte"));
+    assert!(!is_readonly_sql_statement("DELETE FROM t WHERE id = 1"));
+
+    // Prompt rendering reflects connection, schema, transaction, and multi-line buffer
+    let mut state = ReplState::new("local", OutputFormat::Table);
+    assert_eq!(state.prompt(), "zql [local]> ");
+    state.connection = Some(ConnectionDto {
+        id: 1,
+        name: "prod-pg".into(),
+        db_type: "postgresql".into(),
+        environment: "prod".into(),
+        jdbc_url: "jdbc:postgresql://localhost/app".into(),
+        username: None,
+        readonly: false,
+        default_schema: Some("public".into()),
+        description: None,
+    });
+    assert_eq!(state.prompt(), "zql [local:prod-pg]> ");
+    state.schema = Some("public".into());
+    assert_eq!(state.prompt(), "zql [local:prod-pg/public]> ");
+    state.active_tx = Some(SqlTransactionDto {
+        id: "11111111-2222-3333-4444-555555555555".into(),
+        connection_id: 1,
+        schema_name: Some("public".into()),
+        started_at: String::new(),
+        last_used_at: String::new(),
+        statement_count: 0,
+        idle_timeout_seconds: 300,
+    });
+    assert_eq!(state.prompt(), "zql [local:prod-pg/public [TX]]> ");
+    state.buffer.push_str("SELECT *\n");
+    assert_eq!(state.prompt(), "   ...> ");
+}
+
+// ===========================================================================
+// 7. End-to-End Local HTTP Mock Test (probe_system_info + PAT + env:VAR header)
+// ===========================================================================
+
+#[tokio::test]
+async fn api_client_probes_and_sends_expanded_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first_line = req.lines().next().unwrap_or("");
+            let (status, body) = if first_line.starts_with("GET /api/system/info ") {
+                // Probe must NOT send Bearer PAT!
+                assert!(
+                    !req.to_ascii_lowercase().contains("bearer zql_pat_live"),
+                    "PAT leaked during system info probe: {req}"
+                );
+                assert!(
+                    req.to_ascii_lowercase().contains("x-gw: secret-gw-val"),
+                    "Expected expanded env header on probe: {req}"
+                );
+                (
+                    "200 OK",
+                    r#"{"product":"ZQL","version":"1.0.3","apiVersion":1,"mode":"web","authMode":"LOCAL"}"#,
+                )
+            } else if first_line.starts_with("GET /api/connections ") {
+                assert!(
+                    req.to_ascii_lowercase().contains("authorization: bearer zql_pat_live"),
+                    "Missing PAT header on authenticated request: {req}"
+                );
+                (
+                    "200 OK",
+                    r#"[{"id":1,"name":"dev-pg","dbType":"postgresql","environment":"dev","jdbcUrl":"jdbc:postgresql://localhost/dev"}]"#,
+                )
+            } else {
+                ("404 Not Found", r#"{"code":"NOT_FOUND","message":"unknown"}"#)
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let env = HashMap::from([("GW_SECRET".into(), "secret-gw-val".into())]);
+    let instance = ResolvedInstance {
+        label: "mock".into(),
+        url: format!("http://{addr}"),
+        token: Some("zql_pat_live".into()),
+        headers: BTreeMap::from([("X-Gw".into(), "env:GW_SECRET".into())]),
+        basic_auth: None,
+        ca_file: None,
+        cert_file: None,
+        key_file: None,
+        source: InstanceSource::Profile,
+    };
+
+    let client = ApiClient::new(instance, Duration::from_secs(5), true, env).unwrap();
+    let conns: Vec<ConnectionDto> = client
+        .request_json("/api/connections", &RequestOptions::get())
+        .await
+        .unwrap();
+    assert_eq!(conns.len(), 1);
+    assert_eq!(conns[0].name, "dev-pg");
+
+    server_task.await.unwrap();
+}
+
+#[test]
+fn profiles_save_load_preserves_unicode_and_mtls_fields() {
+    let dir = temp_dir("mtls");
+    let path = dir.join("profiles.json");
+    let mut file = ProfilesFile {
+        default_profile: Some("secure".into()),
+        profiles: BTreeMap::new(),
+    };
+    file.profiles.insert(
+        "secure".into(),
+        ProfileConfig {
+            url: "https://secure.internal:8443".into(),
+            token: Some("zql_pat_xyz".into()),
+            headers: Some(BTreeMap::from([("X-Org".into(), "研发部".into())])),
+            basic_auth: Some(ProfileBasicAuth {
+                username: "svc".into(),
+                password_env: "SVC_PASS".into(),
+            }),
+            ca_file: Some("/etc/ssl/custom-ca.pem".into()),
+            cert_file: Some("/etc/ssl/client.crt".into()),
+            key_file: Some("/etc/ssl/client.key".into()),
+            auth_mode: Some("OIDC".into()),
+        },
+    );
+
+    save_profiles(&path, &file).unwrap();
+    let reloaded = load_profiles(&path).unwrap();
+    assert_eq!(reloaded, file);
+
+    let _ = fs::remove_dir_all(&dir);
+}

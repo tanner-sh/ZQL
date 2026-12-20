@@ -1,0 +1,370 @@
+use zql_core::{
+    CellValue, DbType, ImportConflictMode, ZqlResult, NamespaceKind, ObjectDetail,
+    SchemaObjectKind, SchemaObjectOperation, TableDesignRequest,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaObjectCapability {
+    pub kind: SchemaObjectKind,
+    pub operations: Vec<SchemaObjectOperation>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DialectCapabilities {
+    pub table_browse: bool,
+    pub table_edit: bool,
+    pub table_design: bool,
+    pub explain: bool,
+    pub native_backup_methods: Vec<String>,
+    pub native_restore_methods: Vec<String>,
+    pub schema_objects: Vec<SchemaObjectCapability>,
+}
+
+pub type DatabaseCapabilities = DialectCapabilities;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportConflictStyle {
+    pub insert_keyword: String,
+    pub values_keyword: String,
+    pub conflict_clause: String,
+}
+
+impl ImportConflictStyle {
+    pub fn plain() -> Self {
+        Self {
+            insert_keyword: "INSERT INTO".into(),
+            values_keyword: "VALUES".into(),
+            conflict_clause: String::new(),
+        }
+    }
+
+    pub fn new(insert_keyword: impl Into<String>, conflict_clause: impl Into<String>) -> Self {
+        Self {
+            insert_keyword: insert_keyword.into(),
+            values_keyword: "VALUES".into(),
+            conflict_clause: conflict_clause.into(),
+        }
+    }
+
+    pub fn with_values(
+        insert_keyword: impl Into<String>,
+        values_keyword: impl Into<String>,
+        conflict_clause: impl Into<String>,
+    ) -> Self {
+        Self {
+            insert_keyword: insert_keyword.into(),
+            values_keyword: values_keyword.into(),
+            conflict_clause: conflict_clause.into(),
+        }
+    }
+}
+
+/// Programmable object SQL templates & dictionary queries per dialect.
+pub trait SchemaObjectSql: Send + Sync {
+    fn list_sql(&self, kind: SchemaObjectKind) -> Option<&'static str>;
+    fn detail_sql(&self, kind: SchemaObjectKind) -> Option<&'static str>;
+    fn source_sql(&self, kind: SchemaObjectKind) -> Option<&'static str> {
+        self.detail_sql(kind)
+    }
+    fn dependencies_sql(&self, _kind: SchemaObjectKind) -> Option<&'static str> {
+        None
+    }
+    fn template_ddl(&self, kind: SchemaObjectKind, ns: Option<&str>, name: &str) -> Option<String>;
+    fn create_or_replace_sql(&self, _kind: SchemaObjectKind, ddl: &str) -> String {
+        ddl.to_string()
+    }
+    fn drop_sql(&self, kind: SchemaObjectKind, ns: Option<&str>, name: &str) -> Option<String>;
+    fn refresh_sql(&self, _ns: Option<&str>, _name: &str) -> Option<String> {
+        None
+    }
+    fn toggle_trigger_sql(
+        &self,
+        _ns: Option<&str>,
+        _name: &str,
+        _enable: bool,
+    ) -> Option<String> {
+        None
+    }
+}
+
+pub struct EmptySchemaObjectSql;
+
+impl SchemaObjectSql for EmptySchemaObjectSql {
+    fn list_sql(&self, _kind: SchemaObjectKind) -> Option<&'static str> {
+        None
+    }
+    fn detail_sql(&self, _kind: SchemaObjectKind) -> Option<&'static str> {
+        None
+    }
+    fn template_ddl(&self, _kind: SchemaObjectKind, _ns: Option<&str>, _name: &str) -> Option<String> {
+        None
+    }
+    fn drop_sql(&self, _kind: SchemaObjectKind, _ns: Option<&str>, _name: &str) -> Option<String> {
+        None
+    }
+}
+
+pub static EMPTY_SCHEMA_OBJECT_SQL: EmptySchemaObjectSql = EmptySchemaObjectSql;
+
+/// Unified database dialect abstraction matching ZQL's `DatabaseDialect`.
+pub trait DatabaseDialect: Send + Sync {
+    fn db_type(&self) -> DbType;
+    fn supports(&self, db_type: DbType, jdbc_url: &str) -> bool;
+    fn capabilities(&self) -> DialectCapabilities;
+
+    fn namespace_kind(&self) -> NamespaceKind {
+        NamespaceKind::Schema
+    }
+
+    fn quote_identifier(&self, ident: &str) -> String {
+        format!("\"{}\"", ident.replace('"', "\"\""))
+    }
+
+    fn qualified_name(&self, ns: Option<&str>, object_name: &str) -> String {
+        match ns.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => format!("{}.{}", self.quote_identifier(s), self.quote_identifier(object_name)),
+            None => self.quote_identifier(object_name),
+        }
+    }
+
+    fn fold_unquoted_identifier(&self, ident: &str) -> String {
+        ident.to_string()
+    }
+
+    fn cast_to_text(&self, expr: &str) -> String {
+        format!("CAST({expr} AS VARCHAR(4000))")
+    }
+
+    fn literal(&self, val: &CellValue) -> String {
+        match val {
+            CellValue::Null => "NULL".into(),
+            CellValue::Bool(b) => if *b { "1" } else { "0" }.into(),
+            CellValue::Int(n) => n.to_string(),
+            CellValue::Float(f) if f.is_finite() => f.to_string(),
+            CellValue::Float(f) => format!("'{}'", f.to_string().replace('\'', "''")),
+            CellValue::String(s) => format!("'{}'", s.replace('\'', "''")),
+        }
+    }
+
+    fn script_literal(&self, val: &CellValue) -> String {
+        self.literal(val)
+    }
+
+    fn script_temporal_literal(&self, iso_text: &str) -> String {
+        format!("'{}'", iso_text.replace('\'', "''"))
+    }
+
+    fn script_statement_separator(&self) -> &'static str {
+        ";"
+    }
+
+    fn supports_cte_result_pushdown(&self) -> bool {
+        true
+    }
+
+    fn result_pushdown_source(&self, sql: &str) -> String {
+        sql.to_string()
+    }
+
+    fn pagination_helper_column(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn page_query(&self, base_sql: &str, limit: usize, offset: usize) -> String {
+        format!("{base_sql} LIMIT {limit} OFFSET {offset}")
+    }
+
+    fn explain_sql(&self, sql: &str) -> Option<String> {
+        Some(format!("EXPLAIN {sql}"))
+    }
+
+    fn supports_column_comments(&self) -> bool {
+        true
+    }
+
+    fn supports_multi_row_values(&self) -> bool {
+        true
+    }
+
+    fn ddl_commits_implicitly(&self) -> bool {
+        false
+    }
+
+    fn create_table_sql(
+        &self,
+        ns: Option<&str>,
+        table: &str,
+        design: &TableDesignRequest,
+    ) -> ZqlResult<Vec<String>>;
+
+    fn alter_table_sql(
+        &self,
+        ns: Option<&str>,
+        table: &str,
+        original: &ObjectDetail,
+        design: &TableDesignRequest,
+    ) -> ZqlResult<Vec<String>>;
+
+    fn rename_table_sql(&self, ns: Option<&str>, old: &str, new: &str) -> String {
+        format!(
+            "ALTER TABLE {} RENAME TO {}",
+            self.qualified_name(ns, old),
+            self.quote_identifier(new)
+        )
+    }
+
+    fn drop_table_sql(&self, ns: Option<&str>, table: &str) -> String {
+        format!("DROP TABLE {}", self.qualified_name(ns, table))
+    }
+
+    fn import_conflict_style(
+        &self,
+        mode: ImportConflictMode,
+        _columns: &[String],
+        _key_columns: &[String],
+    ) -> Option<ImportConflictStyle> {
+        if mode == ImportConflictMode::Insert {
+            Some(ImportConflictStyle::plain())
+        } else {
+            None
+        }
+    }
+
+    fn active_sessions_sql(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn blocking_sessions_sql(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn supports_kill_session(&self) -> bool {
+        false
+    }
+
+    fn kill_session_sql(&self, _session_id: &str) -> Option<String> {
+        None
+    }
+
+    fn compilation_errors_sql(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn routine_output_enable_sql(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn routine_output_fetch_call(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn schema_objects(&self) -> &dyn SchemaObjectSql {
+        &EMPTY_SCHEMA_OBJECT_SQL
+    }
+}
+
+/// Preset `SchemaObjectCapability` matrices matching `SchemaObjectCapabilities.java`.
+pub struct SchemaObjectCapabilities;
+
+impl SchemaObjectCapabilities {
+    fn cap(kind: SchemaObjectKind, extra: &[SchemaObjectOperation]) -> SchemaObjectCapability {
+        use SchemaObjectOperation::*;
+        let mut ops = vec![List, Detail, Source, Create, Drop];
+        for &op in extra {
+            if !ops.contains(&op) {
+                ops.push(op);
+            }
+        }
+        SchemaObjectCapability { kind, operations: ops }
+    }
+
+    pub fn h2() -> Vec<SchemaObjectCapability> {
+        use SchemaObjectKind::*;
+        use SchemaObjectOperation::*;
+        vec![
+            Self::cap(View, &[Replace]),
+            Self::cap(Sequence, &[]),
+            Self::cap(Trigger, &[]),
+            Self::cap(Function, &[Invoke]),
+        ]
+    }
+
+    pub fn mysql() -> Vec<SchemaObjectCapability> {
+        use SchemaObjectKind::*;
+        use SchemaObjectOperation::*;
+        vec![
+            Self::cap(View, &[Replace]),
+            Self::cap(Trigger, &[]),
+            Self::cap(Procedure, &[Invoke]),
+            Self::cap(Function, &[Invoke]),
+        ]
+    }
+
+    pub fn mariadb() -> Vec<SchemaObjectCapability> {
+        use SchemaObjectKind::*;
+        use SchemaObjectOperation::*;
+        vec![
+            Self::cap(View, &[Replace]),
+            Self::cap(Sequence, &[]),
+            Self::cap(Trigger, &[Replace]),
+            Self::cap(Procedure, &[Replace, Invoke]),
+            Self::cap(Function, &[Replace, Invoke]),
+        ]
+    }
+
+    pub fn postgresql() -> Vec<SchemaObjectCapability> {
+        use SchemaObjectKind::*;
+        use SchemaObjectOperation::*;
+        vec![
+            Self::cap(View, &[Replace, Dependencies]),
+            Self::cap(MaterializedView, &[Refresh, Dependencies]),
+            Self::cap(Sequence, &[Dependencies]),
+            Self::cap(Trigger, &[Replace, Enable, Disable, Dependencies]),
+            Self::cap(Procedure, &[Replace, Invoke, Dependencies]),
+            Self::cap(Function, &[Replace, Invoke, Dependencies]),
+        ]
+    }
+
+    pub fn oracle_family() -> Vec<SchemaObjectCapability> {
+        use SchemaObjectKind::*;
+        use SchemaObjectOperation::*;
+        vec![
+            Self::cap(View, &[Replace, Dependencies]),
+            Self::cap(MaterializedView, &[Refresh, Dependencies]),
+            Self::cap(Sequence, &[Dependencies]),
+            Self::cap(Trigger, &[Replace, Enable, Disable, Dependencies]),
+            Self::cap(Procedure, &[Replace, Invoke, Dependencies]),
+            Self::cap(Function, &[Replace, Invoke, Dependencies]),
+        ]
+    }
+
+    pub fn sqlserver() -> Vec<SchemaObjectCapability> {
+        use SchemaObjectKind::*;
+        use SchemaObjectOperation::*;
+        vec![
+            Self::cap(View, &[Replace, Dependencies]),
+            Self::cap(Sequence, &[Dependencies]),
+            Self::cap(Trigger, &[Replace, Enable, Disable, Dependencies]),
+            Self::cap(Procedure, &[Replace, Invoke, Dependencies]),
+            Self::cap(Function, &[Replace, Invoke, Dependencies]),
+        ]
+    }
+
+    pub fn sqlite() -> Vec<SchemaObjectCapability> {
+        use SchemaObjectKind::*;
+        vec![Self::cap(View, &[]), Self::cap(Trigger, &[])]
+    }
+
+    pub fn clickhouse() -> Vec<SchemaObjectCapability> {
+        use SchemaObjectKind::*;
+        use SchemaObjectOperation::*;
+        vec![
+            Self::cap(View, &[Replace]),
+            Self::cap(MaterializedView, &[Refresh]),
+            Self::cap(Function, &[Replace, Invoke]),
+        ]
+    }
+}
