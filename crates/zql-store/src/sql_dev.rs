@@ -213,7 +213,7 @@ impl Store {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| format!("%{s}%"));
+            .map(escape_like_pattern);
 
         let mut stmt = conn
             .prepare(
@@ -222,7 +222,7 @@ impl Store {
                  WHERE (?1 IS NULL OR connection_id = ?1)
                    AND (?2 IS NULL OR status = ?2)
                    AND (?3 IS NULL OR actor = ?3)
-                   AND (?4 IS NULL OR sql_text LIKE ?4)
+                   AND (?4 IS NULL OR sql_text LIKE ?4 ESCAPE '\\' OR COALESCE(error_message, '') LIKE ?4 ESCAPE '\\')
                  ORDER BY id DESC
                  LIMIT ?5 OFFSET ?6",
             )
@@ -268,6 +268,7 @@ impl Store {
                 "SELECT id, connection_id, sql_text, sql_type, status, elapsed_ms, error_message, actor, created_at
                  FROM sql_history
                  WHERE (?1 IS NULL OR connection_id = ?1)
+                   AND UPPER(status) != 'FAILED'
                  ORDER BY elapsed_ms DESC, id DESC
                  LIMIT ?2",
             )
@@ -351,14 +352,14 @@ impl Store {
         let kw = keyword
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| format!("%{s}%"));
+            .map(escape_like_pattern);
         let mut stmt = conn
             .prepare(
                 "SELECT id, name, description, sql_text, db_type, tags, parameters_json,
                         visibility, owner_user_id, use_count, last_used_at, actor, created_at, updated_at
                  FROM sql_snippet
                  WHERE (?1 IS NULL OR UPPER(visibility) = 'SHARED' OR owner_user_id IS NULL OR owner_user_id = ?1)
-                   AND (?2 IS NULL OR name LIKE ?2 OR COALESCE(description, '') LIKE ?2 OR sql_text LIKE ?2 OR COALESCE(tags, '') LIKE ?2)
+                   AND (?2 IS NULL OR name LIKE ?2 ESCAPE '\\' OR COALESCE(description, '') LIKE ?2 ESCAPE '\\' OR sql_text LIKE ?2 ESCAPE '\\' OR COALESCE(tags, '') LIKE ?2 ESCAPE '\\')
                  ORDER BY use_count DESC, updated_at DESC, id DESC",
             )
             .map_err(sqlite_err)?;
@@ -887,6 +888,22 @@ impl Store {
     }
 }
 
+pub(crate) fn escape_like_pattern(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len() + 2);
+    escaped.push('%');
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped.push('%');
+    escaped
+}
+
 pub fn canonical_relation_key(
     left_table: &str,
     left_column: &str,
@@ -1036,8 +1053,9 @@ impl Store {
                      AND julianday(created_at) >= julianday(?3)";
         let args = params![connection_id, actor, since];
         let summary = conn.query_row(
-            &format!("SELECT COUNT(*), COUNT(*) FILTER (WHERE status='FAILED'),
-                COALESCE(ROUND(AVG(elapsed_ms)),0), COALESCE(MAX(elapsed_ms),0) {scope}"),
+            &format!("SELECT COUNT(*), COUNT(*) FILTER (WHERE UPPER(status)='FAILED'),
+                COALESCE(ROUND(AVG(elapsed_ms)),0),
+                COALESCE(MAX(elapsed_ms) FILTER (WHERE UPPER(status) != 'FAILED'),0) {scope}"),
             args,
             |r| Ok(HistorySummary {
                 total: r.get(0)?,
@@ -1048,7 +1066,7 @@ impl Store {
         ).map_err(sqlite_err)?;
         let mut slow = conn.prepare(&format!(
             "SELECT id, connection_id, sql_text, sql_type, status, elapsed_ms, error_message, actor, created_at
-             {scope} ORDER BY elapsed_ms DESC, id DESC LIMIT 10"
+             {scope} AND UPPER(status) != 'FAILED' ORDER BY elapsed_ms DESC, id DESC LIMIT 10"
         )).map_err(sqlite_err)?;
         let slowest = slow.query_map(args, map_history_row).map_err(sqlite_err)?
             .collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?;

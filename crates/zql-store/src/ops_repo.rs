@@ -3,9 +3,36 @@ use crate::{
     db::{Store, bool_to_int, int_to_bool, sqlite_err},
 };
 use chrono::Utc;
-use zql_core::{BackupTask, ErrorCode, ZqlError, ZqlResult};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use zql_core::{BackupTask, ErrorCode, ZqlError, ZqlResult};
+
+/// 进程异常重启后恢复僵尸任务时写入的统一失败原因。
+pub const INTERRUPTED_JOB_RECOVERY_MESSAGE: &str = "进程异常重启，任务已中断恢复";
+
+/// 异常重启后的僵尸任务恢复统计及关联残留文件路径清单。
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InterruptedRecoveryReport {
+    pub backup_tasks: usize,
+    pub backup_histories: usize,
+    pub restore_jobs: usize,
+    pub scheduled_query_runs: usize,
+    pub sql_file_executions: usize,
+    pub sql_command_jobs: usize,
+    pub migration_jobs: usize,
+    pub migration_items: usize,
+    /// 总计恢复的任务/执行记录数（`sql_command_jobs` 与 `sql_file_executions` 共享主记录，不重复累加）。
+    pub total_recovered: usize,
+    pub residual_file_paths: Vec<String>,
+}
+
+impl InterruptedRecoveryReport {
+    pub fn has_recovered(&self) -> bool {
+        self.total_recovered > 0
+    }
+}
 
 // ── Storage Profile ──────────────────────────────────────────────────────────
 
@@ -390,6 +417,10 @@ impl Store {
         id: i64,
         req: &StorageProfileRequest,
     ) -> ZqlResult<StorageProfileRecord> {
+        let name = req.name.trim();
+        if name.is_empty() {
+            return Err(ZqlError::bad_request("Storage profile name cannot be empty"));
+        }
         let existing = self.get_storage_profile(id)?;
         let req_type = req.storage_type.trim().to_ascii_uppercase();
         if !req_type.is_empty() && req_type != existing.storage_type {
@@ -540,7 +571,14 @@ impl Store {
         self.save_backup_task(None, req)
     }
 
+    pub fn update_backup_task(&self, id: i64, req: &BackupTaskRequest) -> ZqlResult<BackupTask> {
+        self.save_backup_task(Some(id), req)
+    }
+
     pub fn save_backup_task(&self, existing: Option<i64>, req: &BackupTaskRequest) -> ZqlResult<BackupTask> {
+        if req.name.trim().is_empty() {
+            return Err(ZqlError::bad_request("Backup task name cannot be empty"));
+        }
         let now = Utc::now().to_rfc3339();
         let id = {
             let mut conn = self.lock_conn()?;
@@ -1042,6 +1080,132 @@ impl Store {
             .ok_or_else(|| ZqlError::not_found(ErrorCode::SchemaSnapshotNotFound, "快照不存在。"))
     }
 
+    /// 按时间保留最新 `keep_count` 条结构快照，删除该连接与 schema 下多余的旧快照，返回删除条数。
+    pub fn prune_schema_snapshots(
+        &self,
+        connection_id: i64,
+        schema_name: &str,
+        keep_count: usize,
+    ) -> ZqlResult<usize> {
+        let conn = self.lock_conn()?;
+        if keep_count == 0 {
+            return conn
+                .execute(
+                    "DELETE FROM schema_snapshot WHERE connection_id = ?1 AND schema_name = ?2",
+                    params![connection_id, schema_name],
+                )
+                .map_err(sqlite_err);
+        }
+        conn.execute(
+            "DELETE FROM schema_snapshot
+             WHERE connection_id = ?1
+               AND schema_name = ?2
+               AND id NOT IN (
+                   SELECT id FROM schema_snapshot
+                   WHERE connection_id = ?1 AND schema_name = ?2
+                   ORDER BY captured_at DESC, id DESC
+                   LIMIT ?3
+               )",
+            params![connection_id, schema_name, keep_count.min(i64::MAX as usize) as i64],
+        )
+        .map_err(sqlite_err)
+    }
+
+    pub fn delete_schema_snapshot(&self, id: i64) -> ZqlResult<()> {
+        let conn = self.lock_conn()?;
+        let affected = conn
+            .execute("DELETE FROM schema_snapshot WHERE id = ?1", params![id])
+            .map_err(sqlite_err)?;
+        if affected == 0 {
+            return Err(ZqlError::not_found(
+                ErrorCode::SchemaSnapshotNotFound,
+                "快照不存在。",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn get_schema_snapshot_target(&self, id: i64) -> ZqlResult<SchemaSnapshotTargetRecord> {
+        self.lock_conn()?
+            .query_row(
+                "SELECT id, connection_id, schema_name, cron, schedule_zone, enabled, keep_snapshots,
+                        last_run_at, last_status, last_message, created_at, updated_at
+                 FROM schema_snapshot_target WHERE id = ?1",
+                params![id],
+                map_snapshot_target,
+            )
+            .optional()
+            .map_err(sqlite_err)?
+            .ok_or_else(|| {
+                ZqlError::not_found(ErrorCode::SchemaSnapshotTargetNotFound, "快照计划不存在。")
+            })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_schema_snapshot_target(
+        &self,
+        id: i64,
+        connection_id: i64,
+        schema_name: &str,
+        cron: &str,
+        schedule_zone: &str,
+        enabled: bool,
+        keep_snapshots: i32,
+    ) -> ZqlResult<SchemaSnapshotTargetRecord> {
+        let now = Utc::now().to_rfc3339();
+        let affected = self
+            .lock_conn()?
+            .execute(
+                "UPDATE schema_snapshot_target
+                 SET schema_name = ?1, cron = ?2, schedule_zone = ?3,
+                     enabled = ?4, keep_snapshots = ?5, updated_at = ?6
+                 WHERE id = ?7 AND connection_id = ?8",
+                params![
+                    schema_name.trim(),
+                    cron.trim(),
+                    schedule_zone.trim(),
+                    bool_to_int(enabled),
+                    keep_snapshots.max(1),
+                    &now,
+                    id,
+                    connection_id
+                ],
+            )
+            .map_err(sqlite_err)?;
+        if affected == 0 {
+            return Err(ZqlError::not_found(
+                ErrorCode::SchemaSnapshotTargetNotFound,
+                "快照计划不存在。",
+            ));
+        }
+        self.get_schema_snapshot_target(id)
+    }
+
+    pub fn record_schema_snapshot_target_run(
+        &self,
+        id: i64,
+        status: &str,
+        message: Option<&str>,
+    ) -> ZqlResult<SchemaSnapshotTargetRecord> {
+        let now = Utc::now().to_rfc3339();
+        let affected = self
+            .lock_conn()?
+            .execute(
+                "UPDATE schema_snapshot_target
+                 SET last_run_at = ?1, last_status = ?2, last_message = ?3, updated_at = ?1
+                 WHERE id = ?4",
+                params![&now, status, message, id],
+            )
+            .map_err(sqlite_err)?;
+        if affected == 0 {
+            return Err(ZqlError::not_found(
+                ErrorCode::SchemaSnapshotTargetNotFound,
+                "快照计划不存在。",
+            ));
+        }
+        self.get_schema_snapshot_target(id)
+    }
+
     pub fn snapshot_targets(&self, connection_id: i64) -> ZqlResult<Vec<SchemaSnapshotTargetRecord>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
@@ -1458,6 +1622,241 @@ impl Store {
         let mut out = rec.clone();
         out.id = conn.last_insert_rowid();
         Ok(out)
+    }
+
+    // ── Interrupted Job Recovery (Crash / Restart Cleanup) ───────────────────
+
+    /// 单事务将进程异常重启前遗留的 `RUNNING` / `QUEUED` 任务转为 `FAILED`，
+    /// 写入统一失败原因与 `finished_at`，并返回各表恢复计数及关联残留文件路径清单供上层清理。
+    pub fn recover_interrupted_jobs(&self) -> ZqlResult<InterruptedRecoveryReport> {
+        let now = Utc::now().to_rfc3339();
+        let msg = INTERRUPTED_JOB_RECOVERY_MESSAGE;
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(sqlite_err)?;
+
+        let mut report = InterruptedRecoveryReport::default();
+        let mut seen_paths = HashSet::new();
+        let mut push_path = |raw: Option<String>| {
+            if let Some(p) = raw {
+                let trimmed = p.trim();
+                if !trimmed.is_empty() && seen_paths.insert(trimmed.to_string()) {
+                    report.residual_file_paths.push(trimmed.to_string());
+                }
+            }
+        };
+
+        // 1. backup_task: reset last_status if RUNNING / QUEUED
+        report.backup_tasks = tx
+            .execute(
+                "UPDATE backup_task
+                 SET last_status = 'FAILED', last_message = ?1
+                 WHERE UPPER(COALESCE(last_status, '')) IN ('RUNNING', 'QUEUED')",
+                params![msg],
+            )
+            .map_err(sqlite_err)?;
+
+        // 2. backup_history: collect staging/local paths, then mark FAILED
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT staging_file_path, file_path
+                     FROM backup_history
+                     WHERE UPPER(status) IN ('RUNNING', 'QUEUED')",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+                })
+                .map_err(sqlite_err)?;
+            for row in rows {
+                let (staging, file_path) = row.map_err(sqlite_err)?;
+                push_path(staging);
+                push_path(file_path);
+            }
+        }
+        report.backup_histories = tx
+            .execute(
+                "UPDATE backup_history
+                 SET status = 'FAILED',
+                     message = ?1,
+                     finished_at = COALESCE(finished_at, ?2),
+                     upload_status = CASE
+                         WHEN UPPER(COALESCE(upload_status, '')) IN ('RUNNING', 'QUEUED', 'UPLOADING')
+                         THEN 'FAILED'
+                         ELSE upload_status
+                     END
+                 WHERE UPPER(status) IN ('RUNNING', 'QUEUED')",
+                params![msg, &now],
+            )
+            .map_err(sqlite_err)?;
+
+        // 3. restore_job: mark FAILED
+        report.restore_jobs = tx
+            .execute(
+                "UPDATE restore_job
+                 SET status = 'FAILED',
+                     phase = 'FAILED',
+                     message = ?1,
+                     finished_at = COALESCE(finished_at, ?2)
+                 WHERE UPPER(status) IN ('RUNNING', 'QUEUED')",
+                params![msg, &now],
+            )
+            .map_err(sqlite_err)?;
+
+        // 4. scheduled_query_run (+ scheduled_query.last_status consistency)
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT file_path
+                     FROM scheduled_query_run
+                     WHERE UPPER(status) IN ('RUNNING', 'QUEUED')",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, Option<String>>(0))
+                .map_err(sqlite_err)?;
+            for row in rows {
+                push_path(row.map_err(sqlite_err)?);
+            }
+        }
+        report.scheduled_query_runs = tx
+            .execute(
+                "UPDATE scheduled_query_run
+                 SET status = 'FAILED',
+                     message = ?1,
+                     finished_at = COALESCE(finished_at, ?2)
+                 WHERE UPPER(status) IN ('RUNNING', 'QUEUED')",
+                params![msg, &now],
+            )
+            .map_err(sqlite_err)?;
+        tx.execute(
+            "UPDATE scheduled_query
+             SET last_status = 'FAILED', last_message = ?1, updated_at = ?2
+             WHERE UPPER(COALESCE(last_status, '')) IN ('RUNNING', 'QUEUED')",
+            params![msg, &now],
+        )
+        .map_err(sqlite_err)?;
+
+        // 5. sql_command_job (status lives on parent sql_file_execution) + sql_file_execution
+        let interrupted_cmd_jobs: Vec<i64> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT c.job_id
+                     FROM sql_command_job c
+                     JOIN sql_file_execution e ON e.id = c.job_id
+                     WHERE UPPER(e.status) IN ('RUNNING', 'QUEUED')",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, i64>(0))
+                .map_err(sqlite_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?
+        };
+        for job_id in &interrupted_cmd_jobs {
+            let next_seq: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM sql_command_log WHERE job_id = ?1",
+                    params![job_id],
+                    |r| r.get(0),
+                )
+                .map_err(sqlite_err)?;
+            tx.execute(
+                "INSERT INTO sql_command_log (job_id, seq, kind, statement_index, start_line, end_line, elapsed_ms, text, created_at)
+                 VALUES (?1, ?2, 'ERROR', NULL, NULL, NULL, NULL, ?3, ?4)",
+                params![job_id, next_seq, msg, &now],
+            )
+            .map_err(sqlite_err)?;
+            tx.execute(
+                "UPDATE sql_command_job
+                 SET failed_count = failed_count + 1,
+                     log_count = log_count + 1
+                 WHERE job_id = ?1",
+                params![job_id],
+            )
+            .map_err(sqlite_err)?;
+        }
+        report.sql_command_jobs = interrupted_cmd_jobs.len();
+
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT file_path
+                     FROM sql_file_execution
+                     WHERE UPPER(status) IN ('RUNNING', 'QUEUED')",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, Option<String>>(0))
+                .map_err(sqlite_err)?;
+            for row in rows {
+                push_path(row.map_err(sqlite_err)?);
+            }
+        }
+        report.sql_file_executions = tx
+            .execute(
+                "UPDATE sql_file_execution
+                 SET status = 'FAILED',
+                     phase = 'FAILED',
+                     message = ?1,
+                     finished_at = COALESCE(finished_at, ?2)
+                 WHERE UPPER(status) IN ('RUNNING', 'QUEUED')",
+                params![msg, &now],
+            )
+            .map_err(sqlite_err)?;
+
+        // 6. migration_item & migration_job
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT ma.file_path
+                     FROM migration_job mj
+                     JOIN migration_artifact ma ON ma.id = mj.output_artifact_id
+                     WHERE UPPER(mj.status) IN ('RUNNING', 'QUEUED')",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, Option<String>>(0))
+                .map_err(sqlite_err)?;
+            for row in rows {
+                push_path(row.map_err(sqlite_err)?);
+            }
+        }
+        report.migration_items = tx
+            .execute(
+                "UPDATE migration_item
+                 SET status = 'FAILED',
+                     error_message = COALESCE(NULLIF(error_message, ''), ?1),
+                     finished_at = COALESCE(finished_at, ?2)
+                 WHERE UPPER(status) IN ('RUNNING', 'QUEUED')",
+                params![msg, &now],
+            )
+            .map_err(sqlite_err)?;
+        report.migration_jobs = tx
+            .execute(
+                "UPDATE migration_job
+                 SET status = 'FAILED',
+                     phase = 'FAILED',
+                     failed_items = MAX(
+                         failed_items,
+                         (SELECT COUNT(1) FROM migration_item WHERE job_id = migration_job.id AND UPPER(status) = 'FAILED')
+                     ),
+                     finished_at = COALESCE(finished_at, ?1)
+                 WHERE UPPER(status) IN ('RUNNING', 'QUEUED')",
+                params![&now],
+            )
+            .map_err(sqlite_err)?;
+
+        report.total_recovered = report.backup_tasks
+            + report.backup_histories
+            + report.restore_jobs
+            + report.scheduled_query_runs
+            + report.sql_file_executions
+            + report.migration_jobs
+            + report.migration_items;
+
+        tx.commit().map_err(sqlite_err)?;
+        Ok(report)
     }
 }
 

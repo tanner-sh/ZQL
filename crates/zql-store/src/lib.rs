@@ -14,23 +14,29 @@ pub mod rbac_repo;
 pub mod sql_dev;
 
 pub use audit::{
-    AuditAlertDispatcher, AuditChain, AuditChainStatus, AuditChainVerification, AuditLogQuery,
-    AuditWebhookConfig, AuditWebhookService, NewAuditEvent,
+    AlertStatus, AuditAlertDispatcher, AuditChain, AuditChainStatus, AuditChainVerification,
+    AuditCsvExport, AuditLogQuery, AuditWebhookConfig, AuditWebhookService, NewAuditEvent,
+    parse_alert_actions,
 };
-pub use connections::{ConfigArchiveImportSummary, ConnectionSecrets, RemotePoolSettings};
+pub use connections::{
+    ConfigArchiveConflictStrategy, ConfigArchiveExportOptions, ConfigArchiveImportOptions,
+    ConfigArchiveImportSummary, ConnectionSecrets, RemotePoolSettings,
+};
 pub use crypto::{
-    ConfigArchiveCrypto, ConfigArchiveHeader, CryptoService, EncryptedConfigArchive,
-    KEYRING_ACCOUNT, KEYRING_SERVICE, MASTER_KEY_ENV_VAR,
+    ConfigArchiveCrypto, ConfigArchiveHeader, CryptoService, DISABLE_KEYCHAIN_ENV_VAR,
+    EncryptedConfigArchive, KEYRING_ACCOUNT, KEYRING_SERVICE, MASTER_KEY_ENV_VAR,
+    MasterKeyAdoptReport, adopt_master_key, adopt_master_key_with_options,
 };
 pub use db::Store;
 pub use home::{AppHome, DesktopPaths};
 pub use zql_core;
 pub use mcp_repo::{McpAgentConnectionGrant, McpAgentCreated, McpAgentRecord, McpSettings};
 pub use ops_repo::{
-    BackupHistoryRecord, BackupTaskRequest, MigrationArtifactRecord, MigrationItemRecord,
-    MigrationJobRecord, RestoreJobRecord, RestoreUploadRecord, ScheduledQueryRecord,
-    ScheduledQueryRunRecord, SchemaSnapshotCaptureResult, SchemaSnapshotRecord,
-    SchemaSnapshotTargetRecord, StorageProfileRecord, StorageProfileRequest, StorageProfileSecrets,
+    BackupHistoryRecord, BackupTaskRequest, INTERRUPTED_JOB_RECOVERY_MESSAGE,
+    InterruptedRecoveryReport, MigrationArtifactRecord, MigrationItemRecord, MigrationJobRecord,
+    RestoreJobRecord, RestoreUploadRecord, ScheduledQueryRecord, ScheduledQueryRunRecord,
+    SchemaSnapshotCaptureResult, SchemaSnapshotRecord, SchemaSnapshotTargetRecord,
+    StorageProfileRecord, StorageProfileRequest, StorageProfileSecrets,
 };
 pub use preferences::{
     MAX_RECENT_COMMANDS, MAX_RECENT_OBJECTS, ObjectRef, PreferencesStore, SqlSessionTab,
@@ -42,9 +48,10 @@ pub use rbac_repo::{
     verify_password_argon2,
 };
 pub use sql_dev::{
-    ActorStat, FailedSqlStat, SqlCommandJobRecord, SqlCommandLogRecord, SqlFileExecutionRecord,
-    SqlHistoryQuery, SqlHistoryRecord, SqlHistoryStats, SqlSnippetRecord, SqlSnippetRequest,
-    TableRelationRecord, canonical_relation_key,
+    ActorStat, FailedSqlStat, HistoryGroup, HistorySummary, HistoryWindow, SqlCommandJobRecord,
+    SqlCommandLogRecord, SqlFileExecutionRecord, SqlHistoryQuery, SqlHistoryRecord,
+    SqlHistoryStats, SqlSnippetRecord, SqlSnippetRequest, TableRelationRecord,
+    canonical_relation_key,
 };
 
 #[cfg(test)]
@@ -993,5 +1000,1080 @@ mod tests {
             store.list_mcp_allowed_origins().unwrap(),
             vec!["http://127.0.0.1:15173".to_string()]
         );
+    }
+
+    #[test]
+    fn master_key_adoption_verifies_existing_db_and_writes_0600_atomically() {
+        let dir = std::env::temp_dir().join(format!("zql-adopt-test-{}", uuid::Uuid::new_v4()));
+        let home = AppHome::new(&dir);
+        home.ensure_dirs().unwrap();
+
+        // Reject blank and newline-containing key materials
+        assert!(adopt_master_key_with_options(&home, "   ", None, true, false).is_err());
+        assert!(adopt_master_key_with_options(&home, "line1\nline2", None, true, false).is_err());
+
+        // Fresh home without DB: adopts key and writes 0600 file
+        let initial_report =
+            adopt_master_key_with_options(&home, "  master-key-original-2026  ", None, true, false)
+                .unwrap();
+        assert!(!initial_report.db_exists);
+        assert!(!initial_report.db_verified);
+        assert_eq!(initial_report.verified_secrets_count, 0);
+        assert!(!initial_report.replaced_existing_file);
+        assert_eq!(initial_report.target_path, home.master_key_path());
+        assert_eq!(initial_report.key_fingerprint.len(), 16);
+        assert!(!initial_report.key_fingerprint.contains("master-key"));
+        assert_eq!(
+            std::fs::read_to_string(home.master_key_path()).unwrap(),
+            "master-key-original-2026"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(home.master_key_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Create DB with encrypted connection + storage profile secrets under the original key
+        let crypto = Arc::new(CryptoService::new("master-key-original-2026"));
+        let store = Store::open_with_crypto(home.clone(), crypto).unwrap();
+        store.create_connection(&sample_conn_req("prod-main")).unwrap();
+        store
+            .create_storage_profile(&StorageProfileRequest {
+                name: "sftp-vault".into(),
+                storage_type: "SFTP".into(),
+                host: "vault.local".into(),
+                port: Some(22),
+                username: Some("ops".into()),
+                password: Some("vault-pw".into()),
+                private_key: Some("-----BEGIN PRIVATE KEY-----".into()),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        drop(store);
+
+        // Attempting to adopt a WRONG key with verify_db=true must fail and preserve the existing key file
+        let wrong_err =
+            adopt_master_key_with_options(&home, "wrong-master-key-999", None, true, false)
+                .err()
+                .unwrap();
+        assert_eq!(wrong_err.status, 400);
+        assert_eq!(
+            std::fs::read_to_string(home.master_key_path()).unwrap(),
+            "master-key-original-2026"
+        );
+
+        // Adopting the RIGHT key with verify_db=true verifies all 5 encrypted fields (3 conn + 2 storage)
+        let verified_report = CryptoService::adopt_master_key_with_options(
+            &home,
+            "master-key-original-2026",
+            None,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(verified_report.db_exists);
+        assert!(verified_report.db_verified);
+        assert_eq!(verified_report.verified_secrets_count, 5);
+        assert!(verified_report.replaced_existing_file);
+
+        // Custom target file path works with 0600 permissions
+        let custom_path = dir.join("custom").join("migrated.key");
+        let custom_report = adopt_master_key_with_options(
+            &home,
+            "master-key-original-2026",
+            Some(&custom_path),
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(custom_report.target_path, custom_path);
+        assert_eq!(
+            std::fs::read_to_string(&custom_path).unwrap(),
+            "master-key-original-2026"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_archive_mcp_remapping_conflict_strategies_and_v1_compat() {
+        let src = Store::open_in_memory("archive-src-key").unwrap();
+        let c1 = src.create_connection(&sample_conn_req("core-pg")).unwrap();
+        let c2 = src.create_connection(&sample_conn_req("analytics-pg")).unwrap();
+
+        let mut mcp_cfg = src.get_mcp_settings().unwrap();
+        mcp_cfg.max_query_rows = 333;
+        mcp_cfg.session_ttl_minutes = 90;
+        src.save_mcp_configuration(
+            &mcp_cfg,
+            Some(&["http://localhost:3000".into(), "http://127.0.0.1:4173".into()]),
+        )
+        .unwrap();
+        let created_agent = src
+            .create_mcp_agent(
+                "claude-ops",
+                true,
+                true,
+                &[
+                    (c1.id, McpAccessLevel::DataWrite),
+                    (c2.id, McpAccessLevel::Full),
+                ],
+            )
+            .unwrap();
+
+        // Export with include_mcp=true and custom actor
+        let archive = src
+            .export_config_archive_with_options(
+                "strong-archive-pass-2026",
+                &ConfigArchiveExportOptions {
+                    connection_ids: None,
+                    include_mcp: true,
+                    actor: Some("sec-admin".into()),
+                },
+            )
+            .unwrap();
+
+        let export_audits = src
+            .query_audit_logs(&AuditLogQuery {
+                action: Some("CONNECTION_ARCHIVE_EXPORT".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(export_audits.len(), 1);
+        assert_eq!(export_audits[0].actor, "sec-admin");
+        assert_eq!(src.verify_audit_chain().unwrap().status, AuditChainStatus::Valid);
+
+        // Target store starts with a pre-existing unrelated connection so IDs shift (c1/c2 get new IDs)
+        let dst = Store::open_in_memory("archive-dst-key").unwrap();
+        let pre = dst.create_connection(&sample_conn_req("unrelated-first")).unwrap();
+        assert_eq!(pre.id, 1);
+
+        let import1 = dst
+            .import_config_archive_with_options(
+                &archive,
+                "strong-archive-pass-2026",
+                &ConfigArchiveImportOptions {
+                    conflict_strategy: ConfigArchiveConflictStrategy::Skip,
+                    include_mcp: true,
+                    actor: Some("migrator".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(import1.imported, 2);
+        assert_eq!(import1.updated, 0);
+        assert_eq!(import1.skipped, 0);
+        assert_eq!(import1.renamed, 0);
+        assert!(import1.mcp_settings_imported);
+        assert_eq!(import1.mcp_origins_imported, 2);
+        assert_eq!(import1.mcp_agents_imported, 1);
+        assert_eq!(import1.mcp_agent_grants_remapped, 2);
+
+        // Verify MCP settings, origins, agent API key hash compatibility, and remapped connection IDs
+        let dst_mcp = dst.get_mcp_settings().unwrap();
+        assert_eq!(dst_mcp.max_query_rows, 333);
+        assert_eq!(dst_mcp.session_ttl_minutes, 90);
+        assert_eq!(dst.list_mcp_allowed_origins().unwrap().len(), 2);
+
+        let verified_agent = dst
+            .verify_mcp_agent_key(&created_agent.api_key)
+            .unwrap()
+            .expect("imported agent key_hash must still verify original API key");
+        let dst_c1 = dst.get_connection_by_name("core-pg").unwrap().unwrap();
+        let dst_c2 = dst.get_connection_by_name("analytics-pg").unwrap().unwrap();
+        assert_ne!(dst_c1.id, c1.id);
+        assert_eq!(verified_agent.connections.len(), 2);
+        assert!(verified_agent.connections.iter().any(|g| {
+            g.connection_id == dst_c1.id && g.access_level == McpAccessLevel::DataWrite
+        }));
+        assert!(verified_agent.connections.iter().any(|g| {
+            g.connection_id == dst_c2.id && g.access_level == McpAccessLevel::Full
+        }));
+
+        // Verify per-connection CONNECTION_ARCHIVE_IMPORT audits carry connection_id and caller actor
+        let import_audits = dst
+            .query_audit_logs(&AuditLogQuery {
+                action: Some("CONNECTION_ARCHIVE_IMPORT".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(import_audits.len(), 2);
+        assert!(import_audits.iter().all(|e| e.actor == "migrator"));
+        assert!(import_audits.iter().any(|e| e.connection_id == Some(dst_c1.id)));
+        assert!(import_audits.iter().any(|e| e.connection_id == Some(dst_c2.id)));
+
+        // Re-import with Skip -> nothing modified
+        let import_skip = dst
+            .import_config_archive_with_options(
+                &archive,
+                "strong-archive-pass-2026",
+                &ConfigArchiveImportOptions {
+                    conflict_strategy: ConfigArchiveConflictStrategy::Skip,
+                    include_mcp: true,
+                    actor: Some("migrator".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(import_skip.skipped, 2);
+        assert_eq!(import_skip.imported, 0);
+        assert_eq!(import_skip.mcp_agents_skipped, 1);
+
+        // Re-import with Rename twice -> generates （导入） and （导入 2） without overwriting originals
+        let import_rename1 = dst
+            .import_config_archive_with_options(
+                &archive,
+                "strong-archive-pass-2026",
+                &ConfigArchiveImportOptions {
+                    conflict_strategy: ConfigArchiveConflictStrategy::Rename,
+                    include_mcp: true,
+                    actor: Some("renamer".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(import_rename1.imported, 2);
+        assert_eq!(import_rename1.renamed, 2);
+        let renamed_c1 = dst
+            .get_connection_by_name("core-pg（导入）")
+            .unwrap()
+            .expect("renamed connection should exist");
+        let renamed_agent = dst.get_mcp_agent("claude-ops（导入）").unwrap();
+        assert!(
+            renamed_agent
+                .connections
+                .iter()
+                .any(|g| g.connection_id == renamed_c1.id)
+        );
+
+        let import_rename2 = dst
+            .import_config_archive_with_options(
+                &archive,
+                "strong-archive-pass-2026",
+                &ConfigArchiveImportOptions {
+                    conflict_strategy: ConfigArchiveConflictStrategy::Rename,
+                    include_mcp: false,
+                    actor: Some("renamer".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(import_rename2.renamed, 2);
+        assert!(dst.get_connection_by_name("core-pg（导入 2）").unwrap().is_some());
+
+        // Re-import with Overwrite -> updates existing connections and logs per-connection audits
+        let import_overwrite = dst
+            .import_config_archive_with_options(
+                &archive,
+                "strong-archive-pass-2026",
+                &ConfigArchiveImportOptions {
+                    conflict_strategy: ConfigArchiveConflictStrategy::Overwrite,
+                    include_mcp: true,
+                    actor: Some("overwriter".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(import_overwrite.updated, 2);
+        assert_eq!(import_overwrite.mcp_agents_updated, 1);
+        assert_eq!(dst.verify_audit_chain().unwrap().status, AuditChainStatus::Valid);
+
+        // Backward compatibility: raw v1 archive JSON without any `mcp` field
+        let v1_json = serde_json::json!({
+            "exportedAt": "2026-01-01T00:00:00Z",
+            "connections": [{
+                "name": "legacy-v1-conn",
+                "dbType": "sqlite",
+                "jdbcUrl": "jdbc:sqlite::memory:",
+                "username": "",
+                "password": null,
+                "environment": "dev",
+                "readonly": true,
+                "groupName": null,
+                "tags": null,
+                "defaultSchema": null,
+                "initSql": null,
+                "description": "from v1",
+                "ssh": null
+            }]
+        })
+        .to_string();
+        let v1_archive =
+            ConfigArchiveCrypto::encrypt(&v1_json, "legacy-passphrase-123", None).unwrap();
+        let v1_res = dst
+            .import_config_archive_with_options(
+                &v1_archive,
+                "legacy-passphrase-123",
+                &ConfigArchiveImportOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(v1_res.imported, 1);
+        assert!(!v1_res.mcp_settings_imported);
+        let v1_conn = dst.get_connection_by_name("legacy-v1-conn").unwrap().unwrap();
+        assert!(v1_conn.readonly);
+    }
+
+    #[test]
+    fn recover_interrupted_jobs_cleans_all_tables_and_is_idempotent() {
+        let store = Store::open_in_memory("recovery-key").unwrap();
+        let conn = store.create_connection(&sample_conn_req("rec-db")).unwrap();
+
+        // 1. backup_task + backup_history (1 RUNNING + 1 SUCCESS)
+        let bt = store
+            .create_backup_task(&BackupTaskRequest {
+                name: "nightly".into(),
+                connection_id: conn.id,
+                scope: "DATABASE".into(),
+                backup_method: "SQL".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let bh_running = store
+            .insert_backup_history(&BackupHistoryRecord {
+                id: 0,
+                task_id: bt.id,
+                connection_id: conn.id,
+                status: "RUNNING".into(),
+                message: None,
+                file_path: Some("/tmp/zql-bak-partial.sql".into()),
+                remote_path: None,
+                storage_profile_id: None,
+                staging_file_path: Some("/tmp/zql-bak-staging.sql".into()),
+                upload_status: Some("UPLOADING".into()),
+                file_size: None,
+                checksum_sha256: None,
+                cancel_requested: false,
+                started_at: String::new(),
+                finished_at: None,
+            })
+            .unwrap();
+        let bt_ok = store
+            .create_backup_task(&BackupTaskRequest {
+                name: "done-task".into(),
+                connection_id: conn.id,
+                scope: "DATABASE".into(),
+                backup_method: "SQL".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let bh_ok = store
+            .insert_backup_history(&BackupHistoryRecord {
+                id: 0,
+                task_id: bt_ok.id,
+                connection_id: conn.id,
+                status: "SUCCESS".into(),
+                message: Some("ok".into()),
+                file_path: Some("/tmp/zql-bak-good.sql".into()),
+                remote_path: None,
+                storage_profile_id: None,
+                staging_file_path: None,
+                upload_status: None,
+                file_size: Some(10),
+                checksum_sha256: None,
+                cancel_requested: false,
+                started_at: String::new(),
+                finished_at: Some("2026-01-01T00:00:00Z".into()),
+            })
+            .unwrap();
+
+        // 2. restore_job (QUEUED)
+        let rjob = store
+            .insert_restore_job(&RestoreJobRecord {
+                id: 0,
+                source_kind: "UPLOAD".into(),
+                source_id: 1,
+                source_name: "dump.sql".into(),
+                source_file_path: "/tmp/keep-backup.sql".into(),
+                source_checksum: None,
+                file_format: "SQL".into(),
+                source_db_type: Some("postgresql".into()),
+                target_connection_id: conn.id,
+                target_db_type: "postgresql".into(),
+                conflict_mode: "SKIP".into(),
+                namespace_mapping: None,
+                status: "QUEUED".into(),
+                phase: Some("QUEUED".into()),
+                progress_current: 0,
+                progress_total: 100,
+                message: None,
+                cancel_requested: false,
+                actor: "desktop".into(),
+                started_at: None,
+                finished_at: None,
+                created_at: String::new(),
+            })
+            .unwrap();
+
+        // 3. scheduled_query + scheduled_query_run (RUNNING)
+        let sq = store
+            .create_scheduled_query(
+                conn.id,
+                "hourly",
+                "SELECT 1",
+                "csv",
+                "0 * * * *",
+                "UTC",
+                true,
+                false,
+            )
+            .unwrap();
+        let sq_run = store
+            .insert_scheduled_query_run(&ScheduledQueryRunRecord {
+                id: 0,
+                task_id: sq.id,
+                connection_id: conn.id,
+                task_name: sq.name.clone(),
+                status: "RUNNING".into(),
+                message: None,
+                started_at: String::new(),
+                finished_at: None,
+                file_name: Some("partial.csv".into()),
+                file_path: Some("/tmp/zql-partial-export.csv".into()),
+                file_size: None,
+            })
+            .unwrap();
+
+        // 4. sql_file_execution + sql_command_job (RUNNING) + standalone sql_file_execution (QUEUED)
+        let cmd_exec = store
+            .create_sql_file_execution(&SqlFileExecutionRecord {
+                connection_id: conn.id,
+                connection_name: conn.name.clone(),
+                target_db_type: "postgresql".into(),
+                file_name: "cmd.sql".into(),
+                file_path: "/tmp/zql-cmd-1.sql".into(),
+                file_size: 16,
+                checksum_sha256: "abc".into(),
+                detected_charset: "UTF-8".into(),
+                transaction_mode: "AUTOCOMMIT".into(),
+                end_of_file_action: "ROLLBACK".into(),
+                status: "RUNNING".into(),
+                phase: Some("EXECUTING".into()),
+                actor: "desktop".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        store.create_sql_command_job(cmd_exec.id, "STOP").unwrap();
+
+        let plain_exec = store
+            .create_sql_file_execution(&SqlFileExecutionRecord {
+                connection_id: conn.id,
+                connection_name: conn.name.clone(),
+                target_db_type: "postgresql".into(),
+                file_name: "import.sql".into(),
+                file_path: "/tmp/zql-import-1.sql".into(),
+                file_size: 32,
+                checksum_sha256: "def".into(),
+                detected_charset: "UTF-8".into(),
+                transaction_mode: "AUTOCOMMIT".into(),
+                end_of_file_action: "ROLLBACK".into(),
+                status: "QUEUED".into(),
+                phase: Some("QUEUED".into()),
+                actor: "desktop".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 5. migration_job + migration_item (RUNNING) with output_artifact
+        let out_art = store
+            .insert_migration_artifact(&MigrationArtifactRecord {
+                id: 0,
+                name: "partial.zqlpkg".into(),
+                file_path: "/tmp/zql-partial.zqlpkg".into(),
+                storage_profile_id: None,
+                remote_path: None,
+                file_size: 0,
+                checksum: "000".into(),
+                source_db_type: "postgresql".into(),
+                source_version: None,
+                source_schema: None,
+                format_version: 1,
+                table_count: 1,
+                total_rows: 0,
+                total_bytes: 0,
+                manifest_json: "{}".into(),
+                owner_user_id: None,
+                created_at: String::new(),
+                expires_at: None,
+            })
+            .unwrap();
+        let mjob = store
+            .insert_migration_job(&MigrationJobRecord {
+                id: 0,
+                mode: "EXPORT".into(),
+                source_kind: "CONNECTION".into(),
+                source_connection_id: Some(conn.id),
+                source_artifact_id: None,
+                source_db_type: "postgresql".into(),
+                source_schema: Some("public".into()),
+                target_connection_id: None,
+                target_db_type: "mysql".into(),
+                target_schema: None,
+                output_artifact_id: Some(out_art.id),
+                conflict_mode: "FAIL".into(),
+                options_json: "{}".into(),
+                assessment_json: None,
+                snapshot_token: None,
+                status: "RUNNING".into(),
+                phase: Some("DATA".into()),
+                total_items: 1,
+                completed_items: 0,
+                failed_items: 0,
+                total_rows: 10,
+                migrated_rows: 0,
+                migrated_bytes: 0,
+                verify_status: None,
+                verify_report_json: None,
+                actor: "desktop".into(),
+                started_at: None,
+                finished_at: None,
+                created_at: String::new(),
+            })
+            .unwrap();
+        let mitem = store
+            .insert_migration_item(&MigrationItemRecord {
+                id: 0,
+                job_id: mjob.id,
+                item_kind: "TABLE".into(),
+                source_name: "users".into(),
+                target_name: "users".into(),
+                table_id: Some("t1".into()),
+                execution_order: 1,
+                status: "RUNNING".into(),
+                source_rows: 10,
+                migrated_rows: 0,
+                migrated_bytes: 0,
+                total_parts: 1,
+                completed_parts: 0,
+                checkpoint_json: None,
+                ddl_json: None,
+                warnings_json: None,
+                verify_status: None,
+                verify_detail_json: None,
+                error_message: None,
+                started_at: None,
+                finished_at: None,
+            })
+            .unwrap();
+
+        let report = store.recover_interrupted_jobs().unwrap();
+        assert_eq!(report.backup_tasks, 1);
+        assert_eq!(report.backup_histories, 1);
+        assert_eq!(report.restore_jobs, 1);
+        assert_eq!(report.scheduled_query_runs, 1);
+        assert_eq!(report.sql_file_executions, 2);
+        assert_eq!(report.sql_command_jobs, 1);
+        assert_eq!(report.migration_jobs, 1);
+        assert_eq!(report.migration_items, 1);
+        assert_eq!(report.total_recovered, 8);
+        assert!(report.has_recovered());
+
+        // Check residual paths collected & non-interrupted files excluded
+        for expected in [
+            "/tmp/zql-bak-staging.sql",
+            "/tmp/zql-bak-partial.sql",
+            "/tmp/zql-partial-export.csv",
+            "/tmp/zql-cmd-1.sql",
+            "/tmp/zql-import-1.sql",
+            "/tmp/zql-partial.zqlpkg",
+        ] {
+            assert!(
+                report.residual_file_paths.contains(&expected.to_string()),
+                "missing residual path {expected}"
+            );
+        }
+        assert!(!report.residual_file_paths.contains(&"/tmp/zql-bak-good.sql".to_string()));
+
+        // Verify records updated properly
+        let bt_after = store.get_backup_task(bt.id).unwrap();
+        assert_eq!(bt_after.last_status.as_deref(), Some("FAILED"));
+        assert_eq!(
+            bt_after.last_message.as_deref(),
+            Some(INTERRUPTED_JOB_RECOVERY_MESSAGE)
+        );
+        let bh_after = store.get_backup_history(bh_running.id).unwrap();
+        assert_eq!(bh_after.status, "FAILED");
+        assert_eq!(bh_after.upload_status.as_deref(), Some("FAILED"));
+        assert!(bh_after.finished_at.is_some());
+        assert_eq!(store.get_backup_history(bh_ok.id).unwrap().status, "SUCCESS");
+
+        let rjob_after = store.get_restore_job(rjob.id).unwrap();
+        assert_eq!(rjob_after.status, "FAILED");
+        assert_eq!(
+            rjob_after.message.as_deref(),
+            Some(INTERRUPTED_JOB_RECOVERY_MESSAGE)
+        );
+        assert!(rjob_after.finished_at.is_some());
+
+        let runs = store.list_scheduled_query_runs(sq.id, 10).unwrap();
+        assert_eq!(runs[0].id, sq_run.id);
+        assert_eq!(runs[0].status, "FAILED");
+        assert!(runs[0].finished_at.is_some());
+
+        let cmd_after = store.get_sql_file_execution(cmd_exec.id).unwrap();
+        assert_eq!(cmd_after.status, "FAILED");
+        assert!(cmd_after.finished_at.is_some());
+        let cmd_job_after = store.sql_command_job(cmd_exec.id).unwrap().unwrap();
+        assert_eq!(cmd_job_after.failed_count, 1);
+        assert_eq!(cmd_job_after.log_count, 1);
+        let cmd_logs = store.list_sql_command_logs(cmd_exec.id, 0, 10).unwrap();
+        assert_eq!(cmd_logs.len(), 1);
+        assert_eq!(cmd_logs[0].text, INTERRUPTED_JOB_RECOVERY_MESSAGE);
+        assert_eq!(store.get_sql_file_execution(plain_exec.id).unwrap().status, "FAILED");
+
+        // Verify migration_job & migration_item
+        let (mj_status, mj_fin, mi_status, mi_err): (String, Option<String>, String, Option<String>) =
+            store
+                .with_conn(|c| {
+                    let mj: (String, Option<String>) = c
+                        .query_row(
+                            "SELECT status, finished_at FROM migration_job WHERE id = ?1",
+                            rusqlite::params![mjob.id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .unwrap();
+                    let mi: (String, Option<String>) = c
+                        .query_row(
+                            "SELECT status, error_message FROM migration_item WHERE id = ?1",
+                            rusqlite::params![mitem.id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .unwrap();
+                    Ok((mj.0, mj.1, mi.0, mi.1))
+                })
+                .unwrap();
+        assert_eq!(mj_status, "FAILED");
+        assert!(mj_fin.is_some());
+        assert_eq!(mi_status, "FAILED");
+        assert_eq!(mi_err.as_deref(), Some(INTERRUPTED_JOB_RECOVERY_MESSAGE));
+
+        // Second run is idempotent
+        let second = store.recover_interrupted_jobs().unwrap();
+        assert_eq!(second.total_recovered, 0);
+        assert!(!second.has_recovered());
+        assert!(second.residual_file_paths.is_empty());
+    }
+
+    #[test]
+    fn schema_snapshot_prune_delete_and_target_update() {
+        let store = Store::open_in_memory("snap-prune-key").unwrap();
+        let conn = store.create_connection(&sample_conn_req("snap-db")).unwrap();
+
+        let mut ids = Vec::new();
+        for i in 0..5 {
+            let res = store
+                .capture_schema_snapshot(
+                    conn.id,
+                    "public",
+                    Some(&format!("v{i}")),
+                    i + 1,
+                    &format!("chk-{i}"),
+                    "[]",
+                    "desktop",
+                )
+                .unwrap();
+            ids.push(res.snapshot.id);
+        }
+        // Separate schema should remain unaffected
+        store
+            .capture_schema_snapshot(conn.id, "other", Some("o1"), 1, "chk-o1", "[]", "desktop")
+            .unwrap();
+
+        let pruned = store.prune_schema_snapshots(conn.id, "public", 2).unwrap();
+        assert_eq!(pruned, 3);
+        let remaining = store.list_schema_snapshots(conn.id, Some("public"), 10).unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].id, ids[4]);
+        assert_eq!(remaining[1].id, ids[3]);
+        assert_eq!(
+            store.list_schema_snapshots(conn.id, Some("other"), 10).unwrap().len(),
+            1
+        );
+
+        // Delete single snapshot
+        store.delete_schema_snapshot(ids[3]).unwrap();
+        assert_eq!(
+            store.delete_schema_snapshot(ids[3]).err().unwrap().code,
+            ErrorCode::SchemaSnapshotNotFound
+        );
+
+        // Update schema snapshot target
+        let target = store
+            .upsert_schema_snapshot_target(conn.id, "public", "0 2 * * *", "UTC", true, 30)
+            .unwrap();
+        let updated = store
+            .update_schema_snapshot_target(
+                target.id,
+                conn.id,
+                "public",
+                "0 4 * * *",
+                "Asia/Shanghai",
+                false,
+                7,
+            )
+            .unwrap();
+        assert_eq!(updated.cron, "0 4 * * *");
+        assert_eq!(updated.schedule_zone, "Asia/Shanghai");
+        assert!(!updated.enabled);
+        assert_eq!(updated.keep_snapshots, 7);
+        assert_eq!(
+            store
+                .update_schema_snapshot_target(target.id, conn.id + 99, "public", "0 4 * * *", "UTC", true, 5)
+                .err()
+                .unwrap()
+                .code,
+            ErrorCode::SchemaSnapshotTargetNotFound
+        );
+    }
+
+    #[test]
+    fn audit_incremental_verify_csv_bom_formula_escape_and_alert_bucketing() {
+        let store = Store::open_in_memory("audit-enh-key").unwrap();
+        let mut entries = Vec::new();
+        for (idx, detail) in [
+            "=CMD|' /C calc'!A0",
+            "+1+1",
+            "-2+3",
+            "@SUM(A1:A2)",
+            "\tleading-tab",
+            "\rleading-cr",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let e = store
+                .append_audit_log(&NewAuditEvent {
+                    actor: "alice".into(),
+                    action: format!("ACT_{idx}"),
+                    connection_id: Some(1),
+                    target: Some(format!("tbl_{idx}")),
+                    detail: Some((*detail).to_string()),
+                    ..Default::default()
+                })
+                .unwrap();
+            entries.push(e);
+        }
+
+        // Incremental verification from middle row checks only rows >= from_id
+        let inc = store.verify_audit_chain_from(Some(entries[3].id)).unwrap();
+        assert_eq!(inc.status, AuditChainStatus::Valid);
+        assert_eq!(inc.checked_count, 3);
+
+        // Incremental verification past head still verifies anchor integrity
+        let at_head = store.verify_audit_chain_from(Some(entries[5].id + 1)).unwrap();
+        assert_eq!(at_head.status, AuditChainStatus::Valid);
+        assert_eq!(at_head.checked_count, 0);
+
+        // CSV export with BOM, formula-injection escaping, and capped detection
+        let csv_capped = store
+            .export_audit_csv(&AuditLogQuery {
+                limit: Some(4),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(csv_capped.row_count, 4);
+        assert!(csv_capped.capped);
+        assert!(csv_capped.csv_bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+
+        let csv_full = store.export_audit_csv(&AuditLogQuery::default()).unwrap();
+        assert_eq!(csv_full.row_count, 6);
+        assert!(!csv_full.capped);
+        let text = String::from_utf8(csv_full.csv_bytes).unwrap();
+        assert!(text.starts_with("\u{FEFF}id,createdAt,actor,action,"));
+        assert!(text.contains("'=CMD|' /C calc'!A0"));
+        assert!(text.contains("'+1+1"));
+        assert!(text.contains("'-2+3"));
+        assert!(text.contains("'@SUM(A1:A2)"));
+        assert!(text.contains("'\tleading-tab"));
+        assert!(text.contains("\"'\rleading-cr\""));
+
+        // Tampering with row #4 is detected by incremental verify from row #3
+        store
+            .with_conn(|c| {
+                c.execute(
+                    "UPDATE audit_log SET detail = 'TAMPERED' WHERE id = ?1",
+                    rusqlite::params![entries[4].id],
+                )
+                .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let bad = store.verify_audit_chain_from(Some(entries[3].id)).unwrap();
+        assert_eq!(bad.status, AuditChainStatus::Invalid);
+        assert_eq!(bad.first_invalid_id, Some(entries[4].id));
+
+        // Tail truncation detected even when verifying from_id > max(id)
+        let store_tail = Store::open_in_memory("audit-tail-inc-key").unwrap();
+        let a1 = store_tail
+            .append_audit_log(&NewAuditEvent {
+                actor: "a".into(),
+                action: "E1".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let a2 = store_tail
+            .append_audit_log(&NewAuditEvent {
+                actor: "a".into(),
+                action: "E2".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        store_tail
+            .with_conn(|c| {
+                c.execute("DELETE FROM audit_log WHERE id = ?1", rusqlite::params![a2.id])
+                    .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let tail_check = store_tail.verify_audit_chain_from(Some(a2.id + 1)).unwrap();
+        assert_eq!(tail_check.status, AuditChainStatus::Invalid);
+        let _ = a1;
+
+        // Custom alert actions parsing and env-lookup configuration
+        assert_eq!(
+            parse_alert_actions(" AUTH_LOGIN_FAILED , BACKUP_RUN , AUTH_LOGIN_FAILED , "),
+            vec!["AUTH_LOGIN_FAILED".to_string(), "BACKUP_RUN".to_string()]
+        );
+        let store_cfg = Store::open_in_memory("audit-alert-actions-key").unwrap();
+        store_cfg.configure_alerts_from_lookup(|key| match key {
+            "ACTIONS" => "AUTH_LOGIN_FAILED, CONNECTION_ARCHIVE_EXPORT , CUSTOM_ALERT".into(),
+            "COOLDOWN_SECONDS" => "45".into(),
+            "SIGNING_SECRET" => "secret-xyz".into(),
+            "WEBHOOK_URL" => "https://hooks.example.com/audit".into(),
+            _ => String::new(),
+        });
+        let alert_st = store_cfg.alert_status();
+        assert_eq!(
+            alert_st.actions,
+            vec![
+                "AUTH_LOGIN_FAILED".to_string(),
+                "CONNECTION_ARCHIVE_EXPORT".to_string(),
+                "CUSTOM_ALERT".to_string(),
+            ]
+        );
+        assert_eq!(alert_st.cooldown_seconds, 45);
+        assert!(alert_st.signed);
+        assert!(alert_st.webhook_configured);
+
+        // Webhook cooldown bucketing: AUTH_LOGIN_FAILED by remote_address (fallback actor),
+        // other connectionless events by target
+        let (svc, mut rx) = AuditWebhookService::with_channel(AuditWebhookConfig {
+            url: "https://hooks.example.com/zql".into(),
+            hmac_secret: None,
+            queue_capacity: 16,
+            cooldown: Duration::from_secs(30),
+            max_per_minute: 60,
+        });
+        let mk = |action: &str, actor: &str, remote: Option<&str>, target: Option<&str>| {
+            zql_core::AuditLogEntry {
+                id: 1,
+                actor: actor.into(),
+                action: action.into(),
+                connection_id: None,
+                target: target.map(str::to_string),
+                detail: None,
+                remote_address: remote.map(str::to_string),
+                forwarded_for: None,
+                user_agent: None,
+                request_id: None,
+                prev_hash: None,
+                event_hash: None,
+                created_at: "2026-01-01T00:00:00Z".into(),
+            }
+        };
+        let t0 = Instant::now();
+        // Different remote IPs do not suppress each other; same IP does
+        assert!(svc.try_enqueue_at(mk("AUTH_LOGIN_FAILED", "u1", Some("10.0.0.1"), None), t0));
+        assert!(!svc.try_enqueue_at(
+            mk("AUTH_LOGIN_FAILED", "u2", Some("10.0.0.1"), None),
+            t0 + Duration::from_secs(5)
+        ));
+        assert!(svc.try_enqueue_at(
+            mk("AUTH_LOGIN_FAILED", "u1", Some("10.0.0.2"), None),
+            t0 + Duration::from_secs(5)
+        ));
+        // Without remote_address, falls back to actor
+        assert!(svc.try_enqueue_at(mk("AUTH_LOGIN_FAILED", "alice", None, None), t0));
+        assert!(!svc.try_enqueue_at(
+            mk("AUTH_LOGIN_FAILED", "alice", None, None),
+            t0 + Duration::from_secs(5)
+        ));
+        assert!(svc.try_enqueue_at(
+            mk("AUTH_LOGIN_FAILED", "bob", None, None),
+            t0 + Duration::from_secs(5)
+        ));
+        // Other connectionless events bucket by target
+        assert!(svc.try_enqueue_at(mk("USER_DISABLE", "admin", None, Some("user:1")), t0));
+        assert!(!svc.try_enqueue_at(
+            mk("USER_DISABLE", "admin", None, Some("user:1")),
+            t0 + Duration::from_secs(5)
+        ));
+        assert!(svc.try_enqueue_at(
+            mk("USER_DISABLE", "admin", None, Some("user:2")),
+            t0 + Duration::from_secs(5)
+        ));
+        let mut received = 0;
+        while rx.try_recv().is_ok() {
+            received += 1;
+        }
+        assert_eq!(received, 6);
+    }
+
+    #[test]
+    fn sql_history_window_excludes_failed_and_keyword_escapes_like_and_matches_error() {
+        let store = Store::open_in_memory("sql-hist-fix-key").unwrap();
+        let conn = store.create_connection(&sample_conn_req("hist-db")).unwrap();
+
+        store
+            .insert_sql_history(conn.id, "SELECT 100", "QUERY", "SUCCESS", 120, None, "alice")
+            .unwrap();
+        store
+            .insert_sql_history(
+                conn.id,
+                "SELECT * FROM timeout_tbl",
+                "QUERY",
+                "FAILED",
+                9500,
+                Some("timeout_50%\\err on user_id"),
+                "alice",
+            )
+            .unwrap();
+        store
+            .insert_sql_history(
+                conn.id,
+                "SELECT * FROM normal_tbl",
+                "QUERY",
+                "SUCCESS",
+                200,
+                None,
+                "alice",
+            )
+            .unwrap();
+
+        // history_window slowest & summary.slowest_ms must exclude FAILED rows
+        let window = store
+            .history_window(conn.id, Some("alice"), "2000-01-01T00:00:00Z")
+            .unwrap();
+        assert_eq!(window.summary.total, 3);
+        assert_eq!(window.summary.failed, 1);
+        assert_eq!(window.summary.slowest_ms, 200);
+        assert_eq!(window.slowest.len(), 2);
+        assert!(window.slowest.iter().all(|r| r.status != "FAILED"));
+        assert_eq!(window.slowest[0].elapsed_ms, 200);
+        assert_eq!(window.failures.len(), 1);
+
+        // Keyword search matches error_message and escapes LIKE wildcards %, _, \
+        let by_err = store
+            .list_sql_history(&SqlHistoryQuery {
+                connection_id: Some(conn.id),
+                keyword: Some("50%\\err".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(by_err.len(), 1);
+        assert!(by_err[0].sql_text.contains("timeout_tbl"));
+
+        // Literal "%" must NOT match rows without a literal "%"
+        let literal_pct = store
+            .list_sql_history(&SqlHistoryQuery {
+                connection_id: Some(conn.id),
+                keyword: Some("%".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(literal_pct.len(), 1);
+        assert!(literal_pct[0].sql_text.contains("timeout_tbl"));
+
+        // Literal "_" must match only rows containing "_" (not "SELECT 100")
+        let literal_under = store
+            .list_sql_history(&SqlHistoryQuery {
+                connection_id: Some(conn.id),
+                keyword: Some("_tbl".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(literal_under.len(), 2);
+
+        // Verify full update methods for backup_task, scheduled_query, storage_profile
+        let sp = store
+            .create_storage_profile(&StorageProfileRequest {
+                name: "sp-1".into(),
+                storage_type: "SFTP".into(),
+                host: "h1".into(),
+                port: Some(22),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let sp_upd = store
+            .update_storage_profile(
+                sp.id,
+                &StorageProfileRequest {
+                    name: "sp-1-renamed".into(),
+                    storage_type: "SFTP".into(),
+                    host: "h2".into(),
+                    port: Some(2222),
+                    enabled: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(sp_upd.name, "sp-1-renamed");
+        assert_eq!(sp_upd.host, "h2");
+        assert!(!sp_upd.enabled);
+
+        let bt = store
+            .create_backup_task(&BackupTaskRequest {
+                name: "bt-1".into(),
+                connection_id: conn.id,
+                scope: "DATABASE".into(),
+                backup_method: "SQL".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let bt_upd = store
+            .update_backup_task(
+                bt.id,
+                &BackupTaskRequest {
+                    name: "bt-1-upd".into(),
+                    connection_id: conn.id,
+                    scope: "TABLES".into(),
+                    table_names: vec!["orders".into()],
+                    backup_method: "SQL".into(),
+                    retention_count: Some(5),
+                    enabled: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(bt_upd.name, "bt-1-upd");
+        assert_eq!(bt_upd.table_names, vec!["orders"]);
+        assert_eq!(bt_upd.retention_count, Some(5));
+        assert!(!bt_upd.enabled);
+
+        let mut sq = store
+            .create_scheduled_query(
+                conn.id,
+                "sq-1",
+                "SELECT 1",
+                "csv",
+                "0 0 * * *",
+                "UTC",
+                true,
+                false,
+            )
+            .unwrap();
+        sq.name = "sq-1-upd".into();
+        sq.sql_text = "SELECT 2".into();
+        sq.export_format = "json".into();
+        sq.enabled = false;
+        let sq_upd = store.update_scheduled_query(&sq).unwrap();
+        assert_eq!(sq_upd.name, "sq-1-upd");
+        assert_eq!(sq_upd.sql_text, "SELECT 2");
+        assert_eq!(sq_upd.export_format, "json");
+        assert!(!sq_upd.enabled);
     }
 }

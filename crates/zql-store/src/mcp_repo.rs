@@ -454,7 +454,7 @@ fn generate_mcp_key() -> String {
     format!("zql_mcp_{}", hex_encode(&raw))
 }
 
-fn mcp_level_to_str(level: McpAccessLevel) -> &'static str {
+pub(crate) fn mcp_level_to_str(level: McpAccessLevel) -> &'static str {
     match level {
         McpAccessLevel::ReadOnly => "READ_ONLY",
         McpAccessLevel::DataWrite => "DATA_WRITE",
@@ -462,7 +462,7 @@ fn mcp_level_to_str(level: McpAccessLevel) -> &'static str {
     }
 }
 
-fn str_to_mcp_level(s: &str) -> McpAccessLevel {
+pub(crate) fn str_to_mcp_level(s: &str) -> McpAccessLevel {
     match s.trim().to_ascii_uppercase().as_str() {
         "FULL" => McpAccessLevel::Full,
         "DATA_WRITE" => McpAccessLevel::DataWrite,
