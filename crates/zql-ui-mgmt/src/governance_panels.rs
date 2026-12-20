@@ -226,7 +226,7 @@ impl AuditLogPanelView {
                     .header("User-Agent", "ZQL-AuditWebhook/1.0");
                 if let Some(ref sec) = secret {
                     let sig = AuditWebhookService::sign_payload(sec, &body);
-                    req = req.header("X-ZQL-Signature", &sig).header("X-MyDataDev-Signature-256", sig);
+                    req = req.header("X-ZQL-Signature", sig);
                 }
                 let resp = req
                     .body(body)

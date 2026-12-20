@@ -70,14 +70,11 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/system/drivers", get(get_system_drivers))
         .route("/api/auth/status", get(get_auth_status))
         .route("/api/auth/whoami", get(get_whoami))
-        .route("/api/auth/me", get(get_whoami))
         .route("/api/auth/login", post(post_login))
         .route("/api/auth/logout", post(post_logout))
         // Admin & Token Management (PAT-blocked)
         .route("/api/tokens", get(list_my_tokens).post(create_my_token))
-        .route("/api/auth/tokens", get(list_my_tokens).post(create_my_token))
         .route("/api/tokens/{id}", delete(revoke_my_token))
-        .route("/api/auth/tokens/{id}", delete(revoke_my_token))
         .route("/api/admin/users", get(list_admin_users).post(create_user))
         .route("/api/admin/users/{id}", delete(delete_user).put(update_user))
         .route("/api/admin/access/groups", get(groups).post(create_group))
@@ -85,12 +82,10 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/admin/access/templates", get(templates))
         .route("/api/admin/access/connections/{id}", get(policy).put(save_policy))
         .route("/api/access/me", get(my_permissions))
-        .route("/api/admin/connections/archive/export", post(archive_export))
-        .route("/api/admin/connections/archive/import", post(archive_import).layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)))
         .route("/api/admin/tokens", get(admin_tokens))
         .route("/api/admin/tokens/{id}", delete(admin_revoke_token))
-        .route("/api/auth/tokens/connections", get(token_connections))
-        .route("/api/auth/tokens/{id}/connections", axum::routing::put(change_token_scope))
+        .route("/api/tokens/connections", get(token_connections))
+        .route("/api/tokens/{id}/connections", axum::routing::put(change_token_scope))
         .route("/api/mcp/config", get(mcp_config).put(update_mcp_config))
         .route("/api/mcp/status", axum::routing::put(mcp_status))
         .route("/api/mcp/agents", post(create_agent))
@@ -103,7 +98,6 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/audit/facets", get(get_audit_facets))
         .route("/api/audit/{id}/detail", get(get_audit_detail))
         .route("/api/audit/chain", get(get_audit_verification))
-        .route("/api/audit/verify", get(get_audit_verification))
         .route("/api/audit/export", get(get_audit_export))
         .route(
             "/api/storage-profiles",
@@ -160,7 +154,6 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/backups/preview-cron", post(post_backup_cron_preview))
         .route("/api/backups/page", get(backup_task_page))
         .route("/api/backups/history", get(connection_history))
-        .route("/api/backups/schedule/preview", post(post_backup_cron_preview))
         .route("/api/backups/{id}", delete(delete_backup_task).put(update_backup_task))
         .route("/api/backups/{id}/enabled", axum::routing::patch(toggle_backup_task))
         .route("/api/backups/{id}/download", get(download_latest))
@@ -210,13 +203,11 @@ pub fn api_router() -> Router<ServerState> {
         )
         .route("/api/connections/{id}/test", post(test_saved_connection))
         .route("/api/connections/{id}/server-info", get(get_server_info))
-        .route("/api/connections/{id}/capability-report", get(get_capabilities))
         .route("/api/connections/{id}/capabilities", get(get_capabilities))
         .route("/api/connections/{id}/pool", delete(evict_pool))
         // SQL Execution, Explain, Format, Cancel
         .route("/api/sql/parameters", post(parse_parameters))
         .route("/api/sql/query-page", post(query_page))
-        .route("/api/sql/export-parameterized", post(post_sql_export))
         .route("/api/sql/history", get(history))
         .route("/api/sql/history/stats", get(history_stats))
         .route("/api/sql-snippets", get(list_snippets).post(create_snippet))
@@ -226,24 +217,18 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/sessions/{session_id}/kill", post(kill_session))
         .route("/api/sql/query", post(post_sql_query))
         .route("/api/sql/execute", post(post_sql_execute))
-        .route("/api/sql/execute-parameterized", post(post_sql_execute))
         .route("/api/sql/execute-script", post(post_sql_execute_script))
         .route("/api/sql/explain", post(post_sql_explain))
         .route("/api/sql/format", post(post_sql_format))
         .route("/api/sql/cancel", post(post_sql_cancel_body))
         .route("/api/sql/executions/{id}/cancel", post(post_sql_cancel_path))
-        // Manual Transactions (both `/api/sql/transactions/*` and `/api/sql/tx/*`)
+        // Manual Transactions
         .route("/api/sql/transactions", post(post_tx_begin))
-        .route("/api/sql/tx/begin", post(post_tx_begin))
         .route("/api/sql/transactions/active", get(get_tx_active))
-        .route("/api/sql/tx/status", get(get_tx_active))
         .route("/api/sql/transactions/{id}/execute", post(post_tx_execute))
-        .route("/api/sql/tx/{id}/execute", post(post_tx_execute))
         .route("/api/sql/transactions/{id}/commit", post(post_tx_commit))
-        .route("/api/sql/tx/{id}/commit", post(post_tx_commit))
         .route("/api/sql/transactions/{id}/rollback", post(post_tx_rollback))
-        .route("/api/sql/tx/{id}/rollback", post(post_tx_rollback))
-        // Background SQL Scripts (CLI `/api/sql-file-executions/*`, `/api/sql/scripts/*`, `/api/sql/commands/*`)
+        // Background SQL Scripts
         .route("/api/sql-file-executions", get(list_files))
         .route("/api/sql-file-executions/{id}/command-log", get(command_log))
         .route("/api/sql-file-executions/{id}/start", post(start_file))
@@ -251,25 +236,13 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/sql-file-executions/csv-imports", post(upload_file::<1>).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)))
         .route("/api/sql-file-executions/xlsx-imports", post(upload_file::<2>).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)))
         .route("/api/sql-file-executions/scripts", post(post_script_submit))
-        .route("/api/sql-file-executions/commands", post(post_script_submit))
-        .route("/api/sql/scripts", post(post_script_submit))
-        .route("/api/sql/scripts/submit", post(post_script_submit))
-        .route("/api/sql/commands/submit", post(post_script_submit))
         .route("/api/sql-file-executions/{id}", get(get_script_status))
-        .route("/api/sql/scripts/{id}", get(get_script_status))
-        .route("/api/sql/commands/{id}", get(get_script_status))
         .route("/api/sql-file-executions/{id}/cancel", post(post_script_cancel))
-        .route("/api/sql/scripts/{id}/cancel", post(post_script_cancel))
-        .route("/api/sql/commands/{id}/cancel", post(post_script_cancel))
         // Metadata
         .route("/api/metadata/{conn_id}", get(get_metadata_overview))
         .route("/api/metadata/{conn_id}/namespaces", get(get_metadata_namespaces))
         .route("/api/metadata/{conn_id}/objects", get(get_metadata_objects))
-        .route("/api/metadata/{conn_id}/objects/page", get(get_metadata_objects))
         .route("/api/metadata/{conn_id}/objects/detail", get(get_metadata_detail))
-        .route("/api/metadata/{conn_id}/objects/columns", get(get_metadata_detail))
-        .route("/api/metadata/{conn_id}/objects/structure", get(get_metadata_detail))
-        .route("/api/metadata/{conn_id}/objects/relations", get(get_metadata_detail))
         .route("/api/metadata/{conn_id}/objects/design/preview", post(change_design::<false>))
         .route("/api/metadata/{conn_id}/objects/design/execute", post(change_design::<true>))
         .route("/api/metadata/{conn_id}/tables/lifecycle/preview", post(table_lifecycle::<false>))
@@ -287,21 +260,11 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/metadata/{conn_id}/schema-export", post(export_schema))
         .route("/api/metadata/{conn_id}/objects/row-count", get(get_metadata_row_count))
         .route("/api/metadata/{conn_id}/diagram", get(get_metadata_schema_diagram))
-        .route("/api/metadata/{conn_id}/describe", get(get_metadata_detail))
         .route("/api/metadata/{conn_id}/objects/ddl", get(get_metadata_ddl))
-        .route("/api/metadata/{conn_id}/ddl", get(get_metadata_ddl))
         .route("/api/metadata/{conn_id}/search", get(get_metadata_search))
         .route(
             "/api/metadata/{conn_id}/completion-catalog",
             get(get_metadata_completion_catalog),
-        )
-        .route(
-            "/api/metadata/{conn_id}/schema-diagram",
-            get(get_metadata_schema_diagram),
-        )
-        .route(
-            "/api/metadata/{conn_id}/row-count",
-            get(get_metadata_row_count),
         )
         .route(
             "/api/metadata/{conn_id}/table-properties",
@@ -313,7 +276,6 @@ pub fn api_router() -> Router<ServerState> {
         )
         // Exports (all 6 formats)
         .route("/api/sql/export", post(post_sql_export))
-        .route("/api/export", post(post_sql_export))
         .route(
             "/api/data/table",
             get(get_table_data).post(post_table_data),
@@ -325,7 +287,6 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/data/commit", post(post_data_commit))
         .route("/api/data/conflict-row", post(post_data_conflict_row))
         .route("/api/data/table/export", post(post_table_export))
-        .route("/api/data/export", post(post_table_export))
         // Active Background Operations + SSE stream
         .route("/api/restores/operations/active", get(get_active_operations))
         .route("/api/restores/operations/stream", get(stream_active_operations))
@@ -529,7 +490,6 @@ struct CreateTokenBody {
 async fn create_my_token(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     Json(body): Json<CreateTokenBody>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
@@ -555,9 +515,6 @@ async fn create_my_token(
     let created = state.services.store.create_access_token(
         user.id, &body.name, &scope, &body.connection_ids, expires.as_deref(),
     )?;
-    if uri.path()=="/api/auth/tokens" {
-        return Ok(Json(json!({"tokenInfo":token_view(&user,&created.token),"token":created.plaintext})));
-    }
     Ok(Json(json!(created)))
 }
 

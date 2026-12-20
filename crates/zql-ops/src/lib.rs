@@ -3,7 +3,7 @@
 //! Operational & automation services for ZQL:
 //! - `BackgroundTaskCoordinator` (bounded concurrency, cancellation, real-time broadcasts)
 //! - `NativeToolLocator` (`mysqldump`/`pg_dump`/`exp` detection)
-//! - `BackupStorage` (`Local`, `SFTP`, `FTP/FTPS`, `SMB 2/3`, `NFSv3` 直连和挂载兼容模式)
+//! - `BackupStorage` (`Local`, `SFTP`, `FTP/FTPS`, `SMB 2/3`, `NFSv3` 直连和本机挂载目录模式)
 //! - `BackupService` & `RestoreService` (logical + native backups, SHA-256 verification, preflight)
 //! - `SqlFileExecutionService` (streaming multi-GB SQL executor + Command Window)
 //! - `ScheduledQueryService` (single-SELECT scheduled exports + auto-pruning)

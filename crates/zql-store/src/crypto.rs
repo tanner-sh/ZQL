@@ -33,12 +33,6 @@ impl std::fmt::Debug for CryptoService {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DesktopSecretFile {
-    master_key: String,
-}
-
 impl CryptoService {
     /// Derive the 32-byte key as `SHA-256(master_key_material.as_bytes())`.
     pub fn new(master_key_material: &str) -> Self {
@@ -50,11 +44,7 @@ impl CryptoService {
         Self { key }
     }
 
-    /// Load master key material from:
-    /// 1. `ZQL_MASTER_KEY` environment variable (if non-empty)
-    /// 2. Existing `<home>/secrets/zql-master.key` or `<home>/desktop-secret.json`
-    /// 3. OS Keychain (`ZQL` / `master-key`) when `use_keychain` is true
-    /// 4. Generate a fresh 32-byte random hex key, persisting to Keychain (best-effort) and `<home>/secrets/zql-master.key`.
+    /// Load master key material from the ZQL environment, local secret file, or OS keychain.
     pub fn load_or_init(home: &AppHome, use_keychain: bool) -> ZqlResult<Self> {
         home.ensure_dirs()?;
 
@@ -69,23 +59,6 @@ impl CryptoService {
         let key_file = home.master_key_path();
         if let Some(material) = read_trimmed_file(&key_file)? {
             return Ok(Self::new(&material));
-        }
-
-        // Check legacy desktop-secret.json fallback
-        let desktop_secret = home.desktop_secret_path();
-        if desktop_secret.is_file() {
-            let raw = std::fs::read_to_string(&desktop_secret).map_err(|e| {
-                ZqlError::new(
-                    500,
-                    ErrorCode::InternalError,
-                    format!("Failed to read {}: {e}", desktop_secret.display()),
-                )
-            })?;
-            if let Ok(parsed) = serde_json::from_str::<DesktopSecretFile>(&raw)
-                && !parsed.master_key.trim().is_empty()
-            {
-                return Ok(Self::new(parsed.master_key.trim()));
-            }
         }
 
         // Try OS Keychain if enabled
@@ -251,26 +224,18 @@ impl ConfigArchiveCrypto {
         passphrase: &str,
         iterations: Option<u32>,
     ) -> ZqlResult<EncryptedConfigArchive> {
-        Self::encrypt_format(payload_json,passphrase,iterations,false)
+        Self::encrypt_format(payload_json, passphrase, iterations)
     }
 
-    const LEGACY_FORMAT:&'static str="mydatadev-config-archive";
-    const LEGACY_KDF:&'static str="PBKDF2WithHmacSHA256";
-    pub const LEGACY_CIPHER:&'static str="AES/GCM/NoPadding";
-
-    pub(crate) fn encrypt_legacy(payload_json:&str,passphrase:&str)->ZqlResult<EncryptedConfigArchive>{
-        Self::encrypt_format(payload_json,passphrase,None,true)
+    fn archive_aad(header: &ConfigArchiveHeader) -> ZqlResult<Vec<u8>> {
+        serde_json::to_vec(header).map_err(|_| ZqlError::internal("归档头编码失败。"))
     }
 
-    fn archive_aad(h:&ConfigArchiveHeader)->ZqlResult<Vec<u8>>{
-        if h.format==Self::LEGACY_FORMAT {
-            Ok(format!("{}|{}|{}|{}|{}|{}|{}",h.format,h.version,h.kdf,h.iterations,h.salt,Self::LEGACY_CIPHER,h.iv).into_bytes())
-        }else{
-            serde_json::to_vec(h).map_err(|_|ZqlError::internal("归档头编码失败。"))
-        }
-    }
-
-    fn encrypt_format(payload_json:&str,passphrase:&str,iterations:Option<u32>,legacy:bool)->ZqlResult<EncryptedConfigArchive>{
+    fn encrypt_format(
+        payload_json: &str,
+        passphrase: &str,
+        iterations: Option<u32>,
+    ) -> ZqlResult<EncryptedConfigArchive> {
         if passphrase.chars().count() < Self::MIN_PASSPHRASE_LEN {
             return Err(ZqlError::bad_request(format!(
                 "Archive passphrase must be at least {} characters",
@@ -292,9 +257,9 @@ impl ConfigArchiveCrypto {
         rand::rng().fill_bytes(&mut iv);
 
         let header = ConfigArchiveHeader {
-            format: if legacy {Self::LEGACY_FORMAT}else{Self::FORMAT}.into(),
+            format: Self::FORMAT.into(),
             version: Self::VERSION,
-            kdf: if legacy {Self::LEGACY_KDF}else{Self::KDF}.into(),
+            kdf: Self::KDF.into(),
             iterations: iters,
             salt: B64.encode(salt),
             iv: B64.encode(iv),
@@ -324,15 +289,11 @@ impl ConfigArchiveCrypto {
     }
 
     pub fn decrypt(archive: &EncryptedConfigArchive, passphrase: &str) -> ZqlResult<String> {
-        Self::decrypt_format(archive,passphrase,Self::FORMAT,Self::KDF)
+        Self::decrypt_format(archive, passphrase)
     }
 
-    pub(crate) fn decrypt_legacy(archive:&EncryptedConfigArchive,passphrase:&str)->ZqlResult<String>{
-        Self::decrypt_format(archive,passphrase,Self::LEGACY_FORMAT,Self::LEGACY_KDF)
-    }
-
-    fn decrypt_format(archive:&EncryptedConfigArchive,passphrase:&str,format:&str,kdf:&str)->ZqlResult<String>{
-        if archive.header.format != format {
+    fn decrypt_format(archive: &EncryptedConfigArchive, passphrase: &str) -> ZqlResult<String> {
+        if archive.header.format != Self::FORMAT {
             return Err(ZqlError::bad_request(format!(
                 "Unsupported archive format: {}",
                 archive.header.format
@@ -344,7 +305,7 @@ impl ConfigArchiveCrypto {
                 archive.header.version
             )));
         }
-        if archive.header.kdf != kdf {
+        if archive.header.kdf != Self::KDF {
             return Err(ZqlError::bad_request(format!(
                 "Unsupported archive KDF: {}",
                 archive.header.kdf

@@ -177,7 +177,7 @@ pub enum DriverMode {
     Native,
     /// Force standalone native binary agent (e.g. `zql-agent-oracle`).
     ExternalAgent,
-    /// Force generic out-of-process JDBC Agent (for Oracle/DM/H2 or legacy compatibility fallback).
+    /// Force generic out-of-process JDBC Agent for databases without a native driver.
     JdbcAgent,
 }
 

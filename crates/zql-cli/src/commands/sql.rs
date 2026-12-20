@@ -497,20 +497,10 @@ async fn handle_script_submit(ctx: &CommandContext, args: &ScriptSubmitArgs) -> 
     opts.json_body = Some(Value::Object(body));
     opts.production_confirmation = args.confirm_prod.clone();
 
-    // Primary endpoint per ARCHITECTURE.md §6.3; fallback to legacy `/commands` on 404.
-    let mut task: SqlFileTaskDto = match ctx
+    let mut task: SqlFileTaskDto = ctx
         .client
         .request_json("/api/sql-file-executions/scripts", &opts)
-        .await
-    {
-        Ok(t) => t,
-        Err(err) if err.code == "HTTP_404" => {
-            ctx.client
-                .request_json("/api/sql-file-executions/commands", &opts)
-                .await?
-        }
-        Err(err) => return Err(err),
-    };
+        .await?;
 
     if args.wait && !task.is_terminal() {
         task = poll_script_until_done(ctx, task, args.poll_interval_ms).await?;

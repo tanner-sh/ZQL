@@ -146,10 +146,6 @@ impl AppHome {
         self.logs_dir().join("zql.log")
     }
 
-    pub fn desktop_secret_path(&self) -> PathBuf {
-        self.root.join("desktop-secret.json")
-    }
-
     pub fn master_key_path(&self) -> PathBuf {
         self.secrets_dir().join("zql-master.key")
     }

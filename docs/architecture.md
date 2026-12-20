@@ -75,7 +75,7 @@
 - **主密钥派生**：`key = SHA-256(master_key_material.as_bytes())`（32 字节），密文采用 12 字节随机 IV + `AES-256-GCM` → `Base64(IV || ciphertext || tag)`。
 - **主密钥加载优先级**：
   1. 环境变量 `ZQL_MASTER_KEY`（非空时优先，适用于无头/隔离测试）；
-  2. `<home>/secrets/zql-master.key` 或兼容旧版 `<home>/desktop-secret.json`；
+  2. `<home>/secrets/zql-master.key`；
   3. 系统钥匙串（服务名 `"ZQL"`，账号 `"master-key"`，当启用钥匙串时）；
   4. 生成 32 字节随机十六进制密钥，尽力写入钥匙串并落盘 `<home>/secrets/zql-master.key`。
 - **加密配置归档（`ConfigArchiveCrypto`）**：格式 `"zql-config-archive"` v1，`PBKDF2-HMAC-SHA256`（210,000 次迭代，16 字节盐，口令至少 12 位）+ `AES-256-GCM`（序列化头部作为 AAD）。

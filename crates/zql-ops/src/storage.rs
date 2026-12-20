@@ -485,7 +485,7 @@ impl BackupStorage for FtpBackupStorage {
     }
 }
 
-/// 兼容未指定共享名或导出路径的旧挂载配置。
+/// 允许使用已经由操作系统挂载的本机目录。
 pub struct MountBackedStorage {
     protocol: String,
     mount_path: Option<PathBuf>,

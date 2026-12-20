@@ -231,7 +231,7 @@ pub(super) async fn change_design<const EXEC: bool>(
             ZqlError::conflict(ErrorCode::StaleTableDesign, "表结构已变化，请刷新。").into(),
         );
     }
-    // 方言层会删除未提供的列和索引，兼容接口只接受显式删除。
+    // 方言层会删除未提供的列和索引，接口只接受显式删除。
     if current.columns.iter().any(|old| {
         !d.columns.iter().flatten().any(|c| {
             c.original_name
