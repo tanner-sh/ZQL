@@ -1,4 +1,4 @@
-use super::{ConnectParams, uses_postgres_wire_protocol};
+use super::{AgentProbeInfo, ConnectParams, agent::AgentSession, uses_postgres_wire_protocol};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use zql_core::{
@@ -168,20 +168,66 @@ pub fn find_external_agent_bin(db_type: DbType, drivers_root: &Path) -> Option<P
             return Some(p);
         }
     }
+    if db_type == DbType::OceanBaseOracle
+        && let Ok(explicit) = std::env::var("ZQL_AGENT_BIN_ORACLE")
+    {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
 
-    let agents_dir = drivers_root.join("agents");
     let suffix = if cfg!(windows) { ".exe" } else { "" };
     let mut names = vec![format!("zql-agent-{}{suffix}", db_type.code())];
     if db_type == DbType::OceanBaseOracle {
         names.push(format!("zql-agent-oracle{suffix}"));
     }
-    for name in names {
-        let candidate = agents_dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
+
+    let mut search_dirs = vec![drivers_root.join("agents"), drivers_root.to_path_buf()];
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Some(exe_dir) = exe_path.parent()
+    {
+        search_dirs.push(exe_dir.join("agents"));
+        if let Some(parent) = exe_dir.parent() {
+            search_dirs.push(parent.join("Resources").join("agents"));
+            search_dirs.push(parent.join("agents"));
+        }
+    }
+
+    for dir in search_dirs {
+        for name in &names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     None
+}
+
+/// Probe a Tier 2 standalone native binary agent via sessionless `session.ping`.
+pub async fn probe_external_agent(binary_path: &Path) -> ZqlResult<AgentProbeInfo> {
+    AgentSession::probe_binary(binary_path).await
+}
+
+/// Probe the Tier 3 generic JDBC agent via sessionless `session.ping`.
+pub async fn probe_jdbc_agent(explicit_drivers_dir: Option<&Path>) -> ZqlResult<AgentProbeInfo> {
+    let drivers_root = resolve_drivers_root(explicit_drivers_dir);
+    let route = resolve_jdbc_route(DbType::Oracle, "", &drivers_root)?;
+    match route {
+        DriverRoute::JdbcAgent {
+            java_bin,
+            agent_jar,
+            jdbc_dir,
+            extra_jars,
+        } => AgentSession::probe_jdbc(&java_bin, &agent_jar, &jdbc_dir, &extra_jars).await,
+        _ => Err(ZqlError::internal("意外的 JDBC Agent 路由类型。")),
+    }
+}
+
+fn is_h2_pg_agent_url(jdbc_url: &str) -> bool {
+    let lower = jdbc_url.trim().to_ascii_lowercase();
+    lower.starts_with("jdbc:h2:pg:") || lower.starts_with("h2:pg:")
 }
 
 /// Collect all `.jar` files from `<drivers_root>/jdbc` plus optional `ZQL_JDBC_EXTRA_JARS`.
@@ -389,6 +435,26 @@ pub fn resolve_driver_route(params: &ConnectParams) -> ZqlResult<DriverRoute> {
         DriverMode::Auto => {
             if native_ok {
                 return Ok(DriverRoute::NativeBuiltin);
+            }
+            if params.db_type == DbType::H2 && !is_h2_pg_agent_url(&params.jdbc_url) {
+                // Embedded H2 (`jdbc:h2:mem:` / `jdbc:h2:file:`) prefers JDBC Agent over `zql-agent-h2`
+                // because `zql-agent-h2` speaks H2 PostgreSQL Wire Server protocol.
+                if let Ok(route) = resolve_jdbc_route(params.db_type, &params.jdbc_url, &drivers_root) {
+                    return Ok(route);
+                }
+                if let Some(binary_path) = find_external_agent_bin(params.db_type, &drivers_root) {
+                    return Ok(DriverRoute::ExternalBinaryAgent { binary_path });
+                }
+                let jdbc_err = resolve_jdbc_route(params.db_type, &params.jdbc_url, &drivers_root)
+                    .unwrap_err();
+                return Err(ZqlError::new(
+                    501,
+                    ErrorCode::ConnectionTestFailed,
+                    format!(
+                        "{}（如改用 H2 PostgreSQL 兼容模式 `jdbc:postgresql://host:5435/db` 可直连内置驱动）",
+                        jdbc_err.message
+                    ),
+                ));
             }
             if let Some(binary_path) = find_external_agent_bin(params.db_type, &drivers_root) {
                 return Ok(DriverRoute::ExternalBinaryAgent { binary_path });
@@ -657,6 +723,58 @@ mod tests {
         let pg = ov.entries.iter().find(|e| e.db_type == DbType::PostgreSql).unwrap();
         assert_eq!(pg.status, DriverRuntimeStatus::Ready);
         assert_eq!(pg.tier, DriverTier::Native);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tier2_native_agents_route_dm_and_h2_pg_correctly() {
+        let dir = std::env::temp_dir().join(format!("zql-drv-tier2-{}", Uuid::new_v4()));
+        let agents_dir = dir.join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        let suffix = if cfg!(windows) { ".exe" } else { "" };
+        let dm_bin = agents_dir.join(format!("zql-agent-dm{suffix}"));
+        let h2_bin = agents_dir.join(format!("zql-agent-h2{suffix}"));
+        std::fs::write(&dm_bin, b"placeholder").unwrap();
+        std::fs::write(&h2_bin, b"placeholder").unwrap();
+
+        // Dameng Auto routes to Tier 2 zql-agent-dm when installed
+        let dm = sample_params(DbType::Dameng, "jdbc:dm://localhost:5236", DriverMode::Auto, dir.clone());
+        assert_eq!(
+            resolve_driver_route(&dm).unwrap(),
+            DriverRoute::ExternalBinaryAgent { binary_path: dm_bin.clone() }
+        );
+
+        // H2 `jdbc:h2:pg://` Auto routes to Tier 2 zql-agent-h2
+        let h2_pg_agent = sample_params(
+            DbType::H2,
+            "jdbc:h2:pg://localhost:5435/demo",
+            DriverMode::Auto,
+            dir.clone(),
+        );
+        assert_eq!(
+            resolve_driver_route(&h2_pg_agent).unwrap(),
+            DriverRoute::ExternalBinaryAgent { binary_path: h2_bin.clone() }
+        );
+
+        // H2 explicit ExternalAgent mode always routes to zql-agent-h2
+        let h2_ext = sample_params(
+            DbType::H2,
+            "jdbc:h2:mem:demo",
+            DriverMode::ExternalAgent,
+            dir.clone(),
+        );
+        assert_eq!(
+            resolve_driver_route(&h2_ext).unwrap(),
+            DriverRoute::ExternalBinaryAgent { binary_path: h2_bin }
+        );
+
+        let ov = inspect_driver_overview(Some(&dir));
+        assert!(ov.installed_external_agents.iter().any(|n| n.starts_with("zql-agent-dm")));
+        assert!(ov.installed_external_agents.iter().any(|n| n.starts_with("zql-agent-h2")));
+        let dm_entry = ov.entries.iter().find(|e| e.db_type == DbType::Dameng).unwrap();
+        assert_eq!(dm_entry.effective_mode, DriverMode::ExternalAgent);
+        assert_eq!(dm_entry.status, DriverRuntimeStatus::Ready);
 
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -3,11 +3,12 @@ use crate::pool::PoolRegistry;
 use crate::sql::classify_sql_batch;
 use zql_core::xlsx::read_xlsx;
 use zql_core::{
-    CellValue, ExecutionGuard, ImportConflictMode, ZqlError, ZqlResult, StatementKind,
+    CellValue, ColumnInfo, ExecutionGuard, ImportConflictMode, StatementKind, ZqlError, ZqlResult,
 };
-use zql_dialects::{DetailedStatementKind, DialectRegistry, SqlSplitter};
+use zql_dialects::{DatabaseDialect, DetailedStatementKind, DialectRegistry, SqlSplitter};
 use zql_store::{NewAuditEvent, Store};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -83,16 +84,28 @@ impl DataImportService {
             ImportFormat::Json => parse_json_rows(&req.payload)?,
             ImportFormat::Xlsx => {
                 let tbl = read_xlsx(&req.payload)?;
-                let rows: Vec<Vec<CellValue>> = tbl
-                    .rows
+                let headers: Vec<String> = tbl
+                    .headers
                     .into_iter()
-                    .map(|r| {
+                    .map(|h| h.trim().to_string())
+                    .collect();
+                let mut rows: Vec<Vec<CellValue>> = Vec::with_capacity(tbl.rows.len());
+                for (row_idx, r) in tbl.rows.into_iter().enumerate() {
+                    if r.len() != headers.len() {
+                        return Err(ZqlError::bad_request(format!(
+                            "XLSX 第 {} 数据行列数（{}）与表头列数（{}）不一致。",
+                            row_idx + 1,
+                            r.len(),
+                            headers.len()
+                        )));
+                    }
+                    rows.push(
                         r.into_iter()
                             .map(|opt| opt.map(CellValue::String).unwrap_or(CellValue::Null))
-                            .collect()
-                    })
-                    .collect();
-                (tbl.headers, rows)
+                            .collect(),
+                    );
+                }
+                (headers, rows)
             }
             ImportFormat::Sql => unreachable!(),
         };
@@ -105,6 +118,8 @@ impl DataImportService {
             .metadata
             .object_detail(profile.id, req.schema_name.as_deref(), &req.table_name)
             .await?;
+        validate_import_headers_and_rows(&headers, &rows, &detail.columns)?;
+
         let conflict = dialect
             .import_conflict_style(req.conflict_mode, &headers, &detail.primary_keys)
             .ok_or_else(|| {
@@ -151,6 +166,15 @@ impl DataImportService {
         }
 
         Ok((statements, total_rows))
+    }
+
+    /// Generate a complete batch import SQL script joined with the target dialect's
+    /// `script_statement_separator()` (e.g. `\nGO\n` for SQL Server, `;\n` for others).
+    pub async fn generate_import_script(&self, req: &ImportRequest) -> ZqlResult<(String, usize)> {
+        let profile = self.store.get_connection(req.connection_id)?;
+        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let (statements, total_rows) = self.generate_import_statements(req).await?;
+        Ok((join_import_script(dialect.as_ref(), &statements), total_rows))
     }
 
     /// Execute CSV/JSON/XLSX/SQL import inside a transaction with ExecutionGuard and audit.
@@ -228,10 +252,76 @@ impl DataImportService {
     }
 }
 
+/// Join batch import statements using the target dialect's statement separator
+/// (`\nGO` for SQL Server, `;` for standard SQL dialects).
+pub fn join_import_script(dialect: &dyn DatabaseDialect, statements: &[String]) -> String {
+    if statements.is_empty() {
+        return String::new();
+    }
+    let sep = dialect.script_statement_separator();
+    let delimiter = format!("{sep}\n");
+    let mut script = statements.join(&delimiter);
+    script.push_str(sep);
+    script
+}
+
+fn validate_import_headers_and_rows(
+    headers: &[String],
+    rows: &[Vec<CellValue>],
+    table_columns: &[ColumnInfo],
+) -> ZqlResult<()> {
+    let mut seen = HashSet::with_capacity(headers.len());
+    for (idx, h) in headers.iter().enumerate() {
+        let trimmed = h.trim();
+        if trimmed.is_empty() {
+            return Err(ZqlError::bad_request(format!(
+                "导入文件第 {} 列表头为空，请检查表头定义。",
+                idx + 1
+            )));
+        }
+        if !seen.insert(trimmed.to_ascii_lowercase()) {
+            return Err(ZqlError::bad_request(format!(
+                "导入文件包含重复表头列「{trimmed}」。"
+            )));
+        }
+    }
+
+    if !table_columns.is_empty() {
+        let valid_cols: HashSet<String> = table_columns
+            .iter()
+            .map(|c| c.name.to_ascii_lowercase())
+            .collect();
+        let unknown: Vec<&str> = headers
+            .iter()
+            .map(String::as_str)
+            .filter(|h| !valid_cols.contains(&h.trim().to_ascii_lowercase()))
+            .collect();
+        if !unknown.is_empty() {
+            return Err(ZqlError::bad_request(format!(
+                "导入文件包含目标表不存在的列：{}。",
+                unknown.join("、")
+            )));
+        }
+    }
+
+    for (row_idx, row) in rows.iter().enumerate() {
+        if row.len() != headers.len() {
+            return Err(ZqlError::bad_request(format!(
+                "导入文件第 {} 数据行列数（{}）与表头列数（{}）不一致。",
+                row_idx + 1,
+                row.len(),
+                headers.len()
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 fn parse_csv_rows(bytes: &[u8]) -> ZqlResult<(Vec<String>, Vec<Vec<CellValue>>)> {
     // Strip optional UTF-8 BOM
     let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    let mut rdr = csv::ReaderBuilder::new().from_reader(slice);
+    let mut rdr = csv::ReaderBuilder::new().flexible(true).from_reader(slice);
     let headers: Vec<String> = rdr
         .headers()
         .map_err(|e| ZqlError::bad_request(format!("解析 CSV 表头失败：{e}")))?
@@ -239,8 +329,16 @@ fn parse_csv_rows(bytes: &[u8]) -> ZqlResult<(Vec<String>, Vec<Vec<CellValue>>)>
         .map(|h| h.trim().to_string())
         .collect();
     let mut rows = Vec::new();
-    for rec in rdr.records() {
-        let record = rec.map_err(|e| ZqlError::bad_request(format!("解析 CSV 行失败：{e}")))?;
+    for (idx, rec) in rdr.records().enumerate() {
+        let record = rec.map_err(|e| ZqlError::bad_request(format!("解析 CSV 第 {} 行失败：{e}", idx + 1)))?;
+        if record.len() != headers.len() {
+            return Err(ZqlError::bad_request(format!(
+                "CSV 第 {} 数据行列数（{}）与表头列数（{}）不一致。",
+                idx + 1,
+                record.len(),
+                headers.len()
+            )));
+        }
         let row: Vec<CellValue> = record
             .iter()
             .map(|field| {
@@ -263,18 +361,30 @@ fn parse_json_rows(bytes: &[u8]) -> ZqlResult<(Vec<String>, Vec<Vec<CellValue>>)
         .as_array()
         .ok_or_else(|| ZqlError::bad_request("JSON 导入必须是对象数组。"))?;
     let mut headers = Vec::new();
-    for item in arr {
-        if let Some(obj) = item.as_object() {
-            for k in obj.keys() {
-                if !headers.contains(k) {
-                    headers.push(k.clone());
-                }
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            return Err(ZqlError::bad_request(format!(
+                "JSON 导入第 {} 条元素不是 JSON 对象。",
+                idx + 1
+            )));
+        };
+        for k in obj.keys() {
+            if !headers.contains(k) {
+                headers.push(k.clone());
             }
         }
     }
     let mut rows = Vec::with_capacity(arr.len());
-    for item in arr {
-        let Some(obj) = item.as_object() else { continue };
+    for (idx, item) in arr.iter().enumerate() {
+        let obj = item.as_object().expect("validated above");
+        if obj.len() != headers.len() {
+            return Err(ZqlError::bad_request(format!(
+                "JSON 导入第 {} 条记录字段数（{}）与表头列数（{}）不一致。",
+                idx + 1,
+                obj.len(),
+                headers.len()
+            )));
+        }
         let row = headers
             .iter()
             .map(|h| match obj.get(h) {
@@ -296,4 +406,40 @@ fn parse_json_rows(bytes: &[u8]) -> ZqlResult<(Vec<String>, Vec<Vec<CellValue>>)
         rows.push(row);
     }
     Ok((headers, rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zql_core::DbType;
+
+    #[test]
+    fn join_import_script_uses_dialect_separator_for_sqlserver_and_mysql() {
+        let reg = DialectRegistry::new();
+        let mssql = reg.dialect_for(DbType::SqlServer, "");
+        let mysql = reg.dialect_for(DbType::MySql, "");
+        let stmts = vec![
+            "INSERT INTO [t] ([id]) VALUES (1)".to_string(),
+            "INSERT INTO [t] ([id]) VALUES (2)".to_string(),
+        ];
+        assert_eq!(
+            join_import_script(mssql.as_ref(), &stmts),
+            "INSERT INTO [t] ([id]) VALUES (1)\nGO\nINSERT INTO [t] ([id]) VALUES (2)\nGO"
+        );
+        assert_eq!(
+            join_import_script(mysql.as_ref(), &stmts),
+            "INSERT INTO [t] ([id]) VALUES (1);\nINSERT INTO [t] ([id]) VALUES (2);"
+        );
+    }
+
+    #[test]
+    fn csv_and_json_parsers_reject_mismatched_column_counts() {
+        let bad_csv = b"id,name\n1,Alice,Extra\n";
+        let err = parse_csv_rows(bad_csv).unwrap_err();
+        assert!(err.message.contains("列数"), "err={}", err.message);
+
+        let bad_json = br#"[{"id":1,"name":"Alice"},{"id":2}]"#;
+        let err2 = parse_json_rows(bad_json).unwrap_err();
+        assert!(err2.message.contains("字段数"), "err={}", err2.message);
+    }
 }

@@ -9,6 +9,7 @@ use zql_core::{
 use serde::Deserialize;
 use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 pub struct ClickHouseSession {
     http: reqwest::Client,
@@ -33,6 +34,8 @@ struct ChMeta {
 
 impl ClickHouseSession {
     pub async fn connect(params: &ConnectParams) -> ZqlResult<Self> {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let ep = parse_endpoint(params.db_type, &params.jdbc_url).ok_or_else(|| {
             ZqlError::bad_request(format!("无法解析 ClickHouse 地址：{}", params.jdbc_url))
         })?;
@@ -59,23 +62,45 @@ impl ClickHouseSession {
         self.database.lock().map(|g| g.clone()).unwrap_or_else(|_| "default".into())
     }
 
-    async fn post_sql(&self, sql: &str, timeout_secs: u64, cancel: CancellationToken) -> ZqlResult<String> {
+    fn build_request(&self, query_id: Option<&str>, sql: String, timeout_secs: u64) -> reqwest::RequestBuilder {
         let db = self.current_db();
+        let url = match query_id {
+            Some(qid) => format!("{}/?query_id={qid}", self.base_url.trim_end_matches('/')),
+            None => self.base_url.clone(),
+        };
         let mut req = self
             .http
-            .post(&self.base_url)
+            .post(&url)
             .header("X-ClickHouse-Database", db.as_str())
             .timeout(std::time::Duration::from_secs(timeout_secs.max(1)))
-            .body(sql.to_string());
+            .body(sql);
+        if let Some(qid) = query_id {
+            req = req.header("X-ClickHouse-Query-Id", qid);
+        }
         if !self.username.is_empty() {
             req = req.header("X-ClickHouse-User", &self.username);
         }
         if !self.password.is_empty() {
             req = req.header("X-ClickHouse-Key", &self.password);
         }
+        req
+    }
+
+    fn spawn_kill_query(&self, query_id: String) {
+        let kill_sql = format!("KILL QUERY WHERE query_id = '{}'", escape_clickhouse_string(&query_id));
+        let req = self.build_request(None, kill_sql, 3);
+        tokio::spawn(async move {
+            let _ = req.send().await;
+        });
+    }
+
+    async fn post_sql(&self, sql: &str, timeout_secs: u64, cancel: CancellationToken) -> ZqlResult<String> {
+        let query_id = format!("zql_{}", Uuid::new_v4().simple());
+        let req = self.build_request(Some(&query_id), sql.to_string(), timeout_secs);
         let resp = tokio::select! {
             res = req.send() => res.map_err(|e| {
                 if e.is_timeout() {
+                    self.spawn_kill_query(query_id.clone());
                     ZqlError::new(
                         408,
                         ErrorCode::SqlTimeout,
@@ -85,20 +110,30 @@ impl ClickHouseSession {
                     ZqlError::new(502, ErrorCode::ConnectionTestFailed, format!("ClickHouse HTTP 请求失败：{e}"))
                 }
             })?,
-            _ = cancel.cancelled() => return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。")),
+            _ = cancel.cancelled() => {
+                self.spawn_kill_query(query_id);
+                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"));
+            }
         };
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| {
-            if e.is_timeout() {
-                ZqlError::new(
-                    408,
-                    ErrorCode::SqlTimeout,
-                    format!("ClickHouse 响应读取超时（超过 {timeout_secs} 秒）。"),
-                )
-            } else {
-                ZqlError::new(502, ErrorCode::ConnectionTestFailed, format!("读取 ClickHouse 响应失败：{e}"))
+        let body = tokio::select! {
+            res = resp.text() => res.map_err(|e| {
+                if e.is_timeout() {
+                    self.spawn_kill_query(query_id.clone());
+                    ZqlError::new(
+                        408,
+                        ErrorCode::SqlTimeout,
+                        format!("ClickHouse 响应读取超时（超过 {timeout_secs} 秒）。"),
+                    )
+                } else {
+                    ZqlError::new(502, ErrorCode::ConnectionTestFailed, format!("读取 ClickHouse 响应失败：{e}"))
+                }
+            })?,
+            _ = cancel.cancelled() => {
+                self.spawn_kill_query(query_id);
+                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"));
             }
-        })?;
+        };
         if !status.is_success() {
             return Err(ZqlError::bad_request(format!("ClickHouse 返回 HTTP {status}：{body}")));
         }
@@ -409,6 +444,7 @@ impl DbSession for ClickHouseSession {
             affected_rows: 0,
             has_more,
             warnings: vec![],
+            extra_result_sets: vec![],
         })
     }
 
@@ -548,5 +584,83 @@ mod tests {
             escape_clickhouse_string("a\\' OR 1=1 -- "),
             "a\\\\\\' OR 1=1 -- "
         );
+    }
+
+    #[tokio::test]
+    async fn clickhouse_assigns_query_id_and_sends_kill_query_on_cancel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let captured_bg = captured.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let cap = captured_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    cap.lock().await.push(req.clone());
+                    if req.contains("SELECT sleep(10)") {
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                            .await;
+                    } else {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n1\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let params = ConnectParams {
+            db_type: DbType::ClickHouse,
+            jdbc_url: format!("jdbc:clickhouse://127.0.0.1:{port}/default"),
+            username: "default".into(),
+            password: String::new(),
+            default_schema: None,
+            init_sql: None,
+            connect_timeout_secs: 5,
+            driver_mode: zql_core::DriverMode::Native,
+            drivers_dir: None,
+        };
+        let sess = ClickHouseSession::connect(&params).await.unwrap();
+
+        let cancel = CancellationToken::new();
+        let cancel_bg = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            cancel_bg.cancel();
+        });
+        let err = sess
+            .execute_query("SELECT sleep(10)", &[], 10, 10, cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::SqlCancelled);
+
+        // Give the background KILL QUERY request a brief window to arrive
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        server.abort();
+
+        let reqs = captured.lock().await;
+        let slow_req = reqs.iter().find(|r| r.contains("SELECT sleep(10)")).unwrap();
+        assert!(slow_req.contains("query_id=zql_"), "missing query_id param: {slow_req}");
+        assert!(
+            slow_req.to_ascii_lowercase().contains("x-clickhouse-query-id: zql_"),
+            "missing query_id header: {slow_req}"
+        );
+        let kill_req = reqs
+            .iter()
+            .find(|r| r.contains("KILL QUERY WHERE query_id = 'zql_"))
+            .expect("expected KILL QUERY request on cancel");
+        assert!(kill_req.contains("KILL QUERY WHERE query_id = 'zql_"));
     }
 }

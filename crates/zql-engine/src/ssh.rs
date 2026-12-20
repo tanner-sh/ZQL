@@ -2,6 +2,7 @@ use zql_core::{ErrorCode, ZqlError, ZqlResult, SshAuthMode, SshTunnelConfig};
 use russh::client::{self, AuthResult, Config, Handle};
 use russh::keys::{decode_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -49,17 +50,26 @@ impl client::Handler for TunnelHandler {
 pub struct SshTunnelGuard {
     local_port: u16,
     shutdown: CancellationToken,
-    _handle: Arc<Handle<TunnelHandler>>,
+    alive: Arc<AtomicBool>,
+    handle: Arc<Handle<TunnelHandler>>,
 }
 
 impl SshTunnelGuard {
     pub fn local_port(&self) -> u16 {
         self.local_port
     }
+
+    /// Real-time liveness check combining local forwarding task state and underlying SSH session state.
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+            && !self.shutdown.is_cancelled()
+            && !self.handle.is_closed()
+    }
 }
 
 impl Drop for SshTunnelGuard {
     fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
         self.shutdown.cancel();
     }
 }
@@ -178,19 +188,32 @@ impl SshTunnelManager {
         let bg_handle = shared_handle.clone();
         let shutdown = CancellationToken::new();
         let bg_shutdown = shutdown.clone();
+        let alive = Arc::new(AtomicBool::new(true));
+        let bg_alive = alive.clone();
         let dst_host = target_host.to_string();
         let dst_port = u32::from(target_port);
 
         tokio::spawn(async move {
             loop {
+                if bg_handle.is_closed() {
+                    bg_alive.store(false, Ordering::Release);
+                    break;
+                }
                 tokio::select! {
-                    _ = bg_shutdown.cancelled() => break,
+                    _ = bg_shutdown.cancelled() => {
+                        bg_alive.store(false, Ordering::Release);
+                        break;
+                    }
                     accepted = listener.accept() => {
-                        let Ok((mut inbound, peer)) = accepted else { break; };
+                        let Ok((mut inbound, peer)) = accepted else {
+                            bg_alive.store(false, Ordering::Release);
+                            break;
+                        };
                         let h = bg_handle.clone();
+                        let alive_ref = bg_alive.clone();
                         let target = dst_host.clone();
                         tokio::spawn(async move {
-                            if let Ok(channel) = h
+                            match h
                                 .channel_open_direct_tcpip(
                                     target,
                                     dst_port,
@@ -199,19 +222,28 @@ impl SshTunnelManager {
                                 )
                                 .await
                             {
-                                let mut ssh_stream = channel.into_stream();
-                                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut ssh_stream).await;
+                                Ok(channel) => {
+                                    let mut ssh_stream = channel.into_stream();
+                                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut ssh_stream).await;
+                                }
+                                Err(_) => {
+                                    if h.is_closed() {
+                                        alive_ref.store(false, Ordering::Release);
+                                    }
+                                }
                             }
                         });
                     }
                 }
             }
+            bg_alive.store(false, Ordering::Release);
         });
 
         Ok(SshTunnelGuard {
             local_port,
             shutdown,
-            _handle: shared_handle,
+            alive,
+            handle: shared_handle,
         })
     }
 }

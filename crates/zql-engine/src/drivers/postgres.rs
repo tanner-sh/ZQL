@@ -26,6 +26,113 @@ pub struct PostgresSession {
     broken: AtomicBool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PgSslMode {
+    Disable,
+    Allow,
+    Prefer,
+    Require,
+    VerifyCa,
+    VerifyFull,
+}
+
+pub(crate) fn parse_pg_ssl_mode(raw: Option<&str>) -> PgSslMode {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("disable") => PgSslMode::Disable,
+        Some("allow") => PgSslMode::Allow,
+        Some("require") => PgSslMode::Require,
+        Some("verify-ca") => PgSslMode::VerifyCa,
+        Some("verify-full") => PgSslMode::VerifyFull,
+        Some("prefer") | None => PgSslMode::Prefer,
+        _ => PgSslMode::Prefer,
+    }
+}
+
+fn build_pg_tls_config() -> ZqlResult<rustls::ClientConfig> {
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let native = rustls_native_certs::load_native_certs();
+    for cert in native.certs {
+        let _ = root_store.add(cert);
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| ZqlError::internal(format!("初始化 TLS 配置失败：{e}")))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth()
+        .pipe_ok()
+}
+
+trait PipeOk: Sized {
+    fn pipe_ok(self) -> ZqlResult<Self> {
+        Ok(self)
+    }
+}
+impl PipeOk for rustls::ClientConfig {}
+
+async fn connect_pg_tls(
+    cfg: &Config,
+    notices: Arc<Mutex<Vec<String>>>,
+) -> Result<(Client, rustls::ClientConfig), (tokio_postgres::Error, bool)> {
+    let tls_cfg = match build_pg_tls_config() {
+        Ok(c) => c,
+        Err(_) => {
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("safe default TLS versions")
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth()
+        }
+    };
+    let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_cfg.clone());
+    match cfg.connect(tls).await {
+        Ok((client, mut conn)) => {
+            tokio::spawn(async move {
+                while let Some(msg) = futures::future::poll_fn(|cx| conn.poll_message(cx)).await {
+                    if let Ok(AsyncMessage::Notice(n)) = msg
+                        && let Ok(mut guard) = notices.lock()
+                    {
+                        guard.push(n.message().to_string());
+                    }
+                }
+            });
+            Ok((client, tls_cfg))
+        }
+        Err(err) => {
+            let is_db_error = err.as_db_error().is_some();
+            Err((err, is_db_error))
+        }
+    }
+}
+
+async fn connect_pg_plain(
+    cfg: &Config,
+    notices: Arc<Mutex<Vec<String>>>,
+) -> Result<Client, (tokio_postgres::Error, bool)> {
+    match cfg.connect(NoTls).await {
+        Ok((client, mut conn)) => {
+            tokio::spawn(async move {
+                while let Some(msg) = futures::future::poll_fn(|cx| conn.poll_message(cx)).await {
+                    if let Ok(AsyncMessage::Notice(n)) = msg
+                        && let Ok(mut guard) = notices.lock()
+                    {
+                        guard.push(n.message().to_string());
+                    }
+                }
+            });
+            Ok(client)
+        }
+        Err(err) => {
+            let is_db_error = err.as_db_error().is_some();
+            Err((err, is_db_error))
+        }
+    }
+}
+
 impl PostgresSession {
     pub async fn connect(params: &ConnectParams) -> ZqlResult<Self> {
         let ep = parse_endpoint(params.db_type, &params.jdbc_url).ok_or_else(|| {
@@ -47,64 +154,78 @@ impl PostgresSession {
             params.connect_timeout_secs.max(1),
         ));
 
-        let ssl_mode = ep
+        let ssl_mode_raw = ep
             .params
-            .get("sslmode")
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_else(|| "prefer".into());
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("sslmode"))
+            .map(|(_, v)| v.as_str());
+        let ssl_mode = parse_pg_ssl_mode(ssl_mode_raw);
 
         let notices: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let notices_bg = notices.clone();
 
-        let (client, tls_config) = if ssl_mode == "require"
-            || ssl_mode == "verify-ca"
-            || ssl_mode == "verify-full"
-        {
-            let mut root_store = rustls::RootCertStore::empty();
-            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            #[allow(deprecated)]
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| ZqlError::internal(format!("初始化 TLS 配置失败：{e}")))?
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
-            let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_cfg.clone());
-            let (client, mut conn) = cfg.connect(tls).await.map_err(|e| {
-                ZqlError::new(
-                    502,
-                    ErrorCode::ConnectionTestFailed,
-                    format!("PostgreSQL TLS 连接失败：{e}"),
-                )
-            })?;
-            tokio::spawn(async move {
-                while let Some(msg) = futures::future::poll_fn(|cx| conn.poll_message(cx)).await {
-                    if let Ok(AsyncMessage::Notice(n)) = msg
-                        && let Ok(mut guard) = notices_bg.lock()
-                    {
-                        guard.push(n.message().to_string());
-                    }
+        let (client, tls_config) = match ssl_mode {
+            PgSslMode::Require | PgSslMode::VerifyCa | PgSslMode::VerifyFull => {
+                let (client, tls_cfg) = connect_pg_tls(&cfg, notices.clone()).await.map_err(|(e, _)| {
+                    ZqlError::new(
+                        502,
+                        ErrorCode::ConnectionTestFailed,
+                        format!("PostgreSQL TLS 连接失败：{e}"),
+                    )
+                })?;
+                (client, Some(tls_cfg))
+            }
+            PgSslMode::Prefer => match connect_pg_tls(&cfg, notices.clone()).await {
+                Ok((client, tls_cfg)) => (client, Some(tls_cfg)),
+                Err((tls_err, true)) => {
+                    // TLS succeeded and Postgres rejected credentials/database; do not retry plaintext
+                    return Err(ZqlError::new(
+                        502,
+                        ErrorCode::ConnectionTestFailed,
+                        format!("PostgreSQL TLS 连接失败：{tls_err}"),
+                    ));
                 }
-            });
-            (client, Some(tls_cfg))
-        } else {
-            let (client, mut conn) = cfg.connect(NoTls).await.map_err(|e| {
-                ZqlError::new(
-                    502,
-                    ErrorCode::ConnectionTestFailed,
-                    format!("PostgreSQL 连接失败：{e}"),
-                )
-            })?;
-            tokio::spawn(async move {
-                while let Some(msg) = futures::future::poll_fn(|cx| conn.poll_message(cx)).await {
-                    if let Ok(AsyncMessage::Notice(n)) = msg
-                        && let Ok(mut guard) = notices_bg.lock()
-                    {
-                        guard.push(n.message().to_string());
-                    }
+                Err((tls_err, false)) => {
+                    tracing::debug!(error = %tls_err, "PostgreSQL sslmode=prefer TLS 握手失败，回退明文连接");
+                    let client = connect_pg_plain(&cfg, notices.clone()).await.map_err(|(e, _)| {
+                        ZqlError::new(
+                            502,
+                            ErrorCode::ConnectionTestFailed,
+                            format!("PostgreSQL 连接失败：{e}"),
+                        )
+                    })?;
+                    (client, None)
                 }
-            });
-            (client, None)
+            },
+            PgSslMode::Allow => match connect_pg_plain(&cfg, notices.clone()).await {
+                Ok(client) => (client, None),
+                Err((plain_err, true)) => {
+                    return Err(ZqlError::new(
+                        502,
+                        ErrorCode::ConnectionTestFailed,
+                        format!("PostgreSQL 连接失败：{plain_err}"),
+                    ));
+                }
+                Err((_, false)) => {
+                    let (client, tls_cfg) = connect_pg_tls(&cfg, notices.clone()).await.map_err(|(e, _)| {
+                        ZqlError::new(
+                            502,
+                            ErrorCode::ConnectionTestFailed,
+                            format!("PostgreSQL TLS 连接失败：{e}"),
+                        )
+                    })?;
+                    (client, Some(tls_cfg))
+                }
+            },
+            PgSslMode::Disable => {
+                let client = connect_pg_plain(&cfg, notices.clone()).await.map_err(|(e, _)| {
+                    ZqlError::new(
+                        502,
+                        ErrorCode::ConnectionTestFailed,
+                        format!("PostgreSQL 连接失败：{e}"),
+                    )
+                })?;
+                (client, None)
+            }
         };
 
         Ok(Self {
@@ -1246,6 +1367,7 @@ impl DbSession for PostgresSession {
             affected_rows: 0,
             has_more,
             warnings,
+            extra_result_sets: vec![],
         })
     }
 
@@ -1314,6 +1436,14 @@ impl DbSession for PostgresSession {
             .batch_execute("ROLLBACK")
             .await
             .map_err(|e| self.handle_pg_err(e))
+    }
+
+    async fn clear_session_warnings(&self) {
+        let _ = self.drain_notices();
+    }
+
+    async fn drain_session_warnings(&self) -> Vec<String> {
+        self.drain_notices()
     }
 
     async fn current_namespace(&self) -> ZqlResult<Option<String>> {
@@ -1485,21 +1615,197 @@ impl DbSession for PostgresSession {
         namespace: Option<&str>,
         object_name: &str,
     ) -> ZqlResult<Option<String>> {
-        let row = self
+        self.inspect_ddl_with_type(namespace, object_name, None).await
+    }
+
+    async fn inspect_ddl_with_type(
+        &self,
+        namespace: Option<&str>,
+        object_name: &str,
+        object_type: Option<&str>,
+    ) -> ZqlResult<Option<String>> {
+        if let Some(ot) = object_type.map(|s| s.trim().to_ascii_uppercase()) {
+            match ot.as_str() {
+                "FUNCTION" | "PROCEDURE" => {
+                    let row = self
+                        .client
+                        .query_opt(
+                            "SELECT pg_get_functiondef(p.oid) FROM pg_proc p \
+                             JOIN pg_namespace n ON n.oid = p.pronamespace \
+                             WHERE n.nspname = COALESCE($1, current_schema()) AND p.proname = $2 LIMIT 1",
+                            &[&namespace, &object_name],
+                        )
+                        .await
+                        .map_err(|e| self.handle_pg_err(e))?;
+                    return Ok(row.map(|r| r.get::<_, String>(0)));
+                }
+                "TRIGGER" => {
+                    let row = self
+                        .client
+                        .query_opt(
+                            "SELECT pg_get_triggerdef(t.oid, true) FROM pg_trigger t \
+                             JOIN pg_class c ON c.oid = t.tgrelid \
+                             JOIN pg_namespace n ON n.oid = c.relnamespace \
+                             WHERE NOT t.tgisinternal AND n.nspname = COALESCE($1, current_schema()) AND t.tgname = $2 LIMIT 1",
+                            &[&namespace, &object_name],
+                        )
+                        .await
+                        .map_err(|e| self.handle_pg_err(e))?;
+                    return Ok(row.map(|r| r.get::<_, String>(0)));
+                }
+                _ => {}
+            }
+        }
+
+        let class_row = self
             .client
             .query_opt(
-                "SELECT pg_get_viewdef(c.oid, true) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE c.relkind = 'v' AND n.nspname = COALESCE($1, current_schema()) AND c.relname = $2",
+                "SELECT c.oid, n.nspname, c.relkind::text, obj_description(c.oid, 'pg_class') \
+                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE c.relkind IN ('r','p','v','m') AND n.nspname = COALESCE($1, current_schema()) AND c.relname = $2",
                 &[&namespace, &object_name],
             )
             .await
             .map_err(|e| self.handle_pg_err(e))?;
-        Ok(row.map(|r| {
-            format!(
-                "CREATE OR REPLACE VIEW \"{object_name}\" AS\n{};",
-                r.get::<_, String>(0)
-            )
-        }))
+
+        let Some(row) = class_row else {
+            return Ok(None);
+        };
+        let oid: u32 = row.get(0);
+        let schema_name: String = row.get(1);
+        let relkind: String = row.get(2);
+        let table_comment: Option<String> = row.get(3);
+        let q_ident = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        let qualified = format!("{}.{}", q_ident(&schema_name), q_ident(object_name));
+
+        match relkind.as_str() {
+            "v" => {
+                let def_row = self
+                    .client
+                    .query_opt("SELECT pg_get_viewdef($1::oid, true)", &[&oid])
+                    .await
+                    .map_err(|e| self.handle_pg_err(e))?;
+                Ok(def_row.map(|r| {
+                    format!(
+                        "CREATE OR REPLACE VIEW {qualified} AS\n{};",
+                        r.get::<_, String>(0).trim_end_matches(';')
+                    )
+                }))
+            }
+            "m" => {
+                let def_row = self
+                    .client
+                    .query_opt("SELECT pg_get_viewdef($1::oid, true)", &[&oid])
+                    .await
+                    .map_err(|e| self.handle_pg_err(e))?;
+                Ok(def_row.map(|r| {
+                    format!(
+                        "CREATE MATERIALIZED VIEW {qualified} AS\n{};",
+                        r.get::<_, String>(0).trim_end_matches(';')
+                    )
+                }))
+            }
+            "r" | "p" => {
+                let col_rows = self
+                    .client
+                    .query(
+                        "SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, \
+                         pg_get_expr(ad.adbin, ad.adrelid), a.attidentity::text, col_description(a.attrelid, a.attnum) \
+                         FROM pg_attribute a \
+                         LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum \
+                         WHERE a.attrelid = $1::oid AND a.attnum > 0 AND NOT a.attisdropped \
+                         ORDER BY a.attnum",
+                        &[&oid],
+                    )
+                    .await
+                    .map_err(|e| self.handle_pg_err(e))?;
+
+                let mut defs: Vec<String> = Vec::new();
+                let mut comment_stmts: Vec<String> = Vec::new();
+                for cr in col_rows {
+                    let col_name: String = cr.get(0);
+                    let col_type: String = cr.get(1);
+                    let not_null: bool = cr.get(2);
+                    let default_expr: Option<String> = cr.get(3);
+                    let identity: Option<String> = cr.get(4);
+                    let col_comment: Option<String> = cr.get(5);
+
+                    let mut line = format!("  {} {}", q_ident(&col_name), col_type);
+                    match identity.as_deref() {
+                        Some("a") => line.push_str(" GENERATED ALWAYS AS IDENTITY"),
+                        Some("d") => line.push_str(" GENERATED BY DEFAULT AS IDENTITY"),
+                        _ => {
+                            if let Some(dflt) = default_expr.as_deref().filter(|s| !s.is_empty()) {
+                                line.push_str(&format!(" DEFAULT {dflt}"));
+                            }
+                        }
+                    }
+                    if not_null {
+                        line.push_str(" NOT NULL");
+                    }
+                    defs.push(line);
+                    if let Some(comment) = col_comment.filter(|c| !c.is_empty()) {
+                        comment_stmts.push(format!(
+                            "COMMENT ON COLUMN {}.{} IS '{}';",
+                            qualified,
+                            q_ident(&col_name),
+                            comment.replace('\'', "''")
+                        ));
+                    }
+                }
+
+                let con_rows = self
+                    .client
+                    .query(
+                        "SELECT conname, pg_get_constraintdef(oid, true) \
+                         FROM pg_constraint \
+                         WHERE conrelid = $1::oid AND contype IN ('p','u','f','c') \
+                         ORDER BY CASE contype WHEN 'p' THEN 1 WHEN 'u' THEN 2 WHEN 'c' THEN 3 ELSE 4 END, conname",
+                        &[&oid],
+                    )
+                    .await
+                    .map_err(|e| self.handle_pg_err(e))?;
+                for con in con_rows {
+                    let cname: String = con.get(0);
+                    let cdef: String = con.get(1);
+                    defs.push(format!("  CONSTRAINT {} {}", q_ident(&cname), cdef));
+                }
+
+                let mut ddl = format!("CREATE TABLE {qualified} (\n{}\n);", defs.join(",\n"));
+
+                let idx_rows = self
+                    .client
+                    .query(
+                        "SELECT pg_get_indexdef(i.indexrelid) \
+                         FROM pg_index i \
+                         LEFT JOIN pg_constraint con ON con.conindid = i.indexrelid \
+                         WHERE i.indrelid = $1::oid AND NOT i.indisprimary AND con.oid IS NULL \
+                         ORDER BY i.indexrelid",
+                        &[&oid],
+                    )
+                    .await
+                    .map_err(|e| self.handle_pg_err(e))?;
+                for idx in idx_rows {
+                    let idef: String = idx.get(0);
+                    ddl.push_str(&format!("\n{idef};"));
+                }
+
+                if let Some(t_comment) = table_comment.filter(|c| !c.is_empty()) {
+                    ddl.push_str(&format!(
+                        "\nCOMMENT ON TABLE {} IS '{}';",
+                        qualified,
+                        t_comment.replace('\'', "''")
+                    ));
+                }
+                for cs in comment_stmts {
+                    ddl.push('\n');
+                    ddl.push_str(&cs);
+                }
+
+                Ok(Some(ddl))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn is_broken(&self) -> bool {
@@ -1575,6 +1881,17 @@ mod tests {
             PgGenericArray::decode_wire(&Type::INT4, &arr).unwrap(),
             "{10,NULL,20}"
         );
+    }
+
+    #[test]
+    fn parses_pg_ssl_modes_with_prefer_default() {
+        assert_eq!(parse_pg_ssl_mode(None), PgSslMode::Prefer);
+        assert_eq!(parse_pg_ssl_mode(Some("prefer")), PgSslMode::Prefer);
+        assert_eq!(parse_pg_ssl_mode(Some("DISABLE")), PgSslMode::Disable);
+        assert_eq!(parse_pg_ssl_mode(Some("allow")), PgSslMode::Allow);
+        assert_eq!(parse_pg_ssl_mode(Some("require")), PgSslMode::Require);
+        assert_eq!(parse_pg_ssl_mode(Some("verify-ca")), PgSslMode::VerifyCa);
+        assert_eq!(parse_pg_ssl_mode(Some("verify-full")), PgSslMode::VerifyFull);
     }
 
     #[test]

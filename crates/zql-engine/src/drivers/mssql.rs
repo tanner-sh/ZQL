@@ -3,8 +3,8 @@ use super::{
 };
 use async_trait::async_trait;
 use zql_core::{
-    CellValue, ColumnInfo, DbType, ErrorCode, ForeignKeyInfo, IndexInfo, ZqlError, ZqlResult,
-    ResultColumn,
+    CellValue, ColumnInfo, DbType, ErrorCode, ExtraResultSet, ForeignKeyInfo, IndexInfo,
+    ResultColumn, ZqlError, ZqlResult,
 };
 use futures::TryStreamExt;
 use std::collections::{HashMap, HashSet};
@@ -15,8 +15,42 @@ use tokio::sync::Mutex;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 use tokio_util::sync::CancellationToken;
 
+const MAX_EXTRA_RESULT_SETS: usize = 20;
+
+#[derive(Clone)]
+struct MsSqlKillTarget {
+    host: String,
+    port: u16,
+    database: String,
+    username: String,
+    password: String,
+    trust_cert: bool,
+    encrypt_disabled: bool,
+}
+
+impl MsSqlKillTarget {
+    fn to_config(&self) -> Config {
+        let mut config = Config::new();
+        config.host(&self.host);
+        config.port(self.port);
+        if !self.database.is_empty() {
+            config.database(&self.database);
+        }
+        config.authentication(AuthMethod::sql_server(&self.username, &self.password));
+        if self.trust_cert {
+            config.trust_cert();
+        }
+        if self.encrypt_disabled {
+            config.encryption(EncryptionLevel::NotSupported);
+        }
+        config
+    }
+}
+
 pub struct MsSqlSession {
     client: Mutex<Client<Compat<TcpStream>>>,
+    kill_target: MsSqlKillTarget,
+    spid: Option<i32>,
     broken: AtomicBool,
 }
 
@@ -25,27 +59,24 @@ impl MsSqlSession {
         let ep = parse_endpoint(params.db_type, &params.jdbc_url).ok_or_else(|| {
             ZqlError::bad_request(format!("无法解析 SQL Server 连接地址：{}", params.jdbc_url))
         })?;
-        let mut config = Config::new();
-        config.host(&ep.host);
-        config.port(ep.port);
-        if !ep.database.is_empty() {
-            config.database(&ep.database);
-        }
-        config.authentication(AuthMethod::sql_server(&params.username, &params.password));
         let trust_cert = ep
             .params
             .get("trustServerCertificate")
             .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-        if trust_cert {
-            config.trust_cert();
-        }
-        if ep
+        let encrypt_disabled = ep
             .params
             .get("encrypt")
-            .is_some_and(|v| v.eq_ignore_ascii_case("false"))
-        {
-            config.encryption(EncryptionLevel::NotSupported);
-        }
+            .is_some_and(|v| v.eq_ignore_ascii_case("false"));
+        let kill_target = MsSqlKillTarget {
+            host: ep.host,
+            port: ep.port,
+            database: ep.database,
+            username: params.username.clone(),
+            password: params.password.clone(),
+            trust_cert,
+            encrypt_disabled,
+        };
+        let config = kill_target.to_config();
 
         let tcp = tokio::time::timeout(
             std::time::Duration::from_secs(params.connect_timeout_secs.max(1)),
@@ -56,7 +87,7 @@ impl MsSqlSession {
         .map_err(|e| ZqlError::new(502, ErrorCode::ConnectionTestFailed, format!("SQL Server TCP 连接失败：{e}")))?;
         tcp.set_nodelay(true).ok();
 
-        let client = Client::connect(config, tcp.compat_write())
+        let mut client = Client::connect(config, tcp.compat_write())
             .await
             .map_err(|e| {
                 ZqlError::new(
@@ -68,10 +99,43 @@ impl MsSqlSession {
                 )
             })?;
 
+        let spid = if let Ok(stream) = client.simple_query("SELECT CAST(@@SPID AS INT)").await {
+            stream
+                .into_row()
+                .await
+                .ok()
+                .flatten()
+                .and_then(|r| r.get::<i32, usize>(0))
+                .filter(|&id| id > 0)
+        } else {
+            None
+        };
+
         Ok(Self {
             client: Mutex::new(client),
+            kill_target,
+            spid,
             broken: AtomicBool::new(false),
         })
+    }
+
+    fn spawn_server_kill(&self) {
+        let Some(spid) = self.spid.filter(|&id| id > 0) else {
+            return;
+        };
+        let target = self.kill_target.clone();
+        tokio::spawn(async move {
+            let kill_fut = async {
+                let config = target.to_config();
+                let tcp = TcpStream::connect(config.get_addr()).await.ok()?;
+                let _ = tcp.set_nodelay(true);
+                let mut killer = Client::connect(config, tcp.compat_write()).await.ok()?;
+                let sql = format!("KILL {spid}");
+                let _ = killer.simple_query(&sql).await;
+                Some(())
+            };
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), kill_fut).await;
+        });
     }
 }
 
@@ -476,92 +540,114 @@ impl DbSession for MsSqlSession {
                 }
                 q.query(&mut *client).await?
             };
-            let mut columns: Vec<ResultColumn> = Vec::new();
-            let mut rows = Vec::new();
-            let mut target_result_idx: Option<usize> = None;
+            let mut order: Vec<usize> = Vec::new();
+            let mut sets_cols: HashMap<usize, Vec<ResultColumn>> = HashMap::new();
+            let mut sets_rows: HashMap<usize, Vec<Vec<CellValue>>> = HashMap::new();
+            let mut sets_more: HashMap<usize, bool> = HashMap::new();
+
+            let build_cols = |tds_cols: &[tiberius::Column]| -> Vec<ResultColumn> {
+                let mut cols = Vec::with_capacity(tds_cols.len());
+                let mut seen: HashMap<String, usize> = HashMap::new();
+                for col in tds_cols {
+                    let label = col.name().to_string();
+                    let entry = seen.entry(label.clone()).or_insert(0);
+                    *entry += 1;
+                    let key = if *entry == 1 {
+                        label.clone()
+                    } else {
+                        format!("{label}_{}", *entry)
+                    };
+                    cols.push(ResultColumn {
+                        key,
+                        label,
+                        type_name: Some(format!("{:?}", col.column_type())),
+                        nullable: true,
+                        source_table: None,
+                        source_column: None,
+                        editable: false,
+                    });
+                }
+                cols
+            };
+
             while let Some(item) = stream.try_next().await? {
                 match item {
                     QueryItem::Metadata(meta) => {
-                        if target_result_idx.is_none() && !meta.columns().is_empty() {
-                            target_result_idx = Some(meta.result_index());
-                            let mut seen: HashMap<String, usize> = HashMap::new();
-                            for col in meta.columns() {
-                                let label = col.name().to_string();
-                                let entry = seen.entry(label.clone()).or_insert(0);
-                                *entry += 1;
-                                let key = if *entry == 1 {
-                                    label.clone()
-                                } else {
-                                    format!("{label}_{}", *entry)
-                                };
-                                columns.push(ResultColumn {
-                                    key,
-                                    label,
-                                    type_name: Some(format!("{:?}", col.column_type())),
-                                    nullable: true,
-                                    source_table: None,
-                                    source_column: None,
-                                    editable: false,
-                                });
+                        if !meta.columns().is_empty() {
+                            let ridx = meta.result_index();
+                            if !sets_cols.contains_key(&ridx) && order.len() <= MAX_EXTRA_RESULT_SETS {
+                                order.push(ridx);
+                                sets_cols.insert(ridx, build_cols(meta.columns()));
+                                sets_rows.entry(ridx).or_default();
                             }
                         }
                     }
                     QueryItem::Row(row) => {
-                        if target_result_idx.is_none() || target_result_idx == Some(row.result_index())
-                        {
-                            rows.push(row);
+                        let ridx = row.result_index();
+                        if let std::collections::hash_map::Entry::Vacant(e) = sets_cols.entry(ridx) {
+                            if order.len() > MAX_EXTRA_RESULT_SETS {
+                                continue;
+                            }
+                            order.push(ridx);
+                            e.insert(build_cols(row.columns()));
+                        }
+                        let bucket = sets_rows.entry(ridx).or_default();
+                        if max_rows > 0 && bucket.len() >= max_rows {
+                            sets_more.insert(ridx, true);
+                        } else {
+                            let vals: Vec<CellValue> = row.into_iter().map(|c| from_tds_col(&c)).collect();
+                            bucket.push(vals);
                         }
                     }
                 }
             }
-            Ok::<_, tiberius::error::Error>((columns, rows))
+            let mut collected: Vec<(Vec<ResultColumn>, Vec<Vec<CellValue>>, bool)> = Vec::with_capacity(order.len());
+            for ridx in order {
+                let cols = sets_cols.remove(&ridx).unwrap_or_default();
+                let rows = sets_rows.remove(&ridx).unwrap_or_default();
+                let has_more = sets_more.remove(&ridx).unwrap_or(false);
+                collected.push((cols, rows, has_more));
+            }
+            Ok::<_, tiberius::error::Error>(collected)
         };
         let timeout = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs.max(1)));
-        let (mut columns, tds_rows) = tokio::select! {
+        let mut collected = tokio::select! {
             res = fut => res.map_err(mssql_err)?,
             _ = cancel.cancelled() => {
                 self.broken.store(true, Ordering::Release);
+                self.spawn_server_kill();
                 return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"));
             }
             _ = timeout => {
                 self.broken.store(true, Ordering::Release);
+                self.spawn_server_kill();
                 return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format!("SQL 执行超时（超过 {timeout_secs} 秒）。")));
             }
         };
 
-        if columns.is_empty()
-            && let Some(first) = tds_rows.first()
-        {
-            let mut seen: HashMap<String, usize> = HashMap::new();
-            for col in first.columns() {
-                let label = col.name().to_string();
-                let entry = seen.entry(label.clone()).or_insert(0);
-                *entry += 1;
-                let key = if *entry == 1 { label.clone() } else { format!("{label}_{}", *entry) };
-                columns.push(ResultColumn {
-                    key,
-                    label,
-                    type_name: Some(format!("{:?}", col.column_type())),
-                    nullable: true,
-                    source_table: None,
-                    source_column: None,
-                    editable: false,
-                });
-            }
-        }
-        let has_more = max_rows > 0 && tds_rows.len() > max_rows;
-        let limit = if max_rows > 0 { tds_rows.len().min(max_rows) } else { tds_rows.len() };
-        let mut rows = Vec::with_capacity(limit);
-        for r in tds_rows.into_iter().take(limit) {
-            let vals: Vec<CellValue> = r.into_iter().map(|c| from_tds_col(&c)).collect();
-            rows.push(vals);
-        }
+        let (columns, rows, has_more) = if collected.is_empty() {
+            (Vec::new(), Vec::new(), false)
+        } else {
+            collected.remove(0)
+        };
+        let extra_result_sets: Vec<ExtraResultSet> = collected
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (cols, erows, e_more))| ExtraResultSet {
+                name: Some(format!("ResultSet #{}", idx + 2)),
+                columns: cols,
+                rows: erows,
+                affected_rows: 0,
+                has_more: e_more,
+            })
+            .collect();
         Ok(RawQueryResult {
             columns,
             rows,
             affected_rows: 0,
             has_more,
             warnings: vec![],
+            extra_result_sets,
         })
     }
 
@@ -602,10 +688,12 @@ impl DbSession for MsSqlSession {
             res = fut => res.map_err(mssql_err),
             _ = cancel.cancelled() => {
                 self.broken.store(true, Ordering::Release);
+                self.spawn_server_kill();
                 Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"))
             }
             _ = timeout => {
                 self.broken.store(true, Ordering::Release);
+                self.spawn_server_kill();
                 Err(ZqlError::new(408, ErrorCode::SqlTimeout, format!("SQL 执行超时（超过 {timeout_secs} 秒）。")))
             }
         }
@@ -670,8 +758,12 @@ impl DbSession for MsSqlSession {
         let ns_param = namespace.map(|s| CellValue::String(s.to_string())).unwrap_or(CellValue::Null);
         let res = self
             .execute_query(
-                "SELECT s.name, o.name, CASE o.type WHEN 'V' THEN 'VIEW' ELSE 'TABLE' END \
-                 FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id \
+                "SELECT s.name, o.name, CASE o.type WHEN 'V' THEN 'VIEW' ELSE 'TABLE' END, \
+                 CAST(ep.value AS NVARCHAR(4000)) \
+                 FROM sys.objects o \
+                 JOIN sys.schemas s ON s.schema_id = o.schema_id \
+                 LEFT JOIN sys.extended_properties ep \
+                   ON ep.major_id = o.object_id AND ep.minor_id = 0 AND ep.class = 1 AND ep.name = N'MS_Description' \
                  WHERE o.type IN ('U','V') AND s.name = COALESCE(@P1, SCHEMA_NAME()) ORDER BY o.type, o.name",
                 &[ns_param],
                 5000,
@@ -687,7 +779,11 @@ impl DbSession for MsSqlSession {
                     schema_name: Some(r.first()?.as_display_string()),
                     name: r.get(1)?.as_display_string(),
                     object_type: r.get(2)?.as_display_string(),
-                    remarks: None,
+                    remarks: r
+                        .get(3)
+                        .filter(|v| !v.is_null())
+                        .map(|v| v.as_display_string())
+                        .filter(|s| !s.is_empty()),
                 })
             })
             .collect())
@@ -725,12 +821,14 @@ impl DbSession for MsSqlSession {
         let res = self
             .execute_query(
                 "SELECT c.name, ty.name, c.max_length, c.precision, c.scale, ty.is_user_defined, \
-                 c.is_nullable, c.is_identity, dc.definition \
+                 c.is_nullable, c.is_identity, dc.definition, CAST(ep.value AS NVARCHAR(4000)) \
                  FROM sys.columns c \
                  JOIN sys.types ty ON ty.user_type_id = c.user_type_id \
                  JOIN sys.objects o ON o.object_id = c.object_id \
                  JOIN sys.schemas s ON s.schema_id = o.schema_id \
                  LEFT JOIN sys.default_constraints dc ON dc.parent_object_id = c.object_id AND dc.parent_column_id = c.column_id \
+                 LEFT JOIN sys.extended_properties ep \
+                   ON ep.major_id = c.object_id AND ep.minor_id = c.column_id AND ep.class = 1 AND ep.name = N'MS_Description' \
                  WHERE s.name = COALESCE(@P1, SCHEMA_NAME()) AND o.name = @P2 ORDER BY c.column_id",
                 &[ns_param, tbl_param],
                 1000,
@@ -765,7 +863,11 @@ impl DbSession for MsSqlSession {
                     default_value: r.get(8).filter(|v| !v.is_null()).map(|v| v.as_display_string()),
                     primary_key: is_pk,
                     auto_increment: matches!(r.get(7), Some(CellValue::Bool(true) | CellValue::Int(1))),
-                    remarks: None,
+                    remarks: r
+                        .get(9)
+                        .filter(|v| !v.is_null())
+                        .map(|v| v.as_display_string())
+                        .filter(|s| !s.is_empty()),
                     extra: None,
                 })
             })

@@ -3,16 +3,110 @@ use super::{
 };
 use async_trait::async_trait;
 use zql_core::{
-    CellValue, ColumnInfo, DbType, ErrorCode, ForeignKeyInfo, IndexInfo, ZqlError, ZqlResult,
-    ResultColumn,
+    CellValue, ColumnInfo, DbType, ErrorCode, ExtraResultSet, ForeignKeyInfo, IndexInfo,
+    ResultColumn, ZqlError, ZqlResult,
 };
 use mysql_async::consts::ColumnType;
 use mysql_async::prelude::Queryable;
-use mysql_async::{Column, Conn, OptsBuilder, Params, Row, Value as MysqlValue};
+use mysql_async::{Column, Conn, OptsBuilder, Params, Row, SslOpts, Value as MysqlValue};
 use std::collections::HashMap;
+use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
+
+const MAX_EXTRA_RESULT_SETS: usize = 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MySqlSslPreference {
+    Disabled,
+    Preferred,
+    Required,
+    VerifyCa,
+    VerifyIdentity,
+}
+
+pub(crate) fn parse_mysql_ssl_preference(params: &HashMap<String, String>) -> MySqlSslPreference {
+    let get_ci = |keys: &[&str]| -> Option<String> {
+        for (k, v) in params {
+            if keys.iter().any(|target| k.eq_ignore_ascii_case(target)) {
+                return Some(v.trim().to_ascii_lowercase());
+            }
+        }
+        None
+    };
+
+    let skip_verify = get_ci(&["verifyservercertificate", "verify_server_certificate"])
+        .is_some_and(|v| matches!(v.as_str(), "false" | "0" | "no"))
+        || get_ci(&["allowinvalidcertificates", "allow_invalid_certificates"])
+            .is_some_and(|v| matches!(v.as_str(), "true" | "1" | "yes"));
+
+    if let Some(mode) = get_ci(&["sslmode", "ssl-mode", "ssl_mode"]) {
+        return match mode.as_str() {
+            "disabled" | "none" | "false" | "0" | "off" => MySqlSslPreference::Disabled,
+            "preferred" | "prefer" => MySqlSslPreference::Preferred,
+            "required" | "require" | "trust" => MySqlSslPreference::Required,
+            "verify_ca" | "verify-ca" => MySqlSslPreference::VerifyCa,
+            "verify_identity" | "verify-identity" | "verify_full" | "verify-full" => {
+                if skip_verify {
+                    MySqlSslPreference::Required
+                } else {
+                    MySqlSslPreference::VerifyIdentity
+                }
+            }
+            _ => MySqlSslPreference::Preferred,
+        };
+    }
+
+    if let Some(use_ssl) = get_ci(&["usessl", "use_ssl", "ssl"]) {
+        return match use_ssl.as_str() {
+            "false" | "0" | "no" | "off" | "disabled" => MySqlSslPreference::Disabled,
+            "true" | "1" | "yes" | "on" | "required" => {
+                if skip_verify {
+                    MySqlSslPreference::Required
+                } else {
+                    MySqlSslPreference::VerifyIdentity
+                }
+            }
+            "preferred" | "prefer" => MySqlSslPreference::Preferred,
+            _ => MySqlSslPreference::Disabled,
+        };
+    }
+
+    MySqlSslPreference::Disabled
+}
+
+fn build_mysql_ssl_opts(pref: MySqlSslPreference) -> Option<SslOpts> {
+    match pref {
+        MySqlSslPreference::Disabled => None,
+        MySqlSslPreference::Preferred | MySqlSslPreference::Required => Some(
+            SslOpts::default()
+                .with_danger_accept_invalid_certs(true)
+                .with_danger_skip_domain_validation(true),
+        ),
+        MySqlSslPreference::VerifyCa => Some(SslOpts::default().with_danger_skip_domain_validation(true)),
+        MySqlSslPreference::VerifyIdentity => Some(SslOpts::default()),
+    }
+}
+
+fn should_skip_show_warnings(sql: &str) -> bool {
+    let upper = sql.trim_start().to_ascii_uppercase();
+    upper.starts_with("SHOW WARNINGS") || upper.starts_with("SHOW ERRORS")
+}
+
+async fn collect_mysql_warnings(conn: &mut Conn, sql: &str) -> Vec<String> {
+    if should_skip_show_warnings(sql) || conn.get_warnings() == 0 {
+        return Vec::new();
+    }
+    let fut = conn.query::<(String, u16, String), _>("SHOW WARNINGS");
+    match tokio::time::timeout(std::time::Duration::from_secs(2), fut).await {
+        Ok(Ok(rows)) => rows
+            .into_iter()
+            .map(|(level, code, msg)| format!("[{level} {code}] {msg}"))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
 
 pub struct MySqlSession {
     conn: Mutex<Conn>,
@@ -20,6 +114,7 @@ pub struct MySqlSession {
     connection_id: u32,
     db_type: DbType,
     broken: AtomicBool,
+    last_warnings: StdMutex<Vec<String>>,
 }
 
 impl MySqlSession {
@@ -27,22 +122,51 @@ impl MySqlSession {
         let ep = parse_endpoint(params.db_type, &params.jdbc_url).ok_or_else(|| {
             ZqlError::bad_request(format!("无法解析 MySQL 连接地址：{}", params.jdbc_url))
         })?;
-        let mut builder = OptsBuilder::default()
+        let ssl_pref = parse_mysql_ssl_preference(&ep.params);
+        let mut base_builder = OptsBuilder::default()
             .ip_or_hostname(ep.host)
             .tcp_port(ep.port)
             .user(if params.username.is_empty() { None } else { Some(params.username.clone()) })
             .pass(if params.password.is_empty() { None } else { Some(params.password.clone()) });
         if !ep.database.is_empty() {
-            builder = builder.db_name(Some(ep.database));
+            base_builder = base_builder.db_name(Some(ep.database));
         }
-        let kill_opts = builder.clone();
-        let conn = tokio::time::timeout(
-            std::time::Duration::from_secs(params.connect_timeout_secs.max(1)),
-            Conn::new(builder),
-        )
-        .await
-        .map_err(|_| ZqlError::new(504, ErrorCode::ConnectionTestFailed, "MySQL 连接超时。"))?
-        .map_err(|e| ZqlError::new(502, ErrorCode::ConnectionTestFailed, format!("MySQL 连接失败：{e}")))?;
+
+        let timeout = std::time::Duration::from_secs(params.connect_timeout_secs.max(1));
+        let (conn, kill_opts) = if let Some(ssl_opts) = build_mysql_ssl_opts(ssl_pref) {
+            let tls_builder = base_builder.clone().ssl_opts(ssl_opts);
+            match tokio::time::timeout(timeout, Conn::new(tls_builder.clone())).await {
+                Ok(Ok(c)) => (c, tls_builder),
+                Ok(Err(tls_err)) if ssl_pref == MySqlSslPreference::Preferred => {
+                    tracing::debug!(error = %tls_err, "MySQL sslMode=PREFERRED TLS 握手失败，回退明文连接");
+                    let plain = tokio::time::timeout(timeout, Conn::new(base_builder.clone()))
+                        .await
+                        .map_err(|_| ZqlError::new(504, ErrorCode::ConnectionTestFailed, "MySQL 连接超时。"))?
+                        .map_err(|e| ZqlError::new(502, ErrorCode::ConnectionTestFailed, format!("MySQL 连接失败：{e}")))?;
+                    (plain, base_builder)
+                }
+                Ok(Err(e)) => {
+                    return Err(ZqlError::new(
+                        502,
+                        ErrorCode::ConnectionTestFailed,
+                        format!("MySQL TLS 连接失败：{e}"),
+                    ));
+                }
+                Err(_) => {
+                    return Err(ZqlError::new(
+                        504,
+                        ErrorCode::ConnectionTestFailed,
+                        "MySQL TLS 连接超时。",
+                    ));
+                }
+            }
+        } else {
+            let c = tokio::time::timeout(timeout, Conn::new(base_builder.clone()))
+                .await
+                .map_err(|_| ZqlError::new(504, ErrorCode::ConnectionTestFailed, "MySQL 连接超时。"))?
+                .map_err(|e| ZqlError::new(502, ErrorCode::ConnectionTestFailed, format!("MySQL 连接失败：{e}")))?;
+            (c, base_builder)
+        };
 
         let connection_id = conn.id();
         Ok(Self {
@@ -51,6 +175,7 @@ impl MySqlSession {
             connection_id,
             db_type: params.db_type,
             broken: AtomicBool::new(false),
+            last_warnings: StdMutex::new(Vec::new()),
         })
     }
 
@@ -249,22 +374,45 @@ impl DbSession for MySqlSession {
         cancel: CancellationToken,
     ) -> ZqlResult<RawQueryResult> {
         let mut conn = self.conn.lock().await;
+        if let Ok(mut guard) = self.last_warnings.lock() {
+            guard.clear();
+        }
         let mp = to_mysql_params(params);
         let fut = async {
+            let mut sets: Vec<(Vec<Column>, Vec<Row>, i64)> = Vec::new();
             if matches!(mp, Params::Empty) {
                 let mut result = conn.query_iter(sql).await?;
-                let col_defs: Vec<Column> = result.columns_ref().to_vec();
-                let raw_rows: Vec<Row> = result.collect().await?;
-                Ok::<_, mysql_async::Error>((col_defs, raw_rows))
+                loop {
+                    let col_defs: Vec<Column> = result.columns_ref().to_vec();
+                    let raw_rows: Vec<Row> = result.collect().await?;
+                    let affected = result.affected_rows() as i64;
+                    if !col_defs.is_empty() || !raw_rows.is_empty() || sets.is_empty() {
+                        sets.push((col_defs, raw_rows, affected));
+                    }
+                    if result.is_empty() || sets.len() > MAX_EXTRA_RESULT_SETS {
+                        let _ = result.drop_result().await;
+                        break;
+                    }
+                }
             } else {
                 let mut result = conn.exec_iter(sql, mp).await?;
-                let col_defs: Vec<Column> = result.columns_ref().to_vec();
-                let raw_rows: Vec<Row> = result.collect().await?;
-                Ok::<_, mysql_async::Error>((col_defs, raw_rows))
+                loop {
+                    let col_defs: Vec<Column> = result.columns_ref().to_vec();
+                    let raw_rows: Vec<Row> = result.collect().await?;
+                    let affected = result.affected_rows() as i64;
+                    if !col_defs.is_empty() || !raw_rows.is_empty() || sets.is_empty() {
+                        sets.push((col_defs, raw_rows, affected));
+                    }
+                    if result.is_empty() || sets.len() > MAX_EXTRA_RESULT_SETS {
+                        let _ = result.drop_result().await;
+                        break;
+                    }
+                }
             }
+            Ok::<_, mysql_async::Error>(sets)
         };
         let timeout = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs.max(1)));
-        let (col_defs, raw_rows) = tokio::select! {
+        let mut sets = tokio::select! {
             res = fut => res.map_err(mysql_err)?,
             _ = cancel.cancelled() => {
                 self.broken.store(true, Ordering::Release);
@@ -278,34 +426,62 @@ impl DbSession for MySqlSession {
             }
         };
 
-        let columns = if !col_defs.is_empty() {
-            build_mysql_columns(&col_defs)
-        } else if let Some(first) = raw_rows.first() {
-            build_mysql_columns(first.columns_ref())
-        } else {
-            Vec::new()
+        let warnings = collect_mysql_warnings(&mut conn, sql).await;
+        drop(conn);
+
+        let decode_set = |col_defs: Vec<Column>, raw_rows: Vec<Row>| -> (Vec<ResultColumn>, Vec<Vec<CellValue>>, bool) {
+            let columns = if !col_defs.is_empty() {
+                build_mysql_columns(&col_defs)
+            } else if let Some(first) = raw_rows.first() {
+                build_mysql_columns(first.columns_ref())
+            } else {
+                Vec::new()
+            };
+            let has_more = max_rows > 0 && raw_rows.len() > max_rows;
+            let limit = if max_rows > 0 { raw_rows.len().min(max_rows) } else { raw_rows.len() };
+            let mut rows = Vec::with_capacity(limit);
+            for row in raw_rows.into_iter().take(limit) {
+                let row_cols = row.columns();
+                let vals: Vec<MysqlValue> = row.unwrap();
+                let decoded: Vec<CellValue> = vals
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, v)| from_mysql_value(v, row_cols.get(idx).or_else(|| col_defs.get(idx))))
+                    .collect();
+                rows.push(decoded);
+            }
+            (columns, rows, has_more)
         };
 
-        let has_more = max_rows > 0 && raw_rows.len() > max_rows;
-        let limit = if max_rows > 0 { raw_rows.len().min(max_rows) } else { raw_rows.len() };
-        let mut rows = Vec::with_capacity(limit);
-        for row in raw_rows.into_iter().take(limit) {
-            let row_cols = row.columns();
-            let vals: Vec<MysqlValue> = row.unwrap();
-            let decoded: Vec<CellValue> = vals
-                .into_iter()
-                .enumerate()
-                .map(|(idx, v)| from_mysql_value(v, row_cols.get(idx).or_else(|| col_defs.get(idx))))
-                .collect();
-            rows.push(decoded);
+        let (primary_cols, primary_rows, primary_affected) = if sets.is_empty() {
+            (Vec::new(), Vec::new(), 0)
+        } else {
+            sets.remove(0)
+        };
+        let (columns, rows, has_more) = decode_set(primary_cols, primary_rows);
+
+        let mut extra_result_sets = Vec::new();
+        for (idx, (ecols, erows, eaff)) in sets.into_iter().enumerate() {
+            let (cols, decoded_rows, e_more) = decode_set(ecols, erows);
+            if cols.is_empty() && decoded_rows.is_empty() {
+                continue;
+            }
+            extra_result_sets.push(ExtraResultSet {
+                name: Some(format!("ResultSet #{}", idx + 2)),
+                columns: cols,
+                rows: decoded_rows,
+                affected_rows: eaff,
+                has_more: e_more,
+            });
         }
 
         Ok(RawQueryResult {
             columns,
             rows,
-            affected_rows: 0,
+            affected_rows: primary_affected,
             has_more,
-            warnings: vec![],
+            warnings,
+            extra_result_sets,
         })
     }
 
@@ -317,6 +493,9 @@ impl DbSession for MySqlSession {
         cancel: CancellationToken,
     ) -> ZqlResult<i64> {
         let mut conn = self.conn.lock().await;
+        if let Ok(mut guard) = self.last_warnings.lock() {
+            guard.clear();
+        }
         let mp = to_mysql_params(params);
         let fut = async {
             if matches!(mp, Params::Empty) {
@@ -327,19 +506,39 @@ impl DbSession for MySqlSession {
             Ok::<i64, mysql_async::Error>(conn.affected_rows() as i64)
         };
         let timeout = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs.max(1)));
-        tokio::select! {
-            res = fut => res.map_err(mysql_err),
+        let affected = tokio::select! {
+            res = fut => res.map_err(mysql_err)?,
             _ = cancel.cancelled() => {
                 self.broken.store(true, Ordering::Release);
                 self.spawn_server_kill_query();
-                Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"))
+                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"));
             }
             _ = timeout => {
                 self.broken.store(true, Ordering::Release);
                 self.spawn_server_kill_query();
-                Err(ZqlError::new(408, ErrorCode::SqlTimeout, format!("SQL 执行超时（超过 {timeout_secs} 秒）。")))
+                return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format!("SQL 执行超时（超过 {timeout_secs} 秒）。")));
             }
+        };
+        let warnings = collect_mysql_warnings(&mut conn, sql).await;
+        if !warnings.is_empty()
+            && let Ok(mut guard) = self.last_warnings.lock()
+        {
+            guard.extend(warnings);
         }
+        Ok(affected)
+    }
+
+    async fn clear_session_warnings(&self) {
+        if let Ok(mut guard) = self.last_warnings.lock() {
+            guard.clear();
+        }
+    }
+
+    async fn drain_session_warnings(&self) -> Vec<String> {
+        self.last_warnings
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
     }
 
     async fn begin_transaction(&self) -> ZqlResult<()> {
@@ -524,5 +723,36 @@ mod tests {
             from_mysql_bytes_typed(b"123.45".to_vec(), Some(ColumnType::MYSQL_TYPE_NEWDECIMAL), None),
             CellValue::String("123.45".into())
         );
+    }
+
+    #[test]
+    fn parses_mysql_ssl_modes_and_skips_recursive_show_warnings() {
+        let mut p = HashMap::new();
+        assert_eq!(parse_mysql_ssl_preference(&p), MySqlSslPreference::Disabled);
+
+        p.insert("sslMode".into(), "REQUIRED".into());
+        assert_eq!(parse_mysql_ssl_preference(&p), MySqlSslPreference::Required);
+
+        p.insert("sslMode".into(), "VERIFY_CA".into());
+        assert_eq!(parse_mysql_ssl_preference(&p), MySqlSslPreference::VerifyCa);
+
+        p.insert("sslMode".into(), "VERIFY_IDENTITY".into());
+        assert_eq!(parse_mysql_ssl_preference(&p), MySqlSslPreference::VerifyIdentity);
+
+        p.insert("sslMode".into(), "PREFERRED".into());
+        assert_eq!(parse_mysql_ssl_preference(&p), MySqlSslPreference::Preferred);
+
+        p.insert("sslMode".into(), "DISABLED".into());
+        assert_eq!(parse_mysql_ssl_preference(&p), MySqlSslPreference::Disabled);
+
+        let mut legacy = HashMap::new();
+        legacy.insert("useSSL".into(), "true".into());
+        assert_eq!(parse_mysql_ssl_preference(&legacy), MySqlSslPreference::VerifyIdentity);
+        legacy.insert("verifyServerCertificate".into(), "false".into());
+        assert_eq!(parse_mysql_ssl_preference(&legacy), MySqlSslPreference::Required);
+
+        assert!(should_skip_show_warnings("  show warnings;"));
+        assert!(should_skip_show_warnings("SHOW ERRORS"));
+        assert!(!should_skip_show_warnings("SELECT 1"));
     }
 }

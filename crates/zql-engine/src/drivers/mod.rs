@@ -9,9 +9,11 @@ pub mod unsupported;
 
 use async_trait::async_trait;
 use zql_core::{
-    CellValue, ColumnInfo, DbType, DriverMode, ForeignKeyInfo, IndexInfo, ResultColumn, ZqlError,
+    CellValue, ColumnInfo, DbType, DriverMode, ExtraResultSet, ForeignKeyInfo, IndexInfo,
+    ResultColumn, RoutineParameterMeta, RoutineParameterMode, SchemaObjectKind, ZqlError,
     ZqlResult,
 };
+use zql_dialects::SqlSplitter;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -38,13 +40,65 @@ pub struct RawObjectSummary {
     pub remarks: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct RawQueryResult {
     pub columns: Vec<ResultColumn>,
     pub rows: Vec<Vec<CellValue>>,
     pub affected_rows: i64,
     pub has_more: bool,
     pub warnings: Vec<String>,
+    pub extra_result_sets: Vec<ExtraResultSet>,
+}
+
+/// Result of a sessionless `session.ping` capability probe against a Tier 2/3 external agent.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentProbeInfo {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
+    #[serde(default)]
+    pub supported_db_types: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<serde_json::Value>,
+}
+
+/// Parameter descriptor passed to an out-of-process agent's `session.invoke_routine`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRoutineParam {
+    pub name: String,
+    pub mode: RoutineParameterMode,
+    pub value: CellValue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jdbc_type: Option<i32>,
+}
+
+/// Request payload for `DbSession::invoke_routine` (implemented by `AgentSession`).
+#[derive(Clone, Debug)]
+pub struct AgentRoutineInvokeParams {
+    pub kind: SchemaObjectKind,
+    pub schema_name: Option<String>,
+    pub name: String,
+    pub params: Vec<AgentRoutineParam>,
+    pub max_rows: usize,
+    pub timeout_secs: u64,
+}
+
+/// Structured response from `DbSession::invoke_routine` (`session.invoke_routine`).
+#[derive(Clone, Debug, Default)]
+pub struct AgentRoutineInvokeResult {
+    pub elapsed_ms: u64,
+    pub return_value: Option<CellValue>,
+    pub out_params: Vec<(String, CellValue)>,
+    pub result_sets: Vec<ExtraResultSet>,
+    pub output_lines: Vec<String>,
+    pub warnings: Vec<String>,
+    pub affected_rows: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -216,6 +270,20 @@ pub trait DbSession: Send + Sync {
         cancel: CancellationToken,
     ) -> ZqlResult<RawQueryResult>;
 
+    /// Execute a query/procedure call that may return multiple result sets.
+    /// Defaults to `execute_query` (which may also populate `extra_result_sets`).
+    async fn execute_multi_query(
+        &self,
+        sql: &str,
+        params: &[CellValue],
+        max_rows: usize,
+        timeout_secs: u64,
+        cancel: CancellationToken,
+    ) -> ZqlResult<RawQueryResult> {
+        self.execute_query(sql, params, max_rows, timeout_secs, cancel)
+            .await
+    }
+
     async fn execute_update(
         &self,
         sql: &str,
@@ -234,6 +302,14 @@ pub trait DbSession: Send + Sync {
         self.execute_update(sql, &[], 15, CancellationToken::new())
             .await?;
         Ok(())
+    }
+
+    /// Clear any pending buffered session warnings / notices before a new operation.
+    async fn clear_session_warnings(&self) {}
+
+    /// Drain buffered session warnings / notices collected from recent statements.
+    async fn drain_session_warnings(&self) -> Vec<String> {
+        Vec::new()
     }
 
     async fn current_namespace(&self) -> ZqlResult<Option<String>>;
@@ -264,6 +340,40 @@ pub trait DbSession: Send + Sync {
         namespace: Option<&str>,
         object_name: &str,
     ) -> ZqlResult<Option<String>>;
+
+    /// Inspect DDL with an optional object type hint (`TABLE`, `VIEW`, `PROCEDURE`, `FUNCTION`, `TRIGGER`, `PACKAGE`).
+    async fn inspect_ddl_with_type(
+        &self,
+        namespace: Option<&str>,
+        object_name: &str,
+        _object_type: Option<&str>,
+    ) -> ZqlResult<Option<String>> {
+        self.inspect_ddl(namespace, object_name).await
+    }
+
+    /// Introspect routine parameter metadata directly via driver/agent capabilities.
+    /// Returns `Ok(None)` when the driver does not implement native parameter introspection
+    /// and the caller should fall back to dialect dictionary SQL.
+    async fn inspect_routine_parameters(
+        &self,
+        _kind: SchemaObjectKind,
+        _namespace: Option<&str>,
+        _name: &str,
+        _specific_name: Option<&str>,
+    ) -> ZqlResult<Option<Vec<RoutineParameterMeta>>> {
+        Ok(None)
+    }
+
+    /// Invoke a stored procedure or function directly through a driver/agent RPC (e.g. JDBC `CallableStatement`
+    /// with full `OUT`/`INOUT`/`RETURN`/`SYS_REFCURSOR`/`DBMS_OUTPUT` support).
+    /// Returns `Ok(None)` when the caller should fall back to SQL-based invocation.
+    async fn invoke_routine(
+        &self,
+        _req: &AgentRoutineInvokeParams,
+        _cancel: CancellationToken,
+    ) -> ZqlResult<Option<AgentRoutineInvokeResult>> {
+        Ok(None)
+    }
 
     /// Returns `true` if this session's wire protocol may be desynced (e.g., after cancel/timeout)
     /// and must be dropped rather than returned to the idle pool.
@@ -328,16 +438,24 @@ pub async fn open_session(params: &ConnectParams) -> ZqlResult<Arc<dyn DbSession
     };
 
     if let Some(init_sql) = params.init_sql.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        session
-            .execute_update(init_sql, &[], params.connect_timeout_secs, CancellationToken::new())
-            .await
-            .map_err(|e| {
-                ZqlError::new(
-                    e.status,
-                    zql_core::ErrorCode::ConnectionOperationFailed,
-                    format!("初始化 SQL 执行失败：{}", e.message),
-                )
-            })?;
+        let spans = SqlSplitter::split(init_sql, params.db_type, None);
+        let stmts: Vec<&str> = if spans.is_empty() {
+            vec![init_sql]
+        } else {
+            spans.iter().map(|s| s.sql.as_str()).collect()
+        };
+        for stmt in stmts {
+            session
+                .execute_update(stmt, &[], params.connect_timeout_secs, CancellationToken::new())
+                .await
+                .map_err(|e| {
+                    ZqlError::new(
+                        e.status,
+                        zql_core::ErrorCode::ConnectionOperationFailed,
+                        format!("初始化 SQL 执行失败：{}", e.message),
+                    )
+                })?;
+        }
     }
 
     if let Some(ns) = params.default_schema.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
