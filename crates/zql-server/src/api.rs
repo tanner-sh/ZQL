@@ -12,8 +12,8 @@ use zql_core::{
 };
 use zql_dialects::{DetailedStatementKind, SqlClassifier, SqlFormatter, SqlSplitter};
 use zql_engine::{
-    QueryExportRequest, SqlExecuteRequest, SqlPageRequest, SqlScriptRequest, TableExportRequest,
-    TestConnectionRequest,
+    DataChangeBatch, QueryExportRequest, SqlExecuteRequest, SqlPageRequest, SqlScriptRequest,
+    TableDataRequest, TableExportRequest, TestConnectionRequest,
 };
 use zql_ops::{BackendEvent, OperationKind, SchemaDiffRequest};
 use zql_store::{BackupTaskRequest, SqlFileExecutionRecord};
@@ -114,14 +114,44 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/metadata/{conn_id}", get(get_metadata_overview))
         .route("/api/metadata/{conn_id}/namespaces", get(get_metadata_namespaces))
         .route("/api/metadata/{conn_id}/objects", get(get_metadata_objects))
+        .route("/api/metadata/{conn_id}/objects/page", get(get_metadata_objects))
         .route("/api/metadata/{conn_id}/objects/detail", get(get_metadata_detail))
         .route("/api/metadata/{conn_id}/describe", get(get_metadata_detail))
         .route("/api/metadata/{conn_id}/objects/ddl", get(get_metadata_ddl))
         .route("/api/metadata/{conn_id}/ddl", get(get_metadata_ddl))
         .route("/api/metadata/{conn_id}/search", get(get_metadata_search))
+        .route(
+            "/api/metadata/{conn_id}/completion-catalog",
+            get(get_metadata_completion_catalog),
+        )
+        .route(
+            "/api/metadata/{conn_id}/schema-diagram",
+            get(get_metadata_schema_diagram),
+        )
+        .route(
+            "/api/metadata/{conn_id}/row-count",
+            get(get_metadata_row_count),
+        )
+        .route(
+            "/api/metadata/{conn_id}/table-properties",
+            get(get_metadata_table_properties),
+        )
+        .route(
+            "/api/metadata/{conn_id}/oracle-storage",
+            get(get_metadata_oracle_storage),
+        )
         // Exports (all 6 formats)
         .route("/api/sql/export", post(post_sql_export))
         .route("/api/export", post(post_sql_export))
+        .route(
+            "/api/data/table",
+            get(get_table_data).post(post_table_data),
+        )
+        .route("/api/data/table/browse", post(post_table_data))
+        .route("/api/data/count", get(get_table_row_count))
+        .route("/api/data/preview", post(post_data_preview))
+        .route("/api/data/commit", post(post_data_commit))
+        .route("/api/data/conflict-row", post(post_data_conflict_row))
         .route("/api/data/table/export", post(post_table_export))
         .route("/api/data/export", post(post_table_export))
         // Active Background Operations + SSE stream
@@ -1801,6 +1831,110 @@ async fn get_metadata_search(
     })))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MetadataSchemaQuery {
+    schema_name: Option<String>,
+}
+
+async fn get_metadata_completion_catalog(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(conn_id): Path<i64>,
+    Query(q): Query<MetadataSchemaQuery>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.check_connection_scope(conn_id)?;
+    let catalog = state
+        .services
+        .engine
+        .metadata
+        .completion_catalog(conn_id, q.schema_name.as_deref())
+        .await?;
+    Ok(Json(serde_json::to_value(catalog).unwrap_or_else(|_| json!({}))))
+}
+
+async fn get_metadata_schema_diagram(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(conn_id): Path<i64>,
+    Query(q): Query<MetadataSchemaQuery>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.check_connection_scope(conn_id)?;
+    let diagram = state
+        .services
+        .engine
+        .metadata
+        .schema_diagram(conn_id, q.schema_name.as_deref())
+        .await?;
+    Ok(Json(serde_json::to_value(diagram).unwrap_or_else(|_| json!({}))))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MetadataRowCountQuery {
+    schema_name: Option<String>,
+    table_name: String,
+    timeout_secs: Option<u64>,
+}
+
+async fn get_metadata_row_count(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(conn_id): Path<i64>,
+    Query(q): Query<MetadataRowCountQuery>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.check_connection_scope(conn_id)?;
+    let count = state
+        .services
+        .engine
+        .metadata
+        .object_row_count(
+            conn_id,
+            q.schema_name.as_deref(),
+            &q.table_name,
+            q.timeout_secs.unwrap_or(30).min(300),
+        )
+        .await?;
+    Ok(Json(json!({ "rowCount": count, "tableName": q.table_name })))
+}
+
+async fn get_metadata_table_properties(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(conn_id): Path<i64>,
+    Query(q): Query<ObjectTargetQuery>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.check_connection_scope(conn_id)?;
+    let properties = state
+        .services
+        .engine
+        .metadata
+        .inspect_mysql_table_properties(conn_id, q.schema_name.as_deref(), &q.object_name)
+        .await?;
+    Ok(Json(serde_json::to_value(properties).unwrap_or_else(|_| json!({}))))
+}
+
+async fn get_metadata_oracle_storage(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(conn_id): Path<i64>,
+    Query(q): Query<ObjectTargetQuery>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.check_connection_scope(conn_id)?;
+    let storage = state
+        .services
+        .engine
+        .metadata
+        .inspect_oracle_table_storage(conn_id, q.schema_name.as_deref(), &q.object_name)
+        .await?;
+    Ok(Json(serde_json::to_value(storage).unwrap_or_else(|_| json!({}))))
+}
+
 // ---------------------------------------------------------------------------
 // Export Handlers (All 6 Formats)
 // ---------------------------------------------------------------------------
@@ -1855,6 +1989,127 @@ async fn post_sql_export(
         .await?;
 
     Ok(build_export_response(artifact))
+}
+
+async fn get_table_data(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(mut request): Query<TableDataRequest>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.check_connection_scope(request.connection_id)?;
+    request.actor = Some(ctx.actor);
+    let page = state.services.engine.data_edit.browse_table(&request).await?;
+    Ok(Json(serde_json::to_value(page).unwrap_or_else(|_| json!({}))))
+}
+
+async fn post_table_data(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(mut request): Json<TableDataRequest>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.check_connection_scope(request.connection_id)?;
+    request.actor = Some(ctx.actor);
+    let page = state.services.engine.data_edit.browse_table(&request).await?;
+    Ok(Json(serde_json::to_value(page).unwrap_or_else(|_| json!({}))))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TableCountQuery {
+    connection_id: i64,
+    schema_name: Option<String>,
+    table_name: String,
+    timeout_secs: Option<u64>,
+}
+
+async fn get_table_row_count(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<TableCountQuery>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.check_connection_scope(query.connection_id)?;
+    let count = state
+        .services
+        .engine
+        .data_edit
+        .count_rows(
+            query.connection_id,
+            query.schema_name.as_deref(),
+            &query.table_name,
+            query.timeout_secs.unwrap_or(30).min(300),
+        )
+        .await?;
+    Ok(Json(json!({ "rowCount": count, "tableName": query.table_name })))
+}
+
+async fn post_data_preview(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(batch): Json<DataChangeBatch>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.check_connection_scope(batch.connection_id)?;
+    let preview = state
+        .services
+        .engine
+        .data_edit
+        .preview_changes(&batch)
+        .await?;
+    Ok(Json(serde_json::to_value(preview).unwrap_or_else(|_| json!({}))))
+}
+
+async fn post_data_commit(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(mut batch): Json<DataChangeBatch>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.check_connection_scope(batch.connection_id)?;
+    batch.production_confirmation = batch
+        .production_confirmation
+        .or_else(|| extract_production_confirmation(&headers));
+    batch.actor = Some(ctx.actor);
+    let response = state
+        .services
+        .engine
+        .data_edit
+        .commit_changes(&batch)
+        .await?;
+    Ok(Json(serde_json::to_value(response).unwrap_or_else(|_| json!({}))))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConflictRowRequest {
+    connection_id: i64,
+    schema_name: Option<String>,
+    table_name: String,
+    row_locator: String,
+}
+
+async fn post_data_conflict_row(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(request): Json<ConflictRowRequest>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.check_connection_scope(request.connection_id)?;
+    let row = state
+        .services
+        .engine
+        .data_edit
+        .fetch_conflict_row(
+            request.connection_id,
+            request.schema_name.as_deref(),
+            &request.table_name,
+            &request.row_locator,
+            &ctx.actor,
+        )
+        .await?;
+    Ok(Json(json!({ "row": row })))
 }
 
 #[derive(Deserialize)]
