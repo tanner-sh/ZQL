@@ -10,10 +10,10 @@ pub fn proprietary_driver_diagnostic(db_type: DbType, jdbc_url: &str) -> ZqlErro
     };
     let hint = match db_type {
         DbType::Oracle | DbType::OceanBaseOracle => {
-            "当前纯 Rust 原生构建未内置专有 Oracle Instant Client（ODPI-C）动态库。请安装 Oracle Instant Client 并启用 `oracle-odpi` 特性，或通过兼容网关连接。"
+            "当前已指定「纯 Rust 原生」模式，内置引擎未直接捆绑 Oracle 协议驱动。请切换驱动模式为「自动」或「通用 JDBC Agent」，并将厂商驱动 JAR 放入 `<ZQL_HOME>/drivers/jdbc/`（或部署独立原生 Agent `zql-agent-oracle`）。"
         }
         DbType::Dameng => {
-            "达梦（DM）使用专有网络协议，当前纯 Rust 原生构建未内置达梦客户端库。请安装达梦 ODBC 驱动并启用 ODBC 桥接特性。"
+            "达梦（DM）使用专有网络协议，当前已指定「纯 Rust 原生」模式。请切换驱动模式为「自动」或「通用 JDBC Agent」，并将 `DmJdbcDriver18.jar` 放入 `<ZQL_HOME>/drivers/jdbc/`。"
         }
         _ => "该数据库驱动在当前构建中未启用。",
     };

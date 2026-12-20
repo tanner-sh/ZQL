@@ -88,6 +88,7 @@ mod tests {
             username: "app".into(),
             environment: env,
             readonly,
+            driver_mode: crate::enums::DriverMode::Auto,
             group_name: None,
             tags: vec![],
             default_schema: None,

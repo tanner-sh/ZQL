@@ -62,6 +62,8 @@ pub struct ConnectionProfile {
     pub username: String,
     pub environment: Environment,
     pub readonly: bool,
+    #[serde(default)]
+    pub driver_mode: DriverMode,
     pub group_name: Option<String>,
     pub tags: Vec<String>,
     pub default_schema: Option<String>,
@@ -83,12 +85,48 @@ pub struct ConnectionRequest {
     pub password: Option<String>,
     pub environment: Environment,
     pub readonly: bool,
+    #[serde(default)]
+    pub driver_mode: DriverMode,
     pub group_name: Option<String>,
     pub tags: Option<String>,
     pub default_schema: Option<String>,
     pub init_sql: Option<String>,
     pub description: Option<String>,
     pub ssh: Option<SshTunnelConfig>,
+}
+
+/// Runtime readiness and tier metadata for a single `DbType`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DriverMatrixEntry {
+    pub db_type: DbType,
+    pub label: String,
+    pub tier: DriverTier,
+    pub native_builtin: bool,
+    pub effective_mode: DriverMode,
+    pub supported_modes: Vec<DriverMode>,
+    pub status: DriverRuntimeStatus,
+    pub external_agent_path: Option<String>,
+    pub matched_jdbc_jars: Vec<String>,
+    pub recommended_jar_hint: Option<String>,
+    pub summary: String,
+    pub action_hint: Option<String>,
+}
+
+/// Workspace-wide runtime overview of tiered drivers, external agents, and JDBC assets.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DriverRuntimeOverview {
+    pub drivers_dir: String,
+    pub agents_dir: String,
+    pub jdbc_drivers_dir: String,
+    pub java_bin: Option<String>,
+    pub java_version: Option<String>,
+    pub jdbc_agent_jar: Option<String>,
+    pub jdbc_agent_ready: bool,
+    pub installed_jdbc_jars: Vec<String>,
+    pub installed_external_agents: Vec<String>,
+    pub entries: Vec<DriverMatrixEntry>,
 }
 
 /// Typed cell value that distinguishes `NULL` from empty string `""`.

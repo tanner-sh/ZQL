@@ -56,6 +56,7 @@ mod tests {
             username: "postgres".to_string(),
             environment: env,
             readonly: false,
+            driver_mode: zql_core::DriverMode::Auto,
             group_name: None,
             tags: Vec::new(),
             default_schema: Some("public".to_string()),

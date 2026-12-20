@@ -111,6 +111,136 @@ impl DbType {
     pub fn is_oracle_family(&self) -> bool {
         self.family() == "oracle"
     }
+
+    /// Default maturity tier for this database engine under ZQL's tiered driver strategy.
+    pub fn default_driver_tier(&self) -> DriverTier {
+        match self {
+            Self::Sqlite
+            | Self::PostgreSql
+            | Self::MySql
+            | Self::MariaDb
+            | Self::OceanBaseMySql
+            | Self::SqlServer
+            | Self::ClickHouse => DriverTier::Native,
+            Self::Oracle | Self::OceanBaseOracle => DriverTier::SidecarNative,
+            Self::Dameng | Self::H2 => DriverTier::JdbcAgent,
+        }
+    }
+}
+
+/// Driver maturity tier in ZQL's hybrid driver architecture.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "kebab-case")]
+pub enum DriverTier {
+    /// Tier 1: Pure-Rust in-process native driver bundled in `zql-engine`.
+    Native,
+    /// Tier 2: Independent native sidecar agent (with JDBC Agent fallback when absent).
+    SidecarNative,
+    /// Tier 3: Generic out-of-process JDBC Agent (or protocol-compatible native fallback).
+    JdbcAgent,
+}
+
+impl DriverTier {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::SidecarNative => "sidecar-native",
+            Self::JdbcAgent => "jdbc-agent",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Native => "Tier 1 · 纯 Rust 内置",
+            Self::SidecarNative => "Tier 2 · 原生 Sidecar / JDBC 代理",
+            Self::JdbcAgent => "Tier 3 · 通用 JDBC 代理",
+        }
+    }
+
+    pub fn short_badge(&self) -> &'static str {
+        match self {
+            Self::Native => "T1 原生",
+            Self::SidecarNative => "T2 代理",
+            Self::JdbcAgent => "T3 JDBC",
+        }
+    }
+}
+
+/// Per-connection driver execution mode.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DriverMode {
+    /// Automatically choose the best available driver (Native -> ExternalAgent -> JdbcAgent).
+    #[default]
+    Auto,
+    /// Force in-process pure-Rust native driver only (never spawn external agents).
+    Native,
+    /// Force standalone native binary agent (e.g. `zql-agent-oracle`).
+    ExternalAgent,
+    /// Force generic out-of-process JDBC Agent (for Oracle/DM/H2 or legacy compatibility fallback).
+    JdbcAgent,
+}
+
+impl DriverMode {
+    pub const ALL: &'static [DriverMode] = &[
+        DriverMode::Auto,
+        DriverMode::Native,
+        DriverMode::ExternalAgent,
+        DriverMode::JdbcAgent,
+    ];
+
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Native => "native",
+            Self::ExternalAgent => "external-agent",
+            Self::JdbcAgent => "jdbc-agent",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Auto => "自动（推荐）",
+            Self::Native => "纯 Rust 原生",
+            Self::ExternalAgent => "独立原生 Agent",
+            Self::JdbcAgent => "通用 JDBC Agent",
+        }
+    }
+}
+
+impl FromStr for DriverMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "native" | "rust" => Ok(Self::Native),
+            "external-agent" | "external_agent" | "sidecar" | "agent" => Ok(Self::ExternalAgent),
+            "jdbc-agent" | "jdbc_agent" | "jdbc" => Ok(Self::JdbcAgent),
+            other => Err(format!("不支持的驱动模式：{other}")),
+        }
+    }
+}
+
+/// Runtime readiness status for a database driver in the current environment.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "kebab-case")]
+pub enum DriverRuntimeStatus {
+    Ready,
+    MissingRuntime,
+    MissingAgent,
+    MissingDriverJar,
+}
+
+impl DriverRuntimeStatus {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Ready => "已就绪",
+            Self::MissingRuntime => "缺少 Java 运行时",
+            Self::MissingAgent => "缺少代理包",
+            Self::MissingDriverJar => "缺少厂商驱动 JAR",
+        }
+    }
 }
 
 impl FromStr for DbType {
@@ -638,6 +768,12 @@ mod tests {
         assert!(DbType::MariaDb.is_mysql_compatible());
         assert!(DbType::OceanBaseMySql.is_mysql_compatible());
         assert!(!DbType::PostgreSql.is_mysql_compatible());
+        assert_eq!(DbType::PostgreSql.default_driver_tier(), DriverTier::Native);
+        assert_eq!(DbType::Oracle.default_driver_tier(), DriverTier::SidecarNative);
+        assert_eq!(DbType::Dameng.default_driver_tier(), DriverTier::JdbcAgent);
+        assert_eq!("jdbc-agent".parse::<DriverMode>().unwrap(), DriverMode::JdbcAgent);
+        assert_eq!("sidecar".parse::<DriverMode>().unwrap(), DriverMode::ExternalAgent);
+        assert_eq!(DriverMode::default(), DriverMode::Auto);
     }
 
     #[test]

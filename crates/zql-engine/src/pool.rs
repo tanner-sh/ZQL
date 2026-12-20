@@ -197,7 +197,8 @@ impl PoolRegistry {
     pub async fn open_dedicated(&self, connection_id: i64) -> ZqlResult<(Arc<dyn DbSession>, Option<SshTunnelGuard>)> {
         let profile = self.store.get_connection(connection_id)?;
         let secrets = self.store.get_connection_secrets(connection_id)?;
-        let (params, tunnel) = build_connect_params(&profile, &secrets).await?;
+        let (params, tunnel) =
+            build_connect_params(&profile, &secrets, Some(self.store.home().drivers_dir())).await?;
         let sess = open_session(&params).await?;
         Ok((sess, tunnel))
     }
@@ -210,7 +211,8 @@ impl PoolRegistry {
         // Build outside write lock so SSH/network handshakes never stall other connections
         let profile = self.store.get_connection(connection_id)?;
         let secrets = self.store.get_connection_secrets(connection_id)?;
-        let (connect_params, tunnel) = build_connect_params(&profile, &secrets).await?;
+        let (connect_params, tunnel) =
+            build_connect_params(&profile, &secrets, Some(self.store.home().drivers_dir())).await?;
         let max_size = self.max_pool_size();
         let ssh_active = tunnel.is_some();
 
@@ -299,6 +301,7 @@ impl PoolRegistry {
 pub async fn build_connect_params(
     profile: &ConnectionProfile,
     secrets: &ConnectionSecrets,
+    drivers_dir: Option<std::path::PathBuf>,
 ) -> ZqlResult<(ConnectParams, Option<SshTunnelGuard>)> {
     let mut effective_url = profile.jdbc_url.clone();
     let mut tunnel = None;
@@ -333,6 +336,8 @@ pub async fn build_connect_params(
             default_schema: profile.default_schema.clone(),
             init_sql: profile.init_sql.clone(),
             connect_timeout_secs: DEFAULT_CONNECT_TIMEOUT_SECS,
+            driver_mode: profile.driver_mode,
+            drivers_dir,
         },
         tunnel,
     ))

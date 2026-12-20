@@ -18,8 +18,11 @@ pub use design::{
     MySqlTablePropertiesChange, TableDesignResponse, TableDesignService, TableLifecycleAction,
 };
 pub use drivers::{
-    open_session, parse_endpoint, rewrite_url_for_tunnel, uses_postgres_wire_protocol,
-    ConnectParams, DatabaseServerInfo, DbSession, ParsedEndpoint, RawObjectSummary, RawQueryResult,
+    agent::AgentSession,
+    open_session, parse_endpoint,
+    registry::{DriverRoute, inspect_driver_overview, resolve_driver_route},
+    rewrite_url_for_tunnel, uses_postgres_wire_protocol, ConnectParams, DatabaseServerInfo,
+    DbSession, ParsedEndpoint, RawObjectSummary, RawQueryResult,
 };
 pub use import::{DataImportService, ImportFormat, ImportRequest, ImportResult};
 pub use metadata::{
@@ -44,7 +47,8 @@ pub use sql::{
 pub use ssh::{SshTunnelGuard, SshTunnelManager};
 
 use zql_core::{
-    ConnectionProfile, ConnectionRequest, DbType, ZqlResult, MinedTableRelation, SshTunnelConfig,
+    ConnectionProfile, ConnectionRequest, DbType, DriverMode, DriverRuntimeOverview,
+    MinedTableRelation, SshTunnelConfig, ZqlResult,
 };
 use zql_dialects::{DialectCapabilities, DialectRegistry, SqlJoinMiner};
 use zql_store::{ConnectionSecrets, NewAuditEvent, RemotePoolSettings, SqlHistoryQuery, Store, TableRelationRecord};
@@ -59,6 +63,8 @@ pub struct TestConnectionRequest {
     pub jdbc_url: String,
     pub username: String,
     pub password: Option<String>,
+    #[serde(default)]
+    pub driver_mode: DriverMode,
     pub ssh: Option<SshTunnelConfig>,
 }
 
@@ -243,6 +249,11 @@ impl EngineHub {
         Ok(())
     }
 
+    /// Inspect runtime readiness of all 11 database drivers under the tiered driver strategy.
+    pub fn driver_overview(&self) -> DriverRuntimeOverview {
+        inspect_driver_overview(Some(&self.store.home().drivers_dir()))
+    }
+
     pub async fn test_draft_connection(&self, req: &TestConnectionRequest) -> ConnectionTestResponse {
         let started = Instant::now();
         let profile = ConnectionProfile {
@@ -253,6 +264,7 @@ impl EngineHub {
             username: req.username.clone(),
             environment: zql_core::Environment::Dev,
             readonly: true,
+            driver_mode: req.driver_mode,
             group_name: None,
             tags: vec![],
             default_schema: None,
@@ -285,7 +297,9 @@ impl EngineHub {
         };
 
         let result = async {
-            let (params, _tunnel) = pool::build_connect_params(&profile, &secrets).await?;
+            let (params, _tunnel) =
+                pool::build_connect_params(&profile, &secrets, Some(self.store.home().drivers_dir()))
+                    .await?;
             let sess = open_session(&params).await?;
             sess.ping().await?;
             sess.server_info().await
@@ -502,6 +516,7 @@ mod tests {
                 password: None,
                 environment: env,
                 readonly,
+                driver_mode: DriverMode::Auto,
                 group_name: Some("Test".into()),
                 tags: Some("sqlite".into()),
                 default_schema: None,
@@ -1128,6 +1143,7 @@ mod tests {
                 jdbc_url: "jdbc:oracle:thin:@//db.corp:1521/ORCLPDB1".into(),
                 username: "hr".into(),
                 password: Some("pw".into()),
+                driver_mode: DriverMode::Auto,
                 ssh: None,
             })
             .await;
@@ -1141,6 +1157,7 @@ mod tests {
                 jdbc_url: "jdbc:dm://10.0.0.5:5236".into(),
                 username: "SYSDBA".into(),
                 password: None,
+                driver_mode: DriverMode::Auto,
                 ssh: None,
             })
             .await;
@@ -1523,6 +1540,7 @@ mod tests {
                 password: None,
                 environment: Environment::Dev,
                 readonly: false,
+                driver_mode: DriverMode::Auto,
                 group_name: None,
                 tags: None,
                 default_schema: None,

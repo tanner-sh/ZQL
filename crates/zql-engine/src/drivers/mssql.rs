@@ -58,7 +58,15 @@ impl MsSqlSession {
 
         let client = Client::connect(config, tcp.compat_write())
             .await
-            .map_err(|e| ZqlError::new(502, ErrorCode::ConnectionTestFailed, format!("SQL Server TDS 握手失败：{e}")))?;
+            .map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::ConnectionTestFailed,
+                    format!(
+                        "SQL Server TDS 握手失败：{e}（若目标为旧版 TLS/域认证实例，可在连接设置中将驱动模式切换为「通用 JDBC Agent」并放入 mssql-jdbc 或 jTDS JAR）"
+                    ),
+                )
+            })?;
 
         Ok(Self {
             client: Mutex::new(client),

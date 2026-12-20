@@ -155,6 +155,7 @@ async fn mcp_all_20_tools_auth_origin_access_levels_and_null_preservation() {
                 password: None,
                 environment: Environment::Dev,
                 readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
                 group_name: None,
                 tags: None,
                 default_schema: None,
@@ -177,6 +178,7 @@ async fn mcp_all_20_tools_auth_origin_access_levels_and_null_preservation() {
                 password: None,
                 environment: Environment::Prod,
                 readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
                 group_name: None,
                 tags: None,
                 default_schema: None,
@@ -750,6 +752,7 @@ async fn mcp_remaining_tools_disabled_gate_and_rest_cli_aux_endpoints() {
                 password: None,
                 environment: Environment::Dev,
                 readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
                 group_name: None,
                 tags: None,
                 default_schema: None,
@@ -939,6 +942,7 @@ async fn rest_api_endpoints_match_zql_cli_wire_contract_and_pat_scoping() {
                 password: None,
                 environment: Environment::Dev,
                 readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
                 group_name: None,
                 tags: None,
                 default_schema: None,
@@ -961,6 +965,7 @@ async fn rest_api_endpoints_match_zql_cli_wire_contract_and_pat_scoping() {
                 password: None,
                 environment: Environment::Dev,
                 readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
                 group_name: None,
                 tags: None,
                 default_schema: None,
@@ -1196,6 +1201,7 @@ async fn security_audit_regressions_all_8_fixes() {
                 password: None,
                 environment: Environment::Dev,
                 readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
                 group_name: None,
                 tags: Some("tier1,core".into()),
                 default_schema: None,
@@ -1218,6 +1224,7 @@ async fn security_audit_regressions_all_8_fixes() {
                 password: None,
                 environment: Environment::Dev,
                 readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
                 group_name: None,
                 tags: None,
                 default_schema: None,
@@ -1691,6 +1698,7 @@ async fn metadata_overview_and_script_task_have_no_duplicate_aliased_json_fields
                 password: None,
                 environment: Environment::Dev,
                 readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
                 group_name: None,
                 tags: None,
                 default_schema: None,
@@ -1786,6 +1794,7 @@ async fn legacy_restore_table_edit_and_scope_contracts() {
                 password: None,
                 environment: Environment::Dev,
                 readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
                 group_name: None,
                 tags: None,
                 default_schema: None,
@@ -2359,6 +2368,7 @@ async fn backup_history_remote_materialization_and_restore() {
                 password: None,
                 environment: Environment::Dev,
                 readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
                 group_name: None,
                 tags: None,
                 default_schema: None,
@@ -2554,6 +2564,7 @@ async fn admin_policy_group_token_and_disabled_user() {
             password: None,
             environment: Environment::Dev,
             readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
             group_name: None,
             tags: None,
             default_schema: None,
@@ -2772,6 +2783,7 @@ async fn schema_ddl_round_trip_and_guardrails() {
                 password: None,
                 environment: Environment::Dev,
                 readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
                 group_name: None,
                 tags: None,
                 default_schema: None,
@@ -2989,6 +3001,7 @@ async fn sql_upload_import_start_once_and_command_log() {
                 password: None,
                 environment: Environment::Dev,
                 readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
                 group_name: None,
                 tags: None,
                 default_schema: None,
@@ -3172,6 +3185,7 @@ async fn cancel_running_restore_and_check_history() {
                 password: None,
                 environment: Environment::Dev,
                 readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
                 group_name: None,
                 tags: None,
                 default_schema: None,
@@ -3468,6 +3482,7 @@ async fn migration_plan_package_and_storage_round_trip() {
                 password: None,
                 environment: Environment::Dev,
                 readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
                 group_name: None,
                 tags: None,
                 default_schema: None,
@@ -3778,6 +3793,7 @@ async fn bug03_readonly_background_script_blocks_unknown_statements_over_http_an
                 password: None,
                 environment: Environment::Dev,
                 readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
                 group_name: None,
                 tags: None,
                 default_schema: None,
@@ -3810,6 +3826,7 @@ async fn bug03_readonly_background_script_blocks_unknown_statements_over_http_an
                 password: None,
                 environment: Environment::Dev,
                 readonly: true,
+                driver_mode: zql_core::DriverMode::Auto,
                 group_name: None,
                 tags: None,
                 default_schema: None,
@@ -3833,6 +3850,7 @@ async fn bug03_readonly_background_script_blocks_unknown_statements_over_http_an
                 password: None,
                 environment: Environment::Dev,
                 readonly: true,
+                driver_mode: zql_core::DriverMode::Auto,
                 group_name: None,
                 tags: None,
                 default_schema: None,
@@ -3960,6 +3978,7 @@ async fn bug04_local_auth_enforces_rbac_viewer_and_restricted_connections() {
                 password: None,
                 environment: Environment::Dev,
                 readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
                 group_name: None,
                 tags: None,
                 default_schema: None,
@@ -3982,6 +4001,7 @@ async fn bug04_local_auth_enforces_rbac_viewer_and_restricted_connections() {
                 password: None,
                 environment: Environment::Dev,
                 readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
                 group_name: None,
                 tags: None,
                 default_schema: None,
@@ -4374,6 +4394,7 @@ async fn bug21_mcp_requires_session_header_on_all_non_initialize_requests() {
                 password: None,
                 environment: Environment::Dev,
                 readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
                 group_name: None,
                 tags: None,
                 default_schema: None,
@@ -4533,6 +4554,7 @@ async fn bug22_csrf_active_ops_filtering_and_scoped_sql_cancel() {
                 password: None,
                 environment: Environment::Dev,
                 readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
                 group_name: None,
                 tags: None,
                 default_schema: None,
@@ -4554,6 +4576,7 @@ async fn bug22_csrf_active_ops_filtering_and_scoped_sql_cancel() {
                 password: None,
                 environment: Environment::Dev,
                 readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
                 group_name: None,
                 tags: None,
                 default_schema: None,
@@ -4810,6 +4833,7 @@ async fn p3_export_sets_accurate_x_export_truncated_header() {
                 password: None,
                 environment: Environment::Dev,
                 readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
                 group_name: None,
                 tags: None,
                 default_schema: None,
@@ -4949,6 +4973,83 @@ async fn p3_export_sets_accurate_x_export_truncated_header() {
             .unwrap(),
         "false"
     );
+
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[tokio::test]
+async fn system_drivers_overview_and_connection_driver_mode_roundtrip() {
+    init_tls();
+    let (home, dir) = temp_home("drivers");
+    let store = Arc::new(
+        Store::open_with_crypto(
+            home,
+            Arc::new(zql_store::CryptoService::new("drivers-test-key")),
+        )
+        .unwrap(),
+    );
+    let services = AppServices::from_store(store);
+
+    let handle = ZqlServer::start(services, ephemeral_loopback()).await.unwrap();
+    let base = handle.base_url().to_string();
+    let client = Client::new();
+
+    let info: Value = client
+        .get(format!("{base}/api/system/info"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(info["driverRuntime"].is_object());
+
+    let drivers: Value = client
+        .get(format!("{base}/api/system/drivers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entries = drivers["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), DbType::ALL.len());
+    assert!(entries.iter().any(|e| e["dbType"] == "postgresql" && e["tier"] == "native" && e["status"] == "ready"));
+    assert!(entries.iter().any(|e| e["dbType"] == "oracle" && e["tier"] == "sidecar-native"));
+    assert!(entries.iter().any(|e| e["dbType"] == "dm" && e["tier"] == "jdbc-agent"));
+
+    let created: Value = client
+        .post(format!("{base}/api/connections"))
+        .json(&json!({
+            "name": "mssql-compat",
+            "dbType": "sqlserver",
+            "jdbcUrl": "jdbc:sqlserver://localhost:1433;databaseName=legacy",
+            "username": "sa",
+            "password": "pw",
+            "environment": "dev",
+            "readonly": false,
+            "driverMode": "jdbc-agent"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created["driverMode"], "jdbc-agent");
+    let conn_id = created["id"].as_i64().unwrap();
+
+    let fetched: Value = client
+        .get(format!("{base}/api/connections/{conn_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fetched["driverMode"], "jdbc-agent");
 
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);

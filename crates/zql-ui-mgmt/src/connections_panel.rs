@@ -1,7 +1,7 @@
 use crate::runtime::{request_confirmation, run_on_tokio, update_weak};
 use gpui_kit::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, Styled as _, Subscription, Window,
+    AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, Sizable as _,
@@ -13,8 +13,9 @@ use gpui_kit::{
     div, px,
 };
 use zql_core::{
-    ConnectionProfile, ConnectionRequest, DbType, Environment, PASSWORD_MASK, SshAuthMode,
-    SshTunnelConfig, StatusKind, WorkspaceStatus,
+    ConnectionProfile, ConnectionRequest, DbType, DriverMode, DriverRuntimeOverview,
+    DriverRuntimeStatus, DriverTier, Environment, PASSWORD_MASK, SshAuthMode, SshTunnelConfig,
+    StatusKind, WorkspaceStatus,
 };
 use zql_engine::TestConnectionRequest;
 use zql_ops::AppServices;
@@ -126,13 +127,15 @@ enum ConnPanelTab {
     List,
     Form,
     Archive,
+    Drivers,
 }
 
-/// Connections CRUD + SSH Tunnel editor + Encrypted Config Archive Export/Import panel.
+/// Connections CRUD + SSH Tunnel editor + Encrypted Config Archive Export/Import + Tiered Driver Runtime panel.
 pub struct ConnectionsPanelView {
     services: Arc<AppServices>,
     app_state: Entity<AppState>,
     sub_tab: ConnPanelTab,
+    driver_overview: DriverRuntimeOverview,
 
     // List filters
     search_input: Entity<InputState>,
@@ -143,6 +146,7 @@ pub struct ConnectionsPanelView {
     // Add / Edit connection form
     editing_id: Option<i64>,
     db_type: DbType,
+    driver_mode: DriverMode,
     environment: Environment,
     readonly: bool,
     name_input: Entity<InputState>,
@@ -215,16 +219,20 @@ impl ConnectionsPanelView {
             .map(|h| PathBuf::from(h).join("Downloads").join("zql-connections.zql.json"))
             .unwrap_or_else(|_| PathBuf::from("/tmp/zql-connections.zql.json"));
 
+        let driver_overview = services.engine.driver_overview();
+
         Self {
             services,
             app_state,
             sub_tab: ConnPanelTab::List,
+            driver_overview,
             search_input,
             group_filter_input,
             env_filter: None,
             favorites_only: false,
             editing_id: None,
             db_type: DbType::PostgreSql,
+            driver_mode: DriverMode::Auto,
             environment: Environment::Dev,
             readonly: false,
             name_input: cx.new(|cx| InputState::new(window, cx).placeholder("例如 prod-orders-pg")),
@@ -287,11 +295,18 @@ impl ConnectionsPanelView {
         }
     }
 
+    fn refresh_driver_overview(&mut self, cx: &mut Context<Self>) {
+        self.driver_overview = self.services.engine.driver_overview();
+        cx.notify();
+    }
+
     fn start_new_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_id = None;
         self.db_type = DbType::PostgreSql;
+        self.driver_mode = DriverMode::Auto;
         self.environment = Environment::Dev;
         self.readonly = false;
+        self.driver_overview = self.services.engine.driver_overview();
         self.ssh_enabled = false;
         self.ssh_auth_mode = SshAuthMode::Password;
         self.ssh_skip_host_key = false;
@@ -331,8 +346,10 @@ impl ConnectionsPanelView {
     ) {
         self.editing_id = if as_clone { None } else { Some(conn.id) };
         self.db_type = conn.db_type;
+        self.driver_mode = conn.driver_mode;
         self.environment = conn.environment;
         self.readonly = conn.readonly;
+        self.driver_overview = self.services.engine.driver_overview();
         self.ssh_enabled = conn.ssh.enabled;
         self.ssh_auth_mode = conn.ssh.auth_mode;
         self.ssh_skip_host_key = conn.ssh.skip_host_key_check;
@@ -487,6 +504,7 @@ impl ConnectionsPanelView {
             password,
             environment: self.environment,
             readonly: self.readonly,
+            driver_mode: self.driver_mode,
             group_name: opt(&self.group_input),
             tags: opt(&self.tags_input),
             default_schema: opt(&self.default_schema_input),
@@ -585,6 +603,7 @@ impl ConnectionsPanelView {
                         jdbc_url: req.jdbc_url,
                         username: req.username,
                         password: req.password,
+                        driver_mode: req.driver_mode,
                         ssh: req.ssh,
                     })
                     .await
@@ -889,6 +908,24 @@ impl ConnectionsPanelView {
                                         .child(conn.name.clone()),
                                 )
                                 .child(db_type_badge(conn.db_type, tokens))
+                                .when(conn.driver_mode != DriverMode::Auto, |d| {
+                                    d.child(pill_badge(
+                                        conn.driver_mode.label(),
+                                        tokens.primary,
+                                        tokens.surface_subtle,
+                                    ))
+                                })
+                                .when(
+                                    conn.driver_mode == DriverMode::Auto
+                                        && conn.db_type.default_driver_tier() != DriverTier::Native,
+                                    |d| {
+                                        d.child(pill_badge(
+                                            conn.db_type.default_driver_tier().short_badge(),
+                                            tokens.text_secondary,
+                                            tokens.surface_subtle,
+                                        ))
+                                    },
+                                )
                                 .child(env_badge(conn.environment, tokens))
                                 .when(conn.readonly, |d| d.child(readonly_badge(tokens)))
                                 .when(conn.ssh.enabled, |d| {
@@ -1171,6 +1208,102 @@ impl ConnectionsPanelView {
                                 }),
                             )),
                     )
+                    // Tiered driver mode selector + live readiness banner
+                    .child({
+                        let entry = self
+                            .driver_overview
+                            .entries
+                            .iter()
+                            .find(|e| e.db_type == self.db_type);
+                        let (status_color, status_text, hint_text) = match entry {
+                            Some(e) => {
+                                let c = match e.status {
+                                    DriverRuntimeStatus::Ready => tokens.success,
+                                    DriverRuntimeStatus::MissingDriverJar
+                                    | DriverRuntimeStatus::MissingAgent => tokens.warning,
+                                    DriverRuntimeStatus::MissingRuntime => tokens.danger,
+                                };
+                                (
+                                    c,
+                                    format!(
+                                        "{} · {} — {}",
+                                        e.tier.short_badge(),
+                                        e.status.label(),
+                                        e.summary
+                                    ),
+                                    e.action_hint.clone(),
+                                )
+                            }
+                            None => (
+                                tokens.text_secondary,
+                                self.db_type.default_driver_tier().label().to_string(),
+                                None,
+                            ),
+                        };
+
+                        div()
+                            .p(px(10.0))
+                            .rounded(ThemeTokens::radius_md())
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_XS))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child("驱动执行模式（按数据库成熟度分级路由）："),
+                                    )
+                                    .child(
+                                        Button::new("cf-open-driver-runtime")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Layers)
+                                            .label("驱动运行时状态")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.refresh_driver_overview(cx);
+                                                this.sub_tab = ConnPanelTab::Drivers;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(div().flex().flex_wrap().gap(px(4.0)).children(
+                                DriverMode::ALL.iter().enumerate().map(|(i, &mode)| {
+                                    let active = self.driver_mode == mode;
+                                    Button::new(("cf-drv-mode", i))
+                                        .xsmall()
+                                        .label(mode.label())
+                                        .when(active, |b| b.secondary())
+                                        .when(!active, |b| b.ghost())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.driver_mode = mode;
+                                            cx.notify();
+                                        }))
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_XS))
+                                    .text_color(ThemeTokens::color(status_color))
+                                    .child(status_text),
+                            )
+                            .when_some(hint_text, |d, hint| {
+                                d.child(
+                                    div()
+                                        .text_size(px(FONT_XS))
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .child(hint),
+                                )
+                            })
+                    })
                     .child(field("连接名称 *", &self.name_input))
                     // Structured host/port/db builder -> raw URL
                     .child(
@@ -1520,6 +1653,235 @@ impl ConnectionsPanelView {
                     ),
             )
     }
+
+    fn render_drivers(
+        &self,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let ov = &self.driver_overview;
+        let jdbc_dir_copy = ov.jdbc_drivers_dir.clone();
+        let agents_dir_copy = ov.agents_dir.clone();
+
+        let java_label = match (&ov.java_bin, &ov.java_version) {
+            (Some(_), Some(ver)) => format!("已就绪（{ver}）"),
+            (Some(bin), None) => format!("已检测到（{bin}）"),
+            (None, _) => "未检测到 Java 17+ 运行时".to_string(),
+        };
+        let agent_label = match &ov.jdbc_agent_jar {
+            Some(jar) => format!("已就绪（{jar}）"),
+            None => "未找到 zql-jdbc-agent.jar（可通过 ./agents/jdbc-agent/build.sh 构建）".to_string(),
+        };
+
+        let entry_cards = ov.entries.iter().map(|entry| {
+            let status_color = match entry.status {
+                DriverRuntimeStatus::Ready => tokens.success,
+                DriverRuntimeStatus::MissingDriverJar | DriverRuntimeStatus::MissingAgent => {
+                    tokens.warning
+                }
+                DriverRuntimeStatus::MissingRuntime => tokens.danger,
+            };
+            let tier_color = match entry.tier {
+                DriverTier::Native => tokens.primary,
+                DriverTier::SidecarNative => tokens.warning,
+                DriverTier::JdbcAgent => tokens.text_secondary,
+            };
+
+            div()
+                .p(px(10.0))
+                .rounded(ThemeTokens::radius_md())
+                .bg(ThemeTokens::color(tokens.surface))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_SM))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(ThemeTokens::color(tokens.text))
+                                        .child(entry.label.clone()),
+                                )
+                                .child(pill_badge(
+                                    entry.tier.short_badge(),
+                                    tier_color,
+                                    tokens.surface_subtle,
+                                )),
+                        )
+                        .child(pill_badge(
+                            entry.status.label(),
+                            status_color,
+                            tokens.surface_subtle,
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(FONT_XS))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(entry.summary.clone()),
+                )
+                .when_some(entry.action_hint.clone(), |d, hint| {
+                    d.child(
+                        div()
+                            .text_size(px(FONT_XS))
+                            .text_color(ThemeTokens::color(status_color))
+                            .child(hint),
+                    )
+                })
+        });
+
+        div()
+            .id("conn-drivers-scroll")
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .pb(px(16.0))
+                    // Runtime environment summary card
+                    .child(
+                        div()
+                            .p(px(12.0))
+                            .rounded(ThemeTokens::radius_md())
+                            .bg(ThemeTokens::color(tokens.surface))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child("外置驱动代理运行时（主程序保持纯 Rust 零外部编译依赖）"),
+                                    )
+                                    .child(pill_badge(
+                                        if ov.jdbc_agent_ready {
+                                            "JDBC 代理可用"
+                                        } else {
+                                            "JDBC 代理未就绪"
+                                        },
+                                        if ov.jdbc_agent_ready {
+                                            tokens.success
+                                        } else {
+                                            tokens.warning
+                                        },
+                                        tokens.surface_subtle,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(FONT_XS))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(format!("Java 运行时：{java_label}")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(FONT_XS))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .truncate()
+                                    .child(format!("通用 JDBC 代理包：{agent_label}")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(FONT_XS))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .truncate()
+                                            .child(format!(
+                                                "厂商 JDBC JAR 目录：{}（已扫描 {} 个 JAR）",
+                                                ov.jdbc_drivers_dir,
+                                                ov.installed_jdbc_jars.len()
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("drv-copy-jdbc-dir")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Copy)
+                                            .label("复制路径")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    jdbc_dir_copy.clone(),
+                                                ));
+                                                this.status_msg =
+                                                    Some((true, "已复制 JDBC 驱动目录路径".into()));
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(FONT_XS))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .truncate()
+                                            .child(format!(
+                                                "独立原生 Agent 目录：{}（已发现 {} 个）",
+                                                ov.agents_dir,
+                                                ov.installed_external_agents.len()
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("drv-copy-agents-dir")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Copy)
+                                            .label("复制路径")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    agents_dir_copy.clone(),
+                                                ));
+                                                this.status_msg = Some((
+                                                    true,
+                                                    "已复制独立原生 Agent 目录路径".into(),
+                                                ));
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(div().flex().flex_col().gap(px(6.0)).children(entry_cards)),
+            )
+    }
 }
 
 impl Render for ConnectionsPanelView {
@@ -1547,6 +1909,19 @@ impl Render for ConnectionsPanelView {
                         .flex()
                         .items_center()
                         .gap(px(6.0))
+                        .child(
+                            Button::new("conn-open-drivers")
+                                .outline()
+                                .small()
+                                .icon(IconName::Layers)
+                                .label("驱动运行时")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_driver_overview(cx);
+                                    this.sub_tab = ConnPanelTab::Drivers;
+                                    this.status_msg = None;
+                                    cx.notify();
+                                })),
+                        )
                         .child(
                             Button::new("conn-open-archive")
                                 .outline()
@@ -1636,12 +2011,56 @@ impl Render for ConnectionsPanelView {
                                 .child("导出 / 导入加密配置归档"),
                         ),
                 ),
+            ConnPanelTab::Drivers => div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            Button::new("conn-back-list-drv")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ChevronLeft)
+                                .label("返回连接列表")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sub_tab = ConnPanelTab::List;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(FONT_MD))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(tokens.text))
+                                .child("分级驱动运行时与 JDBC 代理状态"),
+                        ),
+                )
+                .child(
+                    Button::new("conn-refresh-drivers")
+                        .outline()
+                        .small()
+                        .icon(IconName::RefreshCw)
+                        .label("刷新检测")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_driver_overview(cx);
+                            this.status_msg = Some((true, "已重新扫描驱动运行时与 JDBC 目录".into()));
+                            cx.notify();
+                        })),
+                ),
         };
 
         let content = match self.sub_tab {
             ConnPanelTab::List => self.render_list(&tokens, cx).into_any_element(),
             ConnPanelTab::Form => self.render_form(&tokens, cx).into_any_element(),
             ConnPanelTab::Archive => self.render_archive(&tokens, cx).into_any_element(),
+            ConnPanelTab::Drivers => self.render_drivers(&tokens, cx).into_any_element(),
         };
 
         div()
@@ -1741,6 +2160,7 @@ mod tests {
             username: "admin".into(),
             environment: Environment::Prod,
             readonly: false,
+            driver_mode: DriverMode::Auto,
             group_name: Some("核心业务".into()),
             tags: vec!["orders".into()],
             default_schema: None,

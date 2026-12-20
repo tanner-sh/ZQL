@@ -19,6 +19,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "indexes_and_lockout_columns",
         sql: INDEXES_SQL,
     },
+    Migration {
+        version: 3,
+        name: "connection_driver_mode",
+        sql: CONNECTION_DRIVER_MODE_SQL,
+    },
 ];
 
 /// Run all pending deterministic SQLite schema migrations and seed singleton settings rows.
@@ -639,4 +644,8 @@ CREATE INDEX IF NOT EXISTS idx_audit_log_created ON audit_log(created_at_ms DESC
 CREATE INDEX IF NOT EXISTS idx_audit_log_action ON audit_log(action);
 CREATE INDEX IF NOT EXISTS idx_audit_log_conn ON audit_log(connection_id);
 CREATE INDEX IF NOT EXISTS idx_audit_log_actor ON audit_log(actor);
+"#;
+
+const CONNECTION_DRIVER_MODE_SQL: &str = r#"
+ALTER TABLE db_connection ADD COLUMN driver_mode TEXT NOT NULL DEFAULT 'auto';
 "#;
