@@ -1,7 +1,7 @@
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement as _, Render, SharedString, Styled as _, Subscription,
-    Window,
+    KeyDownEvent, MouseButton, ParentElement as _, PathPromptOptions, Render, SharedString,
+    Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
@@ -1361,7 +1361,41 @@ impl Render for SqlFileExecutionDrawer {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(Input::new(&self.file_path_input).small())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.file_path_input).small()))
+                    .child(
+                        Button::new("sqlfile-browse")
+                            .secondary()
+                            .small()
+                            .icon(IconName::FolderOpen)
+                            .label("选择文件…")
+                            .disabled(self.running)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let rx = cx.prompt_for_paths(PathPromptOptions {
+                                    files: true,
+                                    directories: false,
+                                    multiple: false,
+                                    prompt: Some("选择要执行的 SQL 文件".into()),
+                                });
+                                let inp = this.file_path_input.clone();
+                                cx.spawn_in(window, async move |_, cx| {
+                                    if let Ok(Ok(Some(paths))) = rx.await
+                                        && let Some(first) = paths.into_iter().next()
+                                    {
+                                        let p = first.to_string_lossy().to_string();
+                                        let _ = inp.update_in(cx, |state, window, cx| {
+                                            state.set_value(p, window, cx);
+                                        });
+                                    }
+                                })
+                                .detach();
+                            })),
+                    ),
+            )
             .child(
                 div()
                     .flex()

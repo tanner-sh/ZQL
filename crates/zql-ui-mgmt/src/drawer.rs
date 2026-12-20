@@ -6,7 +6,7 @@ use crate::{
         SchemaDiffPanelView, SchemaExportPanelView, SchemaSnapshotsPanelView,
         TableRelationsPanelView,
     },
-    governance_panels::{AccessManagementPanelView, AuditLogPanelView, UserManagementPanelView},
+    governance_panels::AuditLogPanelView,
     mcp_panel::McpPanelView,
     migration_panel::MigrationPanelView,
     ops_panels::{PoolPanelView, ServerInfoPanelView, SessionsPanelView},
@@ -126,20 +126,12 @@ pub const MANAGEMENT_NAV_GROUPS: &[NavGroupSpec] = &[
     NavGroupSpec {
         id: "governance",
         label: "安全与治理",
-        entries: &[
-            NavEntrySpec {
-                id: "audit",
-                label: "审计日志",
-                icon: IconName::FileText,
-                sections: &[ManagementSection::Audit],
-            },
-            NavEntrySpec {
-                id: "identity",
-                label: "用户与权限",
-                icon: IconName::Lock,
-                sections: &[ManagementSection::Users, ManagementSection::Access],
-            },
-        ],
+        entries: &[NavEntrySpec {
+            id: "audit",
+            label: "审计日志",
+            icon: IconName::FileText,
+            sections: &[ManagementSection::Audit],
+        }],
     },
 ];
 
@@ -218,8 +210,6 @@ pub struct ManagementDrawerView {
     data_search_panel: Option<Entity<DataSearchPanelView>>,
     mcp_panel: Option<Entity<McpPanelView>>,
     audit_panel: Option<Entity<AuditLogPanelView>>,
-    users_panel: Option<Entity<UserManagementPanelView>>,
-    access_panel: Option<Entity<AccessManagementPanelView>>,
     _app_state_sub: Subscription,
 }
 
@@ -257,8 +247,6 @@ impl ManagementDrawerView {
             data_search_panel: None,
             mcp_panel: None,
             audit_panel: None,
-            users_panel: None,
-            access_panel: None,
             _app_state_sub,
         }
     }
@@ -379,7 +367,9 @@ impl ManagementDrawerView {
                 .into_any_element(),
             ManagementSection::TableRelations => self
                 .table_relations_panel
-                .get_or_insert_with(|| cx.new(|cx| TableRelationsPanelView::new(services, app_state, cx)))
+                .get_or_insert_with(|| {
+                    cx.new(|cx| TableRelationsPanelView::new(services, app_state, window, cx))
+                })
                 .clone()
                 .into_any_element(),
             ManagementSection::DataSearch => self
@@ -396,24 +386,10 @@ impl ManagementDrawerView {
                 })
                 .clone()
                 .into_any_element(),
-            ManagementSection::Audit => self
+            ManagementSection::Audit | ManagementSection::Users | ManagementSection::Access => self
                 .audit_panel
                 .get_or_insert_with(|| {
                     cx.new(|cx| AuditLogPanelView::new(services, app_state, window, cx))
-                })
-                .clone()
-                .into_any_element(),
-            ManagementSection::Users => self
-                .users_panel
-                .get_or_insert_with(|| {
-                    cx.new(|cx| UserManagementPanelView::new(services, app_state, window, cx))
-                })
-                .clone()
-                .into_any_element(),
-            ManagementSection::Access => self
-                .access_panel
-                .get_or_insert_with(|| {
-                    cx.new(|cx| AccessManagementPanelView::new(services, app_state, window, cx))
                 })
                 .clone()
                 .into_any_element(),
@@ -423,7 +399,7 @@ impl ManagementDrawerView {
 
 impl Render for ManagementDrawerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (section, tokens, active_conn_id, active_conn_name) = {
+        let (raw_section, tokens, active_conn_id, active_conn_name) = {
             let st = self.app_state.read(cx);
             (
                 st.management_section,
@@ -431,6 +407,10 @@ impl Render for ManagementDrawerView {
                 st.active_connection_id,
                 st.active_connection().map(|c| c.name.clone()),
             )
+        };
+        let section = match raw_section {
+            ManagementSection::Users | ManagementSection::Access => ManagementSection::Audit,
+            other => other,
         };
         self.invalidate_connection_scoped_panels(active_conn_id);
 
@@ -747,7 +727,7 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn nav_groups_cover_exact_18_sections_across_4_groups() {
+    fn nav_groups_cover_exact_16_desktop_sections_without_users_or_access() {
         assert_eq!(MANAGEMENT_NAV_GROUPS.len(), 4);
         let mut seen = HashSet::new();
         for g in MANAGEMENT_NAV_GROUPS {
@@ -759,7 +739,9 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen.len(), 18);
+        assert_eq!(seen.len(), 16);
+        assert!(!seen.contains(&ManagementSection::Users));
+        assert!(!seen.contains(&ManagementSection::Access));
     }
 
     #[test]

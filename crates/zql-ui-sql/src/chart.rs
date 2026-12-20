@@ -1,11 +1,15 @@
 use gpui_kit::{
-    Bounds, Context, Entity, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    PathBuilder, Pixels, Render, SharedString, Styled as _, Subscription, Window,
+    Bounds, Context, Entity, InteractiveElement as _, IntoElement, MouseButton, MouseMoveEvent,
+    ParentElement as _, PathBuilder, Pixels, Point, Render, SharedString, Styled as _, Subscription,
+    Window,
     assets::IconName,
     canvas,
     component::Icon,
     div, fill, point, px, size,
 };
+use std::cell::Cell;
+use std::f32::consts::TAU;
+use std::rc::Rc;
 use zql_core::{
     ChartType, SqlResult,
     chart_model::{
@@ -15,7 +19,159 @@ use zql_core::{
     },
 };
 use zql_ui_shell::{AppState, FONT_XS, PanelEmpty, ThemeTokens};
-use std::f32::consts::TAU;
+
+/// Hovered data point tooltip info computed from chart canvas hit-testing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChartHoverTooltip {
+    pub category: String,
+    pub series_label: String,
+    pub value: f64,
+    pub percent: Option<f64>,
+    pub color_hex: u32,
+    pub local_x: f32,
+    pub local_y: f32,
+}
+
+/// Pure hit-testing helper for Bar, Line, and Pie charts given canvas bounds and mouse position.
+pub fn hit_test_chart(
+    bounds: Bounds<Pixels>,
+    mouse: Point<Pixels>,
+    model: &ChartModel,
+    palette: &[u32; 8],
+) -> Option<ChartHoverTooltip> {
+    let ox: f32 = bounds.origin.x.into();
+    let oy: f32 = bounds.origin.y.into();
+    let w: f32 = bounds.size.width.into();
+    let h: f32 = bounds.size.height.into();
+    let mx: f32 = mouse.x.into();
+    let my: f32 = mouse.y.into();
+    if mx < ox || mx > ox + w || my < oy || my > oy + h || w < 40.0 || h < 40.0 {
+        return None;
+    }
+    let lx = mx - ox;
+    let ly = my - oy;
+
+    match model.chart_type {
+        ChartType::Pie => {
+            let series = model.series.first()?;
+            let values: Vec<f64> = series
+                .values
+                .iter()
+                .map(|v| v.unwrap_or(0.0).max(0.0))
+                .collect();
+            let total: f64 = values.iter().sum();
+            if total <= 0.0 {
+                return None;
+            }
+            let cx = w * 0.5;
+            let cy = h * 0.5;
+            let radius = (w.min(h) * 0.42).max(16.0);
+            let dx = lx - cx;
+            let dy = ly - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist > radius {
+                return None;
+            }
+            let mut angle = dy.atan2(dx) + TAU * 0.25;
+            if angle < 0.0 {
+                angle += TAU;
+            }
+            let mut acc = 0.0f32;
+            for (ix, &val) in values.iter().enumerate() {
+                if val <= 0.0 {
+                    continue;
+                }
+                let sweep = ((val / total) as f32) * TAU;
+                if angle >= acc && angle <= acc + sweep {
+                    return Some(ChartHoverTooltip {
+                        category: model.categories.get(ix).cloned().unwrap_or_default(),
+                        series_label: series.label.clone(),
+                        value: val,
+                        percent: Some((val / total) * 100.0),
+                        color_hex: palette[ix % palette.len()],
+                        local_x: lx,
+                        local_y: ly,
+                    });
+                }
+                acc += sweep;
+            }
+            None
+        }
+        ChartType::Bar => {
+            let pad_l = 24.0;
+            let pad_r = 16.0;
+            let plot_w = (w - pad_l - pad_r).max(10.0);
+            let cat_count = model.categories.len();
+            let series_count = model.series.len();
+            if cat_count == 0 || series_count == 0 || lx < pad_l || lx > pad_l + plot_w {
+                return None;
+            }
+            let group_w = plot_w / cat_count as f32;
+            let c_ix = (((lx - pad_l) / group_w).floor() as usize).min(cat_count - 1);
+            let rel_in_group = (lx - pad_l) - c_ix as f32 * group_w;
+            let bar_gap = (group_w * 0.14).clamp(2.0, 12.0);
+            let bar_w = ((group_w - bar_gap * 2.0) / series_count as f32).max(2.0);
+            let s_ix = (((rel_in_group - bar_gap) / bar_w).floor().max(0.0) as usize)
+                .min(series_count - 1);
+            let series = model.series.get(s_ix)?;
+            let val = series.values.get(c_ix).and_then(|v| *v)?;
+            Some(ChartHoverTooltip {
+                category: model.categories.get(c_ix).cloned().unwrap_or_default(),
+                series_label: series.label.clone(),
+                value: val,
+                percent: None,
+                color_hex: palette[series.slot % palette.len()],
+                local_x: lx,
+                local_y: ly,
+            })
+        }
+        ChartType::Line => {
+            let pad_l = 24.0;
+            let pad_r = 16.0;
+            let pad_t = 12.0;
+            let pad_b = 18.0;
+            let plot_w = (w - pad_l - pad_r).max(10.0);
+            let plot_h = (h - pad_t - pad_b).max(10.0);
+            let cat_count = model.categories.len();
+            if cat_count == 0 || lx < pad_l - 8.0 || lx > pad_l + plot_w + 8.0 {
+                return None;
+            }
+            let y_min = model.min;
+            let y_max = model.max;
+            let span = (y_max - y_min).max(1e-6);
+            let c_ix = if cat_count <= 1 {
+                0
+            } else {
+                let t = ((lx - pad_l) / plot_w).clamp(0.0, 1.0);
+                ((t * (cat_count - 1) as f32).round() as usize).min(cat_count - 1)
+            };
+            // Pick closest series point vertically at c_ix
+            let mut best: Option<(f32, ChartHoverTooltip)> = None;
+            for series in &model.series {
+                let Some(val) = series.values.get(c_ix).and_then(|v| *v) else {
+                    continue;
+                };
+                let py = pad_t + plot_h * (((y_max - val) / span) as f32).clamp(0.0, 1.0);
+                let dy = (ly - py).abs();
+                if best.as_ref().is_none_or(|(d, _)| dy < *d) {
+                    best = Some((
+                        dy,
+                        ChartHoverTooltip {
+                            category: model.categories.get(c_ix).cloned().unwrap_or_default(),
+                            series_label: series.label.clone(),
+                            value: val,
+                            percent: None,
+                            color_hex: palette[series.slot % palette.len()],
+                            local_x: lx,
+                            local_y: ly,
+                        },
+                    ));
+                }
+            }
+            best.map(|(_, tip)| tip)
+        }
+    }
+}
 
 /// Pure GPUI Canvas-rendered Result Chart (Bar / Line / Pie) operating strictly on the
 /// currently loaded result batch (never re-queries DB), powered by `zql_core::chart_model`.
@@ -23,6 +179,8 @@ pub struct ResultChartView {
     app_state: Entity<AppState>,
     result: Option<SqlResult>,
     config: Option<ChartConfig>,
+    canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    hovered_tip: Option<ChartHoverTooltip>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -33,6 +191,8 @@ impl ResultChartView {
             app_state,
             result: None,
             config: None,
+            canvas_bounds: Rc::new(Cell::new(None)),
+            hovered_tip: None,
             _subscriptions: vec![obs],
         }
     }
@@ -42,6 +202,7 @@ impl ResultChartView {
             .as_ref()
             .and_then(|r| suggest_chart_config(&r.columns, &r.rows));
         self.result = result;
+        self.hovered_tip = None;
         cx.notify();
     }
 
@@ -140,14 +301,14 @@ impl Render for ResultChartView {
                 .child(label)
         });
 
-        // Category column pills (including __row_number__)
+        // Category column pills (all available columns + __row_number__, no arbitrary truncation)
         let mut cat_options: Vec<(String, String)> = cols
             .category_columns
             .iter()
             .map(|c| (c.key.clone(), c.label.clone()))
             .collect();
         cat_options.push((ROW_NUMBER_CATEGORY.to_string(), "行号".to_string()));
-        let cat_pills = cat_options.into_iter().take(6).map(|(key, label)| {
+        let cat_pills = cat_options.into_iter().map(|(key, label)| {
             let active = cfg.category_key == key;
             let key_click = key.clone();
             div()
@@ -248,6 +409,7 @@ impl Render for ResultChartView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(4.0))
                     .child(
@@ -311,16 +473,87 @@ impl Render for ResultChartView {
         });
 
         let model_for_paint = model.clone();
+        let model_for_hover = model.clone();
         let grid_color = ThemeTokens::color(tokens.border_subtle);
         let axis_color = ThemeTokens::color(tokens.border);
+        let bounds_slot = self.canvas_bounds.clone();
 
         let chart_canvas = canvas(
             |_bounds, _window, _cx| {},
             move |bounds, _, window, _cx| {
-                paint_chart(bounds, &model_for_paint, &palette, grid_color, axis_color, window);
+                bounds_slot.set(Some(bounds));
+                paint_chart(
+                    bounds,
+                    &model_for_paint,
+                    &palette,
+                    grid_color,
+                    axis_color,
+                    window,
+                );
             },
         )
         .size_full();
+
+        let hover_tooltip = self.hovered_tip.as_ref().map(|tip| {
+            let val_str = match tip.percent {
+                Some(pct) => format!("{:.2} ({pct:.1}%)", tip.value),
+                None => {
+                    if tip.value.fract().abs() < 1e-6 {
+                        format!("{:.0}", tip.value)
+                    } else {
+                        format!("{:.2}", tip.value)
+                    }
+                }
+            };
+            let tip_left = (tip.local_x + 14.0).max(8.0);
+            let tip_top = (tip.local_y - 36.0).max(8.0);
+            div()
+                .absolute()
+                .left(px(tip_left))
+                .top(px(tip_top))
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(ThemeTokens::radius_md())
+                .bg(ThemeTokens::color(tokens.surface_raised))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border))
+                .shadow_md()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(FONT_XS))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(ThemeTokens::color(tokens.text))
+                        .child(tip.category.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(FONT_XS))
+                        .child(
+                            div()
+                                .w(px(7.0))
+                                .h(px(7.0))
+                                .rounded(px(2.0))
+                                .bg(ThemeTokens::color(tip.color_hex)),
+                        )
+                        .child(
+                            div()
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(format!("{}:", tip.series_label)),
+                        )
+                        .child(
+                            div()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(tokens.text))
+                                .child(val_str),
+                        ),
+                )
+        });
 
         // Bottom legend + tick summary
         let ticks = nice_ticks(model.min, model.max, 5);
@@ -413,11 +646,24 @@ impl Render for ResultChartView {
             .children(notices_bar)
             .child(
                 div()
+                    .id("chart-canvas-host")
+                    .relative()
                     .flex_1()
                     .min_h(px(160.0))
                     .w_full()
                     .p(px(8.0))
-                    .child(chart_canvas),
+                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                        let next = this
+                            .canvas_bounds
+                            .get()
+                            .and_then(|b| hit_test_chart(b, ev.position, &model_for_hover, &palette));
+                        if next != this.hovered_tip {
+                            this.hovered_tip = next;
+                            cx.notify();
+                        }
+                    }))
+                    .child(chart_canvas)
+                    .children(hover_tooltip),
             )
             .child(legend)
             .into_any_element()

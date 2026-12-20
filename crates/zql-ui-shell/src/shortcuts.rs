@@ -4,7 +4,12 @@ gpui_kit::actions!(
     zql_shell,
     [
         ExecuteSql,
+        ExecuteScript,
         FormatSql,
+        GoToDefinition,
+        TriggerCompletion,
+        TableUndo,
+        TableRedo,
         ToggleExplorer,
         OpenObjectSearch,
         OpenCommandPalette,
@@ -31,7 +36,12 @@ pub fn register_keybindings(cx: &mut App) {
     #[cfg(target_os = "macos")]
     let bindings = [
         KeyBinding::new("cmd-enter", ExecuteSql, None),
+        KeyBinding::new("cmd-shift-enter", ExecuteScript, None),
         KeyBinding::new("cmd-shift-f", FormatSql, None),
+        KeyBinding::new("f12", GoToDefinition, None),
+        KeyBinding::new("ctrl-space", TriggerCompletion, None),
+        KeyBinding::new("cmd-z", TableUndo, Some("EditableTable")),
+        KeyBinding::new("cmd-shift-z", TableRedo, Some("EditableTable")),
         KeyBinding::new("cmd-b", ToggleExplorer, None),
         KeyBinding::new("cmd-p", OpenObjectSearch, None),
         KeyBinding::new("cmd-k", OpenCommandPalette, None),
@@ -53,7 +63,13 @@ pub fn register_keybindings(cx: &mut App) {
     #[cfg(not(target_os = "macos"))]
     let bindings = [
         KeyBinding::new("ctrl-enter", ExecuteSql, None),
+        KeyBinding::new("ctrl-shift-enter", ExecuteScript, None),
         KeyBinding::new("ctrl-shift-f", FormatSql, None),
+        KeyBinding::new("f12", GoToDefinition, None),
+        KeyBinding::new("ctrl-space", TriggerCompletion, None),
+        KeyBinding::new("ctrl-z", TableUndo, Some("EditableTable")),
+        KeyBinding::new("ctrl-shift-z", TableRedo, Some("EditableTable")),
+        KeyBinding::new("ctrl-y", TableRedo, Some("EditableTable")),
         KeyBinding::new("ctrl-b", ToggleExplorer, None),
         KeyBinding::new("ctrl-p", OpenObjectSearch, None),
         KeyBinding::new("ctrl-k", OpenCommandPalette, None),

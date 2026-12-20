@@ -20,8 +20,8 @@ pub use editable_table::{
     EditableTableView, PendingInsertRow, RowKey, SMALL_IMPORT_STAGE_LIMIT_BYTES, StagedEditStore,
     build_fk_navigation_query, find_foreign_key_for_column, format_cell_copy,
     format_row_insert_sql, format_row_text, is_oracle_empty_string_dialect,
-    parse_inline_edit_value, parse_small_csv_for_staging, parse_small_json_for_staging,
-    render_conflict_resolution_modal,
+    parse_and_validate_inline_edit, parse_inline_edit_value, parse_small_csv_for_staging,
+    parse_small_json_for_staging, render_conflict_resolution_modal, validate_cell_value,
 };
 pub use er_diagram::{
     ErDiagramView, ErEdgeStyle, ErViewport, MAX_ZOOM, MIN_ZOOM, connected_table_set,

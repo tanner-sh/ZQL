@@ -139,10 +139,7 @@ impl Render for ActivityRailView {
         let is_security_mgmt = is_mgmt_tab
             && matches!(
                 mgmt_section,
-                ManagementSection::Mcp
-                    | ManagementSection::Audit
-                    | ManagementSection::Users
-                    | ManagementSection::Access
+                ManagementSection::Mcp | ManagementSection::Audit
             );
 
         let rail_sep = || {
@@ -280,7 +277,7 @@ impl Render for ActivityRailView {
             .child(Self::rail_button(
                 "rail-mgmt-security",
                 IconName::ShieldCheck,
-                "MCP、审计与权限治理",
+                "MCP 与审计日志",
                 is_security_mgmt,
                 None,
                 &tokens,

@@ -24,63 +24,205 @@ use zql_core::command_palette::{
 use zql_core::ManagementSection;
 use zql_store::ObjectRef;
 
-/// Build the default workbench command catalog for `CommandPaletteModal`.
+/// Shortcut reference item rendered in the Command Palette's Shortcuts Guide view.
+#[derive(Clone, Copy, Debug)]
+pub struct ShortcutGuideEntry {
+    pub category: &'static str,
+    pub label: &'static str,
+    pub keys: &'static str,
+}
+
+pub const SHORTCUT_GUIDE_ENTRIES: &[ShortcutGuideEntry] = &[
+    ShortcutGuideEntry { category: "SQL 编辑器", label: "执行选中文本或光标所在语句", keys: "⌘↵ / Ctrl+↵" },
+    ShortcutGuideEntry { category: "SQL 编辑器", label: "执行整个 SQL 脚本", keys: "⌘⇧↵ / Ctrl+Shift+↵" },
+    ShortcutGuideEntry { category: "SQL 编辑器", label: "格式化当前 SQL", keys: "⌘⇧F / Ctrl+Shift+F" },
+    ShortcutGuideEntry { category: "SQL 编辑器", label: "触发智能补全浮层", keys: "Ctrl+Space" },
+    ShortcutGuideEntry { category: "SQL 编辑器", label: "跳转到光标处对象定义", keys: "F12" },
+    ShortcutGuideEntry { category: "SQL 编辑器", label: "保存 SQL 草稿 / 提交表编辑", keys: "⌘S / Ctrl+S" },
+    ShortcutGuideEntry { category: "表数据编辑", label: "撤销上一步暂存修改", keys: "⌘Z / Ctrl+Z" },
+    ShortcutGuideEntry { category: "表数据编辑", label: "重做暂存修改", keys: "⌘⇧Z / Ctrl+Shift+Z" },
+    ShortcutGuideEntry { category: "工作台导航", label: "打开命令面板 / 快捷键说明", keys: "⌘K / Ctrl+K" },
+    ShortcutGuideEntry { category: "工作台导航", label: "快速跳转数据库对象", keys: "⌘P / Ctrl+P" },
+    ShortcutGuideEntry { category: "工作台导航", label: "展开 / 收起左侧资源浏览器", keys: "⌘B / Ctrl+B" },
+    ShortcutGuideEntry { category: "工作台导航", label: "新建 SQL 查询标签页", keys: "Alt+N" },
+    ShortcutGuideEntry { category: "工作台导航", label: "切换至第 1~9 个标签页", keys: "Alt+1 ~ Alt+9" },
+    ShortcutGuideEntry { category: "工作台导航", label: "关闭当前标签页", keys: "⌘W / Ctrl+W" },
+    ShortcutGuideEntry { category: "工作台导航", label: "关闭顶层弹窗或补全浮层", keys: "Esc" },
+];
+
+/// Build the full desktop workbench command catalog for `CommandPaletteModal`.
+/// Note: Desktop mode is authless, so User Management / Access Control sections are intentionally omitted.
 pub fn default_workbench_commands(has_connection: bool) -> Vec<PaletteCommand> {
     let need_conn = (!has_connection).then(|| "请先选择数据库连接".to_string());
     vec![
+        // SQL 工作区
         PaletteCommand {
             id: "sql.new_tab".into(),
             title: "新建 SQL 查询标签页".into(),
             section: "SQL 工作区".into(),
-            keywords: Some("new query sql tab".into()),
+            keywords: Some("new query sql tab 新建查询".into()),
             hint: Some("Alt+N".into()),
             disabled_reason: need_conn.clone(),
         },
         PaletteCommand {
-            id: "sql.execute".into(),
-            title: "执行当前 SQL".into(),
+            id: "sql.new_cmd_window".into(),
+            title: "新建命令窗口".into(),
             section: "SQL 工作区".into(),
-            keywords: Some("run execute query".into()),
+            keywords: Some("command console window terminal 命令窗口".into()),
+            hint: None,
+            disabled_reason: need_conn.clone(),
+        },
+        PaletteCommand {
+            id: "sql.execute".into(),
+            title: "执行选中或光标所在当前语句".into(),
+            section: "SQL 工作区".into(),
+            keywords: Some("run execute current statement query 执行".into()),
             hint: Some("⌘↵".into()),
+            disabled_reason: need_conn.clone(),
+        },
+        PaletteCommand {
+            id: "sql.execute_script".into(),
+            title: "执行全部 SQL 脚本".into(),
+            section: "SQL 工作区".into(),
+            keywords: Some("run all script batch 全部脚本".into()),
+            hint: Some("⌘⇧↵".into()),
             disabled_reason: need_conn.clone(),
         },
         PaletteCommand {
             id: "sql.format".into(),
             title: "格式化 SQL".into(),
             section: "SQL 工作区".into(),
-            keywords: Some("format beautify sql".into()),
+            keywords: Some("format beautify sql 格式化".into()),
             hint: Some("⌘⇧F".into()),
             disabled_reason: need_conn.clone(),
         },
         PaletteCommand {
+            id: "sql.explain".into(),
+            title: "查看执行计划 (EXPLAIN)".into(),
+            section: "SQL 工作区".into(),
+            keywords: Some("explain plan analyze 执行计划".into()),
+            hint: None,
+            disabled_reason: need_conn.clone(),
+        },
+        PaletteCommand {
+            id: "sql.goto_def".into(),
+            title: "跳转到光标处对象定义".into(),
+            section: "SQL 工作区".into(),
+            keywords: Some("goto definition jump table 跳转定义".into()),
+            hint: Some("F12".into()),
+            disabled_reason: need_conn.clone(),
+        },
+        PaletteCommand {
+            id: "sql.history".into(),
+            title: "打开 SQL 执行历史与统计".into(),
+            section: "SQL 工作区".into(),
+            keywords: Some("history stats 历史统计".into()),
+            hint: None,
+            disabled_reason: need_conn.clone(),
+        },
+        PaletteCommand {
+            id: "sql.snippets".into(),
+            title: "打开 SQL 片段库".into(),
+            section: "SQL 工作区".into(),
+            keywords: Some("snippets templates 片段模板".into()),
+            hint: None,
+            disabled_reason: need_conn.clone(),
+        },
+        PaletteCommand {
+            id: "sql.files".into(),
+            title: "执行本地大 SQL 文件".into(),
+            section: "SQL 工作区".into(),
+            keywords: Some("sql file stream import 大文件".into()),
+            hint: None,
+            disabled_reason: need_conn.clone(),
+        },
+        PaletteCommand {
+            id: "sql.tx.begin".into(),
+            title: "开始手动事务 (BEGIN)".into(),
+            section: "SQL 事务".into(),
+            keywords: Some("transaction begin manual 手动事务".into()),
+            hint: None,
+            disabled_reason: need_conn.clone(),
+        },
+        PaletteCommand {
+            id: "sql.tx.commit".into(),
+            title: "提交当前手动事务 (COMMIT)".into(),
+            section: "SQL 事务".into(),
+            keywords: Some("transaction commit 提交事务".into()),
+            hint: None,
+            disabled_reason: need_conn.clone(),
+        },
+        PaletteCommand {
+            id: "sql.tx.rollback".into(),
+            title: "回滚当前手动事务 (ROLLBACK)".into(),
+            section: "SQL 事务".into(),
+            keywords: Some("transaction rollback 回滚事务".into()),
+            hint: None,
+            disabled_reason: need_conn.clone(),
+        },
+        // 导航与视图
+        PaletteCommand {
             id: "view.object_search".into(),
             title: "快速跳转数据库对象".into(),
-            section: "导航".into(),
-            keywords: Some("search table view object".into()),
+            section: "导航与视图".into(),
+            keywords: Some("search table view object 对象检索".into()),
             hint: Some("⌘P".into()),
             disabled_reason: need_conn.clone(),
         },
         PaletteCommand {
             id: "view.toggle_explorer".into(),
-            title: "切换资源浏览器".into(),
-            section: "导航".into(),
-            keywords: Some("sidebar explorer tree".into()),
+            title: "切换左侧资源浏览器".into(),
+            section: "导航与视图".into(),
+            keywords: Some("sidebar explorer tree 侧栏".into()),
             hint: Some("⌘B".into()),
+            disabled_reason: None,
+        },
+        PaletteCommand {
+            id: "view.refresh_metadata".into(),
+            title: "刷新当前连接元数据".into(),
+            section: "导航与视图".into(),
+            keywords: Some("refresh reload catalog metadata 刷新元数据".into()),
+            hint: None,
+            disabled_reason: need_conn.clone(),
+        },
+        PaletteCommand {
+            id: "view.reopen_closed_tab".into(),
+            title: "找回最近关闭的标签页".into(),
+            section: "导航与视图".into(),
+            keywords: Some("reopen closed tab restore 恢复标签".into()),
+            hint: None,
+            disabled_reason: None,
+        },
+        PaletteCommand {
+            id: "view.error_center".into(),
+            title: "打开错误中心".into(),
+            section: "导航与视图".into(),
+            keywords: Some("errors logs diagnostics 错误中心".into()),
+            hint: None,
             disabled_reason: None,
         },
         PaletteCommand {
             id: "view.toggle_theme".into(),
             title: "切换浅色 / 深色主题".into(),
-            section: "外观".into(),
-            keywords: Some("theme light dark".into()),
+            section: "导航与视图".into(),
+            keywords: Some("theme light dark 主题".into()),
             hint: None,
             disabled_reason: None,
         },
         PaletteCommand {
+            id: "view.shortcuts".into(),
+            title: "查看快捷键说明书".into(),
+            section: "导航与视图".into(),
+            keywords: Some("shortcuts keybindings help 快捷键".into()),
+            hint: Some("?".into()),
+            disabled_reason: None,
+        },
+        // 桌面管理中心（全部 16 个桌面分区，不含用户管理/访问控制）
+        PaletteCommand {
             id: "mgmt.connections".into(),
-            title: "管理数据库连接".into(),
+            title: "连接管理".into(),
             section: "管理中心".into(),
-            keywords: Some("connections ssh pool".into()),
+            keywords: Some("connections ssh driver 连接管理".into()),
             hint: None,
             disabled_reason: None,
         },
@@ -88,7 +230,79 @@ pub fn default_workbench_commands(has_connection: bool) -> Vec<PaletteCommand> {
             id: "mgmt.backups".into(),
             title: "备份与恢复中心".into(),
             section: "管理中心".into(),
-            keywords: Some("backup restore dump".into()),
+            keywords: Some("backup restore dump sftp ftp smb nfs 备份恢复".into()),
+            hint: None,
+            disabled_reason: need_conn.clone(),
+        },
+        PaletteCommand {
+            id: "mgmt.sessions".into(),
+            title: "活动会话与锁链分析".into(),
+            section: "管理中心".into(),
+            keywords: Some("sessions locks deadlock kill 活动会话".into()),
+            hint: None,
+            disabled_reason: need_conn.clone(),
+        },
+        PaletteCommand {
+            id: "mgmt.server_info".into(),
+            title: "服务器信息与能力诊断".into(),
+            section: "管理中心".into(),
+            keywords: Some("server info version capabilities 服务器信息".into()),
+            hint: None,
+            disabled_reason: need_conn.clone(),
+        },
+        PaletteCommand {
+            id: "mgmt.pool".into(),
+            title: "连接池监控与配置".into(),
+            section: "管理中心".into(),
+            keywords: Some("pool idle active connections 连接池".into()),
+            hint: None,
+            disabled_reason: None,
+        },
+        PaletteCommand {
+            id: "mgmt.schema_diff".into(),
+            title: "结构对比 (Schema Diff)".into(),
+            section: "管理中心".into(),
+            keywords: Some("schema diff ddl compare 结构对比".into()),
+            hint: None,
+            disabled_reason: None,
+        },
+        PaletteCommand {
+            id: "mgmt.schema_snapshots".into(),
+            title: "结构快照与漂移".into(),
+            section: "管理中心".into(),
+            keywords: Some("schema snapshot drift timeline 结构快照".into()),
+            hint: None,
+            disabled_reason: need_conn.clone(),
+        },
+        PaletteCommand {
+            id: "mgmt.data_diff".into(),
+            title: "数据对比 (Data Diff)".into(),
+            section: "管理中心".into(),
+            keywords: Some("data diff row compare pk hash 数据对比".into()),
+            hint: None,
+            disabled_reason: None,
+        },
+        PaletteCommand {
+            id: "mgmt.schema_export".into(),
+            title: "Schema 批量导出".into(),
+            section: "管理中心".into(),
+            keywords: Some("schema export ddl topo 批量导出".into()),
+            hint: None,
+            disabled_reason: need_conn.clone(),
+        },
+        PaletteCommand {
+            id: "mgmt.scheduled_exports".into(),
+            title: "定时查询导出".into(),
+            section: "管理中心".into(),
+            keywords: Some("scheduled exports cron csv xlsx 定时导出".into()),
+            hint: None,
+            disabled_reason: need_conn.clone(),
+        },
+        PaletteCommand {
+            id: "mgmt.data_transfer".into(),
+            title: "跨连接数据传输".into(),
+            section: "管理中心".into(),
+            keywords: Some("data transfer cross connection 跨连接传输".into()),
             hint: None,
             disabled_reason: None,
         },
@@ -96,23 +310,31 @@ pub fn default_workbench_commands(has_connection: bool) -> Vec<PaletteCommand> {
             id: "mgmt.migration".into(),
             title: "异构数据库迁移".into(),
             section: "管理中心".into(),
-            keywords: Some("migration zqlpkg transfer".into()),
+            keywords: Some("migration zqlpkg transfer 异构迁移".into()),
             hint: None,
             disabled_reason: None,
         },
         PaletteCommand {
-            id: "mgmt.sessions".into(),
-            title: "活跃会话与锁链分析".into(),
+            id: "mgmt.table_relations".into(),
+            title: "表关系管理 (智能 JOIN)".into(),
             section: "管理中心".into(),
-            keywords: Some("sessions locks deadlock".into()),
+            keywords: Some("table relations join foreign key 表关系".into()),
+            hint: None,
+            disabled_reason: need_conn.clone(),
+        },
+        PaletteCommand {
+            id: "mgmt.data_search".into(),
+            title: "全库数据检索".into(),
+            section: "管理中心".into(),
+            keywords: Some("data search full database 全库检索".into()),
             hint: None,
             disabled_reason: need_conn.clone(),
         },
         PaletteCommand {
             id: "mgmt.mcp".into(),
-            title: "MCP 服务与 Agent 权限".into(),
+            title: "MCP Server 与 Agent 权限".into(),
             section: "管理中心".into(),
-            keywords: Some("mcp ai agent token".into()),
+            keywords: Some("mcp ai agent token 外部集成".into()),
             hint: None,
             disabled_reason: None,
         },
@@ -120,18 +342,20 @@ pub fn default_workbench_commands(has_connection: bool) -> Vec<PaletteCommand> {
             id: "mgmt.audit".into(),
             title: "审计日志与哈希链校验".into(),
             section: "管理中心".into(),
-            keywords: Some("audit log chain verify".into()),
+            keywords: Some("audit log chain verify 审计日志".into()),
             hint: None,
             disabled_reason: None,
         },
     ]
 }
 
-/// Command Palette (`Ctrl/Cmd+K`) backed by `zql_core::command_palette` scoring & grouping.
+/// Command Palette (`Ctrl/Cmd+K`) backed by `zql_core::command_palette` scoring & grouping,
+/// with dynamic connection switching and an inline Keyboard Shortcuts Guide tab.
 pub struct CommandPaletteModal {
     app_state: Entity<AppState>,
     query_input: Entity<InputState>,
     selected_idx: Option<usize>,
+    show_shortcuts_guide: bool,
     was_open: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -142,7 +366,7 @@ impl CommandPaletteModal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let query_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入命令名称或关键词..."));
+        let query_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入命令名称、连接名或关键词..."));
         let input_sub = cx.subscribe_in(&query_input, window, |this, _, ev: &InputEvent, window, cx| {
             match ev {
                 InputEvent::Change => {
@@ -160,20 +384,49 @@ impl CommandPaletteModal {
             app_state,
             query_input,
             selected_idx: Some(0),
+            show_shortcuts_guide: false,
             was_open: false,
             _subscriptions: vec![input_sub, app_obs],
         }
     }
 
+    fn all_commands(&self, cx: &Context<Self>) -> Vec<PaletteCommand> {
+        let state = self.app_state.read(cx);
+        let mut cmds = default_workbench_commands(state.active_connection_id.is_some());
+        // Update dynamic disabled reason for reopen_closed_tab
+        if state.closed_tabs.is_empty()
+            && let Some(cmd) = cmds.iter_mut().find(|c| c.id == "view.reopen_closed_tab")
+        {
+            cmd.disabled_reason = Some("暂无最近关闭的标签页".into());
+        }
+        // Append dynamic connection-switch entries
+        for conn in state.sorted_connections() {
+            let is_active = state.active_connection_id == Some(conn.id);
+            cmds.push(PaletteCommand {
+                id: format!("conn.switch.{}", conn.id),
+                title: format!(
+                    "切换连接：{} ({})",
+                    conn.name,
+                    conn.db_type.label()
+                ),
+                section: "切换连接".into(),
+                keywords: Some(format!("switch connection {} {}", conn.name, conn.db_type.code())),
+                hint: is_active.then(|| "当前".into()),
+                disabled_reason: None,
+            });
+        }
+        cmds
+    }
+
     fn filtered(&self, cx: &Context<Self>) -> Vec<ScoredCommand> {
         let state = self.app_state.read(cx);
-        let cmds = default_workbench_commands(state.active_connection_id.is_some());
+        let cmds = self.all_commands(cx);
         let q = self.query_input.read(cx).value();
         filter_commands(&cmds, q.as_ref(), &state.recent_commands)
     }
 
     fn execute_selected(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.app_state.read(cx).command_palette_open {
+        if !self.app_state.read(cx).command_palette_open || self.show_shortcuts_guide {
             return;
         }
         let items = self.filtered(cx);
@@ -186,10 +439,21 @@ impl CommandPaletteModal {
     }
 
     fn run_command(&mut self, cmd_id: &str, cx: &mut Context<Self>) {
+        if cmd_id == "view.shortcuts" {
+            self.show_shortcuts_guide = true;
+            cx.notify();
+            return;
+        }
         let id = cmd_id.to_string();
         self.app_state.update(cx, |s, cx| {
             s.command_palette_open = false;
             s.record_recent_command(id.clone(), cx);
+            if let Some(raw_cid) = id.strip_prefix("conn.switch.")
+                && let Ok(cid) = raw_cid.parse::<i64>()
+            {
+                s.select_connection(cid, cx);
+                return;
+            }
             match id.as_str() {
                 "sql.new_tab" => {
                     if let Some(cid) = s.active_connection_id {
@@ -199,10 +463,29 @@ impl CommandPaletteModal {
                 "view.object_search" => s.open_object_search(cx),
                 "view.toggle_explorer" => s.toggle_explorer(cx),
                 "view.toggle_theme" => s.toggle_theme(cx),
+                "view.error_center" => {
+                    s.error_center_open = true;
+                    cx.notify();
+                }
+                "view.reopen_closed_tab" => {
+                    s.reopen_closed_tab(0, cx);
+                }
                 "mgmt.connections" => s.open_management(ManagementSection::Connections, cx),
                 "mgmt.backups" => s.open_management(ManagementSection::Backups, cx),
-                "mgmt.migration" => s.open_management(ManagementSection::DatabaseMigration, cx),
                 "mgmt.sessions" => s.open_management(ManagementSection::Sessions, cx),
+                "mgmt.server_info" => s.open_management(ManagementSection::ServerInfo, cx),
+                "mgmt.pool" => s.open_management(ManagementSection::Pool, cx),
+                "mgmt.schema_diff" => s.open_management(ManagementSection::SchemaDiff, cx),
+                "mgmt.schema_snapshots" => s.open_management(ManagementSection::SchemaSnapshots, cx),
+                "mgmt.data_diff" => s.open_management(ManagementSection::DataDiff, cx),
+                "mgmt.schema_export" => s.open_management(ManagementSection::SchemaExport, cx),
+                "mgmt.scheduled_exports" => {
+                    s.open_management(ManagementSection::ScheduledExports, cx)
+                }
+                "mgmt.data_transfer" => s.open_management(ManagementSection::DataTransfer, cx),
+                "mgmt.migration" => s.open_management(ManagementSection::DatabaseMigration, cx),
+                "mgmt.table_relations" => s.open_management(ManagementSection::TableRelations, cx),
+                "mgmt.data_search" => s.open_management(ManagementSection::DataSearch, cx),
                 "mgmt.mcp" => s.open_management(ManagementSection::Mcp, cx),
                 "mgmt.audit" => s.open_management(ManagementSection::Audit, cx),
                 _ => cx.emit(WorkbenchEvent::ExecuteCommand(id)),
@@ -211,10 +494,63 @@ impl CommandPaletteModal {
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
+        self.show_shortcuts_guide = false;
         self.app_state.update(cx, |s, cx| {
             s.command_palette_open = false;
             cx.notify();
         });
+    }
+
+    fn render_shortcuts_guide(&self, tokens: &ThemeTokens) -> gpui_kit::AnyElement {
+        let categories = ["SQL 编辑器", "表数据编辑", "工作台导航"];
+        let mut body = div().flex().flex_col().gap(px(8.0)).p(px(12.0));
+        for cat in categories {
+            let entries: Vec<&ShortcutGuideEntry> = SHORTCUT_GUIDE_ENTRIES
+                .iter()
+                .filter(|e| e.category == cat)
+                .collect();
+            if entries.is_empty() {
+                continue;
+            }
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .pb(px(3.0))
+                            .text_size(px(FONT_XS))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child(cat),
+                    )
+                    .children(entries.into_iter().map(|entry| {
+                        div()
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .rounded(ThemeTokens::radius_sm())
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text))
+                                    .child(entry.label),
+                            )
+                            .child(kbd_chip(entry.keys, tokens))
+                    })),
+            );
+        }
+        div()
+            .id("cmd-shortcuts-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .child(body)
+            .into_any_element()
     }
 }
 
@@ -234,6 +570,7 @@ impl Render for CommandPaletteModal {
         }
         if !self.was_open {
             self.was_open = true;
+            self.show_shortcuts_guide = false;
             self.selected_idx = Some(0);
             self.query_input.update(cx, |i, cx| {
                 i.set_value("", window, cx);
@@ -241,119 +578,124 @@ impl Render for CommandPaletteModal {
             });
         }
 
-        let scored = self.filtered(cx);
-        let groups = group_commands(&scored);
-        let selected_id = self
-            .selected_idx
-            .and_then(|ix| scored.get(ix))
-            .map(|s| s.command.id.clone());
-
-        let list_view = if scored.is_empty() {
-            PanelEmpty::render(IconName::Search, "未找到匹配命令", None, &tokens).into_any_element()
+        let content_view = if self.show_shortcuts_guide {
+            self.render_shortcuts_guide(&tokens)
         } else {
-            let mut body = div().flex().flex_col().gap(px(2.0)).py(px(4.0));
-            for grp in groups {
-                body = body.child(
-                    div()
-                        .px(px(12.0))
-                        .pt(px(6.0))
-                        .pb(px(2.0))
-                        .text_size(px(FONT_XS))
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child(grp.section),
-                );
-                for sc in grp.commands {
-                    let cmd = sc.command;
-                    let disabled = cmd.disabled_reason.is_some();
-                    let is_sel = selected_id.as_deref() == Some(cmd.id.as_str());
-                    let is_recent = recent_ids.iter().any(|r| r == &cmd.id);
-                    let cid = cmd.id.clone();
-                    let hover_bg = ThemeTokens::color(tokens.surface_hover);
+            let scored = self.filtered(cx);
+            let groups = group_commands(&scored);
+            let selected_id = self
+                .selected_idx
+                .and_then(|ix| scored.get(ix))
+                .map(|s| s.command.id.clone());
 
-                    let mut row = div()
-                        .id(SharedString::from(format!("palette-cmd-{}", cmd.id)))
-                        .relative()
-                        .h(px(30.0))
-                        .px(px(12.0))
-                        .bg(if is_sel && !disabled {
-                            ThemeTokens::color(tokens.surface_active)
-                        } else {
-                            ThemeTokens::color_alpha(0x000000, 0.0)
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .when(!disabled, |d| {
-                            d.cursor_pointer()
-                                .hover(move |s| s.bg(hover_bg))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.run_command(&cid, cx);
-                                    }),
-                                )
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .text_size(px(FONT_SM))
-                                        .text_color(ThemeTokens::color(if disabled {
-                                            tokens.text_muted
-                                        } else {
-                                            tokens.text
-                                        }))
-                                        .child(cmd.title),
-                                )
-                                .children(is_recent.then(|| {
-                                    div()
-                                        .px(px(4.0))
-                                        .py(px(1.0))
-                                        .rounded(ThemeTokens::radius_xs())
-                                        .bg(ThemeTokens::color(tokens.surface_subtle))
-                                        .text_size(px(FONT_XS))
-                                        .text_color(ThemeTokens::color(tokens.text_muted))
-                                        .child("最近")
-                                })),
-                        );
+            if scored.is_empty() {
+                PanelEmpty::render(IconName::Search, "未找到匹配命令", None, &tokens)
+                    .into_any_element()
+            } else {
+                let mut body = div().flex().flex_col().gap(px(2.0)).py(px(4.0));
+                for grp in groups {
+                    body = body.child(
+                        div()
+                            .px(px(12.0))
+                            .pt(px(6.0))
+                            .pb(px(2.0))
+                            .text_size(px(FONT_XS))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child(grp.section),
+                    );
+                    for sc in grp.commands {
+                        let cmd = sc.command;
+                        let disabled = cmd.disabled_reason.is_some();
+                        let is_sel = selected_id.as_deref() == Some(cmd.id.as_str());
+                        let is_recent = recent_ids.iter().any(|r| r == &cmd.id);
+                        let cid = cmd.id.clone();
+                        let hover_bg = ThemeTokens::color(tokens.surface_hover);
 
-                    if is_sel && !disabled {
-                        row = row.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top(px(3.0))
-                                .bottom(px(3.0))
-                                .w(px(2.0))
-                                .bg(ThemeTokens::color(tokens.primary)),
-                        );
+                        let mut row = div()
+                            .id(SharedString::from(format!("palette-cmd-{}", cmd.id)))
+                            .relative()
+                            .h(px(30.0))
+                            .px(px(12.0))
+                            .bg(if is_sel && !disabled {
+                                ThemeTokens::color(tokens.surface_active)
+                            } else {
+                                ThemeTokens::color_alpha(0x000000, 0.0)
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .when(!disabled, |d| {
+                                d.cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.run_command(&cid, cx);
+                                        }),
+                                    )
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .text_color(ThemeTokens::color(if disabled {
+                                                tokens.text_muted
+                                            } else {
+                                                tokens.text
+                                            }))
+                                            .child(cmd.title),
+                                    )
+                                    .children(is_recent.then(|| {
+                                        div()
+                                            .px(px(4.0))
+                                            .py(px(1.0))
+                                            .rounded(ThemeTokens::radius_xs())
+                                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                                            .text_size(px(FONT_XS))
+                                            .text_color(ThemeTokens::color(tokens.text_muted))
+                                            .child("最近")
+                                    })),
+                            );
+
+                        if is_sel && !disabled {
+                            row = row.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(3.0))
+                                    .bottom(px(3.0))
+                                    .w(px(2.0))
+                                    .bg(ThemeTokens::color(tokens.primary)),
+                            );
+                        }
+
+                        if let Some(reason) = cmd.disabled_reason {
+                            row = row.child(
+                                div()
+                                    .text_size(px(FONT_XS))
+                                    .text_color(ThemeTokens::color(tokens.warning))
+                                    .child(reason),
+                            );
+                        } else if let Some(hint) = cmd.hint {
+                            row = row.child(kbd_chip(hint, &tokens));
+                        }
+                        body = body.child(row);
                     }
-
-                    if let Some(reason) = cmd.disabled_reason {
-                        row = row.child(
-                            div()
-                                .text_size(px(FONT_XS))
-                                .text_color(ThemeTokens::color(tokens.warning))
-                                .child(reason),
-                        );
-                    } else if let Some(hint) = cmd.hint {
-                        row = row.child(kbd_chip(hint, &tokens));
-                    }
-                    body = body.child(row);
                 }
+                div()
+                    .id("cmd-palette-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .child(body)
+                    .into_any_element()
             }
-            div()
-                .id("cmd-palette-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scrollbar()
-                .child(body)
-                .into_any_element()
         };
 
         div()
@@ -425,9 +767,26 @@ impl Render for CommandPaletteModal {
                                         .cleanable(true),
                                 ),
                             )
+                            .child(
+                                Button::new("cmd-palette-toggle-shortcuts")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(if self.show_shortcuts_guide {
+                                        "返回命令"
+                                    } else {
+                                        "快捷键"
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.show_shortcuts_guide = !this.show_shortcuts_guide;
+                                        if !this.show_shortcuts_guide {
+                                            this.query_input.update(cx, |i, cx| i.focus(window, cx));
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
                             .child(kbd_chip("ESC", &tokens)),
                     )
-                    .child(list_view),
+                    .child(content_view),
             )
             .into_any_element()
     }

@@ -7,8 +7,8 @@ use gpui_kit::{
     component::{
         Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::{Input, InputEvent, InputState},
-        menu::{PopupMenu, PopupMenuItem},
+        input::{Editor, EditorState, Input, InputEvent, InputState},
+        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
         table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState},
     },
@@ -34,8 +34,82 @@ pub type RetryCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
 pub type PageCallback = Arc<dyn Fn(usize, TableQuery, &mut Window, &mut App) + Send + Sync>;
 pub type ExportCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
 pub type EditCellCallback = Rc<dyn Fn(usize, usize, &mut Window, &mut App)>;
+pub type ViewCellCallback = Rc<dyn Fn(usize, usize, &mut Window, &mut App)>;
 pub type PushdownChangeCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type PaneModeCallback = Rc<dyn Fn(ResultsPaneMode, &mut Window, &mut App)>;
+
+pub const RESULT_FILTER_OPERATORS: &[(FilterOperator, &str, bool)] = &[
+    (FilterOperator::Contains, "包含", true),
+    (FilterOperator::NotContains, "不包含", true),
+    (FilterOperator::Eq, "等于 (=)", true),
+    (FilterOperator::Ne, "不等于 (!=)", true),
+    (FilterOperator::Gt, "大于 (>)", true),
+    (FilterOperator::Gte, "大于等于 (>=)", true),
+    (FilterOperator::Lt, "小于 (<)", true),
+    (FilterOperator::Lte, "小于等于 (<=)", true),
+    (FilterOperator::StartsWith, "前缀匹配", true),
+    (FilterOperator::EndsWith, "后缀匹配", true),
+    (FilterOperator::IsNull, "为 NULL", false),
+    (FilterOperator::IsNotNull, "非 NULL", false),
+];
+
+pub fn filter_operator_label(op: FilterOperator) -> &'static str {
+    RESULT_FILTER_OPERATORS
+        .iter()
+        .find(|(o, _, _)| *o == op)
+        .map(|(_, l, _)| *l)
+        .unwrap_or("包含")
+}
+
+pub fn filter_operator_takes_value(op: FilterOperator) -> bool {
+    !matches!(op, FilterOperator::IsNull | FilterOperator::IsNotNull)
+}
+
+/// Evaluate a single per-column `TableFilterRule` locally against a `CellValue`.
+pub fn cell_matches_filter_rule(cell: &CellValue, rule: &TableFilterRule) -> bool {
+    match rule.operator {
+        FilterOperator::IsNull => cell.is_null(),
+        FilterOperator::IsNotNull => !cell.is_null(),
+        op => {
+            if cell.is_null() {
+                return false;
+            }
+            let raw_val = rule.value.as_deref().unwrap_or("");
+            let cell_str = cell.as_display_string();
+            let cell_low = cell_str.to_ascii_lowercase();
+            let target_low = raw_val.to_ascii_lowercase();
+            let cmp_num = || -> Option<std::cmp::Ordering> {
+                let a = cell_str.trim().parse::<f64>().ok()?;
+                let b = raw_val.trim().parse::<f64>().ok()?;
+                a.partial_cmp(&b)
+            };
+            match op {
+                FilterOperator::Contains => cell_low.contains(&target_low),
+                FilterOperator::NotContains => !cell_low.contains(&target_low),
+                FilterOperator::StartsWith => cell_low.starts_with(&target_low),
+                FilterOperator::EndsWith => cell_low.ends_with(&target_low),
+                FilterOperator::Eq => {
+                    cmp_num().is_some_and(|o| o == std::cmp::Ordering::Equal)
+                        || cell_low == target_low
+                }
+                FilterOperator::Ne => {
+                    cmp_num().map_or(cell_low != target_low, |o| o != std::cmp::Ordering::Equal)
+                }
+                FilterOperator::Gt => cmp_num().unwrap_or_else(|| cell_str.as_str().cmp(raw_val)) == std::cmp::Ordering::Greater,
+                FilterOperator::Gte => matches!(
+                    cmp_num().unwrap_or_else(|| cell_str.as_str().cmp(raw_val)),
+                    std::cmp::Ordering::Greater | std::cmp::Ordering::Equal
+                ),
+                FilterOperator::Lt => cmp_num().unwrap_or_else(|| cell_str.as_str().cmp(raw_val)) == std::cmp::Ordering::Less,
+                FilterOperator::Lte => matches!(
+                    cmp_num().unwrap_or_else(|| cell_str.as_str().cmp(raw_val)),
+                    std::cmp::Ordering::Less | std::cmp::Ordering::Equal
+                ),
+                _ => true,
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResultSubTab {
@@ -80,10 +154,13 @@ pub struct SqlResultTableDelegate {
     pub editable: bool,
     pub pending_edits: HashMap<(usize, usize), CellValue>,
     pub filter_text: String,
+    pub column_filters: Vec<TableFilterRule>,
+    pub column_filter_logic: FilterLogic,
     pub sort_col: Option<(usize, SortDirection)>,
     /// Last interacted cell in table coordinates `(visible_row_ix, table_col_ix)` where `table_col_ix >= 1` is a data column.
     pub active_cell: Option<(usize, usize)>,
     pub on_request_edit_cell: Option<EditCellCallback>,
+    pub on_request_view_cell: Option<ViewCellCallback>,
     pub on_pushdown_change: Option<PushdownChangeCallback>,
     pub tokens: ThemeTokens,
 }
@@ -100,9 +177,12 @@ impl SqlResultTableDelegate {
             editable: false,
             pending_edits: HashMap::new(),
             filter_text: String::new(),
+            column_filters: Vec::new(),
+            column_filter_logic: FilterLogic::And,
             sort_col: None,
             active_cell: None,
             on_request_edit_cell: None,
+            on_request_view_cell: None,
             on_pushdown_change: None,
             tokens,
         }
@@ -128,6 +208,7 @@ impl SqlResultTableDelegate {
         self.tokens = tokens;
         if !preserve_query {
             self.filter_text.clear();
+            self.column_filters.clear();
             self.sort_col = None;
             self.active_cell = None;
         }
@@ -144,23 +225,32 @@ impl SqlResultTableDelegate {
         self.pageable && !self.has_duplicate_column_names() && !self.columns.is_empty()
     }
 
-    /// Build a `TableQuery` representing the active sort and quick-filter state for server pushdown.
+    /// Build a `TableQuery` representing the active per-column filters (or quick-filter) and sort
+    /// state for server pushdown.
     pub fn build_pushdown_query(&self) -> TableQuery {
         let mut query = TableQuery {
-            filter_logic: FilterLogic::Or,
+            filter_logic: if !self.column_filters.is_empty() {
+                self.column_filter_logic
+            } else {
+                FilterLogic::Or
+            },
             filters: Vec::new(),
             sorts: Vec::new(),
         };
-        let kw = self.filter_text.trim();
-        if !kw.is_empty() {
-            for col in &self.columns {
-                query.filters.push(TableFilterRule {
-                    column: col.label.clone(),
-                    operator: FilterOperator::Contains,
-                    value: Some(kw.to_string()),
-                    second_value: None,
-                    values: Vec::new(),
-                });
+        if !self.column_filters.is_empty() {
+            query.filters.extend(self.column_filters.iter().cloned());
+        } else {
+            let kw = self.filter_text.trim();
+            if !kw.is_empty() {
+                for col in &self.columns {
+                    query.filters.push(TableFilterRule {
+                        column: col.label.clone(),
+                        operator: FilterOperator::Contains,
+                        value: Some(kw.to_string()),
+                        second_value: None,
+                        values: Vec::new(),
+                    });
+                }
             }
         }
         if let Some((col_ix, direction)) = self.sort_col
@@ -186,14 +276,41 @@ impl SqlResultTableDelegate {
 
     pub fn rebuild_visible(&mut self) {
         let kw = self.filter_text.trim().to_ascii_lowercase();
+        let col_idx_by_label: HashMap<String, usize> = self
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.label.to_ascii_lowercase(), i))
+            .collect();
+
         let mut indices: Vec<usize> = (0..self.all_rows.len())
             .filter(|&rix| {
-                if kw.is_empty() {
-                    return true;
+                let row = &self.all_rows[rix];
+                if !kw.is_empty()
+                    && !row
+                        .iter()
+                        .any(|c| c.as_display_string().to_ascii_lowercase().contains(&kw))
+                {
+                    return false;
                 }
-                self.all_rows[rix]
-                    .iter()
-                    .any(|c| c.as_display_string().to_ascii_lowercase().contains(&kw))
+                if !self.column_filters.is_empty() {
+                    let mut eval_rule = |rule: &TableFilterRule| {
+                        let Some(&ci) = col_idx_by_label.get(&rule.column.to_ascii_lowercase())
+                        else {
+                            return true;
+                        };
+                        let cell = row.get(ci).unwrap_or(&CellValue::Null);
+                        cell_matches_filter_rule(cell, rule)
+                    };
+                    let ok = match self.column_filter_logic {
+                        FilterLogic::And => self.column_filters.iter().all(&mut eval_rule),
+                        FilterLogic::Or => self.column_filters.iter().any(&mut eval_rule),
+                    };
+                    if !ok {
+                        return false;
+                    }
+                }
+                true
             })
             .collect();
 
@@ -443,7 +560,17 @@ impl TableDelegate for SqlResultTableDelegate {
             .collect::<Vec<_>>()
             .join("\n");
 
+        let on_view = self.on_request_view_cell.clone();
         let mut menu = menu
+            .item(
+                PopupMenuItem::new(format!("查看完整内容 / JSON ({col_label})"))
+                    .icon(IconName::Braces)
+                    .on_click(move |_, window, cx| {
+                        if let Some(ref cb) = on_view {
+                            cb(raw_row, data_col, window, cx);
+                        }
+                    }),
+            )
             .item(
                 PopupMenuItem::new(format!("复制单元格 ({col_label})"))
                     .icon(IconName::Copy)
@@ -542,8 +669,19 @@ pub struct ResultConflictState {
     pub latest: Option<HashMap<String, CellValue>>,
 }
 
+/// State for viewing long text / formatted JSON inside a result cell.
+pub struct ResultCellViewerState {
+    pub raw_row: usize,
+    pub col_label: String,
+    pub raw_text: String,
+    pub is_null: bool,
+    pub json_error: Option<String>,
+    pub editor: Entity<EditorState>,
+}
+
 /// Results pane supporting multi-result tabs, Script Log tab, virtualized `DataTable`,
-/// pushdown/local paging & filter, inline cell editing & commit, stale-result Retry banner,
+/// pushdown/local paging, per-column independent operator filters, cell JSON/long-text viewer,
+/// inline cell editing & commit, stale-result Retry banner,
 /// GPUI Canvas `ResultChartView`, and `ExplainInsightsView`.
 pub struct ResultGridView {
     engine: Arc<EngineHub>,
@@ -551,6 +689,14 @@ pub struct ResultGridView {
     table_state: Entity<TableState<SqlResultTableDelegate>>,
     filter_input: Entity<InputState>,
     cell_edit_input: Entity<InputState>,
+    // Per-column independent filter builder state
+    show_filter_builder: bool,
+    draft_filter_col: usize,
+    draft_filter_op: FilterOperator,
+    draft_filter_val_input: Entity<InputState>,
+    // Long-text / JSON cell viewer modal state
+    cell_viewer: Option<ResultCellViewerState>,
+    cell_viewer_focus: FocusHandle,
     conflict_focus: FocusHandle,
     conflict_focused: bool,
     pub conflict_modal: Option<ResultConflictState>,
@@ -591,6 +737,12 @@ impl ResultGridView {
                     this.begin_cell_edit(raw_row, data_col, window, cx);
                 });
             }));
+            let w_view = this_weak.clone();
+            delegate.on_request_view_cell = Some(Rc::new(move |raw_row, data_col, window, cx| {
+                let _ = w_view.update(cx, |this, cx| {
+                    this.open_cell_viewer(raw_row, data_col, window, cx);
+                });
+            }));
             let w_push = this_weak.clone();
             delegate.on_pushdown_change = Some(Rc::new(move |window, cx| {
                 let _ = w_push.update(cx, |this, cx| {
@@ -611,6 +763,11 @@ impl ResultGridView {
         let cell_edit_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("输入新值后按 Enter 应用...")
+                .clean_on_escape()
+        });
+        let draft_filter_val_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入筛选值后按 Enter 添加...")
                 .clean_on_escape()
         });
         let chart_view = cx.new(|cx| ResultChartView::new(app_state.clone(), cx));
@@ -680,6 +837,15 @@ impl ResultGridView {
                 }
             },
         );
+        let draft_filter_sub = cx.subscribe_in(
+            &draft_filter_val_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.add_column_filter_rule(window, cx);
+                }
+            },
+        );
         let app_obs = cx.observe(&app_state, |this, state, cx| {
             let tokens = state.read(cx).tokens();
             this.table_state.update(cx, |st, cx| {
@@ -695,6 +861,12 @@ impl ResultGridView {
             table_state,
             filter_input,
             cell_edit_input,
+            show_filter_builder: false,
+            draft_filter_col: 0,
+            draft_filter_op: FilterOperator::Contains,
+            draft_filter_val_input,
+            cell_viewer: None,
+            cell_viewer_focus: cx.focus_handle(),
             conflict_focus: cx.focus_handle(),
             conflict_focused: false,
             conflict_modal: None,
@@ -714,7 +886,7 @@ impl ResultGridView {
             on_export: None,
             pane_mode: ResultsPaneMode::Normal,
             on_pane_mode: None,
-            _subscriptions: vec![filter_sub, table_sub, cell_edit_sub, app_obs],
+            _subscriptions: vec![filter_sub, table_sub, cell_edit_sub, draft_filter_sub, app_obs],
         }
     }
 
@@ -736,6 +908,126 @@ impl ResultGridView {
             let query = self.current_pushdown_query(cx);
             cb(0, query, window, cx);
         }
+    }
+
+    pub fn add_column_filter_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let col_label = {
+            let del = self.table_state.read(cx).delegate();
+            let idx = self.draft_filter_col.min(del.columns.len().saturating_sub(1));
+            del.columns.get(idx).map(|c| c.label.clone())
+        };
+        let Some(column) = col_label else {
+            return;
+        };
+        let takes_val = filter_operator_takes_value(self.draft_filter_op);
+        let raw_val = self.draft_filter_val_input.read(cx).value().trim().to_string();
+        if takes_val && raw_val.is_empty() {
+            return;
+        }
+        let rule = TableFilterRule {
+            column,
+            operator: self.draft_filter_op,
+            value: takes_val.then_some(raw_val),
+            second_value: None,
+            values: Vec::new(),
+        };
+        let can_push = self.table_state.read(cx).delegate().can_pushdown();
+        self.table_state.update(cx, |st, cx| {
+            st.delegate_mut().column_filters.push(rule);
+            if !can_push {
+                st.delegate_mut().rebuild_visible();
+                st.refresh(cx);
+            }
+        });
+        self.draft_filter_val_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        if can_push {
+            self.trigger_pushdown(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn remove_column_filter_rule(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let can_push = self.table_state.read(cx).delegate().can_pushdown();
+        self.table_state.update(cx, |st, cx| {
+            if idx < st.delegate().column_filters.len() {
+                st.delegate_mut().column_filters.remove(idx);
+            }
+            if !can_push {
+                st.delegate_mut().rebuild_visible();
+                st.refresh(cx);
+            }
+        });
+        if can_push {
+            self.trigger_pushdown(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn clear_column_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let can_push = self.table_state.read(cx).delegate().can_pushdown();
+        self.table_state.update(cx, |st, cx| {
+            st.delegate_mut().column_filters.clear();
+            if !can_push {
+                st.delegate_mut().rebuild_visible();
+                st.refresh(cx);
+            }
+        });
+        if can_push {
+            self.trigger_pushdown(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn open_cell_viewer(
+        &mut self,
+        raw_row: usize,
+        data_col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (col_label, val) = {
+            let del = self.table_state.read(cx).delegate();
+            let lbl = del
+                .columns
+                .get(data_col)
+                .map(|c| c.label.clone())
+                .unwrap_or_else(|| format!("列 {}", data_col + 1));
+            (lbl, del.effective_cell(raw_row, data_col))
+        };
+        let is_null = val.is_null();
+        let raw_text = if is_null {
+            "NULL".to_string()
+        } else {
+            val.as_display_string()
+        };
+        let trimmed = raw_text.trim();
+        let is_json = (trimmed.starts_with('{') && trimmed.ends_with('}'))
+            || (trimmed.starts_with('[') && trimmed.ends_with(']'));
+        let display_text = if is_json {
+            serde_json::from_str::<serde_json::Value>(trimmed)
+                .and_then(|v| serde_json::to_string_pretty(&v))
+                .unwrap_or_else(|_| raw_text.clone())
+        } else {
+            raw_text.clone()
+        };
+        let lang = if is_json { "json" } else { "text" };
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language(lang)
+                .line_number(true)
+                .soft_wrap(true)
+                .default_value(display_text)
+        });
+        self.cell_viewer = Some(ResultCellViewerState {
+            raw_row,
+            col_label,
+            raw_text,
+            is_null,
+            json_error: None,
+            editor,
+        });
+        cx.notify();
     }
 
     pub fn begin_cell_edit(
@@ -1140,18 +1432,37 @@ impl Render for ResultGridView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
         let active_res = self.active_result().cloned();
-        let (can_pushdown, pending_edit_count, selected_editable_cell) = {
+        let (
+            can_pushdown,
+            pending_edit_count,
+            selected_editable_cell,
+            selected_any_cell,
+            col_filters,
+            col_filter_logic,
+            col_labels,
+        ) = {
             let del = self.table_state.read(cx).delegate();
-            let sel_edit = del.active_cell.and_then(|(vis_row, tbl_col)| {
+            let sel_any = del.active_cell.and_then(|(vis_row, tbl_col)| {
                 if tbl_col < 1 {
                     return None;
                 }
                 let raw_row = *del.visible_indices.get(vis_row)?;
                 let data_col = tbl_col - 1;
-                del.can_edit_cell(raw_row, data_col)
-                    .then_some((raw_row, data_col))
+                (data_col < del.columns.len()).then_some((raw_row, data_col))
             });
-            (del.can_pushdown(), del.pending_edits.len(), sel_edit)
+            let sel_edit = sel_any.filter(|&(rr, dc)| del.can_edit_cell(rr, dc));
+            (
+                del.can_pushdown(),
+                del.pending_edits.len(),
+                sel_edit,
+                sel_any,
+                del.column_filters.clone(),
+                del.column_filter_logic,
+                del.columns
+                    .iter()
+                    .map(|c| c.label.clone())
+                    .collect::<Vec<_>>(),
+            )
         };
         let is_local_fallback = active_res.is_some() && !can_pushdown;
         let is_empty_idle = self.results.is_empty()
@@ -1389,8 +1700,28 @@ impl Render for ResultGridView {
         {
             right_tools = right_tools.child(
                 div()
-                    .w(px(160.0))
+                    .w(px(150.0))
                     .child(Input::new(&self.filter_input).xsmall().cleanable(true)),
+            );
+            let filter_badge = if col_filters.is_empty() {
+                "列筛选".to_string()
+            } else {
+                format!("列筛选 ({})", col_filters.len())
+            };
+            right_tools = right_tools.child(
+                Button::new("res-toggle-col-filters")
+                    .xsmall()
+                    .icon(IconName::ListFilter)
+                    .label(filter_badge)
+                    .bg(if self.show_filter_builder || !col_filters.is_empty() {
+                        ThemeTokens::color(tokens.primary_soft)
+                    } else {
+                        ThemeTokens::color_alpha(0x000000, 0.0)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_filter_builder = !this.show_filter_builder;
+                        cx.notify();
+                    })),
             );
             if can_pushdown {
                 right_tools = right_tools.child(
@@ -1401,6 +1732,19 @@ impl Render for ResultGridView {
                         .tooltip("应用服务端筛选/排序")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.trigger_pushdown(window, cx);
+                        })),
+                );
+            }
+
+            if let Some((raw_row, data_col)) = selected_any_cell {
+                right_tools = right_tools.child(
+                    Button::new("res-view-cell-btn")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Braces)
+                        .tooltip("查看完整单元格 / JSON 格式化")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_cell_viewer(raw_row, data_col, window, cx);
                         })),
                 );
             }
@@ -2016,6 +2360,372 @@ impl Render for ResultGridView {
             None
         };
 
+        // Per-column independent operator filter builder strip
+        let col_filter_strip = (self.show_filter_builder
+            && self.sub_tab == ResultSubTab::Grid
+            && !col_labels.is_empty())
+        .then(|| {
+            let sel_col_ix = self.draft_filter_col.min(col_labels.len().saturating_sub(1));
+            let sel_col_name = col_labels
+                .get(sel_col_ix)
+                .cloned()
+                .unwrap_or_else(|| "选择列".into());
+            let sel_op = self.draft_filter_op;
+            let takes_val = filter_operator_takes_value(sel_op);
+            let cols_for_menu = col_labels.clone();
+            let this_ent_col = cx.entity().clone();
+            let this_ent_op = cx.entity().clone();
+
+            let mut row = div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(10.0))
+                .py(px(6.0))
+                .bg(ThemeTokens::color(tokens.surface_subtle))
+                .border_b_1()
+                .border_color(ThemeTokens::color(tokens.border))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_wrap()
+                        .child(
+                            Button::new("res-cf-logic")
+                                .ghost()
+                                .xsmall()
+                                .label(if col_filter_logic == FilterLogic::And {
+                                    "逻辑: AND"
+                                } else {
+                                    "逻辑: OR"
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let can_push =
+                                        this.table_state.read(cx).delegate().can_pushdown();
+                                    this.table_state.update(cx, |st, cx| {
+                                        let next = match st.delegate().column_filter_logic {
+                                            FilterLogic::And => FilterLogic::Or,
+                                            FilterLogic::Or => FilterLogic::And,
+                                        };
+                                        st.delegate_mut().column_filter_logic = next;
+                                        if !can_push {
+                                            st.delegate_mut().rebuild_visible();
+                                            st.refresh(cx);
+                                        }
+                                    });
+                                    if can_push {
+                                        this.trigger_pushdown(window, cx);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("res-cf-col-select")
+                                .secondary()
+                                .xsmall()
+                                .label(sel_col_name)
+                                .dropdown_caret(true)
+                                .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                                    menu = menu.min_w(px(160.0)).max_h(px(260.0)).scrollable(true);
+                                    for (ix, name) in cols_for_menu.iter().enumerate() {
+                                        let ent = this_ent_col.clone();
+                                        menu = menu.item(PopupMenuItem::new(name.clone()).on_click(
+                                            move |_, _, cx| {
+                                                ent.update(cx, |this, cx| {
+                                                    this.draft_filter_col = ix;
+                                                    cx.notify();
+                                                });
+                                            },
+                                        ));
+                                    }
+                                    menu
+                                }),
+                        )
+                        .child(
+                            Button::new("res-cf-op-select")
+                                .secondary()
+                                .xsmall()
+                                .label(filter_operator_label(sel_op))
+                                .dropdown_caret(true)
+                                .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                                    menu = menu.min_w(px(150.0)).max_h(px(280.0)).scrollable(true);
+                                    for &(op, lbl, _) in RESULT_FILTER_OPERATORS {
+                                        let ent = this_ent_op.clone();
+                                        menu = menu.item(PopupMenuItem::new(lbl).on_click(
+                                            move |_, _, cx| {
+                                                ent.update(cx, |this, cx| {
+                                                    this.draft_filter_op = op;
+                                                    cx.notify();
+                                                });
+                                            },
+                                        ));
+                                    }
+                                    menu
+                                }),
+                        )
+                        .children(takes_val.then(|| {
+                            div()
+                                .w(px(180.0))
+                                .child(Input::new(&self.draft_filter_val_input).xsmall())
+                        }))
+                        .child(
+                            Button::new("res-cf-add")
+                                .primary()
+                                .xsmall()
+                                .icon(IconName::Plus)
+                                .label("添加条件")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_column_filter_rule(window, cx);
+                                })),
+                        )
+                        .children((!col_filters.is_empty()).then(|| {
+                            Button::new("res-cf-clear")
+                                .ghost()
+                                .xsmall()
+                                .label("清空全部")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.clear_column_filters(window, cx);
+                                }))
+                        })),
+                );
+
+            if !col_filters.is_empty() {
+                row = row.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(4.0))
+                        .children(col_filters.iter().enumerate().map(|(ix, rule)| {
+                            let summary = match &rule.value {
+                                Some(v) => format!(
+                                    "{} {} \"{}\"",
+                                    rule.column,
+                                    filter_operator_label(rule.operator),
+                                    v
+                                ),
+                                None => format!(
+                                    "{} {}",
+                                    rule.column,
+                                    filter_operator_label(rule.operator)
+                                ),
+                            };
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(ThemeTokens::radius_xs())
+                                .bg(ThemeTokens::color(tokens.primary_soft))
+                                .border_1()
+                                .border_color(ThemeTokens::color_alpha(tokens.primary, 0.35))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_XS))
+                                        .text_color(ThemeTokens::color(tokens.text))
+                                        .child(summary),
+                                )
+                                .child(
+                                    Button::new(("res-cf-rm", ix))
+                                        .ghost()
+                                        .xsmall()
+                                        .compact()
+                                        .icon(ComponentIconName::Close)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.remove_column_filter_rule(ix, window, cx);
+                                        })),
+                                )
+                        })),
+                );
+            }
+            row
+        });
+
+        // Cell long-text / JSON viewer modal
+        let cell_viewer_overlay = self.cell_viewer.as_ref().map(|viewer| {
+            let col_label = viewer.col_label.clone();
+            let row_num = viewer.raw_row + 1;
+            let raw_copy = viewer.raw_text.clone();
+            let json_err = viewer.json_error.clone();
+            let editor = viewer.editor.clone();
+            let editor_copy = viewer.editor.clone();
+            div()
+                .id("res-cell-viewer-backdrop")
+                .absolute()
+                .inset_0()
+                .track_focus(&self.cell_viewer_focus)
+                .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+                    this.cell_viewer = None;
+                    cx.notify();
+                }))
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    if ev.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        this.cell_viewer = None;
+                        cx.notify();
+                    }
+                }))
+                .bg(ThemeTokens::color_alpha(0x000000, 0.45))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.cell_viewer = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("res-cell-viewer-card")
+                        .w(px(620.0))
+                        .h(px(460.0))
+                        .rounded(ThemeTokens::radius_lg())
+                        .bg(ThemeTokens::color(tokens.surface_raised))
+                        .border_1()
+                        .border_color(ThemeTokens::color(tokens.border))
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .px(px(14.0))
+                                .py(px(10.0))
+                                .border_b_1()
+                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            Icon::new(IconName::Braces)
+                                                .size(px(15.0))
+                                                .text_color(ThemeTokens::color(tokens.primary)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_LG))
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(ThemeTokens::color(tokens.text))
+                                                .child(format!(
+                                                    "单元格详情 — {col_label} (第 {row_num} 行)"
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            Button::new("res-cv-fmt-json")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::Sparkles)
+                                                .label("格式化 JSON")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    if let Some(ref mut v) = this.cell_viewer {
+                                                        let raw =
+                                                            v.editor.read(cx).value().to_string();
+                                                        match serde_json::from_str::<
+                                                            serde_json::Value,
+                                                        >(&raw)
+                                                        .and_then(|val| {
+                                                            serde_json::to_string_pretty(&val)
+                                                        }) {
+                                                            Ok(pretty) => {
+                                                                v.json_error = None;
+                                                                v.editor.update(cx, |st, cx| {
+                                                                    st.set_value(
+                                                                        pretty, window, cx,
+                                                                    );
+                                                                });
+                                                            }
+                                                            Err(e) => {
+                                                                v.json_error = Some(format!(
+                                                                    "非合法 JSON：{e}"
+                                                                ));
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("res-cv-close")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(ComponentIconName::Close)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cell_viewer = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .children(json_err.map(|e| {
+                            div()
+                                .px(px(14.0))
+                                .py(px(5.0))
+                                .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
+                                .text_size(px(FONT_XS))
+                                .text_color(ThemeTokens::color(tokens.danger))
+                                .child(e)
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .p(px(10.0))
+                                .child(Editor::new(&editor).h_full().bordered(true).readonly(true)),
+                        )
+                        .child(
+                            div()
+                                .px(px(14.0))
+                                .py(px(8.0))
+                                .border_t_1()
+                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(
+                                    Button::new("res-cv-copy-raw")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Copy)
+                                        .label("复制原值")
+                                        .on_click(move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                raw_copy.clone(),
+                                            ));
+                                        }),
+                                )
+                                .child(
+                                    Button::new("res-cv-copy-formatted")
+                                        .primary()
+                                        .small()
+                                        .icon(IconName::Copy)
+                                        .label("复制当前文本")
+                                        .on_click(move |_, _, cx| {
+                                            let txt = editor_copy.read(cx).value().to_string();
+                                            cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                                        }),
+                                ),
+                        ),
+                )
+        });
+
         div()
             .relative()
             .size_full()
@@ -2026,10 +2736,12 @@ impl Render for ResultGridView {
             .flex()
             .flex_col()
             .child(tab_row)
+            .children(col_filter_strip)
             .children(edit_strip)
             .children(error_strip)
             .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(content))
             .children(pagination_bar)
+            .children(cell_viewer_overlay)
             .children(conflict_overlay)
     }
 }

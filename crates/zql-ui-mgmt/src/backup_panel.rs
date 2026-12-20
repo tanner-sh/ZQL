@@ -4,12 +4,12 @@ use crate::runtime::{
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, Window,
+    ParentElement as _, PathPromptOptions, Render, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::{Input, InputState},
+        input::{Input, InputState, Textarea, TextareaState},
         scroll::ScrollableElement as _,
         tab::{Tab, TabBar},
     },
@@ -22,7 +22,7 @@ use zql_ops::{
 };
 use zql_store::{
     BackupHistoryRecord, BackupTaskRequest, RestoreJobRecord, StorageProfileRecord,
-    StorageProfileRequest,
+    StorageProfileRequest, StorageProfileSecrets,
 };
 use zql_ui_shell::{AppState, FONT_MD, FONT_SM, FONT_XS, PanelEmpty, ThemeTokens, pill_badge};
 use std::path::PathBuf;
@@ -62,15 +62,18 @@ pub struct BackupPanelView {
     storage_profiles: Vec<StorageProfileRecord>,
     native_tools: Option<NativeToolsResponse>,
 
-    // Create Backup Task form
+    // Create / Edit Backup Task form
+    editing_task_id: Option<i64>,
+    task_enabled: bool,
     task_name_input: Entity<InputState>,
     task_scope: String,  // FULL | SCHEMA | TABLES
-    task_method: String, // SQL | NATIVE
+    task_method: String, // SQL | MYSQLDUMP | PG_DUMP | ORACLE_EXP
     task_schema_input: Entity<InputState>,
     task_tables_input: Entity<InputState>,
     task_cron_input: Entity<InputState>,
     task_tz_input: Entity<InputState>,
     task_retention_input: Entity<InputState>,
+    task_retention_days_input: Entity<InputState>,
     task_storage_id: Option<i64>,
     task_remote_path_input: Entity<InputState>,
     cron_preview: Vec<String>,
@@ -86,7 +89,8 @@ pub struct BackupPanelView {
     restore_ns_map_input: Entity<InputState>,
     restore_preflight: Option<RestorePreflightResponse>,
 
-    // Storage Profile form
+    // Storage Profile form (create + edit + SFTP/FTPS full fields + pre-save test)
+    editing_sp_id: Option<i64>,
     sp_type: String, // SFTP | FTP | SMB | NFS
     sp_name_input: Entity<InputState>,
     sp_host_input: Entity<InputState>,
@@ -94,6 +98,12 @@ pub struct BackupPanelView {
     sp_base_path_input: Entity<InputState>,
     sp_user_input: Entity<InputState>,
     sp_pass_input: Entity<InputState>,
+    sp_sftp_auth_mode: String, // PASSWORD | PRIVATE_KEY
+    sp_private_key_input: Entity<TextareaState>,
+    sp_passphrase_input: Entity<InputState>,
+    sp_fingerprint_input: Entity<InputState>,
+    sp_skip_verify: bool,
+    sp_ftp_tls_mode: String, // NONE | EXPLICIT | IMPLICIT
     sp_share: Entity<InputState>,
     sp_domain: Entity<InputState>,
     sp_export: Entity<InputState>,
@@ -123,6 +133,8 @@ impl BackupPanelView {
             restore_jobs: Vec::new(),
             storage_profiles: Vec::new(),
             native_tools: None,
+            editing_task_id: None,
+            task_enabled: true,
             task_name_input: cx.new(|cx| InputState::new(window, cx).placeholder("例如 每日全库备份")),
             task_scope: "FULL".into(),
             task_method: "SQL".into(),
@@ -131,6 +143,7 @@ impl BackupPanelView {
             task_cron_input: cx.new(|cx| InputState::new(window, cx).placeholder("Cron，例如 0 2 * * *").default_value("0 2 * * *")),
             task_tz_input: cx.new(|cx| InputState::new(window, cx).placeholder("时区，如 Asia/Shanghai").default_value("Asia/Shanghai")),
             task_retention_input: cx.new(|cx| InputState::new(window, cx).placeholder("保留份数").default_value("10")),
+            task_retention_days_input: cx.new(|cx| InputState::new(window, cx).placeholder("保留天数（可选）")),
             task_storage_id: None,
             task_remote_path_input: cx.new(|cx| InputState::new(window, cx).placeholder("远端目录（可选）")),
             cron_preview: Vec::new(),
@@ -141,13 +154,20 @@ impl BackupPanelView {
             restore_conflict_mode: "FAIL".into(),
             restore_ns_map_input: cx.new(|cx| InputState::new(window, cx).placeholder("命名空间映射（可选，如 src:dst）")),
             restore_preflight: None,
+            editing_sp_id: None,
             sp_type: "SFTP".into(),
             sp_name_input: cx.new(|cx| InputState::new(window, cx).placeholder("文件服务名称")),
             sp_host_input: cx.new(|cx| InputState::new(window, cx).placeholder("主机地址")),
             sp_port_input: cx.new(|cx| InputState::new(window, cx).placeholder("端口")),
             sp_base_path_input: cx.new(|cx| InputState::new(window, cx).placeholder("基础路径 /backups")),
             sp_user_input: cx.new(|cx| InputState::new(window, cx).placeholder("用户名")),
-            sp_pass_input: cx.new(|cx| InputState::new(window, cx).placeholder("密码").masked(true)),
+            sp_pass_input: cx.new(|cx| InputState::new(window, cx).placeholder("密码（编辑留空保留原值）").masked(true)),
+            sp_sftp_auth_mode: "PASSWORD".into(),
+            sp_private_key_input: cx.new(|cx| TextareaState::new(window, cx).placeholder("SSH 私钥 PEM 内容（编辑留空保留原值）").rows(3)),
+            sp_passphrase_input: cx.new(|cx| InputState::new(window, cx).placeholder("私钥密语（可选）").masked(true)),
+            sp_fingerprint_input: cx.new(|cx| InputState::new(window, cx).placeholder("主机指纹 SHA256:...（可选）")),
+            sp_skip_verify: false,
+            sp_ftp_tls_mode: "NONE".into(),
             sp_share: cx.new(|cx| InputState::new(window, cx).placeholder("SMB 共享名")),
             sp_domain: cx.new(|cx| InputState::new(window, cx).placeholder("域（可选）")),
             sp_export: cx.new(|cx| InputState::new(window, cx).placeholder("NFS 导出路径，如 /exports")),
@@ -202,7 +222,138 @@ impl BackupPanelView {
         cx.notify();
     }
 
-    fn create_backup_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn begin_edit_task(&mut self, task: &BackupTask, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_task_id = Some(task.id);
+        self.task_enabled = task.enabled;
+        self.task_scope = task.scope.clone();
+        self.task_method = task.backup_method.clone();
+        self.task_storage_id = task.storage_profile_id;
+        self.task_name_input
+            .update(cx, |i, cx| i.set_value(task.name.clone(), window, cx));
+        self.task_schema_input.update(cx, |i, cx| {
+            i.set_value(task.schema_name.clone().unwrap_or_default(), window, cx);
+        });
+        let tables_str = if !task.table_names.is_empty() {
+            task.table_names.join(", ")
+        } else {
+            task.table_name.clone().unwrap_or_default()
+        };
+        self.task_tables_input
+            .update(cx, |i, cx| i.set_value(tables_str, window, cx));
+        self.task_cron_input.update(cx, |i, cx| {
+            i.set_value(task.cron.clone().unwrap_or_default(), window, cx);
+        });
+        self.task_tz_input.update(cx, |i, cx| {
+            i.set_value(
+                task.schedule_zone
+                    .clone()
+                    .unwrap_or_else(|| "Asia/Shanghai".into()),
+                window,
+                cx,
+            );
+        });
+        self.task_retention_input.update(cx, |i, cx| {
+            i.set_value(
+                task.retention_count.unwrap_or(10).to_string(),
+                window,
+                cx,
+            );
+        });
+        self.task_remote_path_input.update(cx, |i, cx| {
+            i.set_value(task.remote_path.clone().unwrap_or_default(), window, cx);
+        });
+        self.status_msg = Some((true, format!("正在编辑备份任务「{}」", task.name)));
+        cx.notify();
+    }
+
+    fn reset_task_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_task_id = None;
+        self.task_enabled = true;
+        self.task_name_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.task_schema_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.task_tables_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.task_retention_days_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.task_remote_path_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn toggle_task_enabled(
+        &mut self,
+        task: &BackupTask,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let req = BackupTaskRequest {
+            name: task.name.clone(),
+            connection_id: task.connection_id,
+            scope: task.scope.clone(),
+            schema_name: task.schema_name.clone(),
+            table_name: task.table_name.clone(),
+            table_names: task.table_names.clone(),
+            backup_method: task.backup_method.clone(),
+            tool_path: task.tool_path.clone(),
+            extra_args: task.extra_args.clone(),
+            native_connect_name: task.native_connect_name.clone(),
+            cron: task.cron.clone(),
+            schedule_zone: task.schedule_zone.clone(),
+            retention_count: task.retention_count,
+            storage_profile_id: task.storage_profile_id,
+            remote_path: task.remote_path.clone(),
+            enabled: !task.enabled,
+        };
+        match self.services.ops.backup.save_task(Some(task.id), &req, "desktop") {
+            Ok(updated) => {
+                self.status_msg = Some((
+                    true,
+                    format!(
+                        "已{}备份任务「{}」",
+                        if updated.enabled { "启用" } else { "停用" },
+                        updated.name
+                    ),
+                ));
+                self.reload_all(window, cx);
+            }
+            Err(err) => {
+                self.status_msg = Some((false, err.message));
+                cx.notify();
+            }
+        }
+    }
+
+    fn cancel_backup_run(
+        &mut self,
+        rec: BackupHistoryRecord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let services = self.services.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let cancelled = run_on_tokio(async move {
+                services.ops.backup.cancel_run(&rec).await
+            })
+            .await;
+            update_weak(&weak, cx, |this, window, cx| {
+                this.status_msg = Some((
+                    cancelled,
+                    if cancelled {
+                        "已请求取消运行中的备份任务".into()
+                    } else {
+                        "该备份任务已结束或无法取消".into()
+                    },
+                ));
+                this.reload_all(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn save_backup_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(conn_id) = self.app_state.read(cx).active_connection_id else {
             self.status_msg = Some((false, "请先选择活动连接。".into()));
             cx.notify();
@@ -233,6 +384,18 @@ impl BackupPanelView {
             .trim()
             .parse::<i32>()
             .ok();
+        let retention_days_raw = self.task_retention_days_input.read(cx).value().trim().to_string();
+        if !retention_days_raw.is_empty()
+            && retention_days_raw
+                .parse::<i32>()
+                .ok()
+                .filter(|&d| d > 0)
+                .is_none()
+        {
+            self.status_msg = Some((false, "保留天数需为正整数。".into()));
+            cx.notify();
+            return;
+        }
 
         let effective_method = if self.task_method == "NATIVE" {
             let db_type = self
@@ -269,14 +432,16 @@ impl BackupPanelView {
             retention_count: retention,
             storage_profile_id: self.task_storage_id,
             remote_path: opt(&self.task_remote_path_input),
-            enabled: true,
+            enabled: self.task_enabled,
             ..Default::default()
         };
 
-        match self.services.ops.backup.create_task(&req, "desktop") {
+        let editing = self.editing_task_id;
+        match self.services.ops.backup.save_task(editing, &req, "desktop") {
             Ok(task) => {
-                self.status_msg = Some((true, format!("已创建备份任务「{}」", task.name)));
-                self.task_name_input.update(cx, |i, cx| i.set_value("", window, cx));
+                let verb = if editing.is_some() { "已更新" } else { "已创建" };
+                self.status_msg = Some((true, format!("{verb}备份任务「{}」", task.name)));
+                self.reset_task_form(window, cx);
                 self.reload_all(window, cx);
             }
             Err(err) => {
@@ -492,61 +657,192 @@ impl BackupPanelView {
         .detach();
     }
 
-    fn create_storage_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn build_storage_request(&self, cx: &Context<Self>) -> Result<StorageProfileRequest, String> {
         let name = self.sp_name_input.read(cx).value().trim().to_string();
         let host = self.sp_host_input.read(cx).value().trim().to_string();
         if name.is_empty() || host.is_empty() {
-            self.status_msg = Some((false, "文件服务名称和主机地址不能为空。".into()));
-            cx.notify();
-            return;
+            return Err("文件服务名称和主机地址不能为空。".into());
         }
         let opt = |e: &Entity<InputState>| {
             let v = e.read(cx).value().trim().to_string();
             if v.is_empty() { None } else { Some(v) }
+        };
+        let number = |field, label| {
+            opt(field)
+                .map(|v| {
+                    v.parse::<i32>()
+                        .ok()
+                        .filter(|&n| n >= 0)
+                        .ok_or_else(|| format!("{label} 应为非负整数。"))
+                })
+                .transpose()
         };
         let mut req = StorageProfileRequest {
             name,
             storage_type: self.sp_type.clone(),
             host,
             base_path: opt(&self.sp_base_path_input),
+            skip_server_verification: self.sp_skip_verify,
             enabled: true,
             ..Default::default()
         };
-        let number = |field, label| {
-            opt(field).map(|v| v.parse::<i32>().ok().filter(|&n| n >= 0)
-                .ok_or_else(|| format!("{label} 应为非负整数。"))).transpose()
-        };
-        let mut validate = || -> Result<(), String> {
-            req.port = number(&self.sp_port_input, "端口")?;
-            if req.port.is_some_and(|v| !(1..=65535).contains(&v)) {
-                return Err("端口应在 1 到 65535 之间。".into());
-            }
-            if self.sp_type == "NFS" {
-                req.nfs_export_path = opt(&self.sp_export);
-                req.nfs_uid = number(&self.sp_uid, "UID")?;
-                req.nfs_gid = number(&self.sp_gid, "GID")?;
-                req.nfs_groups = opt(&self.sp_groups);
-            } else {
-                req.username = opt(&self.sp_user_input);
-                let password = self.sp_pass_input.read(cx).value();
-                req.password = (!password.is_empty()).then(|| password.to_string());
-                if self.sp_type == "SMB" {
-                    req.smb_share = opt(&self.sp_share);
-                    req.smb_domain = opt(&self.sp_domain);
-                }
-            }
-            Ok(())
-        };
-        if let Err(msg) = validate() {
-            self.status_msg = Some((false, msg));
-            cx.notify();
-            return;
+        req.port = number(&self.sp_port_input, "端口")?;
+        if req.port.is_some_and(|v| !(1..=65535).contains(&v)) {
+            return Err("端口应在 1 到 65535 之间。".into());
         }
-        match self.services.store.create_storage_profile(&req) {
+        if self.sp_type == "NFS" {
+            req.nfs_export_path = opt(&self.sp_export);
+            req.nfs_uid = number(&self.sp_uid, "UID")?;
+            req.nfs_gid = number(&self.sp_gid, "GID")?;
+            req.nfs_groups = opt(&self.sp_groups);
+        } else {
+            req.username = opt(&self.sp_user_input);
+            let password = self.sp_pass_input.read(cx).value();
+            req.password = (!password.is_empty()).then(|| password.to_string());
+            if self.sp_type == "SFTP" {
+                req.sftp_auth_mode = Some(self.sp_sftp_auth_mode.clone());
+                req.server_fingerprint = opt(&self.sp_fingerprint_input);
+                if self.sp_sftp_auth_mode == "PRIVATE_KEY" {
+                    let key_txt = self.sp_private_key_input.read(cx).value();
+                    req.private_key = (!key_txt.trim().is_empty()).then(|| key_txt.to_string());
+                    let pass_txt = self.sp_passphrase_input.read(cx).value();
+                    req.private_key_passphrase =
+                        (!pass_txt.is_empty()).then(|| pass_txt.to_string());
+                }
+            } else if self.sp_type == "FTP" {
+                req.ftp_tls_mode = Some(self.sp_ftp_tls_mode.clone());
+            } else if self.sp_type == "SMB" {
+                req.smb_share = opt(&self.sp_share);
+                req.smb_domain = opt(&self.sp_domain);
+            }
+        }
+        Ok(req)
+    }
+
+    fn begin_edit_storage_profile(
+        &mut self,
+        sp: &StorageProfileRecord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing_sp_id = Some(sp.id);
+        self.sp_type = sp.storage_type.clone();
+        self.sp_sftp_auth_mode = sp
+            .sftp_auth_mode
+            .clone()
+            .unwrap_or_else(|| "PASSWORD".into());
+        self.sp_ftp_tls_mode = sp.ftp_tls_mode.clone().unwrap_or_else(|| "NONE".into());
+        self.sp_skip_verify = sp.skip_server_verification;
+        self.sp_name_input
+            .update(cx, |i, cx| i.set_value(sp.name.clone(), window, cx));
+        self.sp_host_input
+            .update(cx, |i, cx| i.set_value(sp.host.clone(), window, cx));
+        self.sp_port_input.update(cx, |i, cx| {
+            i.set_value(
+                sp.port.map(|p| p.to_string()).unwrap_or_default(),
+                window,
+                cx,
+            );
+        });
+        self.sp_base_path_input.update(cx, |i, cx| {
+            i.set_value(sp.base_path.clone().unwrap_or_default(), window, cx);
+        });
+        self.sp_user_input.update(cx, |i, cx| {
+            i.set_value(sp.username.clone().unwrap_or_default(), window, cx);
+        });
+        self.sp_pass_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.sp_private_key_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.sp_passphrase_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.sp_fingerprint_input.update(cx, |i, cx| {
+            i.set_value(
+                sp.server_fingerprint.clone().unwrap_or_default(),
+                window,
+                cx,
+            );
+        });
+        self.sp_share.update(cx, |i, cx| {
+            i.set_value(sp.smb_share.clone().unwrap_or_default(), window, cx);
+        });
+        self.sp_domain.update(cx, |i, cx| {
+            i.set_value(sp.smb_domain.clone().unwrap_or_default(), window, cx);
+        });
+        self.sp_export.update(cx, |i, cx| {
+            i.set_value(sp.nfs_export_path.clone().unwrap_or_default(), window, cx);
+        });
+        self.sp_uid.update(cx, |i, cx| {
+            i.set_value(
+                sp.nfs_uid.map(|v| v.to_string()).unwrap_or_default(),
+                window,
+                cx,
+            );
+        });
+        self.sp_gid.update(cx, |i, cx| {
+            i.set_value(
+                sp.nfs_gid.map(|v| v.to_string()).unwrap_or_default(),
+                window,
+                cx,
+            );
+        });
+        self.sp_groups.update(cx, |i, cx| {
+            i.set_value(sp.nfs_groups.clone().unwrap_or_default(), window, cx);
+        });
+        self.status_msg = Some((true, format!("正在编辑文件服务「{}」", sp.name)));
+        cx.notify();
+    }
+
+    fn reset_storage_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_sp_id = None;
+        self.sp_skip_verify = false;
+        self.sp_sftp_auth_mode = "PASSWORD".into();
+        self.sp_ftp_tls_mode = "NONE".into();
+        for inp in [
+            &self.sp_name_input,
+            &self.sp_host_input,
+            &self.sp_port_input,
+            &self.sp_base_path_input,
+            &self.sp_user_input,
+            &self.sp_pass_input,
+            &self.sp_passphrase_input,
+            &self.sp_fingerprint_input,
+            &self.sp_share,
+            &self.sp_domain,
+            &self.sp_export,
+            &self.sp_uid,
+            &self.sp_gid,
+            &self.sp_groups,
+        ] {
+            inp.update(cx, |i, cx| i.set_value("", window, cx));
+        }
+        self.sp_private_key_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn save_storage_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let req = match self.build_storage_request(cx) {
+            Ok(r) => r,
+            Err(msg) => {
+                self.status_msg = Some((false, msg));
+                cx.notify();
+                return;
+            }
+        };
+        let res = match self.editing_sp_id {
+            Some(id) => self.services.store.update_storage_profile(id, &req),
+            None => self.services.store.create_storage_profile(&req),
+        };
+        match res {
             Ok(sp) => {
-                self.status_msg = Some((true, format!("已保存文件服务「{}」", sp.name)));
-                self.sp_name_input.update(cx, |i, cx| i.set_value("", window, cx));
-                self.sp_pass_input.update(cx, |i, cx| i.set_value("", window, cx));
+                let verb = if self.editing_sp_id.is_some() {
+                    "已更新"
+                } else {
+                    "已保存"
+                };
+                self.status_msg = Some((true, format!("{verb}文件服务「{}」", sp.name)));
+                self.reset_storage_form(window, cx);
                 self.reload_all(window, cx);
             }
             Err(err) => {
@@ -554,6 +850,78 @@ impl BackupPanelView {
                 cx.notify();
             }
         }
+    }
+
+    fn test_draft_storage_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let req = match self.build_storage_request(cx) {
+            Ok(r) => r,
+            Err(msg) => {
+                self.status_msg = Some((false, msg));
+                cx.notify();
+                return;
+            }
+        };
+        self.busy = true;
+        self.status_msg = None;
+        cx.notify();
+        let editing_id = self.editing_sp_id;
+        let services = self.services.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res = run_on_tokio(async move {
+                let existing_secrets = editing_id
+                    .and_then(|id| services.store.get_storage_profile_secrets(id).ok())
+                    .unwrap_or_default();
+                let secrets = StorageProfileSecrets {
+                    password: req.password.clone().or(existing_secrets.password),
+                    private_key: req.private_key.clone().or(existing_secrets.private_key),
+                    private_key_passphrase: req
+                        .private_key_passphrase
+                        .clone()
+                        .or(existing_secrets.private_key_passphrase),
+                };
+                let draft_profile = StorageProfileRecord {
+                    id: editing_id.unwrap_or(0),
+                    name: req.name,
+                    storage_type: req.storage_type,
+                    host: req.host,
+                    port: req.port,
+                    base_path: req.base_path,
+                    username: req.username,
+                    has_password: secrets.password.is_some(),
+                    smb_share: req.smb_share,
+                    smb_domain: req.smb_domain,
+                    nfs_export_path: req.nfs_export_path,
+                    nfs_uid: req.nfs_uid,
+                    nfs_gid: req.nfs_gid,
+                    nfs_groups: req.nfs_groups,
+                    ftp_tls_mode: req.ftp_tls_mode,
+                    sftp_auth_mode: req.sftp_auth_mode,
+                    has_private_key: secrets.private_key.is_some(),
+                    has_private_key_passphrase: secrets.private_key_passphrase.is_some(),
+                    server_fingerprint: req.server_fingerprint,
+                    skip_server_verification: req.skip_server_verification,
+                    enabled: true,
+                    last_test_status: None,
+                    last_test_message: None,
+                    last_tested_at: None,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                };
+                let storage = BackupStorageRegistry::for_profile(draft_profile, secrets)?;
+                storage.test_connection().await
+            })
+            .await;
+            update_weak(&weak, cx, |this, _, cx| {
+                this.busy = false;
+                match res {
+                    Ok(msg) => this.status_msg = Some((true, format!("草稿连接测试通过：{msg}"))),
+                    Err(err) => this.status_msg = Some((false, err.message)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn test_storage_profile(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
@@ -612,10 +980,31 @@ impl BackupPanelView {
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(px(FONT_SM))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(ThemeTokens::color(tokens.text))
-                                    .child("新建备份任务"),
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child(if self.editing_task_id.is_some() {
+                                                "编辑备份任务"
+                                            } else {
+                                                "新建备份任务"
+                                            }),
+                                    )
+                                    .when(self.editing_task_id.is_some(), |d| {
+                                        d.child(
+                                            Button::new("bk-cancel-edit")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("取消编辑")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.reset_task_form(window, cx);
+                                                })),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -690,6 +1079,19 @@ impl BackupPanelView {
                                                     .child("保留份数"),
                                             )
                                             .child(div().w(px(72.0)).child(Input::new(&self.task_retention_input).xsmall())),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_XS))
+                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                    .child("保留天数"),
+                                            )
+                                            .child(div().w(px(90.0)).child(Input::new(&self.task_retention_days_input).xsmall())),
                                     ),
                             )
                             .child(
@@ -714,10 +1116,18 @@ impl BackupPanelView {
                                         Button::new("bk-create-btn")
                                             .primary()
                                             .xsmall()
-                                            .icon(IconName::Plus)
-                                            .label("保存任务")
+                                            .icon(if self.editing_task_id.is_some() {
+                                                IconName::Save
+                                            } else {
+                                                IconName::Plus
+                                            })
+                                            .label(if self.editing_task_id.is_some() {
+                                                "更新任务"
+                                            } else {
+                                                "保存任务"
+                                            })
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.create_backup_task(window, cx);
+                                                this.save_backup_task(window, cx);
                                             })),
                                     ),
                             )
@@ -778,6 +1188,9 @@ impl BackupPanelView {
                             .gap(px(6.0))
                             .children(tasks.into_iter().map(|t| {
                                 let tid = t.id;
+                                let t_edit = t.clone();
+                                let t_toggle = t.clone();
+                                let enabled = t.enabled;
                                 div()
                                     .p(px(10.0))
                                     .rounded(ThemeTokens::radius_md())
@@ -805,6 +1218,11 @@ impl BackupPanelView {
                                                             .text_color(ThemeTokens::color(tokens.text))
                                                             .child(t.name),
                                                     )
+                                                    .child(pill_badge(
+                                                        if enabled { "已启用" } else { "已停用" },
+                                                        if enabled { tokens.success } else { tokens.text_muted },
+                                                        tokens.surface,
+                                                    ))
                                                     .child(pill_badge(t.scope, tokens.primary, tokens.primary_soft))
                                                     .child(pill_badge(t.backup_method, tokens.text_secondary, tokens.surface)),
                                             )
@@ -825,6 +1243,25 @@ impl BackupPanelView {
                                             .flex()
                                             .items_center()
                                             .gap(px(4.0))
+                                            .child(
+                                                Button::new(("bk-toggle", tid as usize))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label(if enabled { "停用" } else { "启用" })
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.toggle_task_enabled(&t_toggle, window, cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new(("bk-edit", tid as usize))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Pencil)
+                                                    .label("编辑")
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.begin_edit_task(&t_edit, window, cx);
+                                                    })),
+                                            )
                                             .child(
                                                 Button::new(("bk-run", tid as usize))
                                                     .secondary()
@@ -916,6 +1353,8 @@ impl BackupPanelView {
                             .children(history.into_iter().map(|h| {
                                 let hid = h.id;
                                 let h_verify = h.clone();
+                                let h_cancel = h.clone();
+                                let is_running = matches!(h.status.as_str(), "RUNNING" | "PENDING");
                                 let fp = h.file_path.clone().unwrap_or_default();
                                 let fp_copy = fp.clone();
                                 let fp_restore = fp.clone();
@@ -978,6 +1417,18 @@ impl BackupPanelView {
                                             .flex()
                                             .items_center()
                                             .gap(px(4.0))
+                                            .when(is_running, |d| {
+                                                d.child(
+                                                    Button::new(("bkh-cancel", hid as usize))
+                                                        .danger()
+                                                        .xsmall()
+                                                        .icon(IconName::Square)
+                                                        .label("取消任务")
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                            this.cancel_backup_run(h_cancel.clone(), window, cx);
+                                                        })),
+                                                )
+                                            })
                                             .child(
                                                 Button::new(("bkh-verify", hid as usize))
                                                     .secondary()
@@ -1065,7 +1516,40 @@ impl BackupPanelView {
                                     .text_color(ThemeTokens::color(tokens.text))
                                     .child("恢复中心 — 本地备份文件或历史备份恢复"),
                             )
-                            .child(Input::new(&self.restore_file_input).small())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.restore_file_input).small()))
+                                    .child(
+                                        Button::new("rst-browse-file")
+                                            .secondary()
+                                            .small()
+                                            .icon(IconName::FolderOpen)
+                                            .label("选择文件…")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let rx = cx.prompt_for_paths(PathPromptOptions {
+                                                    files: true,
+                                                    directories: false,
+                                                    multiple: false,
+                                                    prompt: Some("选择待恢复的备份文件".into()),
+                                                });
+                                                let inp = this.restore_file_input.clone();
+                                                cx.spawn_in(window, async move |_, cx| {
+                                                    if let Ok(Ok(Some(paths))) = rx.await
+                                                        && let Some(first) = paths.into_iter().next()
+                                                    {
+                                                        let p = first.to_string_lossy().to_string();
+                                                        let _ = inp.update_in(cx, |st, window, cx| {
+                                                            st.set_value(p, window, cx);
+                                                        });
+                                                    }
+                                                })
+                                                .detach();
+                                            })),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -1232,24 +1716,42 @@ impl BackupPanelView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
-                                    .children(["SFTP", "FTP", "SMB", "NFS"].into_iter().enumerate().map(
-                                        |(i, st)| {
-                                            let active = self.sp_type == st;
-                                            Button::new(("sp-type", i))
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .children(["SFTP", "FTP", "SMB", "NFS"].into_iter().enumerate().map(
+                                                |(i, st)| {
+                                                    let active = self.sp_type == st;
+                                                    Button::new(("sp-type", i))
+                                                        .xsmall()
+                                                        .label(st)
+                                                        .when(active, |b| b.secondary())
+                                                        .when(!active, |b| b.ghost())
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                            if this.sp_type == st { return; }
+                                                            this.sp_type = st.into();
+                                                            this.sp_port_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                                            this.sp_pass_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                                            cx.notify();
+                                                        }))
+                                                },
+                                            )),
+                                    )
+                                    .when(self.editing_sp_id.is_some(), |d| {
+                                        d.child(
+                                            Button::new("sp-cancel-edit")
+                                                .ghost()
                                                 .xsmall()
-                                                .label(st)
-                                                .when(active, |b| b.secondary())
-                                                .when(!active, |b| b.ghost())
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    if this.sp_type == st { return; }
-                                                    this.sp_type = st.into();
-                                                    this.sp_port_input.update(cx, |i, cx| i.set_value("", window, cx));
-                                                    this.sp_pass_input.update(cx, |i, cx| i.set_value("", window, cx));
-                                                    cx.notify();
-                                                }))
-                                        },
-                                    )),
+                                                .label("取消编辑")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.reset_storage_form(window, cx);
+                                                })),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -1272,8 +1774,97 @@ impl BackupPanelView {
                                         .child(div().w(px(160.0)).child(Input::new(&self.sp_groups).xsmall())))
                                     .when(self.sp_type != "NFS", |row| row
                                         .child(div().w(px(140.0)).child(Input::new(&self.sp_user_input).xsmall()))
-                                        .child(div().w(px(140.0)).child(Input::new(&self.sp_pass_input).xsmall()))),
+                                        .when(self.sp_type != "SFTP" || self.sp_sftp_auth_mode == "PASSWORD", |r2| {
+                                            r2.child(div().w(px(160.0)).child(Input::new(&self.sp_pass_input).xsmall()))
+                                        })),
                             )
+                            .when(self.sp_type == "SFTP", |form| {
+                                form.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .flex_wrap()
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_XS))
+                                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                .child("SFTP 认证："),
+                                        )
+                                        .children([("PASSWORD", "密码"), ("PRIVATE_KEY", "私钥 + 密语")].into_iter().enumerate().map(|(i, (mode, lbl))| {
+                                            let active = self.sp_sftp_auth_mode == mode;
+                                            Button::new(("sp-sftp-auth", i))
+                                                .xsmall()
+                                                .label(lbl)
+                                                .when(active, |b| b.secondary())
+                                                .when(!active, |b| b.ghost())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.sp_sftp_auth_mode = mode.into();
+                                                    cx.notify();
+                                                }))
+                                        }))
+                                        .child(div().flex_1().min_w(px(180.0)).child(Input::new(&self.sp_fingerprint_input).xsmall()))
+                                        .child(
+                                            Button::new("sp-skip-verify-sftp")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(if self.sp_skip_verify { IconName::CircleCheck } else { IconName::Square })
+                                                .label("跳过主机校验")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.sp_skip_verify = !this.sp_skip_verify;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .when(self.sp_sftp_auth_mode == "PRIVATE_KEY", |f2| {
+                                    f2.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.0))
+                                            .child(Textarea::new(&self.sp_private_key_input).h(px(72.0)))
+                                            .child(div().w(px(240.0)).child(Input::new(&self.sp_passphrase_input).xsmall())),
+                                    )
+                                })
+                            })
+                            .when(self.sp_type == "FTP", |form| {
+                                form.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .flex_wrap()
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_XS))
+                                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                .child("FTPS TLS 模式："),
+                                        )
+                                        .children([("NONE", "明文 FTP"), ("EXPLICIT", "显式 FTPS"), ("IMPLICIT", "隐式 FTPS")].into_iter().enumerate().map(|(i, (mode, lbl))| {
+                                            let active = self.sp_ftp_tls_mode == mode;
+                                            Button::new(("sp-ftp-tls", i))
+                                                .xsmall()
+                                                .label(lbl)
+                                                .when(active, |b| b.secondary())
+                                                .when(!active, |b| b.ghost())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.sp_ftp_tls_mode = mode.into();
+                                                    cx.notify();
+                                                }))
+                                        }))
+                                        .child(
+                                            Button::new("sp-skip-verify-ftp")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(if self.sp_skip_verify { IconName::CircleCheck } else { IconName::Square })
+                                                .label("跳过 TLS 证书校验")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.sp_skip_verify = !this.sp_skip_verify;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -1285,13 +1876,28 @@ impl BackupPanelView {
                                     .when(self.sp_type == "NFS", |row| row
                                         .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(&self.sp_export).xsmall())))
                                     .child(
+                                        Button::new("sp-test-draft-btn")
+                                            .secondary()
+                                            .xsmall()
+                                            .icon(IconName::Plug)
+                                            .label("保存前测试连接")
+                                            .loading(self.busy)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.test_draft_storage_profile(window, cx);
+                                            })),
+                                    )
+                                    .child(
                                         Button::new("sp-add-btn")
                                             .primary()
                                             .xsmall()
-                                            .icon(IconName::Plus)
-                                            .label("添加文件服务")
+                                            .icon(if self.editing_sp_id.is_some() { IconName::Save } else { IconName::Plus })
+                                            .label(if self.editing_sp_id.is_some() {
+                                                "更新文件服务"
+                                            } else {
+                                                "添加文件服务"
+                                            })
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.create_storage_profile(window, cx);
+                                                this.save_storage_profile(window, cx);
                                             })),
                                     ),
                             )
@@ -1306,6 +1912,7 @@ impl BackupPanelView {
                     )
                     .children(profiles.into_iter().map(|sp| {
                         let spid = sp.id;
+                        let sp_edit = sp.clone();
                         div()
                             .p(px(10.0))
                             .rounded(ThemeTokens::radius_md())
@@ -1339,6 +1946,16 @@ impl BackupPanelView {
                                     .flex()
                                     .items_center()
                                     .gap(px(4.0))
+                                    .child(
+                                        Button::new(("sp-edit", spid as usize))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Pencil)
+                                            .label("编辑")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.begin_edit_storage_profile(&sp_edit, window, cx);
+                                            })),
+                                    )
                                     .child(
                                         Button::new(("sp-test", spid as usize))
                                             .secondary()

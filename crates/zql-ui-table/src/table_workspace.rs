@@ -9,8 +9,8 @@ use crate::{
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement as _, Render, SharedString, Styled as _, Subscription,
-    Window,
+    KeyDownEvent, MouseButton, ParentElement as _, PathPromptOptions, Render, SharedString,
+    Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
@@ -33,7 +33,7 @@ use zql_ui_shell::{
     AppState, DocumentTab, DocumentTabId, ErrorBanner, FONT_LG, FONT_SM, FONT_XS,
     HeaderDockAction, HeaderDockState, MODAL_FORM_WIDTH, PanelLoading, ThemeTokens,
     WIDE_DOCK_BREAKPOINT, WorkbenchEvent, pill_badge,
-    shortcuts::{CloseModal, SaveActiveTab},
+    shortcuts::{CloseModal, SaveActiveTab, TableRedo, TableUndo},
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -758,6 +758,24 @@ impl TableWorkspaceView {
 
     /// Preview staged changes (`Cmd/Ctrl+S`) via `EngineHub::data_edit.preview_changes`.
     pub fn open_commit_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut validation_violations = Vec::new();
+        self.editable_table.update(cx, |et, cx| {
+            et.update_store(cx, |s| {
+                validation_violations = s.validate_staged();
+            });
+        });
+        if let Some(((r, _), msg)) = validation_violations.first() {
+            self.set_status(
+                StatusKind::Error,
+                format!(
+                    "提交已阻断：第 {} 行校验失败（{msg}），共 {} 处错误",
+                    r + 1,
+                    validation_violations.len()
+                ),
+                cx,
+            );
+            return;
+        }
         let (has_changes, editable, batch_res) = self.editable_table.read(cx).with_store(cx, |s| {
             (
                 s.has_pending_changes(),
@@ -1976,7 +1994,57 @@ impl TableWorkspaceView {
                                     })),
                             )
                         })
-                        .child(Input::new(&file_inp).small())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(div().flex_1().min_w_0().child(Input::new(&file_inp).small()))
+                                .child(
+                                    Button::new("imp-browse-file")
+                                        .secondary()
+                                        .small()
+                                        .icon(IconName::FolderOpen)
+                                        .label("选择文件…")
+                                        .disabled(importing)
+                                        .on_click(cx.listener(|_this, _, window, cx| {
+                                            let rx = cx.prompt_for_paths(PathPromptOptions {
+                                                files: true,
+                                                directories: false,
+                                                multiple: false,
+                                                prompt: Some("选择要导入的数据文件".into()),
+                                            });
+                                            let weak = cx.entity().downgrade();
+                                            cx.spawn_in(window, async move |_, cx| {
+                                                if let Ok(Ok(Some(paths))) = rx.await
+                                                    && let Some(first) = paths.into_iter().next()
+                                                {
+                                                    let p = first.to_string_lossy().to_string();
+                                                    let ext = first
+                                                        .extension()
+                                                        .and_then(|e| e.to_str())
+                                                        .map(|e| e.to_ascii_lowercase());
+                                                    update_weak(&weak, cx, |this, window, cx| {
+                                                        if let Some(ref mut m) = this.import_modal {
+                                                            m.file_path_input.update(cx, |i, cx| {
+                                                                i.set_value(p, window, cx);
+                                                            });
+                                                            match ext.as_deref() {
+                                                                Some("csv") => m.format = ImportFormat::Csv,
+                                                                Some("xlsx") | Some("xls") => m.format = ImportFormat::Xlsx,
+                                                                Some("json") => m.format = ImportFormat::Json,
+                                                                Some("sql") => m.format = ImportFormat::Sql,
+                                                                _ => {}
+                                                            }
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                }
+                                            })
+                                            .detach();
+                                        })),
+                                ),
+                        )
                         .child(
                             div()
                                 .h(px(140.0))
@@ -2437,6 +2505,7 @@ impl Render for TableWorkspaceView {
 
         div()
             .id("table-workspace-root")
+            .key_context("EditableTable")
             .relative()
             .size_full()
             .min_w_0()
@@ -2445,6 +2514,12 @@ impl Render for TableWorkspaceView {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &SaveActiveTab, window, cx| {
                 this.open_commit_preview(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &TableUndo, _, cx| {
+                this.editable_table.update(cx, |et, cx| et.undo(cx));
+            }))
+            .on_action(cx.listener(|this, _: &TableRedo, _, cx| {
+                this.editable_table.update(cx, |et, cx| et.redo(cx));
             }))
             .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
                 if this.import_modal.as_ref().is_some_and(|m| !m.importing) {

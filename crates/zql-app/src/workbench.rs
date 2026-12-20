@@ -1,8 +1,7 @@
 use crate::menus::{
-    AboutZql, CheckUpdates, InstallZqlCli, NewCommandWindow, OpenAccessTokens, OpenAuditMgmt,
-    OpenBackupsMgmt, OpenConnectionsMgmt, OpenDataDir, OpenLogsDir, OpenMcpMgmt,
-    OpenMigrationMgmt, OpenSchemaDiffMgmt, QuitApp, install_zql_cli, open_directory_in_os,
-    parse_management_section,
+    AboutZql, CheckUpdates, InstallZqlCli, NewCommandWindow, OpenAuditMgmt, OpenBackupsMgmt,
+    OpenConnectionsMgmt, OpenDataDir, OpenLogsDir, OpenMcpMgmt, OpenMigrationMgmt,
+    OpenSchemaDiffMgmt, QuitApp, install_zql_cli, open_directory_in_os, parse_management_section,
 };
 use crate::runtime::DesktopShutdownHandle;
 use gpui_kit::{
@@ -18,19 +17,19 @@ use gpui_kit::{
 };
 use zql_core::{ManagementSection, SchemaObjectKind, StatusKind, WorkspaceStatus};
 use zql_ops::{ActiveOperationItem, AppServices, BackendEvent, OperationKind};
-use zql_ui_mgmt::{AccessTokenModal, ManagementDrawerView};
+use zql_ui_mgmt::ManagementDrawerView;
 use zql_ui_shell::{
     ACTIVITY_RAIL_WIDTH, ActiveOperations, ActivityRailView, AppHeaderView, AppState,
-    BackgroundTaskSummary, CatalogObjectItem, CommandPaletteModal, ConfirmationPrompt, DocumentTab,
-    DocumentTabId, DocumentTabStripView, ErrorCenterModal, FONT_MD, FONT_SM, FONT_XL, FONT_XS,
-    HeaderDockState, ObjectSearchModal, PaneResizer, ResourceExplorerView, SchemaCatalog,
-    ThemeTokens, TypedConfirmationModal, WorkbenchEvent, WorkspaceStatusBarView, kbd_chip,
-    zql_brand_glyph,
+    BackgroundTaskSummary, BackgroundTasksPopoverView, CatalogObjectItem, CommandPaletteModal,
+    ConfirmationPrompt, DocumentTab, DocumentTabId, DocumentTabStripView, ErrorCenterModal,
+    FONT_MD, FONT_SM, FONT_XL, FONT_XS, HeaderDockState, ObjectSearchModal, PaneResizer,
+    ResourceExplorerView, SchemaCatalog, ThemeTokens, TypedConfirmationModal, WorkbenchEvent,
+    WorkspaceStatusBarView, kbd_chip, zql_brand_glyph,
     shortcuts::{
         ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
-        ActivateTab7, ActivateTab8, ActivateTab9, CloseActiveTab, CloseModal, ExecuteSql,
-        FormatSql, NewSqlTab, OpenCommandPalette, OpenObjectSearch, RefreshExplorer, SaveActiveTab,
-        ToggleExplorer, ToggleTheme,
+        ActivateTab7, ActivateTab8, ActivateTab9, CloseActiveTab, CloseModal, ExecuteScript,
+        ExecuteSql, FormatSql, NewSqlTab, OpenCommandPalette, OpenObjectSearch, RefreshExplorer,
+        SaveActiveTab, ToggleExplorer, ToggleTheme,
     },
 };
 use zql_ui_sql::{CommandConsoleView, SqlFileSubmitRequest, SqlWorkspaceView};
@@ -89,7 +88,7 @@ pub struct WorkbenchRootView {
     object_search: Entity<ObjectSearchModal>,
     confirmation_modal: Entity<TypedConfirmationModal>,
     error_center: Entity<ErrorCenterModal>,
-    access_token_modal: Entity<AccessTokenModal>,
+    bg_tasks_popover: Entity<BackgroundTasksPopoverView>,
     lifecycle_panel: Option<Entity<TableLifecyclePanel>>,
     _lifecycle_sub: Option<Subscription>,
 
@@ -131,8 +130,7 @@ impl WorkbenchRootView {
         let confirmation_modal =
             cx.new(|cx| TypedConfirmationModal::new(app_state.clone(), window, cx));
         let error_center = cx.new(|cx| ErrorCenterModal::new(app_state.clone(), cx));
-        let access_token_modal =
-            cx.new(|cx| AccessTokenModal::new(services.clone(), app_state.clone(), window, cx));
+        let bg_tasks_popover = cx.new(|cx| BackgroundTasksPopoverView::new(app_state.clone(), cx));
 
         let app_sub = cx.subscribe_in(
             &app_state,
@@ -160,7 +158,7 @@ impl WorkbenchRootView {
             object_search,
             confirmation_modal,
             error_center,
-            access_token_modal,
+            bg_tasks_popover,
             lifecycle_panel: None,
             _lifecycle_sub: None,
             tab_views: HashMap::new(),
@@ -342,9 +340,25 @@ impl WorkbenchRootView {
         requested_schema: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.load_catalog_page(connection_id, requested_schema, String::new(), 0, cx);
+    }
+
+    fn load_catalog_page(
+        &mut self,
+        connection_id: i64,
+        requested_schema: Option<String>,
+        keyword: String,
+        page: usize,
+        cx: &mut Context<Self>,
+    ) {
+        const EXPLORER_PAGE_SIZE: usize = 200;
         self.app_state.update(cx, |s, cx| {
             let entry = s.catalogs.entry(connection_id).or_default();
-            entry.loading = true;
+            if page == 0 {
+                entry.loading = true;
+            } else {
+                entry.loading_more = true;
+            }
             entry.error = None;
             cx.notify();
         });
@@ -354,6 +368,7 @@ impl WorkbenchRootView {
         let rt = self.tokio_rt.clone();
 
         cx.spawn(async move |_, cx| {
+            let kw_for_req = keyword.clone();
             let res = rt
                 .spawn(async move {
                     let schemas = services
@@ -365,58 +380,79 @@ impl WorkbenchRootView {
                     let active_schema = requested_schema
                         .filter(|s| !s.is_empty())
                         .or_else(|| schemas.first().cloned());
-                    let objects = services
+                    let kw_opt = (!kw_for_req.trim().is_empty()).then_some(kw_for_req.as_str());
+                    let obj_page = services
                         .engine
                         .metadata
-                        .list_all_objects(connection_id, active_schema.as_deref())
+                        .list_objects_page(
+                            connection_id,
+                            active_schema.as_deref(),
+                            kw_opt,
+                            None,
+                            page,
+                            EXPLORER_PAGE_SIZE,
+                        )
                         .await?;
-                    Ok::<_, zql_core::ZqlError>((schemas, active_schema, objects))
+                    Ok::<_, zql_core::ZqlError>((schemas, active_schema, obj_page))
                 })
                 .await;
 
             app_state.update(cx, |state, cx| match res {
-                Ok(Ok((schemas, active_schema, raw_objects))) => {
-                    let mut cat = SchemaCatalog {
-                        active_schema: active_schema.clone(),
-                        schemas,
-                        loading: false,
-                        error: None,
-                        ..Default::default()
-                    };
-                    for obj in raw_objects {
-                        let schema = obj.schema_name.or_else(|| active_schema.clone());
-                        let upper = obj.object_type.to_ascii_uppercase();
-                        let kind = match upper.as_str() {
-                            "VIEW" => Some(SchemaObjectKind::View),
-                            "MATERIALIZED VIEW" | "MATERIALIZED_VIEW" => {
-                                Some(SchemaObjectKind::MaterializedView)
-                            }
-                            "SEQUENCE" => Some(SchemaObjectKind::Sequence),
-                            "TRIGGER" => Some(SchemaObjectKind::Trigger),
-                            "PROCEDURE" => Some(SchemaObjectKind::Procedure),
-                            "FUNCTION" => Some(SchemaObjectKind::Function),
-                            _ => None,
-                        };
-                        let item = CatalogObjectItem {
-                            connection_id,
-                            schema,
-                            name: obj.name,
-                            object_type: obj.object_type,
-                            kind,
-                            comment: obj.remarks,
-                        };
-                        match kind {
-                            None => cat.tables.push(item),
-                            Some(SchemaObjectKind::View) => cat.views.push(item),
-                            Some(SchemaObjectKind::MaterializedView) => {
-                                cat.materialized_views.push(item)
-                            }
-                            Some(SchemaObjectKind::Sequence) => cat.sequences.push(item),
-                            Some(SchemaObjectKind::Trigger) => cat.triggers.push(item),
-                            Some(SchemaObjectKind::Procedure) => cat.procedures.push(item),
-                            Some(SchemaObjectKind::Function) => cat.functions.push(item),
+                Ok(Ok((schemas, active_schema, obj_page))) => {
+                    let mut cat = if page == 0 {
+                        SchemaCatalog {
+                            active_schema: active_schema.clone(),
+                            schemas,
+                            ..Default::default()
                         }
-                    }
+                    } else {
+                        let mut existing = state.catalogs.get(&connection_id).cloned().unwrap_or_default();
+                        if !schemas.is_empty() {
+                            existing.schemas = schemas;
+                        }
+                        if existing.active_schema.is_none() {
+                            existing.active_schema = active_schema.clone();
+                        }
+                        existing
+                    };
+
+                    let items: Vec<CatalogObjectItem> = obj_page
+                        .items
+                        .into_iter()
+                        .map(|obj| {
+                            let schema = obj.schema_name.or_else(|| active_schema.clone());
+                            let upper = obj.object_type.to_ascii_uppercase();
+                            let kind = match upper.as_str() {
+                                "VIEW" => Some(SchemaObjectKind::View),
+                                "MATERIALIZED VIEW" | "MATERIALIZED_VIEW" => {
+                                    Some(SchemaObjectKind::MaterializedView)
+                                }
+                                "SEQUENCE" => Some(SchemaObjectKind::Sequence),
+                                "TRIGGER" => Some(SchemaObjectKind::Trigger),
+                                "PROCEDURE" => Some(SchemaObjectKind::Procedure),
+                                "FUNCTION" => Some(SchemaObjectKind::Function),
+                                _ => None,
+                            };
+                            CatalogObjectItem {
+                                connection_id,
+                                schema,
+                                name: obj.name,
+                                object_type: obj.object_type,
+                                kind,
+                                comment: obj.remarks,
+                            }
+                        })
+                        .collect();
+
+                    cat.merge_page(
+                        items,
+                        obj_page.page,
+                        obj_page.page_size,
+                        obj_page.total,
+                        obj_page.has_more,
+                        obj_page.loaded_keyword,
+                    );
+
                     if state.active_connection_id == Some(connection_id)
                         && state.explorer_schema.is_none()
                     {
@@ -427,6 +463,7 @@ impl WorkbenchRootView {
                 Ok(Err(err)) => {
                     let mut cat = state.catalogs.get(&connection_id).cloned().unwrap_or_default();
                     cat.loading = false;
+                    cat.loading_more = false;
                     cat.error = Some(err.message.clone());
                     state.set_catalog(connection_id, cat, cx);
                     state.push_error(
@@ -439,12 +476,64 @@ impl WorkbenchRootView {
                 Err(e) => {
                     let mut cat = state.catalogs.get(&connection_id).cloned().unwrap_or_default();
                     cat.loading = false;
+                    cat.loading_more = false;
                     cat.error = Some(format!("元数据任务异常: {e}"));
                     state.set_catalog(connection_id, cat, cx);
                 }
             });
         })
         .detach();
+    }
+
+    /// Close a tab safely: if it is a SQL tab with an open manual transaction or a running query,
+    /// prompt the user with a blocking confirmation modal before cancelling/rolling back and closing.
+    fn request_close_tab_guarded(&mut self, id: DocumentTabId, cx: &mut Context<Self>) {
+        if let Some(TabView::Sql(sql_view)) = self.tab_views.get(&id).cloned() {
+            let (has_tx, running) = {
+                let ws = sql_view.read(cx);
+                (ws.active_tx.is_some(), ws.running)
+            };
+            if has_tx || running {
+                let mut reasons = Vec::new();
+                if has_tx {
+                    reasons.push("存在未提交/未回滚的手动 SQL 事务（关闭将自动回滚）");
+                }
+                if running {
+                    reasons.push("存在正在执行中的 SQL 查询（关闭将中断取消执行）");
+                }
+                let prompt = ConfirmationPrompt::DangerAction {
+                    title: "确认关闭 SQL 标签页".to_string(),
+                    description: format!(
+                        "当前标签页检测到未完成操作：\n• {}\n\n确认继续关闭该标签页吗？",
+                        reasons.join("\n• ")
+                    ),
+                    confirm_text: "CLOSE".to_string(),
+                };
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.app_state
+                    .update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Some(_)) = rx.await {
+                        let _ = this.update(cx, |this, cx| {
+                            if let Some(TabView::Sql(sv)) = this.tab_views.get(&id).cloned() {
+                                sv.update(cx, |ws, cx| {
+                                    if ws.running {
+                                        ws.cancel_execution(cx);
+                                    }
+                                    if ws.active_tx.is_some() {
+                                        ws.trigger_finish_tx(false, cx);
+                                    }
+                                });
+                            }
+                            this.app_state.update(cx, |s, cx| s.close_tab(&id, cx));
+                        });
+                    }
+                })
+                .detach();
+                return;
+            }
+        }
+        self.app_state.update(cx, |s, cx| s.close_tab(&id, cx));
     }
 
     fn ensure_tab_view(
@@ -680,12 +769,25 @@ impl WorkbenchRootView {
         }
     }
 
-    fn trigger_active_sql_execute(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn trigger_active_sql_execute(&mut self, as_script: bool, window: &mut Window, cx: &mut Context<Self>) {
         let active_id = self.app_state.read(cx).active_tab_id.clone();
         if let Some(id) = active_id
             && let Some(TabView::Sql(sql_view)) = self.tab_views.get(&id).cloned()
         {
-            sql_view.update(cx, |ws, cx| ws.trigger_execute(false, window, cx));
+            sql_view.update(cx, |ws, cx| ws.trigger_execute(as_script, window, cx));
+        }
+    }
+
+    fn with_active_sql_view(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut SqlWorkspaceView, &mut Context<SqlWorkspaceView>),
+    ) {
+        let active_id = self.app_state.read(cx).active_tab_id.clone();
+        if let Some(id) = active_id
+            && let Some(TabView::Sql(sql_view)) = self.tab_views.get(&id).cloned()
+        {
+            sql_view.update(cx, f);
         }
     }
 
@@ -772,6 +874,9 @@ impl WorkbenchRootView {
                 }
                 cx.notify();
             }
+            WorkbenchEvent::RequestCloseTab(id) => {
+                self.request_close_tab_guarded(id.clone(), cx);
+            }
             WorkbenchEvent::CloseTab(id) => {
                 self.tab_views.remove(id);
                 if self.app_state.read(cx).active_tab_id.is_none() {
@@ -780,6 +885,14 @@ impl WorkbenchRootView {
                     });
                 }
                 cx.notify();
+            }
+            WorkbenchEvent::LoadMoreExplorerObjects {
+                connection_id,
+                schema,
+                keyword,
+                page,
+            } => {
+                self.load_catalog_page(*connection_id, schema.clone(), keyword.clone(), *page, cx);
             }
             WorkbenchEvent::OpenSqlWithScript {
                 connection_id,
@@ -888,23 +1001,84 @@ impl WorkbenchRootView {
             }
             WorkbenchEvent::ExecuteCommand(cmd_id) => match cmd_id.as_str() {
                 "sql.new_tab" => self.open_new_sql_tab_action(cx),
-                "sql.execute" => self.trigger_active_sql_execute(window, cx),
+                "sql.new_cmd_window" => self.open_new_command_window_action(cx),
+                "sql.execute" => self.trigger_active_sql_execute(false, window, cx),
+                "sql.execute_script" => self.trigger_active_sql_execute(true, window, cx),
                 "sql.format" => self.trigger_active_sql_format(window, cx),
+                "sql.explain" => self.with_active_sql_view(cx, |ws, cx| ws.trigger_explain(cx)),
+                "sql.goto_def" => {
+                    self.with_active_sql_view(cx, |ws, cx| {
+                        ws.goto_definition(cx);
+                    });
+                }
+                "sql.history" => self.with_active_sql_view(cx, |ws, cx| ws.open_history(cx)),
+                "sql.snippets" => self.with_active_sql_view(cx, |ws, cx| ws.open_snippets(cx)),
+                "sql.files" => self.with_active_sql_view(cx, |ws, cx| ws.open_files(cx)),
+                "sql.tx.begin" => self.with_active_sql_view(cx, |ws, cx| ws.trigger_begin_tx(cx)),
+                "sql.tx.commit" => {
+                    self.with_active_sql_view(cx, |ws, cx| ws.trigger_finish_tx(true, cx));
+                }
+                "sql.tx.rollback" => {
+                    self.with_active_sql_view(cx, |ws, cx| ws.trigger_finish_tx(false, cx));
+                }
+                "view.refresh_metadata" => {
+                    if let Some(cid) = self.app_state.read(cx).active_connection_id {
+                        let sc = self.app_state.read(cx).explorer_schema.clone();
+                        self.invalidate_and_refresh(cid, sc, cx);
+                    }
+                }
                 "view.object_search" => self.app_state.update(cx, |s, cx| s.open_object_search(cx)),
                 "view.toggle_explorer" => self.app_state.update(cx, |s, cx| s.toggle_explorer(cx)),
                 "view.toggle_theme" => self.app_state.update(cx, |s, cx| s.toggle_theme(cx)),
+                "view.error_center" => self.app_state.update(cx, |s, cx| {
+                    s.error_center_open = true;
+                    cx.notify();
+                }),
+                "view.reopen_closed_tab" => self.app_state.update(cx, |s, cx| {
+                    s.reopen_closed_tab(0, cx);
+                }),
                 "mgmt.connections" => self
                     .app_state
                     .update(cx, |s, cx| s.open_management(ManagementSection::Connections, cx)),
                 "mgmt.backups" => self
                     .app_state
                     .update(cx, |s, cx| s.open_management(ManagementSection::Backups, cx)),
-                "mgmt.migration" => self.app_state.update(cx, |s, cx| {
-                    s.open_management(ManagementSection::DatabaseMigration, cx)
-                }),
                 "mgmt.sessions" => self
                     .app_state
                     .update(cx, |s, cx| s.open_management(ManagementSection::Sessions, cx)),
+                "mgmt.server_info" => self
+                    .app_state
+                    .update(cx, |s, cx| s.open_management(ManagementSection::ServerInfo, cx)),
+                "mgmt.pool" => self
+                    .app_state
+                    .update(cx, |s, cx| s.open_management(ManagementSection::Pool, cx)),
+                "mgmt.schema_diff" => self
+                    .app_state
+                    .update(cx, |s, cx| s.open_management(ManagementSection::SchemaDiff, cx)),
+                "mgmt.schema_snapshots" => self.app_state.update(cx, |s, cx| {
+                    s.open_management(ManagementSection::SchemaSnapshots, cx)
+                }),
+                "mgmt.data_diff" => self
+                    .app_state
+                    .update(cx, |s, cx| s.open_management(ManagementSection::DataDiff, cx)),
+                "mgmt.schema_export" => self
+                    .app_state
+                    .update(cx, |s, cx| s.open_management(ManagementSection::SchemaExport, cx)),
+                "mgmt.scheduled_exports" => self.app_state.update(cx, |s, cx| {
+                    s.open_management(ManagementSection::ScheduledExports, cx)
+                }),
+                "mgmt.data_transfer" => self
+                    .app_state
+                    .update(cx, |s, cx| s.open_management(ManagementSection::DataTransfer, cx)),
+                "mgmt.migration" => self.app_state.update(cx, |s, cx| {
+                    s.open_management(ManagementSection::DatabaseMigration, cx)
+                }),
+                "mgmt.table_relations" => self.app_state.update(cx, |s, cx| {
+                    s.open_management(ManagementSection::TableRelations, cx)
+                }),
+                "mgmt.data_search" => self
+                    .app_state
+                    .update(cx, |s, cx| s.open_management(ManagementSection::DataSearch, cx)),
                 "mgmt.mcp" => self
                     .app_state
                     .update(cx, |s, cx| s.open_management(ManagementSection::Mcp, cx)),
@@ -1157,11 +1331,14 @@ impl Render for WorkbenchRootView {
             }))
             .on_action(cx.listener(|this, _: &CloseActiveTab, _, cx| {
                 if let Some(id) = this.app_state.read(cx).active_tab_id.clone() {
-                    this.app_state.update(cx, |s, cx| s.close_tab(&id, cx));
+                    this.request_close_tab_guarded(id, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ExecuteSql, window, cx| {
-                this.trigger_active_sql_execute(window, cx);
+                this.trigger_active_sql_execute(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ExecuteScript, window, cx| {
+                this.trigger_active_sql_execute(true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FormatSql, window, cx| {
                 this.trigger_active_sql_format(window, cx);
@@ -1187,8 +1364,11 @@ impl Render for WorkbenchRootView {
                     });
                     return;
                 }
-                if this.access_token_modal.read(cx).is_open() {
-                    this.access_token_modal.update(cx, |m, cx| m.close(cx));
+                if this.app_state.read(cx).bg_tasks_open {
+                    this.app_state.update(cx, |s, cx| {
+                        s.bg_tasks_open = false;
+                        cx.notify();
+                    });
                     window.focus(&this.focus_handle, cx);
                     return;
                 }
@@ -1345,19 +1525,16 @@ impl Render for WorkbenchRootView {
                 this.app_state
                     .update(cx, |s, cx| s.open_management(ManagementSection::Audit, cx));
             }))
-            .on_action(cx.listener(|this, _: &OpenAccessTokens, _, cx| {
-                this.access_token_modal.update(cx, |m, cx| m.open(cx));
-            }))
             // Main workbench layout: 38px integrated TitleBar + flex_1 Body (ActivityRail | Dock | MainPane) + 24px full-width StatusBar
             .child(self.header.clone())
             .child(body_row)
             .child(self.status_bar.clone())
-            // Overlay stack: Lifecycle Panel, Palettes, Error Center, PAT Modal, Confirmation Modal (topmost)
+            // Overlay stack: Lifecycle Panel, Palettes, Error Center, Background Tasks Popover, Confirmation Modal (topmost)
             .children(self.lifecycle_panel.clone())
             .child(self.command_palette.clone())
             .child(self.object_search.clone())
             .child(self.error_center.clone())
-            .child(self.access_token_modal.clone())
+            .child(self.bg_tasks_popover.clone())
             .child(self.confirmation_modal.clone())
     }
 }
