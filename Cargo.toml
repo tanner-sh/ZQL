@@ -105,3 +105,56 @@ base64 = "0.22"
 rand = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+
+# 分层发行配置：全局优先压缩包体与冷启动耗时，核心热路径保持 opt-level = 3 峰值吞吐
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[profile.release.package.zql-core]
+opt-level = 3
+
+[profile.release.package.zql-dialects]
+opt-level = 3
+
+[profile.release.package.zql-store]
+opt-level = 3
+
+[profile.release.package.zql-engine]
+opt-level = 3
+
+[profile.release.package.zql-ops]
+opt-level = 3
+
+[profile.release.package.zql-server]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.pbkdf2]
+opt-level = 3
+
+[profile.release.package.aes-gcm]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.rusqlite]
+opt-level = 3
+
+[profile.release.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.release.package.serde_json]
+opt-level = 3
+
+[profile.release.package.sqlparser]
+opt-level = 3
