@@ -875,6 +875,26 @@ impl Store {
         Ok(out)
     }
 
+    pub fn update_restore_progress(&self,id:i64,current:i64,total:i64)->ZqlResult<()> {
+        let conn=self.lock_conn()?;
+        conn.execute("UPDATE restore_job SET progress_current=?2,progress_total=?3 WHERE id=?1 AND status='RUNNING'",
+            params![id,current,total]).map_err(sqlite_err)?;
+        Ok(())
+    }
+
+    pub fn finish_restore_job(&self, job:&RestoreJobRecord)->ZqlResult<()> {
+        let conn=self.lock_conn()?;
+        let changed=conn.execute(
+            "UPDATE restore_job SET status=?1,phase='FINISHED',progress_current=?2,progress_total=?3,
+                message=?4,cancel_requested=?5,finished_at=?6 WHERE id=?7 AND status='RUNNING'",
+            params![job.status,job.progress_current,job.progress_total,job.message,job.cancel_requested,job.finished_at,job.id]
+        ).map_err(sqlite_err)?;
+        if changed!=1 {
+            return Err(ZqlError::conflict(ErrorCode::RestoreAlreadyRunning,"恢复任务状态已变化。"));
+        }
+        Ok(())
+    }
+
     pub fn get_restore_job(&self, id: i64) -> ZqlResult<RestoreJobRecord> {
         let conn = self.lock_conn()?;
         conn.query_row(

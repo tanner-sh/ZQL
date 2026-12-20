@@ -256,7 +256,7 @@ pub(super) async fn post_restore_start(
     Json(req): Json<RestoreRequest>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    let (mut request, binding, _file) = req.resolve(&state, &ctx).await?;
+    let (mut request, binding, file) = req.resolve(&state, &ctx).await?;
     request.production_confirmation = req
         .production_confirmation
         .or_else(|| extract_production_confirmation(&headers));
@@ -290,7 +290,7 @@ pub(super) async fn post_restore_start(
         .services
         .ops
         .restore
-        .execute_confirmed_restore(&request, req.unscoped_mutation_confirmed)
+        .submit(&request, req.unscoped_mutation_confirmed, file)
         .await?;
     Ok((StatusCode::ACCEPTED, Json(public_job(&job))))
 }
@@ -311,7 +311,7 @@ pub(super) async fn get_restore_jobs(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_authenticated()?;
-    let page = q.page.unwrap_or(1).max(1);
+    let page = q.page.unwrap_or(0);
     let size = q.page_size.or(q.limit).unwrap_or(100).clamp(1, 1000);
     let mut items: Vec<_> = state
         .services
@@ -329,7 +329,7 @@ pub(super) async fn get_restore_jobs(
                     )
                     .is_ok()
         })
-        .skip((page - 1).saturating_mul(size))
+        .skip(page.saturating_mul(size))
         .take(size + 1)
         .map(public_job)
         .collect();
@@ -353,5 +353,32 @@ pub(super) async fn get_restore_job(
         job.target_connection_id,
         &[Perm::BackupRestore],
     )?;
+    Ok(Json(public_job(&job)))
+}
+
+pub(super) async fn cancel_restore(
+    State(s): State<ServerState>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&s, &h, true)?;
+    let mut job = s.services.store.get_restore_job(id)?;
+    ctx.require_permissions(
+        &s.services.store,
+        job.target_connection_id,
+        &[Perm::BackupRestore],
+    )?;
+    if job.actor != ctx.actor {
+        ctx.require_admin()?;
+    }
+    if job.status == "RUNNING"
+        && s.services
+            .ops
+            .coordinator
+            .cancel(&format!("restore:{id}"))
+            .await
+    {
+        job.cancel_requested = true;
+    }
     Ok(Json(public_job(&job)))
 }

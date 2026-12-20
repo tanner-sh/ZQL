@@ -1,4 +1,5 @@
-use crate::coordinator::{BackgroundTaskCoordinator, OperationKind};
+use crate::coordinator::{BackgroundTaskCoordinator, OperationGuard, OperationKind};
+use crate::backup::BackupFile;
 use crate::sql_file::{StreamingSqlFileReader, compute_file_checksum_and_charset};
 use chrono::{Duration, Utc};
 use zql_core::{ErrorCode, ExecutionGuard, ZqlError, ZqlResult, StatementKind};
@@ -146,8 +147,22 @@ impl RestoreService {
     pub async fn execute_confirmed_restore(
         &self, req: &RestoreStartRequest, unscoped_confirmed: bool,
     ) -> ZqlResult<RestoreJobRecord> {
+        let (job,guard)=self.prepare(req,unscoped_confirmed).await?;
+        self.run_prepared(job,guard,None).await
+    }
+
+    pub async fn submit(self:&Arc<Self>,req:&RestoreStartRequest,unscoped_confirmed:bool,file:Option<BackupFile>)->ZqlResult<RestoreJobRecord>{
+        let (job,guard)=self.prepare(req,unscoped_confirmed).await?;
+        let service=self.clone();
+        let pending=job.clone();
+        tokio::spawn(async move{
+            let _=service.run_prepared(pending,guard,file).await;
+        });
+        Ok(job)
+    }
+
+    async fn prepare(&self,req:&RestoreStartRequest,unscoped_confirmed:bool)->ZqlResult<(RestoreJobRecord,OperationGuard)>{
         let profile = self.store.get_connection(req.target_connection_id)?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         ExecutionGuard::check_execution(
             &profile,
             StatementKind::Ddl,
@@ -173,19 +188,6 @@ impl RestoreService {
             }
         }
 
-        let op_id = format!("restore:{}:{}", req.target_connection_id, Utc::now().timestamp_millis());
-        let op_guard = self
-            .coordinator
-            .register_guarded(
-                &op_id,
-                OperationKind::Restore,
-                Some(profile.id),
-                format!("恢复 {}", req.source_name),
-                file_size.max(1),
-            )
-            .await?;
-        let cancel = op_guard.cancel_token();
-
         let actor = req.actor.as_deref().unwrap_or("desktop");
         let _ = self.store.append_audit_log(&NewAuditEvent {
             actor: actor.into(),
@@ -197,13 +199,72 @@ impl RestoreService {
         });
 
         let started_at = Utc::now().to_rfc3339();
+        let job = RestoreJobRecord {
+            id: 0,
+            source_kind: req.source_kind.clone(),
+            source_id: req.source_id,
+            source_name: req.source_name.clone(),
+            source_file_path: req.source_file_path.clone(),
+            source_checksum: Some(checksum),
+            file_format: "SQL".into(),
+            source_db_type: None,
+            target_connection_id: profile.id,
+            target_db_type: profile.db_type.code().into(),
+            conflict_mode: req.conflict_mode.clone(),
+            namespace_mapping: req.namespace_mapping.clone(),
+            status:"RUNNING".into(),phase:Some("EXECUTING".into()),progress_current:0,progress_total:file_size as i64,
+            message:None,cancel_requested:false,actor:actor.into(),started_at:Some(started_at.clone()),finished_at:None,created_at:started_at
+        };
+        let mut job=self.store.insert_restore_job(&job)?;
+        let guard=self.coordinator.register_guarded(format!("restore:{}",job.id),OperationKind::Restore,
+            Some(profile.id),format!("恢复 {}",req.source_name),file_size.max(1)).await;
+        match guard{
+            Ok(guard)=>Ok((job,guard)),
+            Err(err)=>{
+                job.status="FAILED".into();job.message=Some(err.message.clone());
+                job.finished_at=Some(Utc::now().to_rfc3339());self.store.finish_restore_job(&job)?;
+                Err(err)
+            }
+        }
+    }
+
+    async fn run_prepared(&self,mut job:RestoreJobRecord,guard:OperationGuard,file:Option<BackupFile>)->ZqlResult<RestoreJobRecord>{
+        let result=self.run_sql(&mut job,&guard).await;
+        drop(file);
+        if let Err(err)=&result {
+            job.status=if guard.is_cancelled(){"CANCELLED"}else{"FAILED"}.into();
+            job.message=Some(err.message.clone());
+        }
+        job.cancel_requested=job.status=="CANCELLED";
+        job.phase=Some("FINISHED".into());
+        job.finished_at=Some(Utc::now().to_rfc3339());
+        self.engine.metadata.invalidate_connection(job.target_connection_id).await;
+        self.store.finish_restore_job(&job)?;
+        guard.finish();
+        let _=self.store.append_audit_log(&NewAuditEvent{
+            actor:job.actor.clone(),action:format!("RESTORE_{}",job.status),
+            connection_id:Some(job.target_connection_id),target:Some(format!("restore:{}",job.id)),
+            detail:Some(format!("statements={}",job.progress_current)),..Default::default()
+        });
+        result?;
+        if job.cancel_requested{return Err(ZqlError::new(409,ErrorCode::SqlCancelled,"恢复任务已取消。"));}
+        Ok(job)
+    }
+
+    async fn run_sql(&self,req:&mut RestoreJobRecord,op_guard:&OperationGuard)->ZqlResult<()> {
+        let cancel=op_guard.cancel_token();
+        let profile=self.store.get_connection(req.target_connection_id)?;
+        let dialect=self.dialects.dialect_for(profile.db_type,&profile.jdbc_url);
+        let file_size=req.progress_total as u64;
+        let path=Path::new(&req.source_file_path);
+        let ns_map=parse_namespace_mapping(req.namespace_mapping.as_deref());
         let (session, _tunnel) = self.engine.pools.open_dedicated(profile.id).await?;
 
         // If mapping targets a single explicit destination schema, activate it when supported
         if ns_map.len() == 1
             && let Some(target_ns) = ns_map.values().next()
         {
-            let _ = session.activate_namespace(target_ns).await;
+            session.activate_namespace(target_ns).await?;
         }
 
         // Wrap in a transaction when the target dialect supports transactional DDL
@@ -239,6 +300,9 @@ impl RestoreService {
                 break;
             }
             done += 1;
+            if done == 1 || done.is_multiple_of(100) {
+                self.store.update_restore_progress(req.id,stmt.processed_bytes,file_size as i64)?;
+            }
             op_guard
                 .update_progress(
                     Some("EXECUTING"),
@@ -263,56 +327,11 @@ impl RestoreService {
             }
         }
 
-        op_guard.finish();
-        self.engine.metadata.invalidate_connection(profile.id).await;
-
-        let status = if cancel.is_cancelled() {
-            "CANCELLED"
-        } else if failure_msg.is_some() {
-            "FAILED"
-        } else {
-            "SUCCESS"
-        };
-
-        let job = RestoreJobRecord {
-            id: 0,
-            source_kind: req.source_kind.clone(),
-            source_id: req.source_id,
-            source_name: req.source_name.clone(),
-            source_file_path: req.source_file_path.clone(),
-            source_checksum: Some(checksum),
-            file_format: "SQL".into(),
-            source_db_type: None,
-            target_connection_id: profile.id,
-            target_db_type: profile.db_type.code().into(),
-            conflict_mode: req.conflict_mode.clone(),
-            namespace_mapping: req.namespace_mapping.clone(),
-            status: status.into(),
-            phase: Some("FINISHED".into()),
-            progress_current: done as i64,
-            progress_total: total_seen as i64,
-            message: failure_msg.or_else(|| Some(format!("已成功执行 {done} 条语句"))),
-            cancel_requested: cancel.is_cancelled(),
-            actor: actor.into(),
-            started_at: Some(started_at),
-            finished_at: Some(Utc::now().to_rfc3339()),
-            created_at: Utc::now().to_rfc3339(),
-        };
-
-        let saved = self.store.insert_restore_job(&job)?;
-        if status == "SUCCESS" {
-            let _ = self.store.append_audit_log(&NewAuditEvent {
-                actor: actor.into(),
-                action: "RESTORE_SUCCESS".into(),
-                connection_id: Some(profile.id),
-                target: Some(format!("connection:{} restore:{}", profile.id, req.source_name)),
-                detail: Some(format!("statements={done}")),
-                ..Default::default()
-            });
-        } else if cancel.is_cancelled() {
-            return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "恢复任务已取消。"));
-        }
-        Ok(saved)
+        req.status=if cancel.is_cancelled(){"CANCELLED"}else if failure_msg.is_some(){"FAILED"}else{"SUCCESS"}.into();
+        req.progress_current=done as i64;
+        req.progress_total=total_seen as i64;
+        req.message=failure_msg.or_else(|| Some(format!("已成功执行 {done} 条语句")));
+        Ok(())
     }
 }
 

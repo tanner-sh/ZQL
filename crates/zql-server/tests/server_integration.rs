@@ -1791,6 +1791,7 @@ async fn legacy_restore_table_edit_and_scope_contracts() {
         .json()
         .await
         .unwrap();
+    let job = await_restore(&client, base, &job).await;
     assert_eq!(job["status"], "SUCCESS", "{job}");
     assert_eq!(post("restores", &plan).send().await.unwrap().status(), 409);
     assert!(job.get("sourceFilePath").is_none());
@@ -2449,6 +2450,7 @@ async fn backup_history_remote_materialization_and_restore() {
         .json()
         .await
         .unwrap();
+    let result=await_restore(&client,base,&result).await;
     assert_eq!(result["status"], "SUCCESS", "{result}");
     let data: Value = post(
         "data/table/query",
@@ -3074,6 +3076,136 @@ async fn sql_upload_import_start_once_and_command_log() {
         .await
         .unwrap();
     assert_eq!(rows["rows"].as_array().unwrap().len(), 3, "{rows}");
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+async fn await_restore(client: &Client, base: &str, job: &Value) -> Value {
+    assert_eq!(job["status"], "RUNNING");
+    let id = job["id"].as_i64().unwrap();
+    for _ in 0..200 {
+        let current: Value = client
+            .get(format!("{base}/api/restores/{id}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if current["status"] != "RUNNING" {
+            return current;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("恢复超时 {id}");
+}
+
+#[tokio::test]
+async fn cancel_running_restore_and_check_history() {
+    init_tls();
+    let (home, dir) = temp_home("restore-cancel");
+    let store = Arc::new(
+        Store::open_with_crypto(
+            home,
+            Arc::new(zql_store::CryptoService::new("test-restore-cancel")),
+        )
+        .unwrap(),
+    );
+    let services = AppServices::from_store(store.clone());
+    let conn = services
+        .engine
+        .create_connection(
+            &ConnectionRequest {
+                name: "contract-db".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: temp_sqlite_url(&dir, "contract"),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            },
+            "setup",
+        )
+        .unwrap();
+    let handle = ZqlServer::start(services, ephemeral_loopback())
+        .await
+        .unwrap();
+    let base = handle.base_url();
+    let client = Client::new();
+    let post = |path: &str, body: &Value| client.post(format!("{base}/api/{path}")).json(body);
+    let script = format!(
+        "CREATE TABLE imports(id INTEGER);\n{}",
+        "INSERT INTO imports VALUES (1);\n".repeat(3000)
+    );
+    let upload: Value = client
+        .post(format!(
+            "{base}/api/restores/uploads?filename=restore.sql&fileFormat=SQL&sourceDbType=SQLITE"
+        ))
+        .header("content-type", "application/octet-stream")
+        .body(script)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut plan = json!({"source":{"kind":"UPLOAD","id":upload["id"]},"targetConnectionId":conn.id,"conflictMode":"SAFE","sourceDbType":"SQLITE","fileFormat":"SQL"});
+    let pre: Value = post("restores/preflight", &plan)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    plan["planToken"] = pre["planToken"].clone();
+    let pending: Value = post("restores", &plan)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = pending["id"].as_i64().unwrap();
+    let cancel: Value = post(&format!("restores/{id}/cancel"), &json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cancel["cancelRequested"], true);
+    let job = await_restore(&client, base, &pending).await;
+    assert_eq!(job["status"], "CANCELLED", "{job}");
+    let page: Value = client
+        .get(format!("{base}/api/restores?page=0&pageSize=1"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page["page"], 0);
+    assert_eq!(page["items"][0]["id"], id);
+    assert_eq!(page["items"][0]["status"], "CANCELLED");
+    assert!(page["items"][0].get("sourceFilePath").is_none());
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }

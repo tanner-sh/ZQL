@@ -112,6 +112,7 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/restores/preflight", post(post_restore_preflight))
         .route("/api/restores", get(get_restore_jobs).post(post_restore_start))
         .route("/api/restores/{id}", get(get_restore_job))
+        .route("/api/restores/{id}/cancel", post(cancel_restore))
         .route(
             "/api/migrations",
             get(get_migration_jobs).post(post_migration_direct),
