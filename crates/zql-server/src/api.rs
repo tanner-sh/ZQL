@@ -15,8 +15,11 @@ use zql_engine::{
     DataChangeBatch, QueryExportRequest, SqlExecuteRequest, SqlPageRequest, SqlScriptRequest,
     TableDataRequest, TableExportRequest, TestConnectionRequest,
 };
-use zql_ops::{BackendEvent, OperationKind, SchemaDiffRequest, ScheduledQueryCreateRequest};
-use zql_store::{BackupTaskRequest, SqlFileExecutionRecord};
+use zql_ops::{
+    BackendEvent, BackupStorageRegistry, OperationKind, SchemaDiffRequest,
+    ScheduledQueryCreateRequest,
+};
+use zql_store::{AuditLogQuery, BackupTaskRequest, SqlFileExecutionRecord, StorageProfileRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -49,6 +52,20 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/auth/tokens/{id}", delete(revoke_my_token))
         .route("/api/admin/users", get(list_admin_users))
         .route("/api/admin/mcp/settings", get(get_admin_mcp_settings))
+        .route("/api/audit", get(get_audit_logs))
+        .route("/api/audit/verify", get(get_audit_verification))
+        .route("/api/audit/export", get(get_audit_export))
+        .route(
+            "/api/storage-profiles",
+            get(get_storage_profiles).post(post_storage_profile),
+        )
+        .route(
+            "/api/storage-profiles/{id}",
+            get(get_storage_profile)
+                .put(update_storage_profile)
+                .delete(delete_storage_profile),
+        )
+        .route("/api/storage-profiles/{id}/test", post(test_storage_profile))
         // Operations compatibility endpoints
         .route("/api/native-tools", get(get_native_tools))
         .route(
@@ -407,6 +424,140 @@ async fn get_admin_mcp_settings(
     ctx.require_admin()?;
     let settings = state.services.store.get_mcp_settings()?;
     Ok(Json(serde_json::to_value(settings).unwrap_or_else(|_| json!({}))))
+}
+
+async fn get_audit_logs(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<AuditLogQuery>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    if let Some(connection_id) = query.connection_id {
+        ctx.check_connection_scope(connection_id)?;
+    }
+    let entries = state.services.store.query_audit_logs(&query)?;
+    let entries: Vec<_> = entries
+        .into_iter()
+        .filter(|entry| {
+            entry
+                .connection_id
+                .map(|id| ctx.allows_connection(id))
+                .unwrap_or(true)
+        })
+        .collect();
+    Ok(Json(json!({
+        "items": entries.clone(),
+        "entries": entries,
+        "total": entries.len(),
+    })))
+}
+
+async fn get_audit_verification(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_admin()?;
+    let verification = state.services.store.verify_audit_chain()?;
+    Ok(Json(
+        serde_json::to_value(verification).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+async fn get_audit_export(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<AuditLogQuery>,
+) -> ApiResult<Response> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    if let Some(connection_id) = query.connection_id {
+        ctx.check_connection_scope(connection_id)?;
+    }
+    let csv = state.services.store.export_audit_logs_csv(&query)?;
+    let mut response = csv.into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"zql-audit.csv\""),
+    );
+    Ok(response)
+}
+
+async fn get_storage_profiles(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_admin()?;
+    let profiles = state.services.store.list_storage_profiles()?;
+    Ok(Json(serde_json::to_value(profiles).unwrap_or_else(|_| json!([]))))
+}
+
+async fn post_storage_profile(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(request): Json<StorageProfileRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_admin()?;
+    let profile = state.services.store.create_storage_profile(&request)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(profile).unwrap_or_else(|_| json!({}))),
+    ))
+}
+
+async fn get_storage_profile(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_admin()?;
+    let profile = state.services.store.get_storage_profile(id)?;
+    Ok(Json(serde_json::to_value(profile).unwrap_or_else(|_| json!({}))))
+}
+
+async fn update_storage_profile(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(request): Json<StorageProfileRequest>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_admin()?;
+    let profile = state.services.store.update_storage_profile(id, &request)?;
+    Ok(Json(serde_json::to_value(profile).unwrap_or_else(|_| json!({}))))
+}
+
+async fn delete_storage_profile(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_admin()?;
+    state.services.store.delete_storage_profile(id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn test_storage_profile(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_admin()?;
+    let profile = state.services.store.get_storage_profile(id)?;
+    let secrets = state.services.store.get_storage_profile_secrets(id)?;
+    let storage = BackupStorageRegistry::for_profile(profile, secrets)?;
+    let message = storage.test_connection().await?;
+    Ok(Json(json!({ "ok": true, "message": message })))
 }
 
 // ---------------------------------------------------------------------------
