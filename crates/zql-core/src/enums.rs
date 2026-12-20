@@ -425,6 +425,186 @@ pub enum ImportConflictMode {
     Upsert,
 }
 
+/// 例程（存储过程 / 函数）参数方向。
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum RoutineParameterMode {
+    #[default]
+    #[serde(alias = "in", alias = "In")]
+    In,
+    #[serde(alias = "out", alias = "Out")]
+    Out,
+    #[serde(alias = "inout", alias = "in_out", alias = "IN_OUT", alias = "IN/OUT", alias = "InOut")]
+    InOut,
+    #[serde(alias = "return", alias = "Return")]
+    Return,
+}
+
+impl RoutineParameterMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::In => "IN",
+            Self::Out => "OUT",
+            Self::InOut => "INOUT",
+            Self::Return => "RETURN",
+        }
+    }
+}
+
+impl FromStr for RoutineParameterMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "" | "IN" => Ok(Self::In),
+            "OUT" => Ok(Self::Out),
+            "INOUT" | "IN_OUT" | "IN/OUT" => Ok(Self::InOut),
+            "RETURN" | "RESULT" => Ok(Self::Return),
+            other => Err(format!("不支持的例程参数模式：{other}")),
+        }
+    }
+}
+
+/// 加密配置归档导入冲突策略。
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ArchiveConflictMode {
+    #[default]
+    #[serde(alias = "SKIP", alias = "Skip")]
+    Skip,
+    #[serde(alias = "RENAME", alias = "Rename")]
+    Rename,
+    #[serde(alias = "OVERWRITE", alias = "Overwrite")]
+    Overwrite,
+}
+
+impl ArchiveConflictMode {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Skip => "skip",
+            Self::Rename => "rename",
+            Self::Overwrite => "overwrite",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Skip => "跳过同名项",
+            Self::Rename => "重命名保留两者",
+            Self::Overwrite => "覆盖已有项",
+        }
+    }
+}
+
+impl FromStr for ArchiveConflictMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "skip" => Ok(Self::Skip),
+            "rename" => Ok(Self::Rename),
+            "overwrite" | "replace" => Ok(Self::Overwrite),
+            other => Err(format!("不支持的归档冲突策略：{other}")),
+        }
+    }
+}
+
+/// 原生/SQL 恢复冲突策略。
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RestoreConflictMode {
+    /// 安全模式：拒绝覆盖已存在非空目标，需要目标为空或显式切换策略。
+    #[default]
+    #[serde(alias = "safe", alias = "Safe")]
+    Safe,
+    /// 追加模式：不清空已有对象，直接执行恢复或跳过冲突对象。
+    #[serde(alias = "append", alias = "Append")]
+    Append,
+    /// 覆盖模式：恢复前清理或覆盖已有目标对象与数据。
+    #[serde(alias = "overwrite", alias = "Overwrite")]
+    Overwrite,
+}
+
+impl RestoreConflictMode {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Safe => "SAFE",
+            Self::Append => "APPEND",
+            Self::Overwrite => "OVERWRITE",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Safe => "安全模式",
+            Self::Append => "追加模式",
+            Self::Overwrite => "覆盖模式",
+        }
+    }
+}
+
+impl FromStr for RestoreConflictMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "" | "SAFE" => Ok(Self::Safe),
+            "APPEND" => Ok(Self::Append),
+            "OVERWRITE" | "REPLACE" => Ok(Self::Overwrite),
+            other => Err(format!("不支持的恢复冲突策略：{other}")),
+        }
+    }
+}
+
+/// 数据库迁移目标冲突策略。
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MigrationConflictMode {
+    #[default]
+    #[serde(alias = "fail", alias = "Fail")]
+    Fail,
+    #[serde(alias = "skip", alias = "Skip")]
+    Skip,
+    #[serde(alias = "truncate", alias = "Truncate")]
+    Truncate,
+    #[serde(alias = "recreate", alias = "Recreate")]
+    Recreate,
+}
+
+impl MigrationConflictMode {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Fail => "FAIL",
+            Self::Skip => "SKIP",
+            Self::Truncate => "TRUNCATE",
+            Self::Recreate => "RECREATE",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Fail => "遇冲突失败",
+            Self::Skip => "跳过已存在表",
+            Self::Truncate => "清空后导入",
+            Self::Recreate => "重建目标表",
+        }
+    }
+}
+
+impl FromStr for MigrationConflictMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "" | "FAIL" => Ok(Self::Fail),
+            "SKIP" => Ok(Self::Skip),
+            "TRUNCATE" => Ok(Self::Truncate),
+            "RECREATE" => Ok(Self::Recreate),
+            other => Err(format!("不支持的迁移冲突策略：{other}")),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ConnectionPermission {
@@ -792,5 +972,37 @@ mod tests {
         assert_eq!(MANAGEMENT_SECTIONS.len(), 18);
         assert_eq!(ManagementSection::Connections.label(), "连接管理");
         assert_eq!(ManagementSection::DatabaseMigration.label(), "数据库转换");
+    }
+
+    #[test]
+    fn conflict_modes_and_routine_param_mode_roundtrip() {
+        assert_eq!(ArchiveConflictMode::default(), ArchiveConflictMode::Skip);
+        assert_eq!("rename".parse::<ArchiveConflictMode>().unwrap(), ArchiveConflictMode::Rename);
+        assert_eq!(
+            serde_json::from_str::<ArchiveConflictMode>("\"OVERWRITE\"").unwrap(),
+            ArchiveConflictMode::Overwrite
+        );
+        assert_eq!(
+            serde_json::to_string(&ArchiveConflictMode::Rename).unwrap(),
+            "\"rename\""
+        );
+
+        assert_eq!(RestoreConflictMode::default(), RestoreConflictMode::Safe);
+        assert_eq!("append".parse::<RestoreConflictMode>().unwrap(), RestoreConflictMode::Append);
+        assert_eq!(
+            serde_json::from_str::<RestoreConflictMode>("\"overwrite\"").unwrap(),
+            RestoreConflictMode::Overwrite
+        );
+        assert_eq!(
+            serde_json::to_string(&RestoreConflictMode::Safe).unwrap(),
+            "\"SAFE\""
+        );
+
+        assert_eq!(MigrationConflictMode::default(), MigrationConflictMode::Fail);
+        assert_eq!("truncate".parse::<MigrationConflictMode>().unwrap(), MigrationConflictMode::Truncate);
+
+        assert_eq!("IN/OUT".parse::<RoutineParameterMode>().unwrap(), RoutineParameterMode::InOut);
+        assert_eq!("RETURN".parse::<RoutineParameterMode>().unwrap(), RoutineParameterMode::Return);
+        assert_eq!(RoutineParameterMode::Out.as_str(), "OUT");
     }
 }

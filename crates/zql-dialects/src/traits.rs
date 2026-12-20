@@ -77,6 +77,16 @@ pub trait SchemaObjectSql: Send + Sync {
         ddl.to_string()
     }
     fn drop_sql(&self, kind: SchemaObjectKind, ns: Option<&str>, name: &str) -> Option<String>;
+    /// 按目标表名生成对象删除语句（PostgreSQL 触发器 `DROP TRIGGER ... ON <table>` 必需）。
+    fn drop_sql_for_table(
+        &self,
+        kind: SchemaObjectKind,
+        ns: Option<&str>,
+        name: &str,
+        _table_name: Option<&str>,
+    ) -> Option<String> {
+        self.drop_sql(kind, ns, name)
+    }
     fn refresh_sql(&self, _ns: Option<&str>, _name: &str) -> Option<String> {
         None
     }
@@ -86,6 +96,32 @@ pub trait SchemaObjectSql: Send + Sync {
         _name: &str,
         _enable: bool,
     ) -> Option<String> {
+        None
+    }
+    /// 按目标表名生成触发器启停语句（PostgreSQL / SQL Server 必需表名）。
+    fn toggle_trigger_sql_for_table(
+        &self,
+        ns: Option<&str>,
+        name: &str,
+        table_name: Option<&str>,
+        enable: bool,
+    ) -> Option<String> {
+        match table_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(table) => self.toggle_trigger_sql(ns, &format!("{table}.{name}"), enable),
+            None => self.toggle_trigger_sql(ns, name, enable),
+        }
+    }
+    /// 查询存储过程 / 函数参数元数据的字典表 SQL（返回列顺序：
+    /// `param_name, param_mode, data_type, nullable, default_value, ordinal_position, specific_name`）。
+    fn routine_parameters_sql(&self, _kind: SchemaObjectKind) -> Option<&'static str> {
+        None
+    }
+    /// Oracle / OceanBase-Oracle / 达梦表存储参数与分区概要查询 SQL。
+    fn oracle_table_storage_sql(&self) -> Option<&'static str> {
+        None
+    }
+    /// Oracle / OceanBase-Oracle / 达梦表分区明细查询 SQL。
+    fn oracle_table_partitions_sql(&self) -> Option<&'static str> {
         None
     }
 }
@@ -181,6 +217,23 @@ pub trait DatabaseDialect: Send + Sync {
         Some(format!("EXPLAIN {sql}"))
     }
 
+    /// Optional two-step EXPLAIN: write plan into `PLAN_TABLE` under `statement_id`
+    /// (e.g. Oracle / OceanBase-Oracle `EXPLAIN PLAN SET STATEMENT_ID = '...' FOR <sql>`).
+    fn explain_plan_prepare_sql(&self, _statement_id: &str, _sql: &str) -> Option<String> {
+        None
+    }
+
+    /// Optional two-step EXPLAIN: fetch formatted plan rows from `PLAN_TABLE`
+    /// (e.g. `SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY('PLAN_TABLE', '...', 'ALL'))`).
+    fn explain_plan_fetch_sql(&self, _statement_id: &str) -> Option<String> {
+        None
+    }
+
+    /// Optional two-step EXPLAIN: clean up `PLAN_TABLE` entries for `statement_id`.
+    fn explain_plan_cleanup_sql(&self, _statement_id: &str) -> Option<String> {
+        None
+    }
+
     /// Optional session setup batch to execute before `explain` (e.g. SQL Server `SET SHOWPLAN_XML ON`).
     fn explain_setup_sql(&self) -> Option<&'static str> {
         None
@@ -273,6 +326,16 @@ pub trait DatabaseDialect: Send + Sync {
 
     fn routine_output_fetch_call(&self) -> Option<&'static str> {
         None
+    }
+
+    /// Oracle / OceanBase-Oracle / 达梦表存储与分区概要查询 SQL（转发至 `SchemaObjectSql`）。
+    fn oracle_table_storage_sql(&self) -> Option<&'static str> {
+        self.schema_objects().oracle_table_storage_sql()
+    }
+
+    /// Oracle / OceanBase-Oracle / 达梦表分区明细查询 SQL（转发至 `SchemaObjectSql`）。
+    fn oracle_table_partitions_sql(&self) -> Option<&'static str> {
+        self.schema_objects().oracle_table_partitions_sql()
     }
 
     fn schema_objects(&self) -> &dyn SchemaObjectSql {

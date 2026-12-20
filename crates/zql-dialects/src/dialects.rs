@@ -17,6 +17,111 @@ fn quote_sql_str_for(db_type: DbType, s: &str) -> String {
     }
 }
 
+fn quote_mssql_nstr(s: &str) -> String {
+    format!("N'{}'", s.replace('\'', "''"))
+}
+
+/// 生成非内联列注释 DDL（SQL Server 使用 `sys.sp_*extendedproperty`，其余方言使用 `COMMENT ON COLUMN`）。
+fn build_column_comment_sql(
+    dialect: &dyn DatabaseDialect,
+    ns: Option<&str>,
+    table: &str,
+    qualified: &str,
+    column: &str,
+    old_comment: Option<&str>,
+    new_comment: Option<&str>,
+) -> Option<String> {
+    if !dialect.supports_column_comments() {
+        return None;
+    }
+    let next = new_comment?;
+    let had_old = old_comment.is_some_and(|s| !s.is_empty());
+    let has_new = !next.is_empty();
+
+    if dialect.db_type() == DbType::SqlServer {
+        let schema = ns.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("dbo");
+        if has_new {
+            let proc_name = if had_old {
+                "sys.sp_updateextendedproperty"
+            } else {
+                "sys.sp_addextendedproperty"
+            };
+            Some(format!(
+                "EXEC {proc_name} @name = N'MS_Description', @value = {}, @level0type = N'SCHEMA', @level0name = {}, @level1type = N'TABLE', @level1name = {}, @level2type = N'COLUMN', @level2name = {}",
+                quote_mssql_nstr(next),
+                quote_mssql_nstr(schema),
+                quote_mssql_nstr(table),
+                quote_mssql_nstr(column),
+            ))
+        } else if had_old {
+            Some(format!(
+                "EXEC sys.sp_dropextendedproperty @name = N'MS_Description', @level0type = N'SCHEMA', @level0name = {}, @level1type = N'TABLE', @level1name = {}, @level2type = N'COLUMN', @level2name = {}",
+                quote_mssql_nstr(schema),
+                quote_mssql_nstr(table),
+                quote_mssql_nstr(column),
+            ))
+        } else {
+            None
+        }
+    } else {
+        Some(format!(
+            "COMMENT ON COLUMN {}.{} IS {}",
+            qualified,
+            dialect.quote_identifier(column),
+            quote_sql_str_for(dialect.db_type(), next)
+        ))
+    }
+}
+
+fn drop_primary_key_sql(
+    dialect: &dyn DatabaseDialect,
+    ns: Option<&str>,
+    table: &str,
+    qualified: &str,
+    original: &ObjectDetail,
+) -> String {
+    let pk_constraint_name = original
+        .indexes
+        .iter()
+        .find(|idx| idx.primary_key_backing && !idx.name.trim().is_empty())
+        .map(|idx| idx.name.trim());
+
+    match dialect.db_type() {
+        DbType::PostgreSql => {
+            let name = pk_constraint_name
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{table}_pkey"));
+            format!(
+                "ALTER TABLE {qualified} DROP CONSTRAINT IF EXISTS {}",
+                dialect.quote_identifier(&name)
+            )
+        }
+        DbType::SqlServer => {
+            if let Some(name) = pk_constraint_name {
+                format!(
+                    "ALTER TABLE {qualified} DROP CONSTRAINT {}",
+                    dialect.quote_identifier(name)
+                )
+            } else {
+                let schema = ns.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("dbo");
+                let escaped_qualified = qualified.replace('\'', "''");
+                format!(
+                    "DECLARE @pk_name SYSNAME; \
+                     SELECT @pk_name = kc.name FROM sys.key_constraints kc \
+                     JOIN sys.tables t ON t.object_id = kc.parent_object_id \
+                     JOIN sys.schemas s ON s.schema_id = t.schema_id \
+                     WHERE kc.type = 'PK' AND t.name = {} AND s.name = {}; \
+                     IF @pk_name IS NOT NULL EXEC(N'ALTER TABLE {escaped_qualified} DROP CONSTRAINT ' + QUOTENAME(@pk_name))",
+                    quote_mssql_nstr(table),
+                    quote_mssql_nstr(schema),
+                )
+            }
+        }
+        // MySQL / MariaDB / OceanBase-MySQL / Oracle / OceanBase-Oracle / Dameng / H2 均原生支持 DROP PRIMARY KEY
+        _ => format!("ALTER TABLE {qualified} DROP PRIMARY KEY"),
+    }
+}
+
 fn validate_column_comments(dialect: &dyn DatabaseDialect, design: &TableDesignRequest) -> ZqlResult<()> {
     if !dialect.supports_column_comments() {
         let has_comment = design
@@ -119,16 +224,21 @@ fn common_create_table_sql(
         ));
     }
 
-    // Separate COMMENT ON COLUMN statements for non-MySQL dialects that support comments
+    // Separate column comment statements for non-MySQL dialects that support comments
     if !inline_comments && dialect.supports_column_comments() {
         for col in &design.columns {
-            if let Some(remarks) = col.remarks.as_deref().filter(|r| !r.is_empty()) {
-                stmts.push(format!(
-                    "COMMENT ON COLUMN {}.{} IS {}",
-                    qualified,
-                    dialect.quote_identifier(&col.name),
-                    quote_sql_str_for(dialect.db_type(), remarks)
-                ));
+            if let Some(remarks) = col.remarks.as_deref().filter(|r| !r.is_empty())
+                && let Some(stmt) = build_column_comment_sql(
+                    dialect,
+                    ns,
+                    table,
+                    &qualified,
+                    &col.name,
+                    None,
+                    Some(remarks),
+                )
+            {
+                stmts.push(stmt);
             }
         }
     }
@@ -155,6 +265,7 @@ fn common_alter_table_sql(
         .collect();
 
     let mut kept_orig_names: HashSet<String> = HashSet::new();
+    let mut renamed_orig_to_new: HashMap<String, String> = HashMap::new();
 
     for col in &design.columns {
         let orig_key = col
@@ -174,18 +285,24 @@ fn common_alter_table_sql(
                     _ => format!("ALTER TABLE {qualified} ADD COLUMN {def}"),
                 };
                 stmts.push(add_stmt);
-                if !inline_comments && dialect.supports_column_comments()
-                    && let Some(remarks) = col.remarks.as_deref().filter(|r| !r.is_empty()) {
-                        stmts.push(format!(
-                            "COMMENT ON COLUMN {}.{} IS {}",
-                            qualified,
-                            dialect.quote_identifier(&col.name),
-                            quote_sql_str_for(dialect.db_type(), remarks)
-                        ));
-                    }
+                if !inline_comments
+                    && let Some(remarks) = col.remarks.as_deref().filter(|r| !r.is_empty())
+                    && let Some(stmt) = build_column_comment_sql(
+                        dialect,
+                        ns,
+                        table,
+                        &qualified,
+                        &col.name,
+                        None,
+                        Some(remarks),
+                    )
+                {
+                    stmts.push(stmt);
+                }
             }
             Some(orig) => {
-                kept_orig_names.insert(orig_key);
+                kept_orig_names.insert(orig_key.clone());
+                renamed_orig_to_new.insert(orig_key, col.name.clone());
                 // Rename if needed
                 if orig.name != col.name {
                     if dialect.db_type() == DbType::SqlServer {
@@ -282,17 +399,74 @@ fn common_alter_table_sql(
                             }
                         }
                     }
-                    if comment_changed && dialect.supports_column_comments() {
-                        let text = col.remarks.as_deref().unwrap_or("");
-                        stmts.push(format!(
-                            "COMMENT ON COLUMN {}.{} IS {}",
-                            qualified,
-                            dialect.quote_identifier(&col.name),
-                            quote_sql_str_for(dialect.db_type(), text)
-                        ));
+                    if comment_changed
+                        && let Some(stmt) = build_column_comment_sql(
+                            dialect,
+                            ns,
+                            table,
+                            &qualified,
+                            &col.name,
+                            orig.remarks.as_deref(),
+                            col.remarks.as_deref(),
+                        )
+                    {
+                        stmts.push(stmt);
                     }
                 }
             }
+        }
+    }
+
+    // 计算主键是否发生增删或列序变更
+    let old_pk_cols: Vec<String> = if !original.primary_keys.is_empty() {
+        original.primary_keys.clone()
+    } else {
+        original
+            .columns
+            .iter()
+            .filter(|c| c.primary_key)
+            .map(|c| c.name.clone())
+            .collect()
+    };
+    let new_pk_cols: Vec<String> = design
+        .columns
+        .iter()
+        .filter(|c| c.primary_key)
+        .map(|c| c.name.clone())
+        .collect();
+
+    let mut dropped_old_pk_col = false;
+    let mut mapped_old_pk_cols = Vec::with_capacity(old_pk_cols.len());
+    for pk in &old_pk_cols {
+        if let Some(new_name) = renamed_orig_to_new.get(&pk.to_lowercase()) {
+            mapped_old_pk_cols.push(new_name.clone());
+        } else {
+            dropped_old_pk_col = true;
+        }
+    }
+    let pk_changed = dropped_old_pk_col
+        || mapped_old_pk_cols.len() != new_pk_cols.len()
+        || mapped_old_pk_cols
+            .iter()
+            .zip(new_pk_cols.iter())
+            .any(|(a, b)| !a.eq_ignore_ascii_case(b));
+
+    if pk_changed {
+        match dialect.db_type() {
+            DbType::Sqlite => {
+                return Err(ZqlError::bad_request(
+                    "SQLite 不支持通过 ALTER TABLE 直接新增、删除或修改主键，请通过重建表（创建新表 -> 迁移数据 -> 重命名）方式调整主键。",
+                ));
+            }
+            DbType::ClickHouse => {
+                return Err(ZqlError::bad_request(
+                    "ClickHouse 不支持通过 ALTER TABLE 直接修改主键，请重新创建表或调整排序键。",
+                ));
+            }
+            _ => {}
+        }
+        if !old_pk_cols.is_empty() {
+            stmts.push(drop_primary_key_sql(dialect, ns, table, &qualified, original));
         }
     }
 
@@ -304,6 +478,16 @@ fn common_alter_table_sql(
                 dialect.quote_identifier(&orig.name)
             ));
         }
+    }
+
+    // ADD new primary key after column additions/modifications/drops
+    if pk_changed && !new_pk_cols.is_empty() {
+        let pk_list = new_pk_cols
+            .iter()
+            .map(|c| dialect.quote_identifier(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        stmts.push(format!("ALTER TABLE {qualified} ADD PRIMARY KEY ({pk_list})"));
     }
 
     // Diff non-PK secondary indexes
@@ -639,7 +823,7 @@ impl DatabaseDialect for MySqlDialect {
     fn active_sessions_sql(&self) -> Option<&'static str> {
         Some("SELECT ID AS session_id, USER AS session_user, HOST AS session_host, DB AS session_database, \
               STATE AS session_state, COMMAND AS session_command, TIME AS duration_seconds, INFO AS session_sql \
-              FROM information_schema.PROCESSLIST ORDER BY TIME DESC")
+              FROM information_schema.PROCESSLIST WHERE ID <> CONNECTION_ID() ORDER BY TIME DESC")
     }
     fn blocking_sessions_sql(&self) -> Option<&'static str> {
         Some("SELECT waiting_pid AS blocked_session_id, blocking_pid AS blocking_session_id, \
@@ -780,7 +964,24 @@ impl DatabaseDialect for OracleDialect {
         )
     }
     fn explain_sql(&self, sql: &str) -> Option<String> {
-        Some(format!("EXPLAIN PLAN FOR {sql}"))
+        Some(format!("EXPLAIN PLAN FOR {}", sql.trim().trim_end_matches(';')))
+    }
+    fn explain_plan_prepare_sql(&self, statement_id: &str, sql: &str) -> Option<String> {
+        let sid = statement_id.replace('\'', "''");
+        Some(format!(
+            "EXPLAIN PLAN SET STATEMENT_ID = '{sid}' FOR {}",
+            sql.trim().trim_end_matches(';')
+        ))
+    }
+    fn explain_plan_fetch_sql(&self, statement_id: &str) -> Option<String> {
+        let sid = statement_id.replace('\'', "''");
+        Some(format!(
+            "SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY('PLAN_TABLE', '{sid}', 'ALL'))"
+        ))
+    }
+    fn explain_plan_cleanup_sql(&self, statement_id: &str) -> Option<String> {
+        let sid = statement_id.replace('\'', "''");
+        Some(format!("DELETE FROM PLAN_TABLE WHERE STATEMENT_ID = '{sid}'"))
     }
     fn script_temporal_literal(&self, iso_text: &str) -> String {
         if iso_text.len() <= 10 {
@@ -811,15 +1012,17 @@ impl DatabaseDialect for OracleDialect {
               s.SCHEMANAME AS session_database, s.STATUS AS session_state, s.PROGRAM AS session_command, \
               s.LAST_CALL_ET AS duration_seconds, q.SQL_TEXT AS session_sql \
               FROM V$SESSION s LEFT JOIN V$SQL q ON q.SQL_ID = s.SQL_ID AND q.CHILD_NUMBER = s.SQL_CHILD_NUMBER \
-              WHERE s.TYPE = 'USER' ORDER BY s.LAST_CALL_ET DESC")
+              WHERE s.TYPE = 'USER' AND s.SID <> SYS_CONTEXT('USERENV','SID') ORDER BY s.LAST_CALL_ET DESC")
     }
     fn blocking_sessions_sql(&self) -> Option<&'static str> {
         Some("SELECT s.SID || ',' || s.SERIAL# AS blocked_session_id, \
               b.SID || ',' || b.SERIAL# AS blocking_session_id, \
-              s.EVENT AS wait_object, s.SECONDS_IN_WAIT AS wait_seconds, q.SQL_TEXT AS blocked_sql \
+              CASE WHEN o.OBJECT_NAME IS NOT NULL THEN o.OWNER || '.' || o.OBJECT_NAME ELSE s.EVENT END AS wait_object, \
+              s.SECONDS_IN_WAIT AS wait_seconds, q.SQL_TEXT AS blocked_sql \
               FROM V$SESSION s JOIN V$SESSION b ON b.SID = s.BLOCKING_SESSION \
+              LEFT JOIN ALL_OBJECTS o ON o.OBJECT_ID = s.ROW_WAIT_OBJ# \
               LEFT JOIN V$SQL q ON q.SQL_ID = s.SQL_ID AND q.CHILD_NUMBER = s.SQL_CHILD_NUMBER \
-              WHERE s.BLOCKING_SESSION IS NOT NULL")
+              WHERE s.BLOCKING_SESSION IS NOT NULL AND s.BLOCKING_SESSION_STATUS = 'VALID'")
     }
     fn supports_kill_session(&self) -> bool { true }
     fn kill_session_sql(&self, session_id: &str) -> Option<String> {
@@ -863,7 +1066,18 @@ impl DatabaseDialect for OceanBaseOracleDialect {
     fn page_query(&self, base_sql: &str, limit: usize, offset: usize) -> String {
         OracleDialect.page_query(base_sql, limit, offset)
     }
-    fn explain_sql(&self, sql: &str) -> Option<String> { Some(format!("EXPLAIN {sql}")) }
+    fn explain_sql(&self, sql: &str) -> Option<String> {
+        OracleDialect.explain_sql(sql)
+    }
+    fn explain_plan_prepare_sql(&self, statement_id: &str, sql: &str) -> Option<String> {
+        OracleDialect.explain_plan_prepare_sql(statement_id, sql)
+    }
+    fn explain_plan_fetch_sql(&self, statement_id: &str) -> Option<String> {
+        OracleDialect.explain_plan_fetch_sql(statement_id)
+    }
+    fn explain_plan_cleanup_sql(&self, statement_id: &str) -> Option<String> {
+        OracleDialect.explain_plan_cleanup_sql(statement_id)
+    }
     fn script_temporal_literal(&self, iso_text: &str) -> String { OracleDialect.script_temporal_literal(iso_text) }
     fn capabilities(&self) -> DialectCapabilities {
         DialectCapabilities {
@@ -907,6 +1121,9 @@ impl DatabaseDialect for DamengDialect {
     fn supports_multi_row_values(&self) -> bool { false }
     fn ddl_commits_implicitly(&self) -> bool { true }
     fn script_temporal_literal(&self, iso_text: &str) -> String { OracleDialect.script_temporal_literal(iso_text) }
+    fn explain_sql(&self, sql: &str) -> Option<String> {
+        Some(format!("EXPLAIN FOR {}", sql.trim().trim_end_matches(';')))
+    }
     fn capabilities(&self) -> DialectCapabilities {
         DialectCapabilities {
             table_browse: true,
@@ -1031,7 +1248,7 @@ impl DatabaseDialect for SqlServerDialect {
         db_type == DbType::SqlServer || jdbc_url.to_ascii_lowercase().starts_with("jdbc:sqlserver:")
     }
     fn quote_identifier(&self, ident: &str) -> String { format!("[{}]", ident.replace(']', "]]")) }
-    fn supports_column_comments(&self) -> bool { false }
+    fn supports_column_comments(&self) -> bool { true }
     fn supports_cte_result_pushdown(&self) -> bool { false }
     fn result_pushdown_source(&self, sql: &str) -> String {
         let trimmed = sql.trim();
@@ -1337,7 +1554,7 @@ mod tests {
         let mssql = reg.dialect_for(DbType::SqlServer, "");
         assert!(mssql.page_query("SELECT * FROM emp", 10, 5).contains("ORDER BY (SELECT NULL) OFFSET 5 ROWS FETCH NEXT 10 ROWS ONLY"));
         assert_eq!(mssql.script_statement_separator(), "\nGO");
-        assert!(!mssql.supports_column_comments());
+        assert!(mssql.supports_column_comments());
 
         let ch = reg.dialect_for(DbType::ClickHouse, "");
         assert_eq!(ch.cast_to_text("id"), "toString(id)");
@@ -1643,5 +1860,328 @@ mod tests {
         assert!(!ch.supports_transactions());
         assert!(ch.ddl_commits_implicitly());
         assert!(PostgreSqlDialect.supports_transactions());
+    }
+
+    #[test]
+    fn alter_table_primary_key_ddl_across_dialects() {
+        let reg = DialectRegistry::new();
+        let make_orig = |pks: Vec<&str>, pk_idx_name: Option<&str>| ObjectDetail {
+            schema_name: Some("app".into()),
+            name: "orders".into(),
+            object_type: "TABLE".into(),
+            remarks: None,
+            columns: vec![
+                ColumnInfo {
+                    name: "id".into(),
+                    type_name: "BIGINT".into(),
+                    column_size: None,
+                    decimal_digits: None,
+                    nullable: false,
+                    default_value: None,
+                    primary_key: pks.contains(&"id"),
+                    auto_increment: false,
+                    remarks: None,
+                    extra: None,
+                },
+                ColumnInfo {
+                    name: "tenant_id".into(),
+                    type_name: "BIGINT".into(),
+                    column_size: None,
+                    decimal_digits: None,
+                    nullable: false,
+                    default_value: None,
+                    primary_key: pks.contains(&"tenant_id"),
+                    auto_increment: false,
+                    remarks: None,
+                    extra: None,
+                },
+            ],
+            primary_keys: pks.into_iter().map(String::from).collect(),
+            indexes: pk_idx_name
+                .map(|n| {
+                    vec![zql_core::IndexInfo {
+                        name: n.into(),
+                        unique: true,
+                        columns: vec!["id".into()],
+                        index_type: None,
+                        primary_key_backing: true,
+                    }]
+                })
+                .unwrap_or_default(),
+            foreign_keys: vec![],
+            incoming_foreign_keys: vec![],
+            structure_version: "v1".into(),
+        };
+
+        let make_design = |pk_id: bool, pk_tenant: bool| TableDesignRequest {
+            schema_name: Some("app".into()),
+            table_name: "orders".into(),
+            columns: vec![
+                ColumnDesign {
+                    original_name: Some("id".into()),
+                    name: "id".into(),
+                    type_name: "BIGINT".into(),
+                    nullable: false,
+                    default_value: None,
+                    primary_key: pk_id,
+                    auto_increment: false,
+                    remarks: None,
+                },
+                ColumnDesign {
+                    original_name: Some("tenant_id".into()),
+                    name: "tenant_id".into(),
+                    type_name: "BIGINT".into(),
+                    nullable: false,
+                    default_value: None,
+                    primary_key: pk_tenant,
+                    auto_increment: false,
+                    remarks: None,
+                },
+            ],
+            indexes: vec![],
+            expected_structure_version: None,
+            production_confirmation: None,
+        };
+
+        // MySQL / MariaDB / OB-MySQL: 变更主键为联合主键
+        for db in [DbType::MySql, DbType::MariaDb, DbType::OceanBaseMySql] {
+            let d = reg.dialect_for(db, "");
+            let stmts = d
+                .alter_table_sql(Some("app"), "orders", &make_orig(vec!["id"], None), &make_design(true, true))
+                .unwrap();
+            assert_eq!(stmts, vec![
+                "ALTER TABLE `app`.`orders` DROP PRIMARY KEY",
+                "ALTER TABLE `app`.`orders` ADD PRIMARY KEY (`id`, `tenant_id`)",
+            ]);
+        }
+
+        // PostgreSQL: 带约束名删除 + 新增主键；无约束名回退 orders_pkey
+        let pg = reg.dialect_for(DbType::PostgreSql, "");
+        let pg_stmts = pg
+            .alter_table_sql(Some("app"), "orders", &make_orig(vec!["id"], Some("pk_orders")), &make_design(false, true))
+            .unwrap();
+        assert_eq!(pg_stmts, vec![
+            "ALTER TABLE \"app\".\"orders\" DROP CONSTRAINT IF EXISTS \"pk_orders\"",
+            "ALTER TABLE \"app\".\"orders\" ADD PRIMARY KEY (\"tenant_id\")",
+        ]);
+        let pg_drop_only = pg
+            .alter_table_sql(Some("app"), "orders", &make_orig(vec!["id"], None), &make_design(false, false))
+            .unwrap();
+        assert_eq!(
+            pg_drop_only,
+            vec!["ALTER TABLE \"app\".\"orders\" DROP CONSTRAINT IF EXISTS \"orders_pkey\""]
+        );
+
+        // Oracle / OB-Oracle / DM / H2: DROP PRIMARY KEY + ADD PRIMARY KEY
+        for db in [DbType::Oracle, DbType::OceanBaseOracle, DbType::Dameng, DbType::H2] {
+            let d = reg.dialect_for(db, "");
+            let stmts = d
+                .alter_table_sql(Some("APP"), "ORDERS", &make_orig(vec!["id"], None), &make_design(true, true))
+                .unwrap();
+            assert_eq!(stmts, vec![
+                "ALTER TABLE \"APP\".\"ORDERS\" DROP PRIMARY KEY",
+                "ALTER TABLE \"APP\".\"ORDERS\" ADD PRIMARY KEY (\"id\", \"tenant_id\")",
+            ]);
+        }
+
+        // SQL Server: 有约束名直接 DROP CONSTRAINT；无约束名动态查询 sys.key_constraints
+        let mssql = reg.dialect_for(DbType::SqlServer, "");
+        let ms_named = mssql
+            .alter_table_sql(Some("dbo"), "orders", &make_orig(vec!["id"], Some("PK_orders")), &make_design(true, true))
+            .unwrap();
+        assert_eq!(ms_named, vec![
+            "ALTER TABLE [dbo].[orders] DROP CONSTRAINT [PK_orders]",
+            "ALTER TABLE [dbo].[orders] ADD PRIMARY KEY ([id], [tenant_id])",
+        ]);
+        let ms_dyn = mssql
+            .alter_table_sql(Some("dbo"), "orders", &make_orig(vec!["id"], None), &make_design(false, false))
+            .unwrap();
+        assert_eq!(ms_dyn.len(), 1);
+        assert!(ms_dyn[0].contains("sys.key_constraints") && ms_dyn[0].contains("DROP CONSTRAINT"));
+
+        // 新增主键（原先无主键）
+        let ms_add = mssql
+            .alter_table_sql(Some("dbo"), "orders", &make_orig(vec![], None), &make_design(true, false))
+            .unwrap();
+        assert_eq!(ms_add, vec!["ALTER TABLE [dbo].[orders] ADD PRIMARY KEY ([id])"]);
+
+        // SQLite 明确返回错误说明
+        let sqlite = reg.dialect_for(DbType::Sqlite, "");
+        let err = sqlite
+            .alter_table_sql(None, "orders", &make_orig(vec!["id"], None), &make_design(true, true))
+            .unwrap_err();
+        assert!(err.message.contains("重建表"));
+    }
+
+    #[test]
+    fn sqlserver_column_comments_emit_extended_property_procedures() {
+        let mssql = SqlServerDialect;
+        assert!(mssql.supports_column_comments());
+
+        let create_design = TableDesignRequest {
+            schema_name: Some("dbo".into()),
+            table_name: "users".into(),
+            columns: vec![ColumnDesign {
+                original_name: None,
+                name: "email".into(),
+                type_name: "NVARCHAR(200)".into(),
+                nullable: false,
+                default_value: None,
+                primary_key: false,
+                auto_increment: false,
+                remarks: Some("用户邮箱 O'Brien".into()),
+            }],
+            indexes: vec![],
+            expected_structure_version: None,
+            production_confirmation: None,
+        };
+        let create_stmts = mssql.create_table_sql(Some("dbo"), "users", &create_design).unwrap();
+        assert!(create_stmts.iter().any(|s| {
+            s.contains("EXEC sys.sp_addextendedproperty")
+                && s.contains("@name = N'MS_Description'")
+                && s.contains("@value = N'用户邮箱 O''Brien'")
+                && s.contains("@level2name = N'email'")
+        }));
+
+        let orig = ObjectDetail {
+            schema_name: Some("dbo".into()),
+            name: "users".into(),
+            object_type: "TABLE".into(),
+            remarks: None,
+            columns: vec![
+                ColumnInfo {
+                    name: "email".into(),
+                    type_name: "NVARCHAR(200)".into(),
+                    column_size: Some(200),
+                    decimal_digits: None,
+                    nullable: false,
+                    default_value: None,
+                    primary_key: false,
+                    auto_increment: false,
+                    remarks: Some("旧备注".into()),
+                    extra: None,
+                },
+                ColumnInfo {
+                    name: "nick".into(),
+                    type_name: "NVARCHAR(100)".into(),
+                    column_size: Some(100),
+                    decimal_digits: None,
+                    nullable: true,
+                    default_value: None,
+                    primary_key: false,
+                    auto_increment: false,
+                    remarks: None,
+                    extra: None,
+                },
+                ColumnInfo {
+                    name: "bio".into(),
+                    type_name: "NVARCHAR(500)".into(),
+                    column_size: Some(500),
+                    decimal_digits: None,
+                    nullable: true,
+                    default_value: None,
+                    primary_key: false,
+                    auto_increment: false,
+                    remarks: Some("待删除备注".into()),
+                    extra: None,
+                },
+            ],
+            primary_keys: vec![],
+            indexes: vec![],
+            foreign_keys: vec![],
+            incoming_foreign_keys: vec![],
+            structure_version: "v1".into(),
+        };
+        let alter_design = TableDesignRequest {
+            schema_name: Some("dbo".into()),
+            table_name: "users".into(),
+            columns: vec![
+                ColumnDesign {
+                    original_name: Some("email".into()),
+                    name: "email".into(),
+                    type_name: "NVARCHAR(200)".into(),
+                    nullable: false,
+                    default_value: None,
+                    primary_key: false,
+                    auto_increment: false,
+                    remarks: Some("新备注".into()),
+                },
+                ColumnDesign {
+                    original_name: Some("nick".into()),
+                    name: "nick".into(),
+                    type_name: "NVARCHAR(100)".into(),
+                    nullable: true,
+                    default_value: None,
+                    primary_key: false,
+                    auto_increment: false,
+                    remarks: Some("新增备注".into()),
+                },
+                ColumnDesign {
+                    original_name: Some("bio".into()),
+                    name: "bio".into(),
+                    type_name: "NVARCHAR(500)".into(),
+                    nullable: true,
+                    default_value: None,
+                    primary_key: false,
+                    auto_increment: false,
+                    remarks: Some(String::new()),
+                },
+            ],
+            indexes: vec![],
+            expected_structure_version: None,
+            production_confirmation: None,
+        };
+        let alter_stmts = mssql
+            .alter_table_sql(Some("dbo"), "users", &orig, &alter_design)
+            .unwrap();
+        assert!(alter_stmts.iter().any(|s| s.contains("sys.sp_updateextendedproperty") && s.contains("@level2name = N'email'")));
+        assert!(alter_stmts.iter().any(|s| s.contains("sys.sp_addextendedproperty") && s.contains("@level2name = N'nick'")));
+        assert!(alter_stmts.iter().any(|s| s.contains("sys.sp_dropextendedproperty") && s.contains("@level2name = N'bio'")));
+    }
+
+    #[test]
+    fn oracle_ob_oracle_explain_plan_helpers_and_dameng_explain_for() {
+        for dialect in [&OracleDialect as &dyn DatabaseDialect, &OceanBaseOracleDialect] {
+            let prep = dialect
+                .explain_plan_prepare_sql("ZQL_1", "SELECT * FROM emp;")
+                .unwrap();
+            assert_eq!(prep, "EXPLAIN PLAN SET STATEMENT_ID = 'ZQL_1' FOR SELECT * FROM emp");
+            let fetch = dialect.explain_plan_fetch_sql("ZQL_1").unwrap();
+            assert_eq!(
+                fetch,
+                "SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY('PLAN_TABLE', 'ZQL_1', 'ALL'))"
+            );
+            let cleanup = dialect.explain_plan_cleanup_sql("ZQL_1").unwrap();
+            assert_eq!(cleanup, "DELETE FROM PLAN_TABLE WHERE STATEMENT_ID = 'ZQL_1'");
+        }
+
+        let dm = DamengDialect;
+        assert_eq!(
+            dm.explain_sql("SELECT * FROM emp;").as_deref(),
+            Some("EXPLAIN FOR SELECT * FROM emp")
+        );
+        assert!(dm.oracle_table_storage_sql().is_some());
+    }
+
+    #[test]
+    fn active_and_blocking_sessions_exclude_self_and_join_all_objects() {
+        for d in [&MySqlDialect as &dyn DatabaseDialect, &MariaDbDialect, &OceanBaseMySqlDialect] {
+            let sql = d.active_sessions_sql().unwrap();
+            assert!(sql.contains("WHERE ID <> CONNECTION_ID()"), "got: {sql}");
+        }
+
+        for d in [&OracleDialect as &dyn DatabaseDialect, &OceanBaseOracleDialect] {
+            let active = d.active_sessions_sql().unwrap();
+            assert!(
+                active.contains("AND s.SID <> SYS_CONTEXT('USERENV','SID')"),
+                "got: {active}"
+            );
+            let blocking = d.blocking_sessions_sql().unwrap();
+            assert!(
+                blocking.contains("BLOCKING_SESSION_STATUS = 'VALID'"),
+                "got: {blocking}"
+            );
+            assert!(blocking.contains("ALL_OBJECTS"), "got: {blocking}");
+        }
     }
 }

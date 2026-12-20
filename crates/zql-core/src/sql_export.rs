@@ -1,7 +1,8 @@
-use crate::enums::ExportFormat;
+use crate::enums::{DbType, ExportFormat};
 use crate::error::{ErrorCode, ZqlError, ZqlResult};
 use crate::models::{CellValue, ResultColumn};
 use crate::xlsx::write_xlsx;
+use std::collections::HashSet;
 
 #[derive(Clone, Debug, Default)]
 pub struct ExportOptions {
@@ -17,6 +18,18 @@ pub fn export_result(
     rows: &[Vec<CellValue>],
     options: &ExportOptions,
 ) -> ZqlResult<Vec<u8>> {
+    export_result_with_dialect(format, columns, rows, options, None)
+}
+
+/// Dialect-aware variant of [`export_result`] that quotes SQL identifiers and escapes literals
+/// according to `db_type` when exporting [`ExportFormat::Sql`].
+pub fn export_result_with_dialect(
+    format: ExportFormat,
+    columns: &[ResultColumn],
+    rows: &[Vec<CellValue>],
+    options: &ExportOptions,
+    db_type: Option<DbType>,
+) -> ZqlResult<Vec<u8>> {
     match format {
         ExportFormat::Csv => Ok(format_csv(columns, rows, options.csv_bom)),
         ExportFormat::Json => format_json(columns, rows),
@@ -30,7 +43,11 @@ pub fn export_result(
                     ZqlError::bad_request("导出为 SQL 时必须指定目标表名。")
                         .with_details(serde_json::json!({ "code": ErrorCode::SqlExportTargetRequired }))
                 })?;
-            Ok(format_sql_inserts(table, columns, rows).into_bytes())
+            let sql = match db_type {
+                Some(db) => format_sql_inserts_for_db(db, table, columns, rows),
+                None => format_sql_inserts(table, columns, rows),
+            };
+            Ok(sql.into_bytes())
         }
         ExportFormat::Xml => Ok(format_xml(columns, rows).into_bytes()),
         ExportFormat::Markdown => Ok(format_markdown(columns, rows).into_bytes()),
@@ -88,12 +105,51 @@ fn push_csv_cell(out: &mut String, text: &str) {
     }
 }
 
+/// 为 JSON 导出生成去重后的唯一列键名，防止同名列互相覆盖丢列。
+fn unique_json_keys(columns: &[ResultColumn]) -> Vec<String> {
+    let raw_names: Vec<String> = columns
+        .iter()
+        .enumerate()
+        .map(|(idx, col)| {
+            let trimmed = col.label.trim();
+            if trimmed.is_empty() {
+                format!("col_{}", idx + 1)
+            } else {
+                col.label.clone()
+            }
+        })
+        .collect();
+
+    let all_originals: HashSet<&str> = raw_names.iter().map(String::as_str).collect();
+    let mut used: HashSet<String> = HashSet::with_capacity(columns.len());
+    let mut keys = Vec::with_capacity(columns.len());
+
+    for base in &raw_names {
+        if used.insert(base.clone()) {
+            keys.push(base.clone());
+        } else {
+            let mut suffix = 2usize;
+            loop {
+                let candidate = format!("{base}_{suffix}");
+                if !used.contains(&candidate) && !all_originals.contains(candidate.as_str()) {
+                    used.insert(candidate.clone());
+                    keys.push(candidate);
+                    break;
+                }
+                suffix += 1;
+            }
+        }
+    }
+    keys
+}
+
 pub fn format_json(columns: &[ResultColumn], rows: &[Vec<CellValue>]) -> ZqlResult<Vec<u8>> {
+    let keys = unique_json_keys(columns);
     let records: Vec<serde_json::Map<String, serde_json::Value>> = rows
         .iter()
         .map(|row| {
             let mut obj = serde_json::Map::with_capacity(columns.len());
-            for (i, col) in columns.iter().enumerate() {
+            for (i, key) in keys.iter().enumerate() {
                 let val = match row.get(i).unwrap_or(&CellValue::Null) {
                     CellValue::Null => serde_json::Value::Null,
                     CellValue::Bool(b) => serde_json::Value::Bool(*b),
@@ -103,7 +159,7 @@ pub fn format_json(columns: &[ResultColumn], rows: &[Vec<CellValue>]) -> ZqlResu
                         .unwrap_or_else(|| serde_json::Value::String(f.to_string())),
                     CellValue::String(s) => serde_json::Value::String(s.clone()),
                 };
-                obj.insert(col.label.clone(), val);
+                obj.insert(key.clone(), val);
             }
             obj
         })
@@ -112,10 +168,85 @@ pub fn format_json(columns: &[ResultColumn], rows: &[Vec<CellValue>]) -> ZqlResu
         .map_err(|e| ZqlError::internal(format!("JSON 导出序列化失败：{e}")))
 }
 
+fn default_quote_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn default_sql_literal(val: &CellValue) -> String {
+    match val {
+        CellValue::Null => "NULL".into(),
+        CellValue::Bool(b) => if *b { "1" } else { "0" }.into(),
+        CellValue::Int(n) => n.to_string(),
+        CellValue::Float(f) if f.is_finite() => f.to_string(),
+        CellValue::Float(f) => format!("'{}'", f.to_string().replace('\'', "''")),
+        CellValue::String(s) => format!("'{}'", s.replace('\'', "''")),
+    }
+}
+
+fn dialect_quote_ident(db_type: DbType, ident: &str) -> String {
+    match db_type {
+        DbType::MySql | DbType::MariaDb | DbType::OceanBaseMySql | DbType::ClickHouse => {
+            format!("`{}`", ident.replace('`', "``"))
+        }
+        DbType::SqlServer => format!("[{}]", ident.replace(']', "]]")),
+        _ => default_quote_ident(ident),
+    }
+}
+
+fn dialect_sql_literal(db_type: DbType, val: &CellValue) -> String {
+    match val {
+        CellValue::String(s) => {
+            if db_type.is_mysql_compatible() || db_type == DbType::ClickHouse {
+                format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
+            } else if db_type == DbType::SqlServer && !s.is_ascii() {
+                format!("N'{}'", s.replace('\'', "''"))
+            } else {
+                format!("'{}'", s.replace('\'', "''"))
+            }
+        }
+        CellValue::Bool(b) if db_type == DbType::PostgreSql => {
+            if *b { "TRUE" } else { "FALSE" }.into()
+        }
+        _ => default_sql_literal(val),
+    }
+}
+
 pub fn format_sql_inserts(table: &str, columns: &[ResultColumn], rows: &[Vec<CellValue>]) -> String {
+    format_sql_inserts_with(table, columns, rows, default_quote_ident, default_sql_literal)
+}
+
+/// 按指定数据库方言的标识符引用与字面量转义规则生成 `INSERT INTO` 语句。
+/// 调用方可传入已限定并引用好的 `table`（如 `dialect.qualified_name(...)`）。
+pub fn format_sql_inserts_for_db(
+    db_type: DbType,
+    table: &str,
+    columns: &[ResultColumn],
+    rows: &[Vec<CellValue>],
+) -> String {
+    format_sql_inserts_with(
+        table,
+        columns,
+        rows,
+        |ident| dialect_quote_ident(db_type, ident),
+        |val| dialect_sql_literal(db_type, val),
+    )
+}
+
+/// 支持自定义标识符引用函数与字面量转义函数的 `INSERT INTO` 生成器。
+pub fn format_sql_inserts_with<FI, FL>(
+    table: &str,
+    columns: &[ResultColumn],
+    rows: &[Vec<CellValue>],
+    quote_ident: FI,
+    format_literal: FL,
+) -> String
+where
+    FI: Fn(&str) -> String,
+    FL: Fn(&CellValue) -> String,
+{
     let col_list = columns
         .iter()
-        .map(|c| format!("\"{}\"", c.label.replace('"', "\"\"")))
+        .map(|c| quote_ident(&c.label))
         .collect::<Vec<_>>()
         .join(", ");
     let mut out = String::new();
@@ -129,22 +260,8 @@ pub fn format_sql_inserts(table: &str, columns: &[ResultColumn], rows: &[Vec<Cel
             if i > 0 {
                 out.push_str(", ");
             }
-            match row.get(i).unwrap_or(&CellValue::Null) {
-                CellValue::Null => out.push_str("NULL"),
-                CellValue::Bool(b) => out.push_str(if *b { "1" } else { "0" }),
-                CellValue::Int(n) => out.push_str(&n.to_string()),
-                CellValue::Float(f) if f.is_finite() => out.push_str(&f.to_string()),
-                CellValue::Float(f) => {
-                    out.push('\'');
-                    out.push_str(&f.to_string());
-                    out.push('\'');
-                }
-                CellValue::String(s) => {
-                    out.push('\'');
-                    out.push_str(&s.replace('\'', "''"));
-                    out.push('\'');
-                }
-            }
+            let cell = row.get(i).unwrap_or(&CellValue::Null);
+            out.push_str(&format_literal(cell));
         }
         out.push_str(");\n");
     }
@@ -184,8 +301,12 @@ pub fn format_markdown(columns: &[ResultColumn], rows: &[Vec<CellValue>]) -> Str
     }
     out.push('\n');
     out.push('|');
-    for _ in columns {
-        out.push_str(" --- |");
+    for (idx, col) in columns.iter().enumerate() {
+        if is_numeric_column(col, idx, rows) {
+            out.push_str(" ---: |");
+        } else {
+            out.push_str(" --- |");
+        }
     }
     out.push('\n');
     for row in rows {
@@ -203,8 +324,68 @@ pub fn format_markdown(columns: &[ResultColumn], rows: &[Vec<CellValue>]) -> Str
     out
 }
 
+fn is_numeric_column(col: &ResultColumn, col_idx: usize, rows: &[Vec<CellValue>]) -> bool {
+    if let Some(type_name) = col.type_name.as_deref() {
+        let base = type_name
+            .trim()
+            .split(['(', ' '])
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if matches!(
+            base.as_str(),
+            "INT"
+                | "INTEGER"
+                | "BIGINT"
+                | "SMALLINT"
+                | "TINYINT"
+                | "MEDIUMINT"
+                | "INT2"
+                | "INT4"
+                | "INT8"
+                | "INT16"
+                | "INT32"
+                | "INT64"
+                | "INT128"
+                | "UINT8"
+                | "UINT16"
+                | "UINT32"
+                | "UINT64"
+                | "SERIAL"
+                | "BIGSERIAL"
+                | "SMALLSERIAL"
+                | "FLOAT"
+                | "FLOAT4"
+                | "FLOAT8"
+                | "FLOAT32"
+                | "FLOAT64"
+                | "DOUBLE"
+                | "REAL"
+                | "DECIMAL"
+                | "NUMERIC"
+                | "NUMBER"
+                | "MONEY"
+                | "SMALLMONEY"
+                | "BINARY_FLOAT"
+                | "BINARY_DOUBLE"
+        ) {
+            return true;
+        }
+    }
+    let mut saw_value = false;
+    for row in rows {
+        match row.get(col_idx) {
+            None | Some(CellValue::Null) => {}
+            Some(CellValue::Int(_)) | Some(CellValue::Float(_)) => saw_value = true,
+            _ => return false,
+        }
+    }
+    saw_value
+}
+
 fn escape_md(s: &str) -> String {
-    s.replace('|', "\\|")
+    s.replace('\\', "\\\\")
+        .replace('|', "\\|")
         .replace('\r', "")
         .replace('\n', "<br/>")
 }
@@ -273,5 +454,52 @@ mod tests {
         let md = format_markdown(&cols, &rows);
         assert!(md.contains("a, \"b\"\\|c"));
         assert!(md.contains("| 2 | NULL |"));
+        assert!(md.contains("| ---: | --- |"));
+    }
+
+    #[test]
+    fn dialect_sql_inserts_markdown_backslash_and_json_duplicate_columns() {
+        let cols = vec![
+            ResultColumn { key: "id".into(), label: "id".into(), type_name: Some("BIGINT".into()), nullable: false, source_table: None, source_column: None, editable: false },
+            ResultColumn { key: "id_dup".into(), label: "id".into(), type_name: None, nullable: true, source_table: None, source_column: None, editable: false },
+            ResultColumn { key: "id_2".into(), label: "id_2".into(), type_name: Some("VARCHAR".into()), nullable: true, source_table: None, source_column: None, editable: false },
+        ];
+        let rows = vec![vec![
+            CellValue::Int(10),
+            CellValue::Int(20),
+            CellValue::String(r"C:\tmp\|a'b 中文".into()),
+        ]];
+
+        // JSON 同名列去重且不撞已有列 `id_2`
+        let json_bytes = format_json(&cols, &rows).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
+        let obj = parsed[0].as_object().unwrap();
+        assert_eq!(obj.len(), 3);
+        assert_eq!(obj.get("id").and_then(|v| v.as_i64()), Some(10));
+        assert_eq!(obj.get("id_3").and_then(|v| v.as_i64()), Some(20));
+        assert_eq!(obj.get("id_2").and_then(|v| v.as_str()), Some(r"C:\tmp\|a'b 中文"));
+
+        // Markdown 数值列右对齐（含无 type_name 但值全为整数的列）与反斜杠先于管道符转义
+        let md = format_markdown(&cols, &rows);
+        assert!(md.contains("| ---: | ---: | --- |"), "md:\n{md}");
+        assert!(md.contains(r"C:\\tmp\\\|a'b 中文"), "md:\n{md}");
+
+        // MySQL 方言感知导出：反引号 + 反斜杠转义
+        let mysql_sql = format_sql_inserts_for_db(DbType::MySql, "`orders`", &cols, &rows);
+        assert!(mysql_sql.contains("INSERT INTO `orders` (`id`, `id`, `id_2`) VALUES (10, 20, 'C:\\\\tmp\\\\|a''b 中文');"));
+
+        // SQL Server 方言感知导出：方括号 + Unicode N'...'
+        let mssql_sql = format_sql_inserts_for_db(DbType::SqlServer, "[dbo].[orders]", &cols, &rows);
+        assert!(mssql_sql.contains("INSERT INTO [dbo].[orders] ([id], [id], [id_2]) VALUES (10, 20, N'C:\\tmp\\|a''b 中文');"));
+
+        // 自定义闭包版本
+        let custom = format_sql_inserts_with(
+            "t",
+            &cols[..1],
+            &rows,
+            |c| format!("<{c}>"),
+            |v| format!("VAL({v})"),
+        );
+        assert_eq!(custom, "INSERT INTO t (<id>) VALUES (VAL(10));\n");
     }
 }

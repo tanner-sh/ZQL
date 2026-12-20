@@ -15,6 +15,6 @@ pub mod unknown_objects;
 pub mod xlsx;
 
 pub use enums::*;
-pub use error::{ErrorCode, ZqlError, ZqlResult};
+pub use error::{DataEditConflictDetail, ErrorCode, ZqlError, ZqlResult};
 pub use guard::ExecutionGuard;
 pub use models::*;

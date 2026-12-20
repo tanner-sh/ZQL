@@ -39,7 +39,8 @@ impl SchemaObjectSql for MySqlObjectSql {
                  FROM information_schema.TABLES WHERE TABLE_TYPE = 'SEQUENCE' AND TABLE_SCHEMA = COALESCE(?, DATABASE()) ORDER BY TABLE_NAME",
             ),
             SchemaObjectKind::Trigger => Some(
-                "SELECT TRIGGER_SCHEMA AS schema_name, TRIGGER_NAME AS object_name, 'VALID' AS status \
+                "SELECT TRIGGER_SCHEMA AS schema_name, TRIGGER_NAME AS object_name, 'VALID' AS status, \
+                 EVENT_OBJECT_TABLE AS subtype \
                  FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = COALESCE(?, DATABASE()) ORDER BY TRIGGER_NAME",
             ),
             SchemaObjectKind::Procedure => Some(
@@ -111,6 +112,38 @@ impl SchemaObjectSql for MySqlObjectSql {
             _ => None,
         }
     }
+
+    fn routine_parameters_sql(&self, kind: SchemaObjectKind) -> Option<&'static str> {
+        match kind {
+            SchemaObjectKind::Procedure => Some(
+                "SELECT PARAMETER_NAME AS param_name, \
+                 COALESCE(PARAMETER_MODE, 'RETURN') AS param_mode, \
+                 DTD_IDENTIFIER AS data_type, \
+                 1 AS nullable, \
+                 NULL AS default_value, \
+                 ORDINAL_POSITION AS ordinal_position, \
+                 SPECIFIC_NAME AS specific_name \
+                 FROM information_schema.PARAMETERS \
+                 WHERE SPECIFIC_SCHEMA = COALESCE(?, DATABASE()) \
+                 AND SPECIFIC_NAME = ? AND ROUTINE_TYPE = 'PROCEDURE' \
+                 ORDER BY ORDINAL_POSITION",
+            ),
+            SchemaObjectKind::Function => Some(
+                "SELECT COALESCE(PARAMETER_NAME, 'RETURN_VALUE') AS param_name, \
+                 COALESCE(PARAMETER_MODE, 'RETURN') AS param_mode, \
+                 DTD_IDENTIFIER AS data_type, \
+                 1 AS nullable, \
+                 NULL AS default_value, \
+                 ORDINAL_POSITION AS ordinal_position, \
+                 SPECIFIC_NAME AS specific_name \
+                 FROM information_schema.PARAMETERS \
+                 WHERE SPECIFIC_SCHEMA = COALESCE(?, DATABASE()) \
+                 AND SPECIFIC_NAME = ? AND ROUTINE_TYPE = 'FUNCTION' \
+                 ORDER BY ORDINAL_POSITION",
+            ),
+            _ => None,
+        }
+    }
 }
 
 pub struct PostgreSqlObjectSql;
@@ -133,7 +166,8 @@ impl SchemaObjectSql for PostgreSqlObjectSql {
             ),
             SchemaObjectKind::Trigger => Some(
                 "SELECT n.nspname AS schema_name, t.tgname AS object_name, \
-                 CASE WHEN t.tgenabled = 'D' THEN 'DISABLED' ELSE 'ENABLED' END AS status \
+                 CASE WHEN t.tgenabled = 'D' THEN 'DISABLED' ELSE 'ENABLED' END AS status, \
+                 c.relname AS subtype \
                  FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
                  WHERE NOT t.tgisinternal AND n.nspname = COALESCE($1, current_schema()) ORDER BY t.tgname",
             ),
@@ -224,10 +258,50 @@ impl SchemaObjectSql for PostgreSqlObjectSql {
             SchemaObjectKind::View => Some(format!("DROP VIEW IF EXISTS {q}")),
             SchemaObjectKind::MaterializedView => Some(format!("DROP MATERIALIZED VIEW IF EXISTS {q}")),
             SchemaObjectKind::Sequence => Some(format!("DROP SEQUENCE IF EXISTS {q}")),
-            SchemaObjectKind::Trigger => Some(format!("DROP TRIGGER IF EXISTS {} ON \"target_table\"", quote_double(name))),
+            SchemaObjectKind::Trigger => {
+                // PostgreSQL DROP TRIGGER 必须指定真实表名；支持 "table.trigger" 编码，拒绝硬编码占位表名
+                let (table, trig) = name.split_once('.')?;
+                let table = table.trim();
+                let trig = trig.trim();
+                if table.is_empty() || trig.is_empty() {
+                    return None;
+                }
+                Some(format!(
+                    "DROP TRIGGER IF EXISTS {} ON {}",
+                    quote_double(trig),
+                    qual(ns, table, quote_double)
+                ))
+            }
             SchemaObjectKind::Procedure => Some(format!("DROP PROCEDURE IF EXISTS {q}")),
             SchemaObjectKind::Function => Some(format!("DROP FUNCTION IF EXISTS {q}")),
         }
+    }
+
+    fn drop_sql_for_table(
+        &self,
+        kind: SchemaObjectKind,
+        ns: Option<&str>,
+        name: &str,
+        table_name: Option<&str>,
+    ) -> Option<String> {
+        if kind == SchemaObjectKind::Trigger
+            && let Some(table) = table_name.map(str::trim).filter(|s| !s.is_empty())
+        {
+            let trig = name
+                .split_once('.')
+                .map(|(_, t)| t.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(name.trim());
+            if trig.is_empty() {
+                return None;
+            }
+            return Some(format!(
+                "DROP TRIGGER IF EXISTS {} ON {}",
+                quote_double(trig),
+                qual(ns, table, quote_double)
+            ));
+        }
+        self.drop_sql(kind, ns, name)
     }
 
     fn refresh_sql(&self, ns: Option<&str>, name: &str) -> Option<String> {
@@ -239,15 +313,78 @@ impl SchemaObjectSql for PostgreSqlObjectSql {
 
     fn toggle_trigger_sql(&self, ns: Option<&str>, name: &str, enable: bool) -> Option<String> {
         let verb = if enable { "ENABLE" } else { "DISABLE" };
-        // `name` encoded as "table.trigger" when available, fallback to trigger identifier
-        if let Some((table, trig)) = name.split_once('.') {
-            Some(format!(
+        let (table, trig) = name.split_once('.')?;
+        let table = table.trim();
+        let trig = trig.trim();
+        if table.is_empty() || trig.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "ALTER TABLE {} {verb} TRIGGER {}",
+            qual(ns, table, quote_double),
+            quote_double(trig)
+        ))
+    }
+
+    fn toggle_trigger_sql_for_table(
+        &self,
+        ns: Option<&str>,
+        name: &str,
+        table_name: Option<&str>,
+        enable: bool,
+    ) -> Option<String> {
+        let verb = if enable { "ENABLE" } else { "DISABLE" };
+        if let Some(table) = table_name.map(str::trim).filter(|s| !s.is_empty()) {
+            let trig = name
+                .split_once('.')
+                .map(|(_, t)| t.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(name.trim());
+            if trig.is_empty() {
+                return None;
+            }
+            return Some(format!(
                 "ALTER TABLE {} {verb} TRIGGER {}",
                 qual(ns, table, quote_double),
                 quote_double(trig)
-            ))
-        } else {
-            Some(format!("ALTER TABLE \"target_table\" {verb} TRIGGER {}", quote_double(name)))
+            ));
+        }
+        self.toggle_trigger_sql(ns, name, enable)
+    }
+
+    fn routine_parameters_sql(&self, kind: SchemaObjectKind) -> Option<&'static str> {
+        match kind {
+            SchemaObjectKind::Procedure => Some(
+                "SELECT COALESCE(NULLIF(p.proargnames[s.i], ''), 'arg_' || s.i::text) AS param_name, \
+                 CASE COALESCE(p.proargmodes[s.i], 'i') \
+                   WHEN 'i' THEN 'IN' WHEN 'o' THEN 'OUT' WHEN 'b' THEN 'INOUT' \
+                   WHEN 'v' THEN 'IN' WHEN 't' THEN 'OUT' ELSE 'IN' END AS param_mode, \
+                 format_type(COALESCE(p.proallargtypes[s.i], p.proargtypes[s.i - 1]), NULL) AS data_type, \
+                 true AS nullable, \
+                 NULL AS default_value, \
+                 s.i AS ordinal_position, \
+                 p.oid::text AS specific_name \
+                 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+                 CROSS JOIN LATERAL generate_series(1, COALESCE(array_length(p.proallargtypes, 1), p.pronargs)) AS s(i) \
+                 WHERE p.prokind = 'p' AND n.nspname = COALESCE($1, current_schema()) AND p.proname = $2 \
+                 ORDER BY p.oid, s.i",
+            ),
+            SchemaObjectKind::Function => Some(
+                "SELECT COALESCE(NULLIF(p.proargnames[s.i], ''), 'arg_' || s.i::text) AS param_name, \
+                 CASE COALESCE(p.proargmodes[s.i], 'i') \
+                   WHEN 'i' THEN 'IN' WHEN 'o' THEN 'OUT' WHEN 'b' THEN 'INOUT' \
+                   WHEN 'v' THEN 'IN' WHEN 't' THEN 'OUT' ELSE 'IN' END AS param_mode, \
+                 format_type(COALESCE(p.proallargtypes[s.i], p.proargtypes[s.i - 1]), NULL) AS data_type, \
+                 true AS nullable, \
+                 NULL AS default_value, \
+                 s.i AS ordinal_position, \
+                 p.oid::text AS specific_name \
+                 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+                 CROSS JOIN LATERAL generate_series(1, COALESCE(array_length(p.proallargtypes, 1), p.pronargs)) AS s(i) \
+                 WHERE p.prokind = 'f' AND n.nspname = COALESCE($1, current_schema()) AND p.proname = $2 \
+                 ORDER BY p.oid, s.i",
+            ),
+            _ => None,
         }
     }
 }
@@ -273,7 +410,8 @@ impl SchemaObjectSql for OracleObjectSql {
                  FROM ALL_SEQUENCES WHERE UPPER(SEQUENCE_OWNER) = UPPER(NVL(?, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'))) ORDER BY SEQUENCE_NAME",
             ),
             SchemaObjectKind::Trigger => Some(
-                "SELECT OWNER AS schema_name, TRIGGER_NAME AS object_name, STATUS AS status \
+                "SELECT OWNER AS schema_name, TRIGGER_NAME AS object_name, STATUS AS status, \
+                 TABLE_NAME AS subtype \
                  FROM ALL_TRIGGERS WHERE UPPER(OWNER) = UPPER(NVL(?, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'))) ORDER BY TRIGGER_NAME",
             ),
             SchemaObjectKind::Procedure => Some(
@@ -375,6 +513,55 @@ impl SchemaObjectSql for OracleObjectSql {
         let verb = if enable { "ENABLE" } else { "DISABLE" };
         Some(format!("ALTER TRIGGER {} {verb}", qual(ns, name, quote_double)))
     }
+
+    fn routine_parameters_sql(&self, kind: SchemaObjectKind) -> Option<&'static str> {
+        match kind {
+            SchemaObjectKind::Procedure | SchemaObjectKind::Function => Some(
+                "SELECT NVL(ARGUMENT_NAME, 'RETURN_VALUE') AS param_name, \
+                 CASE WHEN POSITION = 0 THEN 'RETURN' \
+                      WHEN IN_OUT = 'IN/OUT' THEN 'INOUT' \
+                      ELSE IN_OUT END AS param_mode, \
+                 DATA_TYPE AS data_type, \
+                 1 AS nullable, \
+                 DEFAULT_VALUE AS default_value, \
+                 POSITION AS ordinal_position, \
+                 OVERLOAD AS specific_name \
+                 FROM ALL_ARGUMENTS \
+                 WHERE UPPER(OWNER) = UPPER(NVL(?, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'))) \
+                 AND UPPER(OBJECT_NAME) = UPPER(?) \
+                 AND PACKAGE_NAME IS NULL AND DATA_LEVEL = 0 \
+                 ORDER BY NVL(OVERLOAD, '0'), POSITION",
+            ),
+            _ => None,
+        }
+    }
+
+    fn oracle_table_storage_sql(&self) -> Option<&'static str> {
+        Some(
+            "SELECT t.OWNER AS owner, t.TABLE_NAME AS table_name, t.TABLESPACE_NAME AS tablespace_name, \
+             t.PARTITIONED AS partitioned, t.TEMPORARY AS temporary, t.COMPRESSION AS compression, \
+             t.PCT_FREE AS pct_free, t.INITIAL_EXTENT AS initial_extent, t.NEXT_EXTENT AS next_extent, \
+             t.NUM_ROWS AS num_rows, t.BLOCKS AS blocks, \
+             p.PARTITIONING_TYPE AS partitioning_type, p.SUBPARTITIONING_TYPE AS subpartitioning_type, \
+             p.PARTITION_COUNT AS partition_count \
+             FROM ALL_TABLES t \
+             LEFT JOIN ALL_PART_TABLES p ON p.OWNER = t.OWNER AND p.TABLE_NAME = t.TABLE_NAME \
+             WHERE UPPER(t.OWNER) = UPPER(NVL(?, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'))) \
+             AND UPPER(t.TABLE_NAME) = UPPER(?)",
+        )
+    }
+
+    fn oracle_table_partitions_sql(&self) -> Option<&'static str> {
+        Some(
+            "SELECT PARTITION_NAME AS partition_name, PARTITION_POSITION AS partition_position, \
+             TABLESPACE_NAME AS tablespace_name, HIGH_VALUE AS high_value, \
+             NUM_ROWS AS num_rows, COMPRESSION AS compression \
+             FROM ALL_TAB_PARTITIONS \
+             WHERE UPPER(TABLE_OWNER) = UPPER(NVL(?, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'))) \
+             AND UPPER(TABLE_NAME) = UPPER(?) \
+             ORDER BY PARTITION_POSITION",
+        )
+    }
 }
 
 pub struct SqlServerObjectSql;
@@ -395,7 +582,8 @@ impl SchemaObjectSql for SqlServerObjectSql {
             ),
             SchemaObjectKind::Trigger => Some(
                 "SELECT s.name AS schema_name, t.name AS object_name, \
-                 CASE WHEN t.is_disabled = 1 THEN 'DISABLED' ELSE 'ENABLED' END AS status \
+                 CASE WHEN t.is_disabled = 1 THEN 'DISABLED' ELSE 'ENABLED' END AS status, \
+                 o.name AS subtype \
                  FROM sys.triggers t JOIN sys.objects o ON o.object_id = t.parent_id JOIN sys.schemas s ON s.schema_id = o.schema_id \
                  WHERE s.name = COALESCE(@P1, SCHEMA_NAME()) ORDER BY t.name",
             ),
@@ -462,14 +650,64 @@ impl SchemaObjectSql for SqlServerObjectSql {
 
     fn toggle_trigger_sql(&self, ns: Option<&str>, name: &str, enable: bool) -> Option<String> {
         let verb = if enable { "ENABLE" } else { "DISABLE" };
-        if let Some((table, trig)) = name.split_once('.') {
-            Some(format!(
+        let (table, trig) = name.split_once('.')?;
+        let table = table.trim();
+        let trig = trig.trim();
+        if table.is_empty() || trig.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{verb} TRIGGER {} ON {}",
+            qual(ns, trig, quote_bracket),
+            qual(ns, table, quote_bracket)
+        ))
+    }
+
+    fn toggle_trigger_sql_for_table(
+        &self,
+        ns: Option<&str>,
+        name: &str,
+        table_name: Option<&str>,
+        enable: bool,
+    ) -> Option<String> {
+        let verb = if enable { "ENABLE" } else { "DISABLE" };
+        if let Some(table) = table_name.map(str::trim).filter(|s| !s.is_empty()) {
+            let trig = name
+                .split_once('.')
+                .map(|(_, t)| t.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(name.trim());
+            if trig.is_empty() {
+                return None;
+            }
+            return Some(format!(
                 "{verb} TRIGGER {} ON {}",
                 qual(ns, trig, quote_bracket),
                 qual(ns, table, quote_bracket)
-            ))
-        } else {
-            Some(format!("{verb} TRIGGER {} ON [target_table]", qual(ns, name, quote_bracket)))
+            ));
+        }
+        self.toggle_trigger_sql(ns, name, enable)
+    }
+
+    fn routine_parameters_sql(&self, kind: SchemaObjectKind) -> Option<&'static str> {
+        match kind {
+            SchemaObjectKind::Procedure | SchemaObjectKind::Function => Some(
+                "SELECT COALESCE(NULLIF(pm.name, ''), 'RETURN_VALUE') AS param_name, \
+                 CASE WHEN pm.parameter_id = 0 THEN 'RETURN' \
+                      WHEN pm.is_output = 1 THEN 'INOUT' \
+                      ELSE 'IN' END AS param_mode, \
+                 TYPE_NAME(pm.user_type_id) AS data_type, \
+                 pm.is_nullable AS nullable, \
+                 CAST(pm.default_value AS NVARCHAR(MAX)) AS default_value, \
+                 pm.parameter_id AS ordinal_position, \
+                 o.name AS specific_name \
+                 FROM sys.parameters pm \
+                 JOIN sys.objects o ON o.object_id = pm.object_id \
+                 JOIN sys.schemas s ON s.schema_id = o.schema_id \
+                 WHERE s.name = COALESCE(@P1, SCHEMA_NAME()) AND o.name = @P2 \
+                 ORDER BY pm.parameter_id",
+            ),
+            _ => None,
         }
     }
 }
@@ -485,7 +723,7 @@ impl SchemaObjectSql for SqliteObjectSql {
                  FROM sqlite_master WHERE type = 'view' ORDER BY name",
             ),
             SchemaObjectKind::Trigger => Some(
-                "SELECT 'main' AS schema_name, name AS object_name, 'VALID' AS status \
+                "SELECT 'main' AS schema_name, name AS object_name, 'VALID' AS status, tbl_name AS subtype \
                  FROM sqlite_master WHERE type = 'trigger' ORDER BY name",
             ),
             _ => None,
@@ -529,11 +767,11 @@ impl SchemaObjectSql for ClickHouseObjectSql {
         match kind {
             SchemaObjectKind::View => Some(
                 "SELECT database AS schema_name, name AS object_name, 'VALID' AS status \
-                 FROM system.tables WHERE engine = 'View' AND database = currentDatabase() ORDER BY name",
+                 FROM system.tables WHERE engine = 'View' AND database = coalesce(?, currentDatabase()) ORDER BY name",
             ),
             SchemaObjectKind::MaterializedView => Some(
                 "SELECT database AS schema_name, name AS object_name, 'VALID' AS status \
-                 FROM system.tables WHERE engine = 'MaterializedView' AND database = currentDatabase() ORDER BY name",
+                 FROM system.tables WHERE engine = 'MaterializedView' AND database = coalesce(?, currentDatabase()) ORDER BY name",
             ),
             SchemaObjectKind::Function => Some(
                 "SELECT '' AS schema_name, name AS object_name, 'VALID' AS status \
@@ -546,7 +784,7 @@ impl SchemaObjectSql for ClickHouseObjectSql {
     fn detail_sql(&self, kind: SchemaObjectKind) -> Option<&'static str> {
         match kind {
             SchemaObjectKind::View | SchemaObjectKind::MaterializedView => Some(
-                "SELECT create_table_query AS source FROM system.tables WHERE database = currentDatabase() AND name = ?",
+                "SELECT create_table_query AS source FROM system.tables WHERE database = coalesce(?, currentDatabase()) AND name = ?",
             ),
             SchemaObjectKind::Function => Some(
                 "SELECT create_query AS source FROM system.functions WHERE origin = 'SQLUserDefined' AND name = ?",
@@ -598,7 +836,8 @@ impl SchemaObjectSql for H2ObjectSql {
                  FROM INFORMATION_SCHEMA.SEQUENCES WHERE SEQUENCE_SCHEMA = COALESCE(?, SCHEMA()) ORDER BY SEQUENCE_NAME",
             ),
             SchemaObjectKind::Trigger => Some(
-                "SELECT TRIGGER_SCHEMA AS schema_name, TRIGGER_NAME AS object_name, 'VALID' AS status \
+                "SELECT TRIGGER_SCHEMA AS schema_name, TRIGGER_NAME AS object_name, 'VALID' AS status, \
+                 TABLE_NAME AS subtype \
                  FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_SCHEMA = COALESCE(?, SCHEMA()) ORDER BY TRIGGER_NAME",
             ),
             SchemaObjectKind::Function => Some(
@@ -652,6 +891,24 @@ impl SchemaObjectSql for H2ObjectSql {
             _ => None,
         }
     }
+
+    fn routine_parameters_sql(&self, kind: SchemaObjectKind) -> Option<&'static str> {
+        match kind {
+            SchemaObjectKind::Function => Some(
+                "SELECT PARAMETER_NAME AS param_name, \
+                 COALESCE(PARAMETER_MODE, 'IN') AS param_mode, \
+                 DATA_TYPE AS data_type, \
+                 1 AS nullable, \
+                 PARAMETER_DEFAULT AS default_value, \
+                 ORDINAL_POSITION AS ordinal_position, \
+                 SPECIFIC_NAME AS specific_name \
+                 FROM INFORMATION_SCHEMA.PARAMETERS \
+                 WHERE SPECIFIC_SCHEMA = COALESCE(?, SCHEMA()) AND SPECIFIC_NAME = ? \
+                 ORDER BY ORDINAL_POSITION",
+            ),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -671,5 +928,90 @@ mod tests {
         let fn_sql = ORACLE_OBJECT_SQL.detail_sql(SchemaObjectKind::Function).unwrap();
         assert!(fn_sql.contains("ALL_SOURCE") && fn_sql.contains("AND TYPE = 'FUNCTION'"));
         assert_eq!(fn_sql.matches('?').count(), 2);
+    }
+
+    #[test]
+    fn pg_and_mssql_triggers_require_real_table_name_without_hardcoded_placeholder() {
+        let pg_list = POSTGRESQL_OBJECT_SQL.list_sql(SchemaObjectKind::Trigger).unwrap();
+        assert!(pg_list.contains("c.relname AS subtype"));
+        assert_eq!(
+            POSTGRESQL_OBJECT_SQL.drop_sql(SchemaObjectKind::Trigger, Some("public"), "trg_audit"),
+            None
+        );
+        assert_eq!(
+            POSTGRESQL_OBJECT_SQL
+                .drop_sql(SchemaObjectKind::Trigger, Some("public"), "orders.trg_audit")
+                .as_deref(),
+            Some("DROP TRIGGER IF EXISTS \"trg_audit\" ON \"public\".\"orders\"")
+        );
+        assert_eq!(
+            POSTGRESQL_OBJECT_SQL
+                .drop_sql_for_table(
+                    SchemaObjectKind::Trigger,
+                    Some("public"),
+                    "trg_audit",
+                    Some("orders")
+                )
+                .as_deref(),
+            Some("DROP TRIGGER IF EXISTS \"trg_audit\" ON \"public\".\"orders\"")
+        );
+        assert_eq!(
+            POSTGRESQL_OBJECT_SQL.toggle_trigger_sql(Some("public"), "trg_audit", false),
+            None
+        );
+        assert_eq!(
+            POSTGRESQL_OBJECT_SQL
+                .toggle_trigger_sql_for_table(Some("public"), "trg_audit", Some("orders"), false)
+                .as_deref(),
+            Some("ALTER TABLE \"public\".\"orders\" DISABLE TRIGGER \"trg_audit\"")
+        );
+
+        let ms_list = SQLSERVER_OBJECT_SQL.list_sql(SchemaObjectKind::Trigger).unwrap();
+        assert!(ms_list.contains("o.name AS subtype"));
+        assert_eq!(
+            SQLSERVER_OBJECT_SQL.toggle_trigger_sql(Some("dbo"), "trg_audit", true),
+            None
+        );
+        assert_eq!(
+            SQLSERVER_OBJECT_SQL
+                .toggle_trigger_sql_for_table(Some("dbo"), "trg_audit", Some("orders"), true)
+                .as_deref(),
+            Some("ENABLE TRIGGER [dbo].[trg_audit] ON [dbo].[orders]")
+        );
+    }
+
+    #[test]
+    fn clickhouse_list_and_detail_honor_schema_parameter() {
+        let view_list = CLICKHOUSE_OBJECT_SQL.list_sql(SchemaObjectKind::View).unwrap();
+        assert!(view_list.contains("coalesce(?, currentDatabase())"));
+        assert_eq!(view_list.matches('?').count(), 1);
+
+        let mv_list = CLICKHOUSE_OBJECT_SQL
+            .list_sql(SchemaObjectKind::MaterializedView)
+            .unwrap();
+        assert!(mv_list.contains("coalesce(?, currentDatabase())"));
+
+        let view_detail = CLICKHOUSE_OBJECT_SQL.detail_sql(SchemaObjectKind::View).unwrap();
+        assert!(view_detail.contains("coalesce(?, currentDatabase())"));
+        assert_eq!(view_detail.matches('?').count(), 2);
+    }
+
+    #[test]
+    fn routine_parameters_and_oracle_table_storage_sql_available() {
+        assert!(MYSQL_OBJECT_SQL.routine_parameters_sql(SchemaObjectKind::Procedure).is_some());
+        assert!(MYSQL_OBJECT_SQL.routine_parameters_sql(SchemaObjectKind::Function).is_some());
+        assert!(POSTGRESQL_OBJECT_SQL.routine_parameters_sql(SchemaObjectKind::Procedure).is_some());
+        assert!(POSTGRESQL_OBJECT_SQL.routine_parameters_sql(SchemaObjectKind::Function).is_some());
+        assert!(ORACLE_OBJECT_SQL.routine_parameters_sql(SchemaObjectKind::Procedure).is_some());
+        assert!(ORACLE_OBJECT_SQL.routine_parameters_sql(SchemaObjectKind::Function).is_some());
+        assert!(SQLSERVER_OBJECT_SQL.routine_parameters_sql(SchemaObjectKind::Procedure).is_some());
+        assert!(H2_OBJECT_SQL.routine_parameters_sql(SchemaObjectKind::Function).is_some());
+
+        let storage = ORACLE_OBJECT_SQL.oracle_table_storage_sql().unwrap();
+        assert!(storage.contains("ALL_TABLES") && storage.contains("ALL_PART_TABLES"));
+        assert_eq!(storage.matches('?').count(), 2);
+        let parts = ORACLE_OBJECT_SQL.oracle_table_partitions_sql().unwrap();
+        assert!(parts.contains("ALL_TAB_PARTITIONS"));
+        assert_eq!(parts.matches('?').count(), 2);
     }
 }

@@ -208,18 +208,26 @@ pub struct XlsxTable {
     pub rows: Vec<Vec<Option<String>>>,
 }
 
-/// XXE-safe OOXML `.xlsx` reader supporting `sharedStrings.xml`, `inlineStr`, booleans,
-/// and `styles.xml` date `numFmtId` serial-date decoding.
+/// XXE-safe OOXML `.xlsx` reader supporting `workbook.xml` + `workbook.xml.rels` first-sheet resolution,
+/// `sharedStrings.xml`, `inlineStr`, booleans, `styles.xml` date `numFmtId` serial-date decoding,
+/// integer-like float normalization, and trailing empty-row trimming.
 /// Note: `quick-xml` does NOT resolve DTDs or external entities by design (safe against XXE).
 pub fn read_xlsx(bytes: &[u8]) -> ZqlResult<XlsxTable> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))
         .map_err(|e| ZqlError::bad_request(format!("无法打开 Excel 文件：{e}")))?;
 
-    for name in ["xl/sharedStrings.xml", "xl/styles.xml", "xl/worksheets/sheet1.xml"] {
-        if archive.by_name(name).is_ok_and(|f| f.size() > 64 * 1024 * 1024) {
-            return Err(ZqlError::bad_request("Excel 解压后的单个 XML 文件超过 64 MiB。"));
-        }
+    for name in [
+        "xl/workbook.xml",
+        "xl/_rels/workbook.xml.rels",
+        "xl/sharedStrings.xml",
+        "xl/styles.xml",
+    ] {
+        check_zip_entry_size(&mut archive, name)?;
     }
+
+    let sheet_path = resolve_first_sheet_path(&mut archive)?;
+    check_zip_entry_size(&mut archive, &sheet_path)?;
+
     let shared_strings = read_zip_text(&mut archive, "xl/sharedStrings.xml")
         .map(|xml| parse_shared_strings(&xml))
         .transpose()?
@@ -230,10 +238,14 @@ pub fn read_xlsx(bytes: &[u8]) -> ZqlResult<XlsxTable> {
         .transpose()?
         .unwrap_or_default();
 
-    let sheet_xml = read_zip_text(&mut archive, "xl/worksheets/sheet1.xml")
-        .ok_or_else(|| ZqlError::bad_request("Excel 文件缺少工作表 xl/worksheets/sheet1.xml。"))?;
+    let sheet_xml = read_zip_text(&mut archive, &sheet_path)
+        .ok_or_else(|| ZqlError::bad_request(format!("Excel 文件缺少工作表 {sheet_path}。")))?;
 
-    let raw_rows = parse_sheet_rows(&sheet_xml, &shared_strings, &date_styles)?;
+    let mut raw_rows = parse_sheet_rows(&sheet_xml, &shared_strings, &date_styles)?;
+    // 跳过末尾全空行
+    while raw_rows.last().is_some_and(|r| is_empty_row(r)) {
+        raw_rows.pop();
+    }
     if raw_rows.is_empty() {
         return Ok(XlsxTable {
             headers: Vec::new(),
@@ -254,7 +266,7 @@ pub fn read_xlsx(bytes: &[u8]) -> ZqlResult<XlsxTable> {
         })
         .collect();
 
-    let rows: Vec<Vec<Option<String>>> = raw_rows
+    let mut rows: Vec<Vec<Option<String>>> = raw_rows
         .into_iter()
         .skip(1)
         .map(|mut r| {
@@ -262,8 +274,153 @@ pub fn read_xlsx(bytes: &[u8]) -> ZqlResult<XlsxTable> {
             r
         })
         .collect();
+    while rows.last().is_some_and(|r| is_empty_row(r)) {
+        rows.pop();
+    }
 
     Ok(XlsxTable { headers, rows })
+}
+
+fn is_empty_row(row: &[Option<String>]) -> bool {
+    row.iter()
+        .all(|cell| cell.as_deref().is_none_or(str::is_empty))
+}
+
+fn check_zip_entry_size(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> ZqlResult<()> {
+    if archive
+        .by_name(name)
+        .is_ok_and(|f| f.size() > 64 * 1024 * 1024)
+    {
+        return Err(ZqlError::bad_request("Excel 解压后的单个 XML 文件超过 64 MiB。"));
+    }
+    Ok(())
+}
+
+/// 解析 `xl/workbook.xml` 与 `xl/_rels/workbook.xml.rels` 定位首个工作表路径；
+/// 缺失 workbook/rels 时回退到 `xl/worksheets/sheet1.xml` 或首个 `xl/worksheets/*.xml`。
+fn resolve_first_sheet_path(archive: &mut ZipArchive<Cursor<&[u8]>>) -> ZqlResult<String> {
+    if let (Some(workbook_xml), Some(rels_xml)) = (
+        read_zip_text(archive, "xl/workbook.xml"),
+        read_zip_text(archive, "xl/_rels/workbook.xml.rels"),
+    )
+        && let Some(rel_id) = parse_first_sheet_rel_id(&workbook_xml)?
+    {
+        let rels = parse_workbook_rels(&rels_xml)?;
+        if let Some(target) = rels.get(&rel_id) {
+            let normalized = normalize_ooxml_target("xl", target)?;
+            if archive.by_name(&normalized).is_ok() {
+                return Ok(normalized);
+            }
+        }
+    }
+
+    if archive.by_name("xl/worksheets/sheet1.xml").is_ok() {
+        return Ok("xl/worksheets/sheet1.xml".into());
+    }
+
+    let mut fallback: Vec<String> = (0..archive.len())
+        .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
+        .filter(|n| n.starts_with("xl/worksheets/") && n.ends_with(".xml"))
+        .collect();
+    fallback.sort();
+    fallback
+        .into_iter()
+        .next()
+        .ok_or_else(|| ZqlError::bad_request("Excel 文件缺少可用工作表（未找到任何 worksheet XML）。"))
+}
+
+fn parse_first_sheet_rel_id(xml: &str) -> ZqlResult<Option<String>> {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.local_name().as_ref() == b"sheet" => {
+                let mut rel_id = None;
+                for attr in e.attributes().flatten() {
+                    let key = attr.key.as_ref();
+                    if key == b"r:id" || key.ends_with(b":id") || key == b"id" {
+                        rel_id = attr.unescape_value().ok().map(|v| v.into_owned());
+                        if key == b"r:id" {
+                            break;
+                        }
+                    }
+                }
+                if rel_id.is_some() {
+                    return Ok(rel_id);
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(ZqlError::bad_request(format!("解析 workbook.xml 失败：{e}"))),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(None)
+}
+
+fn parse_workbook_rels(xml: &str) -> ZqlResult<HashMap<String, String>> {
+    let mut reader = Reader::from_str(xml);
+    let mut rels = HashMap::new();
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e))
+                if e.local_name().as_ref() == b"Relationship" =>
+            {
+                let mut id = None;
+                let mut target = None;
+                for attr in e.attributes().flatten() {
+                    match attr.key.as_ref() {
+                        b"Id" => id = attr.unescape_value().ok().map(|v| v.into_owned()),
+                        b"Target" => target = attr.unescape_value().ok().map(|v| v.into_owned()),
+                        _ => {}
+                    }
+                }
+                if let (Some(id), Some(target)) = (id, target) {
+                    rels.insert(id, target);
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => {
+                return Err(ZqlError::bad_request(format!(
+                    "解析 workbook.xml.rels 失败：{e}"
+                )));
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(rels)
+}
+
+fn normalize_ooxml_target(base_dir: &str, target: &str) -> ZqlResult<String> {
+    let cleaned = target.trim().replace('\\', "/");
+    if cleaned.is_empty() {
+        return Err(ZqlError::bad_request("Excel 工作表关系路径为空。"));
+    }
+    let raw_path = if let Some(abs) = cleaned.strip_prefix('/') {
+        abs.to_string()
+    } else if base_dir.is_empty() {
+        cleaned
+    } else {
+        format!("{base_dir}/{cleaned}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw_path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(ZqlError::bad_request("Excel 工作表路径包含非法越界引用。"));
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return Err(ZqlError::bad_request("Excel 工作表关系路径无效。"));
+    }
+    Ok(parts.join("/"))
 }
 
 fn read_zip_text(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> Option<String> {
@@ -320,29 +477,55 @@ fn is_builtin_date_num_fmt(id: u32) -> bool {
 }
 
 fn is_custom_date_format_code(code: &str) -> bool {
+    let mut chars = code.chars().peekable();
     let mut in_quotes = false;
-    let mut in_brackets = false;
     let mut cleaned = String::new();
-    for ch in code.chars() {
+
+    while let Some(ch) = chars.next() {
         if ch == '"' {
             in_quotes = !in_quotes;
             continue;
         }
-        if !in_quotes {
-            if ch == '[' {
-                in_brackets = true;
-                continue;
-            }
-            if ch == ']' {
-                in_brackets = false;
-                continue;
-            }
-            if !in_brackets {
-                cleaned.push(ch.to_ascii_lowercase());
-            }
+        if in_quotes {
+            continue;
         }
+        // 分号分隔正/负/零/文本段，仅检查主格式段
+        if ch == ';' {
+            break;
+        }
+        // 反斜杠、下划线、星号修饰紧随其后的单个字面字符
+        if matches!(ch, '\\' | '_' | '*') {
+            let _ = chars.next();
+            continue;
+        }
+        if ch == '[' {
+            let mut bracket = String::new();
+            for bch in chars.by_ref() {
+                if bch == ']' {
+                    break;
+                }
+                bracket.push(bch.to_ascii_lowercase());
+            }
+            // Excel 经过时间格式如 [h]:mm:ss / [m]:ss / [s]
+            if !bracket.is_empty()
+                && (bracket.chars().all(|c| c == 'h')
+                    || bracket.chars().all(|c| c == 'm')
+                    || bracket.chars().all(|c| c == 's'))
+            {
+                return true;
+            }
+            continue;
+        }
+        cleaned.push(ch.to_ascii_lowercase());
     }
-    cleaned.contains("yy") || cleaned.contains("mm") || cleaned.contains("dd") || cleaned.contains("hh")
+
+    let cleaned = cleaned
+        .replace("general", "")
+        .replace("am/pm", "")
+        .replace("a/p", "");
+    cleaned
+        .chars()
+        .any(|c| matches!(c, 'y' | 'm' | 'd' | 'h' | 's'))
 }
 
 fn parse_date_style_indices(xml: &str) -> ZqlResult<HashSet<usize>> {
@@ -409,24 +592,73 @@ fn parse_date_style_indices(xml: &str) -> ZqlResult<HashSet<usize>> {
     Ok(date_xf_indices)
 }
 
-/// Convert Excel 1900-epoch serial date number (accounting for Excel's 1900 leap-year bug) into ISO text.
+/// Convert Excel 1900-epoch serial date number (accounting for Excel's 1900 leap-year bug
+/// across days 1..=59 and midnight rollover when rounded seconds >= 86400) into ISO text.
 pub fn excel_serial_to_iso(serial: f64) -> Option<String> {
     if !serial.is_finite() || serial < 0.0 {
         return None;
     }
-    // Excel epoch: day 0 = 1899-12-30 (accounts for the 1900-02-29 Lotus 1-2-3 bug for dates >= 60)
-    let epoch = NaiveDate::from_ymd_opt(1899, 12, 30)?;
     let days = serial.floor() as i64;
     let frac = serial - (days as f64);
-    let date = epoch.checked_add_signed(Duration::days(days))?;
-    if frac.abs() < 1e-9 {
-        Some(date.format("%Y-%m-%d").to_string())
+    // Excel 1900 日期系统：
+    // - 1..=59 为 1900-01-01 .. 1900-02-28（基准 1899-12-31 + days）
+    // - 60 为 Excel 虚构的 1900-02-29，映射到 1900-02-28；>=61 基准 1899-12-30 + days（61 = 1900-03-01）
+    let base_date = if (1..60).contains(&days) {
+        NaiveDate::from_ymd_opt(1899, 12, 31)?.checked_add_signed(Duration::days(days))?
     } else {
-        let total_secs = (frac * 86_400.0).round() as i64;
-        let dt = NaiveDateTime::new(date, chrono::NaiveTime::from_hms_opt(0, 0, 0)?)
-            + Duration::seconds(total_secs);
-        Some(dt.format("%Y-%m-%d %H:%M:%S").to_string())
+        NaiveDate::from_ymd_opt(1899, 12, 30)?.checked_add_signed(Duration::days(days))?
+    };
+
+    if frac.abs() < 1e-9 {
+        return Some(base_date.format("%Y-%m-%d").to_string());
     }
+
+    let total_secs = (frac * 86_400.0).round() as i64;
+    let extra_days = total_secs / 86_400;
+    let rem_secs = total_secs % 86_400;
+    let final_date = base_date.checked_add_signed(Duration::days(extra_days))?;
+    if extra_days == 0 && rem_secs == 0 {
+        return Some(final_date.format("%Y-%m-%d").to_string());
+    }
+    let time = chrono::NaiveTime::from_num_seconds_from_midnight_opt(rem_secs as u32, 0)?;
+    let dt = NaiveDateTime::new(final_date, time);
+    Some(dt.format("%Y-%m-%d %H:%M:%S").to_string())
+}
+
+/// 归一化 Excel 数值单元格中的纯整数浮点表示（如 `1.0` -> `1`、`42.00` -> `42`、`-0.0` -> `0`）。
+/// 不修改含非零小数部分的数字或超出 15 位安全整数精度的科学计数法。
+fn normalize_numeric_cell(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some((int_part, frac_part)) = trimmed.split_once('.')
+        && !frac_part.is_empty()
+        && !frac_part.contains(['e', 'E'])
+        && frac_part.bytes().all(|b| b == b'0')
+    {
+        let digits = int_part
+            .strip_prefix('-')
+            .or_else(|| int_part.strip_prefix('+'))
+            .unwrap_or(int_part);
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            let normalized = int_part.strip_prefix('+').unwrap_or(int_part);
+            if digits.bytes().all(|b| b == b'0') {
+                return "0".into();
+            }
+            return normalized.to_string();
+        }
+    }
+    if trimmed.contains(['e', 'E'])
+        && let Ok(v) = trimmed.parse::<f64>()
+        && v.is_finite()
+        && v.fract() == 0.0
+        && v.abs() <= MAX_SAFE_EXCEL_INT as f64
+    {
+        let n = v as i64;
+        return n.to_string();
+    }
+    trimmed.to_string()
 }
 
 fn parse_sheet_rows(
@@ -518,7 +750,7 @@ fn parse_sheet_rows(
                                     .and_then(excel_serial_to_iso)
                                     .or_else(|| Some(cur_val.clone()))
                             } else {
-                                Some(cur_val.clone())
+                                Some(normalize_numeric_cell(&cur_val))
                             }
                         }
                     };
@@ -634,5 +866,84 @@ mod tests {
         assert_eq!(parsed.headers, vec!["created_at", "title"]);
         assert_eq!(parsed.rows[0][0].as_deref(), Some("2024-01-01 12:00:00"));
         assert_eq!(parsed.rows[0][1].as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn resolves_first_sheet_via_workbook_rels_and_normalizes_numbers_dates_and_trailing_empty_rows() {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zip.start_file("xl/workbook.xml", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Orders" sheetId="2" r:id="rId2"/></sheets></workbook>"#,
+            )
+            .unwrap();
+            zip.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="/xl/worksheets/sheet2.xml"/></Relationships>"#,
+            )
+            .unwrap();
+            zip.start_file("xl/styles.xml", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0"?><styleSheet><numFmts><numFmt numFmtId="165" formatCode="yyyy-m-d"/><numFmt numFmtId="166" formatCode="[Red]#,##0.00 &quot;USD&quot;"/></numFmts><cellXfs><xf numFmtId="0"/><xf numFmtId="165"/><xf numFmtId="166"/></cellXfs></styleSheet>"#,
+            )
+            .unwrap();
+            zip.start_file("xl/worksheets/sheet2.xml", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0"?><worksheet><sheetData>
+                    <row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c><c r="B1" t="inlineStr"><is><t>amount</t></is></c><c r="C1" t="inlineStr"><is><t>biz_date</t></is></c><c r="D1" t="inlineStr"><is><t>code_text</t></is></c></row>
+                    <row r="2"><c r="A2"><v>1.0</v></c><c r="B2" s="2"><v>12.50</v></c><c r="C2" s="1"><v>45292</v></c><c r="D2" t="inlineStr"><is><t>1.0</t></is></c></row>
+                    <row r="3"><c r="A3"><v>42.000</v></c><c r="B3"><v>-0.0</v></c><c r="C3" s="1"><v>59</v></c><c r="D3"><v>1E+3</v></c></row>
+                    <row r="4"></row>
+                    <row r="5"><c r="A5"><v></v></c></row>
+                </sheetData></worksheet>"#,
+            )
+            .unwrap();
+            zip.finish().unwrap();
+        }
+        let parsed = read_xlsx(&buf.into_inner()).unwrap();
+        assert_eq!(parsed.headers, vec!["id", "amount", "biz_date", "code_text"]);
+        assert_eq!(parsed.rows.len(), 2, "trailing empty rows must be trimmed");
+        assert_eq!(parsed.rows[0][0].as_deref(), Some("1"));
+        assert_eq!(parsed.rows[0][1].as_deref(), Some("12.50"));
+        assert_eq!(parsed.rows[0][2].as_deref(), Some("2024-01-01"));
+        // 字符串类型 `1.0` 不应被误归一化
+        assert_eq!(parsed.rows[0][3].as_deref(), Some("1.0"));
+        assert_eq!(parsed.rows[1][0].as_deref(), Some("42"));
+        assert_eq!(parsed.rows[1][1].as_deref(), Some("0"));
+        assert_eq!(parsed.rows[1][2].as_deref(), Some("1900-02-28"));
+        assert_eq!(parsed.rows[1][3].as_deref(), Some("1000"));
+    }
+
+    #[test]
+    fn excel_serial_1900_leap_boundary_and_midnight_rollover() {
+        assert_eq!(excel_serial_to_iso(1.0).as_deref(), Some("1900-01-01"));
+        assert_eq!(excel_serial_to_iso(59.0).as_deref(), Some("1900-02-28"));
+        assert_eq!(excel_serial_to_iso(61.0).as_deref(), Some("1900-03-01"));
+        // 45292.999999 -> seconds 进位到次日 00:00:00
+        assert_eq!(
+            excel_serial_to_iso(45292.999999).as_deref(),
+            Some("2024-01-02 00:00:00")
+        );
+        // 59.999999 -> 跨过不存在的 1900-02-29 直接到 1900-03-01 00:00:00
+        assert_eq!(
+            excel_serial_to_iso(59.999999).as_deref(),
+            Some("1900-03-01 00:00:00")
+        );
+    }
+
+    #[test]
+    fn custom_date_format_detection_handles_single_letters_and_excludes_numeric_formats() {
+        assert!(is_custom_date_format_code("yyyy-m-d"));
+        assert!(is_custom_date_format_code("m/d/yy"));
+        assert!(is_custom_date_format_code("h:m:s"));
+        assert!(is_custom_date_format_code("yyyy\"年\"m\"月\"d\"日\""));
+        assert!(is_custom_date_format_code("[h]:mm:ss"));
+        assert!(!is_custom_date_format_code("General"));
+        assert!(!is_custom_date_format_code("#,##0.00"));
+        assert!(!is_custom_date_format_code("0.00 \"USD\""));
+        assert!(!is_custom_date_format_code("[Red]#,##0.00"));
+        assert!(!is_custom_date_format_code("0.00\\m"));
     }
 }

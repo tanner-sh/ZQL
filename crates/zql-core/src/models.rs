@@ -207,6 +207,113 @@ pub struct SqlResult {
     pub compilation_errors: Vec<CompilationError>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// 存储过程/函数参数元数据（通过方言字典表或 JDBC `DatabaseMetaData` 自省获得）。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineParameterMeta {
+    pub name: String,
+    #[serde(default)]
+    pub mode: RoutineParameterMode,
+    pub data_type: String,
+    #[serde(default = "default_true")]
+    pub nullable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<String>,
+    #[serde(default)]
+    pub ordinal_position: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specific_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remarks: Option<String>,
+}
+
+/// 附加结果集（用于多结果集查询、存储过程 `CALL`/`EXEC` 或 Oracle `SYS_REFCURSOR`）。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtraResultSet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub columns: Vec<ResultColumn>,
+    pub rows: Vec<Vec<CellValue>>,
+    #[serde(default)]
+    pub affected_rows: i64,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+/// 兼容单结果集与多结果集的 SQL 执行响应包装器。
+/// 序列化时将 `SqlResult` 全部字段扁平保留，并在存在附加结果集时附加 `extraResultSets`。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MultiSqlResult {
+    #[serde(flatten)]
+    pub primary: SqlResult,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_result_sets: Vec<ExtraResultSet>,
+}
+
+impl MultiSqlResult {
+    pub fn new(primary: SqlResult) -> Self {
+        Self {
+            primary,
+            extra_result_sets: Vec::new(),
+        }
+    }
+
+    pub fn with_extra_result_sets(mut self, extra: Vec<ExtraResultSet>) -> Self {
+        self.extra_result_sets = extra;
+        self
+    }
+
+    pub fn total_result_set_count(&self) -> usize {
+        let primary_has_set = !self.primary.columns.is_empty() || !self.primary.rows.is_empty();
+        usize::from(primary_has_set) + self.extra_result_sets.len()
+    }
+}
+
+impl From<SqlResult> for MultiSqlResult {
+    fn from(primary: SqlResult) -> Self {
+        Self::new(primary)
+    }
+}
+
+/// Oracle / OceanBase-Oracle / 达梦表存储与分区参数摘要。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OracleTableStorageInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    pub table_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tablespace_name: Option<String>,
+    #[serde(default)]
+    pub partitioned: bool,
+    #[serde(default)]
+    pub temporary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pct_free: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_extent: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_extent: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_rows: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partitioning_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subpartitioning_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_count: Option<i64>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TableFilterRule {
@@ -560,4 +667,64 @@ pub struct WorkspaceStatus {
     pub kind: StatusKind,
     pub text: String,
     pub detail: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routine_parameter_meta_and_multi_sql_result_backwards_compat() {
+        let param_json = r#"{"name":"p_id","mode":"INOUT","dataType":"BIGINT","defaultValue":"0","ordinalPosition":1}"#;
+        let param: RoutineParameterMeta = serde_json::from_str(param_json).unwrap();
+        assert_eq!(param.name, "p_id");
+        assert_eq!(param.mode, RoutineParameterMode::InOut);
+        assert!(param.nullable);
+        assert_eq!(param.default_value.as_deref(), Some("0"));
+
+        let base = SqlResult {
+            columns: vec![ResultColumn {
+                key: "id".into(),
+                label: "id".into(),
+                type_name: Some("INT".into()),
+                nullable: false,
+                source_table: None,
+                source_column: None,
+                editable: false,
+            }],
+            rows: vec![vec![CellValue::Int(1)]],
+            row_locators: vec![None],
+            affected_rows: 0,
+            elapsed_ms: 5,
+            has_more: false,
+            offset: 0,
+            page_size: 100,
+            pageable: false,
+            editable: false,
+            edit_schema: None,
+            edit_table: None,
+            warnings: vec![],
+            compilation_errors: vec![],
+        };
+
+        // 旧 SqlResult JSON 可直接反序列化为 MultiSqlResult
+        let base_json = serde_json::to_string(&base).unwrap();
+        let multi_from_legacy: MultiSqlResult = serde_json::from_str(&base_json).unwrap();
+        assert!(multi_from_legacy.extra_result_sets.is_empty());
+        assert_eq!(multi_from_legacy.total_result_set_count(), 1);
+
+        // 带 extraResultSets 的 MultiSqlResult 也可被旧客户端按 SqlResult 反序列化
+        let multi = MultiSqlResult::from(base.clone()).with_extra_result_sets(vec![ExtraResultSet {
+            name: Some("cursor_1".into()),
+            columns: base.columns.clone(),
+            rows: vec![vec![CellValue::Int(2)]],
+            affected_rows: 0,
+            has_more: false,
+        }]);
+        assert_eq!(multi.total_result_set_count(), 2);
+        let multi_json = serde_json::to_string(&multi).unwrap();
+        assert!(multi_json.contains("\"extraResultSets\""));
+        let downgraded: SqlResult = serde_json::from_str(&multi_json).unwrap();
+        assert_eq!(downgraded, base);
+    }
 }

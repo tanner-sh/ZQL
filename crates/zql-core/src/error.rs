@@ -207,6 +207,20 @@ impl fmt::Display for ErrorCode {
     }
 }
 
+/// 行内数据编辑并发冲突的结构化定位信息（用于精确高亮冲突变更并拉取线上最新行）。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DataEditConflictDetail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affected_rows: Option<u64>,
+}
+
 /// Structured problem error used across UI, REST API, CLI, and MCP (`[CODE] message`).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -219,6 +233,10 @@ pub struct ZqlError {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub statements: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<serde_json::Value>,
 }
 
@@ -230,6 +248,8 @@ impl ZqlError {
             message: message.into(),
             confirmation_text: None,
             statements: Vec::new(),
+            change_index: None,
+            key_token: None,
             details: None,
         }
     }
@@ -254,6 +274,16 @@ impl ZqlError {
         Self::new(500, ErrorCode::InternalError, message)
     }
 
+    /// 构造带结构化定位信息的行内数据编辑并发冲突错误。
+    pub fn data_edit_conflict(
+        message: impl Into<String>,
+        change_index: Option<usize>,
+        key_token: Option<String>,
+    ) -> Self {
+        Self::conflict(ErrorCode::DataEditConflict, message)
+            .with_conflict_target(change_index, key_token)
+    }
+
     pub fn with_confirmation_text(mut self, text: impl Into<String>) -> Self {
         self.confirmation_text = Some(text.into());
         self
@@ -262,6 +292,55 @@ impl ZqlError {
     pub fn with_statements(mut self, statements: Vec<String>) -> Self {
         self.statements = statements;
         self
+    }
+
+    pub fn with_conflict_target(
+        mut self,
+        change_index: Option<usize>,
+        key_token: Option<String>,
+    ) -> Self {
+        self.change_index = change_index;
+        self.key_token = key_token;
+        self
+    }
+
+    pub fn with_data_edit_conflict(mut self, detail: &DataEditConflictDetail) -> Self {
+        self.change_index = detail.change_index;
+        self.key_token = detail.key_token.clone();
+        if let Ok(val) = serde_json::to_value(detail) {
+            self.details = Some(val);
+        }
+        self
+    }
+
+    /// 提取结构化数据编辑冲突详情，优先取顶层字段并兼容从 `details` 中解析。
+    pub fn data_edit_conflict_detail(&self) -> Option<DataEditConflictDetail> {
+        if self.code != ErrorCode::DataEditConflict
+            && self.change_index.is_none()
+            && self.key_token.is_none()
+        {
+            return None;
+        }
+        let mut detail = self
+            .details
+            .as_ref()
+            .and_then(|v| serde_json::from_value::<DataEditConflictDetail>(v.clone()).ok())
+            .unwrap_or_default();
+        if self.change_index.is_some() {
+            detail.change_index = self.change_index;
+        }
+        if self.key_token.is_some() {
+            detail.key_token = self.key_token.clone();
+        }
+        if detail.change_index.is_none()
+            && detail.key_token.is_none()
+            && detail.operation.is_none()
+            && detail.affected_rows.is_none()
+        {
+            None
+        } else {
+            Some(detail)
+        }
     }
 
     pub fn with_details(mut self, details: serde_json::Value) -> Self {
@@ -310,5 +389,41 @@ mod tests {
         assert_eq!(json, "\"UNSCOPED_MUTATION_CONFIRMATION_REQUIRED\"");
         let parsed: ErrorCode = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, ErrorCode::UnscopedMutationConfirmationRequired);
+    }
+
+    #[test]
+    fn data_edit_conflict_carries_structured_target_backwards_compatibly() {
+        let err = ZqlError::data_edit_conflict(
+            "更新冲突：目标行已被修改。",
+            Some(2),
+            Some("tok_abc123".into()),
+        );
+        assert_eq!(err.status, 409);
+        assert_eq!(err.code, ErrorCode::DataEditConflict);
+        assert_eq!(err.change_index, Some(2));
+        assert_eq!(err.key_token.as_deref(), Some("tok_abc123"));
+        let json = serde_json::to_string(&err).unwrap();
+        assert!(json.contains("\"changeIndex\":2"));
+        assert!(json.contains("\"keyToken\":\"tok_abc123\""));
+
+        let parsed: ZqlError = serde_json::from_str(&json).unwrap();
+        let detail = parsed.data_edit_conflict_detail().unwrap();
+        assert_eq!(detail.change_index, Some(2));
+        assert_eq!(detail.key_token.as_deref(), Some("tok_abc123"));
+
+        // 旧格式 JSON（不含 changeIndex / keyToken）仍可无缝反序列化
+        let legacy_json = r#"{"status":409,"code":"DATA_EDIT_CONFLICT","message":"冲突"}"#;
+        let legacy: ZqlError = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.change_index, None);
+        assert_eq!(legacy.key_token, None);
+        assert_eq!(legacy.data_edit_conflict_detail(), None);
+
+        // 兼容仅写入 details JSON 的场景
+        let detail_only = ZqlError::conflict(ErrorCode::DataEditConflict, "冲突")
+            .with_details(serde_json::json!({ "changeIndex": 4, "keyToken": "k4", "operation": "DELETE" }));
+        let extracted = detail_only.data_edit_conflict_detail().unwrap();
+        assert_eq!(extracted.change_index, Some(4));
+        assert_eq!(extracted.key_token.as_deref(), Some("k4"));
+        assert_eq!(extracted.operation.as_deref(), Some("DELETE"));
     }
 }
