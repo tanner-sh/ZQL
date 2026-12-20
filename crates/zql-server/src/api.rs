@@ -15,7 +15,7 @@ use zql_engine::{
     DataChangeBatch, QueryExportRequest, SqlExecuteRequest, SqlPageRequest, SqlScriptRequest,
     TableDataRequest, TableExportRequest, TestConnectionRequest,
 };
-use zql_ops::{BackendEvent, OperationKind, SchemaDiffRequest};
+use zql_ops::{BackendEvent, OperationKind, SchemaDiffRequest, ScheduledQueryCreateRequest};
 use zql_store::{BackupTaskRequest, SqlFileExecutionRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -59,6 +59,13 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/backups/{id}", delete(delete_backup_task))
         .route("/api/backups/{id}/run", post(post_backup_run))
         .route("/api/backups/{id}/history", get(get_backup_history))
+        .route(
+            "/api/scheduled-queries",
+            get(get_scheduled_queries).post(post_scheduled_query),
+        )
+        .route("/api/scheduled-queries/{id}", delete(delete_scheduled_query))
+        .route("/api/scheduled-queries/{id}/run", post(post_scheduled_query_run))
+        .route("/api/scheduled-queries/{id}/runs", get(get_scheduled_query_runs))
         .route("/api/schema-diff", post(post_schema_diff))
         .route(
             "/api/schema-snapshots",
@@ -442,6 +449,12 @@ struct SchemaSnapshotCaptureRequest {
     label: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScheduledQueryQuery {
+    connection_id: Option<i64>,
+}
+
 async fn get_native_tools(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -546,6 +559,94 @@ async fn get_backup_history(
         .backup
         .list_history(Some(id), query.limit.unwrap_or(100).min(1_000))?;
     Ok(Json(serde_json::to_value(history).unwrap_or_else(|_| json!([]))))
+}
+
+async fn get_scheduled_queries(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<ScheduledQueryQuery>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    if let Some(connection_id) = query.connection_id {
+        ctx.check_connection_scope(connection_id)?;
+    }
+    let records = state
+        .services
+        .store
+        .list_scheduled_queries(query.connection_id)?;
+    let records: Vec<_> = records
+        .into_iter()
+        .filter(|record| ctx.allows_connection(record.connection_id))
+        .collect();
+    Ok(Json(serde_json::to_value(records).unwrap_or_else(|_| json!([]))))
+}
+
+async fn post_scheduled_query(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(mut request): Json<ScheduledQueryCreateRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_authenticated()?;
+    ctx.check_connection_scope(request.connection_id)?;
+    request.production_confirmation = request
+        .production_confirmation
+        .or_else(|| extract_production_confirmation(&headers));
+    request.actor = Some(ctx.actor);
+    let record = state.services.ops.scheduled_query.create(&request)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(record).unwrap_or_else(|_| json!({}))),
+    ))
+}
+
+async fn delete_scheduled_query(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_authenticated()?;
+    let record = state.services.store.get_scheduled_query(id)?;
+    ctx.check_connection_scope(record.connection_id)?;
+    state.services.store.delete_scheduled_query(id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn post_scheduled_query_run(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_authenticated()?;
+    let record = state.services.store.get_scheduled_query(id)?;
+    ctx.check_connection_scope(record.connection_id)?;
+    let run = state
+        .services
+        .ops
+        .scheduled_query
+        .run_now(&record, &ctx.actor)
+        .await?;
+    Ok(Json(serde_json::to_value(run).unwrap_or_else(|_| json!({}))))
+}
+
+async fn get_scheduled_query_runs(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Query(query): Query<LimitQuery>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    let record = state.services.store.get_scheduled_query(id)?;
+    ctx.check_connection_scope(record.connection_id)?;
+    let runs = state
+        .services
+        .store
+        .list_scheduled_query_runs(id, query.limit.unwrap_or(100))?;
+    Ok(Json(serde_json::to_value(runs).unwrap_or_else(|_| json!([]))))
 }
 
 async fn post_schema_diff(

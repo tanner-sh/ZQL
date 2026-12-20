@@ -1023,6 +1023,91 @@ impl Store {
         Ok(out)
     }
 
+    pub fn get_scheduled_query(&self, id: i64) -> ZqlResult<ScheduledQueryRecord> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT id, connection_id, name, sql_text, export_format, cron, schedule_zone,
+                    enabled, production_confirmed, last_run_at, last_status, last_message,
+                    last_file, created_at, updated_at
+             FROM scheduled_query WHERE id = ?1",
+            params![id],
+            map_scheduled_query_row,
+        )
+        .optional()
+        .map_err(sqlite_err)?
+        .ok_or_else(|| ZqlError::not_found(ErrorCode::NotFound, format!("Scheduled query {id} not found")))
+    }
+
+    pub fn list_scheduled_queries(
+        &self,
+        connection_id: Option<i64>,
+    ) -> ZqlResult<Vec<ScheduledQueryRecord>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, connection_id, name, sql_text, export_format, cron, schedule_zone,
+                        enabled, production_confirmed, last_run_at, last_status, last_message,
+                        last_file, created_at, updated_at
+                 FROM scheduled_query
+                 WHERE (?1 IS NULL OR connection_id = ?1)
+                 ORDER BY id DESC",
+            )
+            .map_err(sqlite_err)?;
+        stmt.query_map(params![connection_id], map_scheduled_query_row)
+            .map_err(sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite_err)
+    }
+
+    pub fn list_scheduled_query_runs(
+        &self,
+        task_id: i64,
+        limit: usize,
+    ) -> ZqlResult<Vec<ScheduledQueryRunRecord>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, task_id, connection_id, task_name, status, message, started_at,
+                        finished_at, file_name, file_path, file_size
+                 FROM scheduled_query_run
+                 WHERE task_id = ?1
+                 ORDER BY id DESC LIMIT ?2",
+            )
+            .map_err(sqlite_err)?;
+        stmt.query_map(params![task_id, limit.clamp(1, 1_000) as i64], |r| {
+            Ok(ScheduledQueryRunRecord {
+                id: r.get(0)?,
+                task_id: r.get(1)?,
+                connection_id: r.get(2)?,
+                task_name: r.get(3)?,
+                status: r.get(4)?,
+                message: r.get(5)?,
+                started_at: r.get(6)?,
+                finished_at: r.get(7)?,
+                file_name: r.get(8)?,
+                file_path: r.get(9)?,
+                file_size: r.get(10)?,
+            })
+        })
+        .map_err(sqlite_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_err)
+    }
+
+    pub fn delete_scheduled_query(&self, id: i64) -> ZqlResult<()> {
+        let conn = self.lock_conn()?;
+        let changed = conn
+            .execute("DELETE FROM scheduled_query WHERE id = ?1", params![id])
+            .map_err(sqlite_err)?;
+        if changed == 0 {
+            return Err(ZqlError::not_found(
+                ErrorCode::NotFound,
+                format!("Scheduled query {id} not found"),
+            ));
+        }
+        Ok(())
+    }
+
     // ── Migration Artifacts, Jobs & Items ────────────────────────────────────
 
     pub fn insert_migration_artifact(
@@ -1250,5 +1335,25 @@ fn map_snapshot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SchemaSnapshotRec
         captured_by: r.get(7)?,
         captured_at: r.get(8)?,
         last_seen_at: r.get(9)?,
+    })
+}
+
+fn map_scheduled_query_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledQueryRecord> {
+    Ok(ScheduledQueryRecord {
+        id: r.get(0)?,
+        connection_id: r.get(1)?,
+        name: r.get(2)?,
+        sql_text: r.get(3)?,
+        export_format: r.get(4)?,
+        cron: r.get(5)?,
+        schedule_zone: r.get(6)?,
+        enabled: int_to_bool(r.get(7)?),
+        production_confirmed: int_to_bool(r.get(8)?),
+        last_run_at: r.get(9)?,
+        last_status: r.get(10)?,
+        last_message: r.get(11)?,
+        last_file: r.get(12)?,
+        created_at: r.get(13)?,
+        updated_at: r.get(14)?,
     })
 }
