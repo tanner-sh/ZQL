@@ -9,6 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod network;
+
 #[derive(Clone, Debug)]
 pub struct RemoteFileMeta {
     pub name: String,
@@ -483,11 +485,9 @@ impl BackupStorage for FtpBackupStorage {
     }
 }
 
-// ── SMB / NFS Adapters (OS mount fallback with clean diagnostics) ────────────
-
+/// 兼容未指定共享名或导出路径的旧挂载配置。
 pub struct MountBackedStorage {
     protocol: String,
-    host: String,
     mount_path: Option<PathBuf>,
 }
 
@@ -495,7 +495,7 @@ pub struct MountBackedStorage {
 impl BackupStorage for MountBackedStorage {
     async fn test_connection(&self) -> ZqlResult<String> {
         if let Some(p) = &self.mount_path
-            && p.exists()
+            && p.is_dir()
         {
             return LocalBackupStorage::new(p.clone()).test_connection().await;
         }
@@ -503,8 +503,8 @@ impl BackupStorage for MountBackedStorage {
             501,
             ErrorCode::StorageConnectionFailed,
             format!(
-                "{} 远端文件服务（{}）在纯 Rust 原生模式下需通过操作系统挂载点访问，请先挂载到本机路径并在 basePath 中填写挂载目录。",
-                self.protocol, self.host
+                "{} 请填写 {} 以直连，或将 basePath 设为已挂载的本机绝对目录。",
+                self.protocol, if self.protocol.eq_ignore_ascii_case("SMB") { "smbShare" } else { "nfsExportPath" }
             ),
         ))
     }
@@ -556,15 +556,20 @@ impl BackupStorageRegistry {
         match profile.storage_type.to_ascii_uppercase().as_str() {
             "SFTP" => Ok(Arc::new(SftpBackupStorage { profile, secrets })),
             "FTP" | "FTPS" => Ok(Arc::new(FtpBackupStorage { profile, secrets })),
+            "SMB" if network::configured(&profile.smb_share) => {
+                Ok(Arc::new(network::NetworkStorage::smb(profile, secrets)?))
+            }
+            "NFS" if network::configured(&profile.nfs_export_path) => {
+                Ok(Arc::new(network::NetworkStorage::nfs(profile)?))
+            }
             "SMB" | "NFS" => {
                 let mount_path = profile
                     .base_path
                     .as_deref()
                     .map(PathBuf::from)
-                    .filter(|p| p.is_absolute() && p.exists());
+                    .filter(|p| p.is_absolute() && p.is_dir());
                 Ok(Arc::new(MountBackedStorage {
                     protocol: profile.storage_type.clone(),
-                    host: profile.host.clone(),
                     mount_path,
                 }))
             }

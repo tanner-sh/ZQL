@@ -94,7 +94,12 @@ pub struct BackupPanelView {
     sp_base_path_input: Entity<InputState>,
     sp_user_input: Entity<InputState>,
     sp_pass_input: Entity<InputState>,
-    sp_extra_input: Entity<InputState>, // SMB share or NFS export
+    sp_share: Entity<InputState>,
+    sp_domain: Entity<InputState>,
+    sp_export: Entity<InputState>,
+    sp_uid: Entity<InputState>,
+    sp_gid: Entity<InputState>,
+    sp_groups: Entity<InputState>,
 
     busy: bool,
     status_msg: Option<(bool, String)>,
@@ -139,11 +144,16 @@ impl BackupPanelView {
             sp_type: "SFTP".into(),
             sp_name_input: cx.new(|cx| InputState::new(window, cx).placeholder("文件服务名称")),
             sp_host_input: cx.new(|cx| InputState::new(window, cx).placeholder("主机地址")),
-            sp_port_input: cx.new(|cx| InputState::new(window, cx).placeholder("端口").default_value("22")),
+            sp_port_input: cx.new(|cx| InputState::new(window, cx).placeholder("端口")),
             sp_base_path_input: cx.new(|cx| InputState::new(window, cx).placeholder("基础路径 /backups")),
             sp_user_input: cx.new(|cx| InputState::new(window, cx).placeholder("用户名")),
             sp_pass_input: cx.new(|cx| InputState::new(window, cx).placeholder("密码").masked(true)),
-            sp_extra_input: cx.new(|cx| InputState::new(window, cx).placeholder("SMB Share 或 NFS Export 路径")),
+            sp_share: cx.new(|cx| InputState::new(window, cx).placeholder("SMB 共享名")),
+            sp_domain: cx.new(|cx| InputState::new(window, cx).placeholder("域（可选）")),
+            sp_export: cx.new(|cx| InputState::new(window, cx).placeholder("NFS 导出路径，如 /exports")),
+            sp_uid: cx.new(|cx| InputState::new(window, cx).placeholder("UID（65534）")),
+            sp_gid: cx.new(|cx| InputState::new(window, cx).placeholder("GID（65534）")),
+            sp_groups: cx.new(|cx| InputState::new(window, cx).placeholder("附加组，如 20,30")),
             busy: false,
             status_msg: None,
             _app_state_sub,
@@ -494,24 +504,49 @@ impl BackupPanelView {
             let v = e.read(cx).value().trim().to_string();
             if v.is_empty() { None } else { Some(v) }
         };
-        let extra = opt(&self.sp_extra_input);
-        let req = StorageProfileRequest {
+        let mut req = StorageProfileRequest {
             name,
             storage_type: self.sp_type.clone(),
             host,
-            port: self.sp_port_input.read(cx).value().trim().parse::<i32>().ok(),
             base_path: opt(&self.sp_base_path_input),
-            username: opt(&self.sp_user_input),
-            password: opt(&self.sp_pass_input),
-            smb_share: if self.sp_type == "SMB" { extra.clone() } else { None },
-            nfs_export_path: if self.sp_type == "NFS" { extra } else { None },
             enabled: true,
             ..Default::default()
         };
+        let number = |field, label| {
+            opt(field).map(|v| v.parse::<i32>().ok().filter(|&n| n >= 0)
+                .ok_or_else(|| format!("{label} 应为非负整数。"))).transpose()
+        };
+        let mut validate = || -> Result<(), String> {
+            req.port = number(&self.sp_port_input, "端口")?;
+            if req.port.is_some_and(|v| !(1..=65535).contains(&v)) {
+                return Err("端口应在 1 到 65535 之间。".into());
+            }
+            if self.sp_type == "NFS" {
+                req.nfs_export_path = opt(&self.sp_export);
+                req.nfs_uid = number(&self.sp_uid, "UID")?;
+                req.nfs_gid = number(&self.sp_gid, "GID")?;
+                req.nfs_groups = opt(&self.sp_groups);
+            } else {
+                req.username = opt(&self.sp_user_input);
+                let password = self.sp_pass_input.read(cx).value();
+                req.password = (!password.is_empty()).then(|| password.to_string());
+                if self.sp_type == "SMB" {
+                    req.smb_share = opt(&self.sp_share);
+                    req.smb_domain = opt(&self.sp_domain);
+                }
+            }
+            Ok(())
+        };
+        if let Err(msg) = validate() {
+            self.status_msg = Some((false, msg));
+            cx.notify();
+            return;
+        }
         match self.services.store.create_storage_profile(&req) {
             Ok(sp) => {
                 self.status_msg = Some((true, format!("已保存文件服务「{}」", sp.name)));
                 self.sp_name_input.update(cx, |i, cx| i.set_value("", window, cx));
+                self.sp_pass_input.update(cx, |i, cx| i.set_value("", window, cx));
                 self.reload_all(window, cx);
             }
             Err(err) => {
@@ -1206,8 +1241,11 @@ impl BackupPanelView {
                                                 .label(st)
                                                 .when(active, |b| b.secondary())
                                                 .when(!active, |b| b.ghost())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    if this.sp_type == st { return; }
                                                     this.sp_type = st.into();
+                                                    this.sp_port_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                                    this.sp_pass_input.update(cx, |i, cx| i.set_value("", window, cx));
                                                     cx.notify();
                                                 }))
                                         },
@@ -1218,8 +1256,8 @@ impl BackupPanelView {
                                     .flex()
                                     .items_center()
                                     .gap(px(8.0))
-                                    .child(div().flex_1().child(Input::new(&self.sp_name_input).xsmall()))
-                                    .child(div().flex_1().child(Input::new(&self.sp_host_input).xsmall()))
+                                    .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(&self.sp_name_input).xsmall()))
+                                    .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(&self.sp_host_input).xsmall()))
                                     .child(div().w(px(80.0)).child(Input::new(&self.sp_port_input).xsmall())),
                             )
                             .child(
@@ -1227,16 +1265,25 @@ impl BackupPanelView {
                                     .flex()
                                     .items_center()
                                     .gap(px(8.0))
-                                    .child(div().flex_1().child(Input::new(&self.sp_base_path_input).xsmall()))
-                                    .child(div().w(px(140.0)).child(Input::new(&self.sp_user_input).xsmall()))
-                                    .child(div().w(px(140.0)).child(Input::new(&self.sp_pass_input).xsmall())),
+                                    .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(&self.sp_base_path_input).xsmall()))
+                                    .when(self.sp_type == "NFS", |row| row
+                                        .child(div().w(px(120.0)).child(Input::new(&self.sp_uid).xsmall()))
+                                        .child(div().w(px(120.0)).child(Input::new(&self.sp_gid).xsmall()))
+                                        .child(div().w(px(160.0)).child(Input::new(&self.sp_groups).xsmall())))
+                                    .when(self.sp_type != "NFS", |row| row
+                                        .child(div().w(px(140.0)).child(Input::new(&self.sp_user_input).xsmall()))
+                                        .child(div().w(px(140.0)).child(Input::new(&self.sp_pass_input).xsmall()))),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap(px(8.0))
-                                    .child(div().flex_1().child(Input::new(&self.sp_extra_input).xsmall()))
+                                    .when(self.sp_type == "SMB", |row| row
+                                        .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(&self.sp_share).xsmall()))
+                                        .child(div().w(px(140.0)).child(Input::new(&self.sp_domain).xsmall())))
+                                    .when(self.sp_type == "NFS", |row| row
+                                        .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(&self.sp_export).xsmall())))
                                     .child(
                                         Button::new("sp-add-btn")
                                             .primary()
@@ -1247,7 +1294,15 @@ impl BackupPanelView {
                                                 this.create_storage_profile(window, cx);
                                             })),
                                     ),
-                            ),
+                            )
+                            .when(matches!(self.sp_type.as_str(), "SMB" | "NFS"), |form| {
+                                let hint = if self.sp_type == "SMB" {
+                                    "SMB 默认端口 445。填写共享名后，基础路径指共享内目录。共享名留空时仅访问本机挂载目录。"
+                                } else {
+                                    "NFSv3 默认端口 2049。填写导出路径后，基础路径指导出内目录。导出路径留空时仅访问本机挂载目录。"
+                                };
+                                form.child(div().text_size(px(FONT_SM)).text_color(ThemeTokens::color(tokens.text_secondary)).child(hint))
+                            }),
                     )
                     .children(profiles.into_iter().map(|sp| {
                         let spid = sp.id;

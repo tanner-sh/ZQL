@@ -52,12 +52,14 @@ pub fn init_logging(home: &AppHome) {
                 .with_writer(file_mutex);
             let _ = tracing_subscriber::registry()
                 .with(filter)
+                .with(crate::log_filter::DesktopLogFilter)
                 .with(stderr_layer)
                 .with(file_layer)
                 .try_init();
         } else {
             let _ = tracing_subscriber::registry()
                 .with(filter)
+                .with(crate::log_filter::DesktopLogFilter)
                 .with(stderr_layer)
                 .try_init();
         }

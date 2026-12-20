@@ -6,7 +6,7 @@
 
 ## 架构契约与决策记录
 
-- [架构与跨 Crate 契约](architecture.md)：12-crate 精确依赖图、安全门禁、存储与审计哈希链协议、驱动/存储实现矩阵、MCP 20 工具与 UI 状态边界（对照基线 `0497a7c` 核对）。
+- [架构与跨 Crate 契约](architecture.md)：12-crate 精确依赖图、安全门禁、存储与审计哈希链协议、驱动及[存储实现矩阵与 SMB/NFS 配置](architecture.md#43-备份存储适配器矩阵)、MCP 20 工具与 UI 状态边界（对照基线 `0497a7c` 核对）。
 - [ADR-0001：纯 Rust + GPUI 重写与零外部原生依赖约束](adr/0001-pure-rust-gpui-rewrite.md)：从 Java/Electron 迁移至纯 Rust 的技术边界、工具链约定与移除旧版内置 AI 助手决策。
 - [ADR-0002：桌面进程内直调与本地回环 HTTP / MCP 双入口](adr/0002-in-process-ui-and-loopback-mcp.md)：桌面 UI 直调 `AppServices`、回环 `127.0.0.1:15173` 服务 `zql` CLI 与 Streamable HTTP `/mcp` 的运行模型与鉴权边界。
 - [ADR-0003：统一安全门禁 `ExecutionGuard` 与 11 方言抽象边界](adr/0003-execution-guard-and-dialect-boundary.md)：全入口只读/生产/无 `WHERE` 拦截、行级乐观并发校验与 `DatabaseDialect` 隔离原则。

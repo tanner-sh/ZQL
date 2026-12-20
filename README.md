@@ -22,7 +22,7 @@
 - **SQL 工作台**：Tree-sitter SQL 语法高亮与元数据补全、4 级智能 `JOIN` 推断、未知表诊断、`:param` 参数绑定、手动事务（`BEGIN` / `COMMIT` / `ROLLBACK` 含 Schema 锁）、多结果集网格、下推分页/排序/筛选、单元格行内编辑、8 色色盲友好柱状/折线/饼图、`EXPLAIN` 视图、命令窗口、SQL 历史与片段库、流式大 SQL 文件执行。
 - **表数据、可视化设计与可编程对象**：Keyset 分页可编辑表网格（显式区分 `NULL` 与空串、乐观并发冲突解决弹窗、批量编辑、撤销/重做、6 种格式导出、流式导入）、对象详情与可视化表设计器、可编程对象管理（视图、物化视图、序列、触发器、存储过程、函数）及 GPUI Canvas ER 图（支持导出 SVG）。
 - **运维、数据流转与安全治理（统一管理抽屉 18 个分区）**：
-  - **运维管理**：连接管理与 PBKDF2/AES-256-GCM 加密配置归档（`zql-config-archive`）、备份（逻辑 SQL + 原生 CLI、本地 / SFTP / FTP / FTPS 以及通过系统挂载点访问的 SMB / NFS、SHA-256 校验）、流式恢复中心、会话与阻塞/死锁链分析、服务端信息与能力矩阵、连接池监控。
+  - **运维管理**：连接管理与 PBKDF2/AES-256-GCM 加密配置归档（`zql-config-archive`）、备份（逻辑 SQL + 原生 CLI、本地 / SFTP / FTP / FTPS 以及支持直连和系统挂载的 SMB 2/3 / NFSv3、SHA-256 校验）、流式恢复中心、会话与阻塞/死锁链分析、服务端信息与能力矩阵、连接池监控。
   - **数据与结构**：结构对比、去重结构快照与漂移检测、主键哈希数据对比、外键拓扑导出、Cron 定时导出、跨连接数据迁移、全 Schema 数据检索、表关系管理、异构数据库迁移（在线直连 + `.zqlpkg` v1 二进制包 + `L1`/`L2`/`L3_FULL_HASH` 校验）。
   - **外部集成与治理**：嵌入式 Streamable HTTP MCP 服务端（`/mcp`，20 个工具，支持按 Agent 分配权限与配额）、防篡改 SHA-256 审计哈希链与 Webhook 告警、本地用户（Argon2id + 锁定策略）、用户组、连接访问策略与个人访问令牌（`zql_pat_*`）。
 
@@ -49,7 +49,7 @@
 
 ## 环境要求与常用命令
 
-- **Rust 工具链**：Rust `1.85+`（Edition 2024；当前基线验证于 macOS arm64 / `rustc 1.100.1`，仅需 Command Line Tools，无需完整 Xcode、CMake 或 OpenSSL）。
+- **Rust 工具链**：Rust 稳定版（Edition 2024；当前基线验证于 macOS arm64 / `rustc 1.100.1`，仅需 Command Line Tools，无需完整 Xcode、CMake 或 OpenSSL）。
 
 ```sh
 # 运行全仓 12 个 crate 的单元与集成测试

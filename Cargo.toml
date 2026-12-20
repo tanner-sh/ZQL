@@ -72,6 +72,9 @@ moka = { version = "0.12", features = ["future"] }
 russh = { version = "0.66", default-features = false, features = ["flate2", "ring", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption"] }
 russh-sftp = "4"
 suppaftp = { version = "13.1", default-features = false, features = ["tokio-rustls-ring"] }
+smb2 = "0.44"
+nfs3_client = { version = "0.10", features = ["tokio"] }
+tempfile = "3"
 
 # Cryptography & OS keychain (aligned with zql-core digest 0.10 family)
 aes-gcm = "0.10"

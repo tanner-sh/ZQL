@@ -122,7 +122,15 @@
 | `LOCAL` | `LocalBackupStorage` | 本地目录原子上传/下载/列举/删除 |
 | `SFTP` | `SftpBackupStorage` | 原生 `russh-sftp` |
 | `FTP` / `FTPS` | `FtpBackupStorage` | 原生 `suppaftp`（`tokio-rustls-ring`） |
-| `SMB` / `NFS` | `MountBackedStorage` | 通过操作系统已挂载的本地绝对目录代理访问；未挂载或路径不存在时返回 `501` 明确提示 |
+| `SMB` | `NetworkStorage` + `smb2` | 填写 `smbShare` 后直连 SMB 2/3，默认 TCP 445。支持用户名、密码和可选 `smbDomain`，关闭 DFS 转介 |
+| `NFS` | `NetworkStorage` + `nfs3_client` | 填写绝对导出路径 `nfsExportPath` 后直连 NFSv3，默认 TCP 2049。通过 TCP 111 的 rpcbind 发现 mountd，也支持同端口 MOUNT |
+| `SMB` / `NFS` 挂载兼容 | `MountBackedStorage` | 对应共享名或导出路径留空时，使用已有本机绝对目录。用户负责确认目录已挂载，目录不可用返回 `501` |
+
+在「备份与恢复 → 文件服务」配置直连时，`basePath` 是共享或导出内已有的子目录。留空或填写 `/` 访问根目录。即使同名本机目录存在也只访问远端。**旧挂载配置若同时填写了共享名或导出路径，升级前请清空对应字段以继续使用挂载目录。**
+
+- NFS 使用非特权源端口和 AUTH_SYS。默认 `nfsUid`、`nfsGid` 均为 65534，`nfsGroups` 可传最多 16 个附加组。仅在可信网络使用，服务端需允许该客户端及源端口。要求保留端口或其他认证方式的环境可沿用系统挂载。
+- 直连只接受普通文件名。上传分块写入同目录的唯一暂存文件，完成后原子改名，下载先写本机临时文件。连接失败不会切换成本机写入。连接测试检查目录可读性，写入权限由实际上传验证。
+- 桌面日志屏蔽 `smb2` 底层原始记录，保留适配器的脱敏错误。GPUI 仅过滤 `gpui-component` 探测虚构等宽字体产生的特定警告，真实字体加载错误仍可见。
 
 ### 4.4 后台任务与迁移引擎
 - 所有长耗时操作（备份、恢复、大 SQL 文件执行、数据导出/传输、异构迁移）均通过 `BackgroundCoordinator` 登记并配合 `CancellationToken` 与 RAII 守卫管理活跃状态，供状态栏与退出保护查询。

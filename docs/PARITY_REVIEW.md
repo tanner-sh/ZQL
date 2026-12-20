@@ -56,9 +56,11 @@
 
 `crates/zql-server/src/auth.rs` 的 `AuthMode` 只有 `Disabled` 和 `Local`。原版本包含 OAuth2/OIDC 登录和组织级 SSO 配置。当前本地认证和 PAT/MCP 权限路径已有实现，但无法替代 OIDC 的发现、回调、令牌刷新、用户映射和登出语义。
 
-### P1 SMB/NFS 原生存储缺口
+### SMB/NFS 原生存储（已补齐直连）
 
-`crates/zql-ops/src/storage.rs` 的本地存储使用操作系统目录，SFTP 路径有独立实现。原版本还提供 SMB 2/3 和 NFSv3 客户端能力。把网络共享先挂载到操作系统再使用可以作为部署方案，但不满足原版本的存储配置、连接测试和跨平台错误处理契约。
+基于 `1c0da29` 的工作树在 macOS arm64 使用隔离 Samba 4.19.9 和单端口 `cargo-nfs3-server` 0.3.1 实测。两个协议均通过根目录及子目录测连、中文文件名、空文件、分块覆盖、改名失败清理、列举、下载字节核对和删除。HTTP 草稿测连、保存配置、重新测连均依次返回 200、201、200，SMB 错误密码返回 401。未覆盖 Windows、Linux 客户端、域控、独立 rpcbind/mountd 和实体 NAS。配置见[架构与契约 §4.3](architecture.md#43-备份存储适配器矩阵)。
+
+复测使用 `crates/zql-ops/tests/network_storage.rs`。仅在本机隔离测试服务中准备空白可写目录及其 `nested` 子目录，SMB 使用共享名 `backup`、用户 `testzql` 和域 `WORKGROUP`，NFS 导出根目录。通过环境注入 `ZQL_TEST_SMB_PORT`、`ZQL_TEST_SMB_PASSWORD` 和 `ZQL_TEST_NFS_PORT`，在隔离测试环境运行 `cargo test -p zql-ops --test network_storage -- --include-ignored`。
 
 ### P1 桌面托盘与更新的跨平台验收
 
@@ -107,6 +109,6 @@ macOS / Windows 增加托盘菜单，支持返回工作台、查看 MCP 地址�
 
 1. 补齐 REST 兼容层和响应结构，先覆盖数据编辑、元数据详情、备份恢复、调度、审计和 SQL 历史
 2. 补齐 Oracle、Dameng、OceanBase Oracle 驱动，并为每个驱动建立连接、元数据、事务和导入导出验收矩阵
-3. 补齐 OIDC、SMB/NFS，验证托盘与正式发布源
+3. 补齐 OIDC，验证托盘与正式发布源
 4. 补充主键分页的大表、排序键不唯一和并发修改场景
 5. 在真实宿主验证系统重启和窗口退出时的调度、会话保存行为

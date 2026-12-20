@@ -1,6 +1,7 @@
 #![allow(clippy::result_large_err)]
 
 mod app;
+mod log_filter;
 mod menus;
 mod runtime;
 mod workbench;
