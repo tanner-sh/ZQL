@@ -193,6 +193,17 @@ pub fn delete_snapshot_target(store: &Store, target_id: i64) -> ZqlResult<()> {
     })
 }
 
+pub fn delete_schema_snapshot(store: &Store, snapshot_id: i64) -> ZqlResult<()> {
+    store.with_conn(|conn| {
+        conn.execute(
+            "DELETE FROM schema_snapshot WHERE id = ?1",
+            params![snapshot_id],
+        )
+        .map_err(|e| ZqlError::internal(e.to_string()))?;
+        Ok(())
+    })
+}
+
 pub fn list_scheduled_queries(
     store: &Store,
     connection_id: Option<i64>,

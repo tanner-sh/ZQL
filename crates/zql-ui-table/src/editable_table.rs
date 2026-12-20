@@ -20,7 +20,7 @@ use zql_core::{
 use zql_engine::{DataChangeBatch, RowDeleteChange, RowUpdateChange};
 use zql_ui_shell::{
     AppState, FONT_LG, FONT_SM, FONT_XS, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, ThemeTokens,
-    shortcuts::CloseModal,
+    shortcuts::{CloseModal, TableRedo, TableUndo},
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -68,6 +68,8 @@ pub struct StagedEditStore {
     pub updates: HashMap<usize, HashMap<String, CellValue>>,
     pub deletes: HashSet<usize>,
     pub selected_rows: HashSet<RowKey>,
+    /// Client-side type / NOT NULL validation errors keyed by visual `(row_ix, col_idx)`.
+    pub validation_errors: HashMap<(usize, usize), String>,
 
     undo_stack: Vec<StagedSnapshot>,
     redo_stack: Vec<StagedSnapshot>,
@@ -90,6 +92,7 @@ impl Default for StagedEditStore {
             updates: HashMap::new(),
             deletes: HashSet::new(),
             selected_rows: HashSet::new(),
+            validation_errors: HashMap::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -117,6 +120,7 @@ impl StagedEditStore {
         self.updates.clear();
         self.deletes.clear();
         self.selected_rows.clear();
+        self.validation_errors.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
     }
@@ -513,14 +517,57 @@ impl StagedEditStore {
     }
 
     pub fn discard_all(&mut self) {
-        if !self.has_pending_changes() {
+        if !self.has_pending_changes() && self.validation_errors.is_empty() {
             return;
         }
         self.push_undo();
         self.inserts.clear();
         self.updates.clear();
         self.deletes.clear();
+        self.validation_errors.clear();
         self.prune_selection();
+    }
+
+    /// Validate all staged inserts and updates against column types and `NOT NULL` constraints.
+    /// Populates `self.validation_errors` and returns all violations.
+    pub fn validate_staged(&mut self) -> Vec<((usize, usize), String)> {
+        self.validation_errors.clear();
+        let insert_count = self.inserts.len();
+        let db_type = self.db_type;
+
+        for (i_idx, ins) in self.inserts.iter().enumerate() {
+            for (c_idx, col) in self.columns.iter().enumerate() {
+                let val = ins.values.get(&col.name).unwrap_or(&CellValue::Null);
+                if col.auto_increment && val.is_null() {
+                    continue;
+                }
+                if let Err(msg) = validate_cell_value(col, val, db_type, true) {
+                    self.validation_errors.insert((i_idx, c_idx), msg);
+                }
+            }
+        }
+
+        for (&row_idx, modified) in &self.updates {
+            if self.deletes.contains(&row_idx) {
+                continue;
+            }
+            let visual_row = insert_count + row_idx;
+            for (c_idx, col) in self.columns.iter().enumerate() {
+                if let Some(val) = modified.get(&col.name)
+                    && let Err(msg) = validate_cell_value(col, val, db_type, false)
+                {
+                    self.validation_errors.insert((visual_row, c_idx), msg);
+                }
+            }
+        }
+
+        let mut list: Vec<_> = self
+            .validation_errors
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+        list.sort_by_key(|(k, _)| *k);
+        list
     }
 
     /// Build `DataChangeBatch` with optimistic concurrency `original_values`.
@@ -529,6 +576,49 @@ impl StagedEditStore {
         connection_id: i64,
         production_confirmation: Option<String>,
     ) -> ZqlResult<DataChangeBatch> {
+        if let Some(((r, c), msg)) = self.validation_errors.iter().next() {
+            let col_name = self
+                .columns
+                .get(*c)
+                .map(|col| col.name.as_str())
+                .unwrap_or("?");
+            return Err(ZqlError::bad_request(format!(
+                "第 {} 行列「{col_name}」校验失败：{msg}",
+                r + 1
+            )));
+        }
+        // Also validate staged rows on the fly so invalid NULLs/types can never slip through
+        for (i_idx, ins) in self.inserts.iter().enumerate() {
+            for col in &self.columns {
+                let val = ins.values.get(&col.name).unwrap_or(&CellValue::Null);
+                if col.auto_increment && val.is_null() {
+                    continue;
+                }
+                if let Err(msg) = validate_cell_value(col, val, self.db_type, true) {
+                    return Err(ZqlError::bad_request(format!(
+                        "新增第 {} 行列「{}」校验失败：{msg}",
+                        i_idx + 1,
+                        col.name
+                    )));
+                }
+            }
+        }
+        for (&row_idx, modified) in &self.updates {
+            if self.deletes.contains(&row_idx) {
+                continue;
+            }
+            for col in &self.columns {
+                if let Some(val) = modified.get(&col.name)
+                    && let Err(msg) = validate_cell_value(col, val, self.db_type, false)
+                {
+                    return Err(ZqlError::bad_request(format!(
+                        "更新第 {} 行列「{}」校验失败：{msg}",
+                        self.inserts.len() + row_idx + 1,
+                        col.name
+                    )));
+                }
+            }
+        }
         let mut inserts = Vec::with_capacity(self.inserts.len());
         for ins in &self.inserts {
             let mut clean = HashMap::new();
@@ -688,6 +778,240 @@ impl StagedEditStore {
             self.deletes.remove(&row_idx);
         }
     }
+}
+
+/// Validate a typed `CellValue` against column data type and `NOT NULL` constraint.
+pub fn validate_cell_value(
+    col: &ColumnInfo,
+    val: &CellValue,
+    db_type: DbType,
+    is_insert: bool,
+) -> Result<(), String> {
+    let treated_as_null = match val {
+        CellValue::Null => true,
+        CellValue::String(s) if s.is_empty() && is_oracle_empty_string_dialect(db_type) => true,
+        _ => false,
+    };
+    if treated_as_null {
+        let has_fallback = is_insert && (col.auto_increment || col.default_value.is_some());
+        if !col.nullable && !has_fallback {
+            return Err(format!("列「{}」不允许为 NULL", col.name));
+        }
+        return Ok(());
+    }
+
+    let ty = col.type_name.trim().to_ascii_uppercase();
+    let base_ty = ty.split('(').next().unwrap_or(&ty).trim();
+
+    if is_integer_column_type(base_ty) {
+        match val {
+            CellValue::Int(_) => return Ok(()),
+            CellValue::String(s) if s.trim().parse::<i64>().is_ok() => return Ok(()),
+            other => {
+                return Err(format!(
+                    "列「{}」({}) 需要整数，当前值 \"{}\" 无效",
+                    col.name, col.type_name, other
+                ));
+            }
+        }
+    }
+
+    if is_float_column_type(base_ty) {
+        match val {
+            CellValue::Int(_) | CellValue::Float(_) => return Ok(()),
+            CellValue::String(s) if s.trim().parse::<f64>().is_ok_and(|f| f.is_finite()) => {
+                return Ok(());
+            }
+            other => {
+                return Err(format!(
+                    "列「{}」({}) 需要数值，当前值 \"{}\" 无效",
+                    col.name, col.type_name, other
+                ));
+            }
+        }
+    }
+
+    if is_bool_column_type(base_ty) {
+        match val {
+            CellValue::Bool(_) => return Ok(()),
+            CellValue::Int(0 | 1) => return Ok(()),
+            CellValue::String(s)
+                if matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "true" | "false" | "1" | "0" | "yes" | "no" | "t" | "f"
+                ) =>
+            {
+                return Ok(());
+            }
+            other => {
+                return Err(format!(
+                    "列「{}」({}) 需要布尔值 (true/false/1/0)，当前值 \"{}\" 无效",
+                    col.name, col.type_name, other
+                ));
+            }
+        }
+    }
+
+    if is_json_column_type(base_ty)
+        && let CellValue::String(s) = val
+        && serde_json::from_str::<serde_json::Value>(s.trim()).is_err()
+    {
+        return Err(format!("列「{}」({}) 需要合法 JSON 格式", col.name, col.type_name));
+    }
+
+    if is_date_column_type(base_ty)
+        && let CellValue::String(s) = val
+        && !is_valid_sql_date(s.trim())
+    {
+        return Err(format!(
+            "列「{}」({}) 日期格式无效（期望 YYYY-MM-DD）",
+            col.name, col.type_name
+        ));
+    }
+
+    if is_datetime_column_type(base_ty)
+        && let CellValue::String(s) = val
+        && !is_valid_sql_datetime(s.trim())
+    {
+        return Err(format!(
+            "列「{}」({}) 时间戳格式无效（期望 YYYY-MM-DD HH:MM:SS）",
+            col.name, col.type_name
+        ));
+    }
+
+    Ok(())
+}
+
+fn is_integer_column_type(base_ty: &str) -> bool {
+    matches!(
+        base_ty,
+        "INT"
+            | "INTEGER"
+            | "BIGINT"
+            | "SMALLINT"
+            | "TINYINT"
+            | "MEDIUMINT"
+            | "INT2"
+            | "INT4"
+            | "INT8"
+            | "SERIAL"
+            | "BIGSERIAL"
+            | "SMALLSERIAL"
+            | "UINT8"
+            | "UINT16"
+            | "UINT32"
+            | "UINT64"
+            | "INT16"
+            | "INT32"
+            | "INT64"
+    ) || (base_ty.contains("INT") && !base_ty.contains("POINT") && !base_ty.contains("INTERVAL"))
+}
+
+fn is_float_column_type(base_ty: &str) -> bool {
+    base_ty.contains("FLOAT")
+        || base_ty.contains("DOUBLE")
+        || base_ty.contains("REAL")
+        || base_ty.contains("DECIMAL")
+        || base_ty.contains("NUMERIC")
+        || base_ty == "MONEY"
+        || base_ty == "NUMBER"
+}
+
+fn is_bool_column_type(base_ty: &str) -> bool {
+    base_ty.contains("BOOL") || base_ty == "BIT"
+}
+
+fn is_json_column_type(base_ty: &str) -> bool {
+    base_ty == "JSON" || base_ty == "JSONB"
+}
+
+fn is_date_column_type(base_ty: &str) -> bool {
+    base_ty == "DATE"
+}
+
+fn is_datetime_column_type(base_ty: &str) -> bool {
+    base_ty.starts_with("DATETIME") || base_ty.starts_with("TIMESTAMP")
+}
+
+fn is_valid_sql_date(s: &str) -> bool {
+    chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
+}
+
+fn is_valid_sql_datetime(s: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(s).is_ok()
+        || chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").is_ok()
+        || chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f").is_ok()
+        || chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").is_ok()
+        || chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f").is_ok()
+        || chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
+}
+
+/// Strictly parse & validate an edited inline input string against `col` metadata.
+/// Returns `Ok(None)` if unchanged, `Ok(Some(typed))` if valid, or `Err(reason)` if type / NOT NULL fails
+/// (never silently downgrades invalid int/float/bool/json/date to `CellValue::String`).
+pub fn parse_and_validate_inline_edit(
+    raw: &str,
+    initial_text: &str,
+    original_val: &CellValue,
+    col: &ColumnInfo,
+    db_type: DbType,
+    is_insert: bool,
+) -> Result<Option<CellValue>, String> {
+    if raw == initial_text {
+        return Ok(None);
+    }
+    let trimmed = raw.trim();
+    let ty_upper = col.type_name.trim().to_ascii_uppercase();
+    let base_ty = ty_upper.split('(').next().unwrap_or(&ty_upper).trim();
+
+    if trimmed.is_empty() && (is_integer_column_type(base_ty)
+        || is_float_column_type(base_ty)
+        || is_bool_column_type(base_ty)
+        || is_date_column_type(base_ty)
+        || is_datetime_column_type(base_ty)
+        || is_json_column_type(base_ty))
+    {
+        validate_cell_value(col, &CellValue::Null, db_type, is_insert)?;
+        return Ok(Some(CellValue::Null));
+    }
+
+    let val = if is_integer_column_type(base_ty) || matches!(original_val, CellValue::Int(_)) {
+        match trimmed.parse::<i64>() {
+            Ok(n) => CellValue::Int(n),
+            Err(_) => {
+                return Err(format!(
+                    "列「{}」({}) 需要整数，无法解析 \"{}\"",
+                    col.name, col.type_name, raw
+                ));
+            }
+        }
+    } else if is_float_column_type(base_ty) || matches!(original_val, CellValue::Float(_)) {
+        match trimmed.parse::<f64>() {
+            Ok(f) if f.is_finite() => CellValue::Float(f),
+            _ => {
+                return Err(format!(
+                    "列「{}」({}) 需要数值，无法解析 \"{}\"",
+                    col.name, col.type_name, raw
+                ));
+            }
+        }
+    } else if is_bool_column_type(base_ty) || matches!(original_val, CellValue::Bool(_)) {
+        match trimmed.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "t" => CellValue::Bool(true),
+            "false" | "0" | "no" | "f" => CellValue::Bool(false),
+            _ => {
+                return Err(format!(
+                    "列「{}」({}) 需要布尔值 (true/false/1/0)，无法解析 \"{}\"",
+                    col.name, col.type_name, raw
+                ));
+            }
+        }
+    } else {
+        CellValue::String(raw.to_string())
+    };
+
+    validate_cell_value(col, &val, db_type, is_insert)?;
+    Ok(Some(val))
 }
 
 /// Parse an edited inline input string back into a typed `CellValue`.
@@ -1216,6 +1540,7 @@ impl TableDelegate for EditableTableDelegate {
 
         let val = self.store.cell_value(row_ix, data_idx);
         let dirty = self.store.is_cell_dirty(row_ix, data_idx);
+        let invalid_err = self.store.validation_errors.get(&(row_ix, data_idx)).cloned();
         let editable = self.store.editable && !is_deleted;
         let oracle_hint = self.store.is_oracle_empty_string_hint();
         let col_info = self.store.columns.get(data_idx).cloned();
@@ -1223,7 +1548,9 @@ impl TableDelegate for EditableTableDelegate {
             .as_ref()
             .and_then(|c| find_foreign_key_for_column(&self.store.foreign_keys, &c.name).cloned());
 
-        let cell_bg = if is_deleted {
+        let cell_bg = if invalid_err.is_some() {
+            Some(ThemeTokens::color_alpha(tokens.danger, 0.18))
+        } else if is_deleted {
             Some(ThemeTokens::color_alpha(tokens.danger, 0.10))
         } else if is_inserted {
             Some(ThemeTokens::color_alpha(tokens.success, 0.09))
@@ -1294,6 +1621,17 @@ impl TableDelegate for EditableTableDelegate {
 
         if let Some(bg) = cell_bg {
             cell = cell.bg(bg);
+        }
+        if invalid_err.is_some() {
+            cell = cell
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.danger))
+                .child(
+                    Icon::new(IconName::CircleAlert)
+                        .size(px(11.0))
+                        .flex_shrink_0()
+                        .text_color(ThemeTokens::color(tokens.danger)),
+                );
         }
 
         if let Some(ref fk) = fk_info
@@ -1669,17 +2007,55 @@ impl EditableTableView {
         };
         let raw = self.inline_input.read(cx).value().to_string();
         let initial = self.editing_initial.take();
-        let parsed = match initial {
-            Some((init_text, orig_val, col_type)) => {
-                parse_inline_edit_value(&raw, &init_text, &orig_val, col_type.as_deref())
-            }
-            None => Some(CellValue::String(raw)),
-        };
+        let (col_opt, db_type, is_insert) = self.with_store(cx, |s| {
+            (
+                s.columns.get(data_idx).cloned(),
+                s.db_type,
+                s.is_row_inserted(row_ix),
+            )
+        });
 
         let mut changed = false;
         self.table_state.update(cx, |state, cx| {
             state.delegate_mut().editing_cell = None;
-            if let Some(new_val) = parsed {
+            if let Some(col) = col_opt.as_ref()
+                && let Some((ref init_text, ref orig_val, _)) = initial
+            {
+                match parse_and_validate_inline_edit(
+                    &raw,
+                    init_text,
+                    orig_val,
+                    col,
+                    db_type,
+                    is_insert,
+                ) {
+                    Ok(Some(new_val)) => {
+                        state
+                            .delegate_mut()
+                            .store
+                            .validation_errors
+                            .remove(&(row_ix, data_idx));
+                        changed = state
+                            .delegate_mut()
+                            .store
+                            .set_cell(row_ix, data_idx, new_val);
+                    }
+                    Ok(None) => {
+                        // Unchanged: keep any existing state untouched
+                    }
+                    Err(err_msg) => {
+                        // Keep cell highlighted in red and block commit until fixed
+                        state
+                            .delegate_mut()
+                            .store
+                            .validation_errors
+                            .insert((row_ix, data_idx), err_msg);
+                    }
+                }
+            } else if let Some((init_text, orig_val, col_type)) = initial
+                && let Some(new_val) =
+                    parse_inline_edit_value(&raw, &init_text, &orig_val, col_type.as_deref())
+            {
                 changed = state
                     .delegate_mut()
                     .store
@@ -1702,7 +2078,23 @@ impl EditableTableView {
     ) {
         self.table_state.update(cx, |state, cx| {
             state.delegate_mut().editing_cell = None;
-            state.delegate_mut().store.set_cell(row_ix, data_idx, val);
+            let store = &mut state.delegate_mut().store;
+            let is_insert = store.is_row_inserted(row_ix);
+            let db_type = store.db_type;
+            if let Some(col) = store.columns.get(data_idx).cloned() {
+                match validate_cell_value(&col, &val, db_type, is_insert) {
+                    Ok(()) => {
+                        store.validation_errors.remove(&(row_ix, data_idx));
+                        store.set_cell(row_ix, data_idx, val);
+                    }
+                    Err(err_msg) => {
+                        store.validation_errors.insert((row_ix, data_idx), err_msg);
+                        store.set_cell(row_ix, data_idx, val);
+                    }
+                }
+            } else {
+                store.set_cell(row_ix, data_idx, val);
+            }
             state.refresh(cx);
         });
         cx.emit(EditableTableEvent::StagedChanged);
@@ -2251,12 +2643,67 @@ impl Render for EditableTableView {
 
         let batch_bar = self.render_batch_bar(&tokens, cx);
         let cell_modal = self.render_cell_modal(&tokens, cx);
+        let first_validation_err = self.with_store(cx, |s| {
+            let count = s.validation_errors.len();
+            s.validation_errors
+                .iter()
+                .next()
+                .map(|((r, _), msg)| (count, *r + 1, msg.clone()))
+        });
+        let validation_banner = first_validation_err.map(|(count, row_num, msg)| {
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(12.0))
+                .py(px(6.0))
+                .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
+                .border_b_1()
+                .border_color(ThemeTokens::color_alpha(tokens.danger, 0.35))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(FONT_XS))
+                        .text_color(ThemeTokens::color(tokens.danger))
+                        .child(
+                            Icon::new(IconName::CircleAlert)
+                                .size(px(13.0))
+                                .text_color(ThemeTokens::color(tokens.danger)),
+                        )
+                        .child(format!(
+                            "校验未通过（共 {count} 处，已阻断提交）· 第 {row_num} 行：{msg}"
+                        )),
+                )
+                .child(
+                    Button::new("et-clear-val-errs")
+                        .ghost()
+                        .xsmall()
+                        .label("清除提示")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.update_store(cx, |s| s.validation_errors.clear());
+                        })),
+                )
+        });
 
         div()
+            .id("editable-table-view-root")
+            .key_context("EditableTable")
             .relative()
             .size_full()
             .flex()
             .flex_col()
+            .on_action(cx.listener(|this, _: &TableUndo, _, cx| {
+                this.undo(cx);
+            }))
+            .on_action(cx.listener(|this, _: &TableRedo, _, cx| {
+                this.redo(cx);
+            }))
+            .when_some(validation_banner, |d, banner| d.child(banner))
             .when_some(batch_bar, |d, bar| d.child(bar))
             .child(
                 div().flex_1().min_h_0().child(
@@ -2721,6 +3168,147 @@ mod tests {
         assert_eq!(
             json_rows[1].get("name"),
             Some(&CellValue::String(String::new()))
+        );
+    }
+
+    #[test]
+    fn client_side_validation_rejects_invalid_types_and_not_null_violations() {
+        let mk_col = |name: &str, ty: &str, nullable: bool| ColumnInfo {
+            name: name.into(),
+            type_name: ty.into(),
+            column_size: None,
+            decimal_digits: None,
+            nullable,
+            default_value: None,
+            primary_key: false,
+            auto_increment: false,
+            remarks: None,
+            extra: None,
+        };
+
+        let int_col = mk_col("age", "INTEGER", false);
+        assert!(
+            parse_and_validate_inline_edit(
+                "not_a_num",
+                "20",
+                &CellValue::Int(20),
+                &int_col,
+                DbType::PostgreSql,
+                false
+            )
+            .is_err()
+        );
+        assert_eq!(
+            parse_and_validate_inline_edit(
+                "25",
+                "20",
+                &CellValue::Int(20),
+                &int_col,
+                DbType::PostgreSql,
+                false
+            ),
+            Ok(Some(CellValue::Int(25)))
+        );
+        assert!(
+            validate_cell_value(&int_col, &CellValue::Null, DbType::PostgreSql, false).is_err()
+        );
+
+        let float_col = mk_col("price", "DECIMAL(10,2)", true);
+        assert!(
+            parse_and_validate_inline_edit(
+                "12.34",
+                "",
+                &CellValue::Null,
+                &float_col,
+                DbType::MySql,
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_and_validate_inline_edit(
+                "NaN",
+                "",
+                &CellValue::Null,
+                &float_col,
+                DbType::MySql,
+                false
+            )
+            .is_err()
+        );
+
+        let bool_col = mk_col("active", "BOOLEAN", false);
+        assert!(
+            parse_and_validate_inline_edit(
+                "maybe",
+                "true",
+                &CellValue::Bool(true),
+                &bool_col,
+                DbType::PostgreSql,
+                false
+            )
+            .is_err()
+        );
+
+        let json_col = mk_col("meta", "JSONB", true);
+        assert!(
+            validate_cell_value(
+                &json_col,
+                &CellValue::String("{bad json".into()),
+                DbType::PostgreSql,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validate_cell_value(
+                &json_col,
+                &CellValue::String(r#"{"ok":true}"#.into()),
+                DbType::PostgreSql,
+                false
+            )
+            .is_ok()
+        );
+
+        let date_col = mk_col("born_on", "DATE", true);
+        assert!(
+            validate_cell_value(
+                &date_col,
+                &CellValue::String("2026-02-30".into()),
+                DbType::PostgreSql,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validate_cell_value(
+                &date_col,
+                &CellValue::String("2026-02-28".into()),
+                DbType::PostgreSql,
+                false
+            )
+            .is_ok()
+        );
+
+        // Oracle treats "" as NULL -> violates NOT NULL
+        let name_col = mk_col("title", "VARCHAR2(50)", false);
+        assert!(
+            validate_cell_value(
+                &name_col,
+                &CellValue::String(String::new()),
+                DbType::Oracle,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validate_cell_value(
+                &name_col,
+                &CellValue::String(String::new()),
+                DbType::PostgreSql,
+                false
+            )
+            .is_ok()
         );
     }
 }

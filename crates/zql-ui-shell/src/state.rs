@@ -156,7 +156,13 @@ pub struct SchemaCatalog {
     pub procedures: Vec<CatalogObjectItem>,
     pub functions: Vec<CatalogObjectItem>,
     pub loading: bool,
+    pub loading_more: bool,
     pub error: Option<String>,
+    pub page: usize,
+    pub page_size: usize,
+    pub total_count: usize,
+    pub has_more: bool,
+    pub loaded_keyword: String,
 }
 
 impl SchemaCatalog {
@@ -173,6 +179,64 @@ impl SchemaCatalog {
             (None, _) => true,
             (Some(_), None) => false,
         }
+    }
+
+    pub fn loaded_count(&self) -> usize {
+        self.tables.len()
+            + self.views.len()
+            + self.materialized_views.len()
+            + self.sequences.len()
+            + self.triggers.len()
+            + self.procedures.len()
+            + self.functions.len()
+    }
+
+    pub fn push_item_dedup(&mut self, item: CatalogObjectItem) {
+        let target = match item.kind {
+            None => &mut self.tables,
+            Some(SchemaObjectKind::View) => &mut self.views,
+            Some(SchemaObjectKind::MaterializedView) => &mut self.materialized_views,
+            Some(SchemaObjectKind::Sequence) => &mut self.sequences,
+            Some(SchemaObjectKind::Trigger) => &mut self.triggers,
+            Some(SchemaObjectKind::Procedure) => &mut self.procedures,
+            Some(SchemaObjectKind::Function) => &mut self.functions,
+        };
+        if !target.iter().any(|existing| {
+            existing.name.eq_ignore_ascii_case(&item.name) && existing.schema == item.schema
+        }) {
+            target.push(item);
+        }
+    }
+
+    pub fn merge_page(
+        &mut self,
+        items: Vec<CatalogObjectItem>,
+        page: usize,
+        page_size: usize,
+        total_count: usize,
+        has_more: bool,
+        loaded_keyword: String,
+    ) {
+        if page == 0 {
+            self.tables.clear();
+            self.views.clear();
+            self.materialized_views.clear();
+            self.sequences.clear();
+            self.triggers.clear();
+            self.procedures.clear();
+            self.functions.clear();
+        }
+        for item in items {
+            self.push_item_dedup(item);
+        }
+        self.page = page;
+        self.page_size = page_size;
+        self.total_count = total_count;
+        self.has_more = has_more;
+        self.loaded_keyword = loaded_keyword;
+        self.loading = false;
+        self.loading_more = false;
+        self.error = None;
     }
 
     pub fn all_items(&self) -> Vec<&CatalogObjectItem> {
@@ -273,8 +337,18 @@ pub enum WorkbenchEvent {
         schema: Option<String>,
     },
     OpenTab(DocumentTab),
+    RequestCloseTab(DocumentTabId),
     CloseTab(DocumentTabId),
     ActivateTab(DocumentTabId),
+    LoadMoreExplorerObjects {
+        connection_id: i64,
+        schema: Option<String>,
+        keyword: String,
+        page: usize,
+    },
+    TableRelationsChanged {
+        connection_id: i64,
+    },
     OpenSqlWithScript {
         connection_id: i64,
         schema: Option<String>,
@@ -357,6 +431,7 @@ pub struct AppState {
     pub command_palette_open: bool,
     pub object_search_open: bool,
     pub error_center_open: bool,
+    pub bg_tasks_open: bool,
     pub pending_confirmation: Option<PendingConfirmation>,
 
     prefs_store: Option<PreferencesStore>,
@@ -398,6 +473,22 @@ impl AppState {
             .filter(|id| tabs.iter().any(|t| &t.id == id))
             .or_else(|| tabs.first().map(|t| t.id.clone()));
 
+        let closed_tabs: Vec<DocumentTab> = prefs
+            .recently_closed_tabs
+            .iter()
+            .filter_map(|st| {
+                let cid = st.connection_id?;
+                Some(DocumentTab {
+                    id: DocumentTabId::Sql(st.id.clone()),
+                    title: st.title.clone(),
+                    connection_id: cid,
+                    execution_schema: st.schema_name.clone(),
+                    dirty: false,
+                    initial_sql: (!st.sql.is_empty()).then(|| st.sql.clone()),
+                })
+            })
+            .collect();
+
         Self {
             theme_mode,
             connections: Vec::new(),
@@ -413,7 +504,7 @@ impl AppState {
             recent_commands: prefs.recent_commands,
             tabs,
             active_tab_id,
-            closed_tabs: Vec::new(),
+            closed_tabs,
             saved_sql_baselines,
             next_sql_tab_seq: prefs.sql_session_tabs.len() + 1,
             header_dock: HeaderDockState::default(),
@@ -430,6 +521,7 @@ impl AppState {
             command_palette_open: false,
             object_search_open: false,
             error_center_open: false,
+            bg_tasks_open: false,
             pending_confirmation: None,
             prefs_store,
             session_save_pending: std::cell::Cell::new(false),
@@ -802,9 +894,14 @@ impl AppState {
         cx.notify();
     }
 
+    pub fn request_close_tab(&mut self, id: DocumentTabId, cx: &mut Context<Self>) {
+        cx.emit(WorkbenchEvent::RequestCloseTab(id));
+    }
+
     pub fn reopen_closed_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.closed_tabs.len() {
             let tab = self.closed_tabs.remove(index);
+            self.persist_preferences();
             self.open_or_activate_tab(tab, cx);
         }
     }
@@ -994,6 +1091,11 @@ impl AppState {
     }
 
     pub fn open_management(&mut self, section: ManagementSection, cx: &mut Context<Self>) {
+        // 桌面端为无认证模式，不暴露用户管理与访问控制分区
+        let section = match section {
+            ManagementSection::Users | ManagementSection::Access => ManagementSection::Audit,
+            other => other,
+        };
         self.management_open = true;
         self.management_section = section;
         self.header_dock = HeaderDockState::default();
@@ -1048,6 +1150,7 @@ impl AppState {
         self.command_palette_open = false;
         self.object_search_open = false;
         self.error_center_open = false;
+        self.bg_tasks_open = false;
         if let Some(pending) = self.pending_confirmation.take() {
             pending.resolve(None);
         }
@@ -1089,6 +1192,22 @@ impl AppState {
             Some(DocumentTabId::Sql(id)) => Some(id.clone()),
             _ => None,
         };
+        prefs.recently_closed_tabs = self
+            .closed_tabs
+            .iter()
+            .filter_map(|t| match &t.id {
+                DocumentTabId::Sql(id) => Some(SqlSessionTab {
+                    id: id.clone(),
+                    title: t.title.clone(),
+                    connection_id: Some(t.connection_id),
+                    schema_name: t.execution_schema.clone(),
+                    sql: t.initial_sql.clone().unwrap_or_default(),
+                    pinned: false,
+                }),
+                _ => None,
+            })
+            .take(zql_store::preferences::MAX_RECENTLY_CLOSED_TABS)
+            .collect();
         if store.save(&prefs).is_ok() {
             self.session_save_pending.set(false);
         }

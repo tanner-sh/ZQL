@@ -129,9 +129,31 @@ impl ResourceExplorerView {
                 .placeholder("过滤连接...")
                 .clean_on_escape()
         });
-        let input_sub = cx.subscribe_in(&search_input, window, |_, _, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Change) {
-                cx.notify();
+        let input_sub = cx.subscribe_in(&search_input, window, |this, input, ev: &InputEvent, _, cx| {
+            match ev {
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    let kw = input.read(cx).value().trim().to_string();
+                    let (cid_opt, sc, should_server_search) = {
+                        let st = this.app_state.read(cx);
+                        let cat = st.active_catalog();
+                        let server_mode = cat.is_some_and(|c| c.has_more || !c.loaded_keyword.is_empty());
+                        (st.active_connection_id, st.explorer_schema.clone(), server_mode)
+                    };
+                    if should_server_search && let Some(cid) = cid_opt {
+                        this.app_state.update(cx, |_, cx| {
+                            cx.emit(WorkbenchEvent::LoadMoreExplorerObjects {
+                                connection_id: cid,
+                                schema: sc,
+                                keyword: kw,
+                                page: 0,
+                            });
+                        });
+                    }
+                }
+                _ => {}
             }
         });
         let conn_sub =
@@ -881,6 +903,9 @@ impl Render for ResourceExplorerView {
 
         let total_tables = cat_ref.map_or(0, |c| c.tables.len());
         let total_views = cat_ref.map_or(0, |c| c.views.len() + c.materialized_views.len());
+        let loaded_total = cat_ref.map_or(0, SchemaCatalog::loaded_count);
+        let server_total = cat_ref.map_or(0, |c| c.total_count);
+        let has_more = cat_ref.is_some_and(|c| c.has_more);
 
         let tree_body: gpui_kit::AnyElement = if cat_ref.is_some_and(|c| c.loading) {
             div()
@@ -975,6 +1000,8 @@ impl Render for ResourceExplorerView {
                 ExplorerFilterTab::All => {
                     let cat = catalog.unwrap_or_default();
                     self.render_collapsible_tree(
+                        cid,
+                        explorer_schema.clone(),
                         &cat,
                         &keyword,
                         active_tab_id.as_ref(),
@@ -986,7 +1013,9 @@ impl Render for ResourceExplorerView {
             }
         };
 
-        let footer_summary = if total_views > 0 {
+        let footer_summary = if has_more && server_total > loaded_total {
+            format!("已加载 {loaded_total} / {server_total}")
+        } else if total_views > 0 {
             format!("{total_tables} 表 · {total_views} 视图")
         } else {
             format!("{total_tables} 表")
@@ -1028,8 +1057,11 @@ impl Render for ResourceExplorerView {
 }
 
 impl ResourceExplorerView {
+    #[allow(clippy::too_many_arguments)]
     fn render_collapsible_tree(
         &self,
+        connection_id: i64,
+        explorer_schema: Option<String>,
         cat: &SchemaCatalog,
         keyword: &str,
         active_tab_id: Option<&DocumentTabId>,
@@ -1141,7 +1173,78 @@ impl ResourceExplorerView {
             }
         }
 
-        if !any_rendered {
+        if searching && (cat.has_more || !cat.loaded_keyword.eq_ignore_ascii_case(keyword)) {
+            let sc_search = explorer_schema.clone();
+            let kw_search = keyword.to_string();
+            tree = tree.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .child(
+                        Button::new("explorer-server-search")
+                            .ghost()
+                            .xsmall()
+                            .w_full()
+                            .icon(IconName::Search)
+                            .label(format!("在服务端检索「{keyword}」"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.app_state.update(cx, |_, cx| {
+                                    cx.emit(WorkbenchEvent::LoadMoreExplorerObjects {
+                                        connection_id,
+                                        schema: sc_search.clone(),
+                                        keyword: kw_search.clone(),
+                                        page: 0,
+                                    });
+                                });
+                            })),
+                    ),
+            );
+        }
+
+        if cat.has_more {
+            let loaded = cat.loaded_count();
+            let remaining = cat.total_count.saturating_sub(loaded);
+            let next_page = cat.page + 1;
+            let loaded_kw = cat.loaded_keyword.clone();
+            let sc_more = explorer_schema.clone();
+            let label = if cat.loading_more {
+                "正在加载更多对象...".to_string()
+            } else if remaining > 0 {
+                format!("加载更多（剩余 {remaining} 个）")
+            } else {
+                "加载更多".to_string()
+            };
+            tree = tree.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .child(
+                        Button::new("explorer-load-more")
+                            .secondary()
+                            .xsmall()
+                            .w_full()
+                            .icon(IconName::ChevronDown)
+                            .label(label)
+                            .loading(cat.loading_more)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.app_state.update(cx, |s, cx| {
+                                    if let Some(c) = s.catalogs.get_mut(&connection_id) {
+                                        c.loading_more = true;
+                                    }
+                                    cx.emit(WorkbenchEvent::LoadMoreExplorerObjects {
+                                        connection_id,
+                                        schema: sc_more.clone(),
+                                        keyword: loaded_kw.clone(),
+                                        page: next_page,
+                                    });
+                                    cx.notify();
+                                });
+                            })),
+                    ),
+            );
+        }
+
+        if !any_rendered && !cat.has_more {
             return div()
                 .flex_1()
                 .min_h_0()

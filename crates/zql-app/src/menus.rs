@@ -21,7 +21,6 @@ gpui_kit::actions!(
         OpenMigrationMgmt,
         OpenMcpMgmt,
         OpenAuditMgmt,
-        OpenAccessTokens,
     ]
 );
 
@@ -64,7 +63,6 @@ pub fn register_menus(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("MCP Server", OpenMcpMgmt),
             MenuItem::action("审计日志", OpenAuditMgmt),
-            MenuItem::action("个人访问令牌 (PAT)", OpenAccessTokens),
         ]),
     ]);
 }
@@ -151,8 +149,6 @@ pub fn parse_management_section(raw: &str) -> Option<ManagementSection> {
         "data-search" | "data_search" | "search" => Some(ManagementSection::DataSearch),
         "mcp" => Some(ManagementSection::Mcp),
         "audit" => Some(ManagementSection::Audit),
-        "users" => Some(ManagementSection::Users),
-        "access" => Some(ManagementSection::Access),
         _ => None,
     }
 }

@@ -24,7 +24,10 @@ pub use header::AppHeaderView;
 pub use zql_core;
 pub use zql_store;
 pub use modals::{ErrorCenterModal, TypedConfirmationModal};
-pub use palettes::{CommandPaletteModal, ObjectSearchModal, default_workbench_commands};
+pub use palettes::{
+    CommandPaletteModal, ObjectSearchModal, SHORTCUT_GUIDE_ENTRIES, ShortcutGuideEntry,
+    default_workbench_commands,
+};
 pub use primitives::{
     ErrorBanner, PaneResizer, PanelEmpty, PanelLoading, SectionHeader, db_type_badge, env_badge,
     hairline_v, kbd_chip, pill_badge, readonly_badge, status_dot,
@@ -36,7 +39,7 @@ pub use state::{
     HeaderDockState, LeftDockMode, PendingConfirmation, SchemaCatalog, WorkbenchEvent,
     management_tab_title,
 };
-pub use status_bar::WorkspaceStatusBarView;
+pub use status_bar::{BackgroundTasksPopoverView, WorkspaceStatusBarView};
 pub use tab_strip::DocumentTabStripView;
 pub use theme::{
     ACTIVITY_RAIL_WIDTH, BREADCRUMB_HEIGHT, DRAWER_BROWSE_WIDTH, DRAWER_FORM_WIDTH,
@@ -447,5 +450,121 @@ mod tests {
         assert!(!state.management_open);
         assert_eq!(state.active_tab_id, Some(DocumentTabId::Sql("s1".into())));
         assert_eq!(state.active_connection_id, Some(1));
+    }
+
+    #[test]
+    fn closed_sql_tabs_persist_across_restart_and_omit_non_sql_tabs() {
+        let dir = std::env::temp_dir().join(format!("zql-shell-closed-{}", uuid::Uuid::new_v4()));
+        let prefs_store = PreferencesStore::new(dir.join("preferences.json"));
+        let mut state = AppState::new(Some(prefs_store.clone()));
+        let sql_id = DocumentTabId::Sql("sql-recover-1".into());
+        state.tabs.push(DocumentTab {
+            id: sql_id.clone(),
+            title: "账单分析".into(),
+            connection_id: 7,
+            execution_schema: Some("finance".into()),
+            dirty: true,
+            initial_sql: Some("SELECT * FROM invoices".into()),
+        });
+        state.active_tab_id = Some(sql_id.clone());
+
+        let _ = state.apply_close_tab(&sql_id);
+        assert_eq!(state.closed_tabs.len(), 1);
+
+        let reloaded = AppState::new(Some(prefs_store));
+        assert_eq!(reloaded.closed_tabs.len(), 1);
+        assert_eq!(reloaded.closed_tabs[0].title, "账单分析");
+        assert_eq!(reloaded.closed_tabs[0].connection_id, 7);
+        assert_eq!(
+            reloaded.closed_tabs[0].execution_schema.as_deref(),
+            Some("finance")
+        );
+        assert_eq!(
+            reloaded.closed_tabs[0].initial_sql.as_deref(),
+            Some("SELECT * FROM invoices")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_catalog_merge_page_appends_deduped_and_tracks_pagination() {
+        let mut cat = SchemaCatalog::default();
+        let make_tbl = |name: &str| CatalogObjectItem {
+            connection_id: 1,
+            schema: Some("public".into()),
+            name: name.into(),
+            object_type: "TABLE".into(),
+            kind: None,
+            comment: None,
+        };
+        cat.merge_page(
+            vec![make_tbl("users"), make_tbl("orders")],
+            0,
+            2,
+            3,
+            true,
+            String::new(),
+        );
+        assert_eq!(cat.loaded_count(), 2);
+        assert_eq!(cat.total_count, 3);
+        assert!(cat.has_more);
+
+        // Page 1 overlaps "orders" and adds "payments"
+        cat.merge_page(
+            vec![make_tbl("orders"), make_tbl("payments")],
+            1,
+            2,
+            3,
+            false,
+            String::new(),
+        );
+        assert_eq!(cat.loaded_count(), 3);
+        assert!(!cat.has_more);
+        assert_eq!(cat.page, 1);
+    }
+
+    #[test]
+    fn desktop_commands_cover_all_desktop_sections_and_exclude_users_access() {
+        let cmds = default_workbench_commands(true);
+        let ids: std::collections::HashSet<&str> = cmds.iter().map(|c| c.id.as_str()).collect();
+        for required in [
+            "sql.new_tab",
+            "sql.new_cmd_window",
+            "sql.execute",
+            "sql.execute_script",
+            "sql.format",
+            "sql.explain",
+            "sql.history",
+            "sql.snippets",
+            "sql.files",
+            "sql.tx.begin",
+            "sql.tx.commit",
+            "sql.tx.rollback",
+            "view.refresh_metadata",
+            "view.reopen_closed_tab",
+            "view.shortcuts",
+            "mgmt.connections",
+            "mgmt.backups",
+            "mgmt.sessions",
+            "mgmt.server_info",
+            "mgmt.pool",
+            "mgmt.schema_diff",
+            "mgmt.schema_snapshots",
+            "mgmt.data_diff",
+            "mgmt.schema_export",
+            "mgmt.scheduled_exports",
+            "mgmt.data_transfer",
+            "mgmt.migration",
+            "mgmt.table_relations",
+            "mgmt.data_search",
+            "mgmt.mcp",
+            "mgmt.audit",
+        ] {
+            assert!(ids.contains(required), "missing command {required}");
+        }
+        assert!(!ids.contains("mgmt.users"));
+        assert!(!ids.contains("mgmt.access"));
+        assert!(!SHORTCUT_GUIDE_ENTRIES.is_empty());
     }
 }

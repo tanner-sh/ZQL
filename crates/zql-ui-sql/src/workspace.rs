@@ -27,7 +27,7 @@ use zql_ui_shell::{
     AppState, ConfirmationPrompt, DocumentTab, DocumentTabId, FONT_SM, FONT_XS, HEADER_HEIGHT,
     HeaderDockAction, HeaderDockState, PaneResizer, STATUS_BAR_HEIGHT, TAB_STRIP_HEIGHT,
     ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent,
-    shortcuts::{ExecuteSql, FormatSql},
+    shortcuts::{ExecuteScript, ExecuteSql, FormatSql},
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -175,7 +175,7 @@ impl SqlWorkspaceView {
                 WorkbenchEvent::ActivateTab(id) if id == &tid_for_sub => {
                     this.sync_header_dock(cx);
                     this.editor
-                        .update(cx, |ed, cx| ed.recompute_intelligence(cx));
+                        .update(cx, |ed, cx| ed.recompute_intelligence(false, cx));
                     cx.notify();
                 }
                 WorkbenchEvent::HeaderDockActionClicked(action_id)
@@ -402,11 +402,46 @@ impl SqlWorkspaceView {
             .update(cx, |ed, cx| ed.format_sql(db_type, window, cx));
     }
 
+    pub fn goto_definition(&mut self, cx: &mut Context<Self>) -> bool {
+        self.editor
+            .update(cx, |ed, cx| ed.goto_definition_under_cursor(cx))
+    }
+
+    pub fn open_history(&mut self, cx: &mut Context<Self>) {
+        let cid = Some(self.connection_id);
+        self.history_drawer.update(cx, |d, cx| d.open(cid, cx));
+    }
+
+    pub fn open_snippets(&mut self, cx: &mut Context<Self>) {
+        self.snippet_drawer.update(cx, |d, cx| d.open(cx));
+    }
+
+    pub fn open_files(&mut self, cx: &mut Context<Self>) {
+        let cid = self.connection_id;
+        let sc = self.execution_schema.clone();
+        self.file_drawer.update(cx, |d, cx| d.open(cid, sc, cx));
+    }
+
+    pub fn trigger_begin_tx(&mut self, cx: &mut Context<Self>) {
+        self.begin_tx(cx);
+    }
+
+    pub fn trigger_finish_tx(&mut self, commit: bool, cx: &mut Context<Self>) {
+        self.finish_tx(commit, cx);
+    }
+
     pub fn trigger_execute(&mut self, as_script: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.running {
             return;
         }
-        let sql = self.editor.read(cx).selected_or_all_sql(cx);
+        let db_type = self.db_type(cx);
+        let sql = if as_script {
+            self.editor.read(cx).selected_or_all_sql(cx)
+        } else {
+            self.editor
+                .read(cx)
+                .statement_under_cursor_or_selection(db_type, cx)
+        };
         if sql.trim().is_empty() {
             return;
         }
@@ -1076,8 +1111,8 @@ impl Render for SqlWorkspaceView {
                         .primary()
                         .xsmall()
                         .icon(IconName::Play)
-                        .label("执行")
-                        .tooltip("执行当前 SQL (⌘↵)")
+                        .label("执行语句")
+                        .tooltip("执行选中或光标所在当前语句 (⌘↵)")
                         .disabled(self.running)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.trigger_execute(false, window, cx);
@@ -1087,7 +1122,8 @@ impl Render for SqlWorkspaceView {
                     Button::new("sql-tb-script")
                         .ghost()
                         .xsmall()
-                        .label("执行脚本")
+                        .label("执行全部脚本")
+                        .tooltip("按语句切分执行全部脚本 (⌘⇧↵)")
                         .disabled(self.running)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.trigger_execute(true, window, cx);
@@ -1374,6 +1410,9 @@ impl Render for SqlWorkspaceView {
             )
             .on_action(cx.listener(|this, _: &ExecuteSql, window, cx| {
                 this.trigger_execute(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ExecuteScript, window, cx| {
+                this.trigger_execute(true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FormatSql, window, cx| {
                 this.format_sql(window, cx);

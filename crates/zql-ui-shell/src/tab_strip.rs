@@ -262,8 +262,9 @@ impl Render for DocumentTabStripView {
                                 .icon(ComponentIconName::Close)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.app_state
-                                        .update(cx, |s, cx| s.close_tab(&tid_close, cx));
+                                    this.app_state.update(cx, |s, cx| {
+                                        s.request_close_tab(tid_close.clone(), cx);
+                                    });
                                 })),
                         ),
                 );
