@@ -68,22 +68,23 @@ impl PoolEntry {
         let clamped = new_max.clamp(1, 100);
         let prev = self.max_size.swap(clamped, Ordering::AcqRel);
         if clamped > prev {
-            let mut grow = clamped - prev;
-            // Cancel any pending shrinks before adding new permits to the semaphore
-            let _ = self.pending_shrink.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                if cur == 0 {
-                    None
-                } else if cur >= grow {
-                    let next = cur - grow;
-                    grow = 0;
-                    Some(next)
-                } else {
-                    grow -= cur;
-                    Some(0)
-                }
-            });
-            if grow > 0 {
-                self.semaphore.add_permits(grow);
+            let delta = clamped - prev;
+            // Cancel any pending shrinks before adding new permits to the semaphore.
+            // Keep the CAS closure pure (no captured mutation) so CAS retries never lose permits.
+            let prev_pending = self
+                .pending_shrink
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    if cur == 0 {
+                        None
+                    } else {
+                        Some(cur.saturating_sub(delta))
+                    }
+                })
+                .unwrap_or(0);
+            let cancelled = prev_pending.min(delta);
+            let to_add = delta - cancelled;
+            if to_add > 0 {
+                self.semaphore.add_permits(to_add);
             }
         } else if clamped < prev {
             let mut need_shrink = prev - clamped;
@@ -441,4 +442,53 @@ pub async fn build_connect_params(
         },
         tunnel,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zql_core::{ConnectionRequest, DriverMode, Environment};
+
+    #[tokio::test]
+    async fn pool_resize_cancels_pending_shrink_and_preserves_exact_permits() {
+        let store = Arc::new(Store::open_in_memory("pool-resize-cas-key").unwrap());
+        store.update_remote_pool_settings(3).unwrap();
+        let conn = store
+            .create_connection(&ConnectionRequest {
+                name: "pool-sqlite".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: "jdbc:sqlite::memory:".into(),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: DriverMode::Auto,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+
+        let pools = PoolRegistry::new(store);
+        // Borrow all 3 permits so shrinking from 3 -> 1 records pending_shrink = 2
+        let s1 = pools.borrow(conn.id).await.unwrap();
+        let s2 = pools.borrow(conn.id).await.unwrap();
+        let s3 = pools.borrow(conn.id).await.unwrap();
+
+        pools.resize_all(1).await;
+        // Now grow from 1 -> 4 while all 3 sessions are still active:
+        // delta = 3 cancels pending_shrink = 2 and adds 1 new permit (total capacity = 4)
+        pools.resize_all(4).await;
+        let s4 = pools.borrow(conn.id).await.unwrap();
+        // 4 active out of max 4 -> semaphore has 0 available permits right now
+        let entry = pools.pools.read().await.get(&conn.id).cloned().unwrap();
+        assert_eq!(entry.pending_shrink.load(Ordering::Acquire), 0);
+        assert_eq!(entry.semaphore.available_permits(), 0);
+
+        drop((s1, s2, s3, s4));
+        assert_eq!(entry.semaphore.available_permits(), 4);
+    }
 }
