@@ -1,3 +1,4 @@
+use crate::auth::{CSRF_HEADER_NAME, ServerMode};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -349,10 +350,18 @@ async fn get_auth_status(
     Ok(Json(json!({
         "mode": state.mode.as_str(),
         "authMode": state.auth_mode.as_str(),
+        "enabled": state.auth_mode != AuthMode::Disabled,
         "authenticated": ctx.authenticated,
         "authType": ctx.auth_type,
         "username": ctx.user.as_ref().map(|u| u.username.as_str()),
+        "displayName": ctx.user.as_ref().map(|u| u.display_name.as_str()),
         "role": ctx.user.as_ref().map(|u| u.role.as_str()),
+        "provider": if state.auth_mode == AuthMode::Disabled { "DISABLED" } else { "LOCAL" },
+        "passwordLogin": state.auth_mode != AuthMode::Disabled,
+        "loginUrl": if state.auth_mode == AuthMode::Disabled { None::<&str> } else { None::<&str> },
+        "csrfToken": ctx.csrf_token.as_deref(),
+        "csrfHeaderName": if ctx.csrf_token.is_some() { Some(CSRF_HEADER_NAME) } else { None::<&str> },
+        "redirectLoopbackHost": state.mode == ServerMode::Web,
     })))
 }
 

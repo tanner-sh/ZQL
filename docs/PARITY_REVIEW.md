@@ -48,6 +48,10 @@
 
 `zql-dialects` 虽然注册了 11 种方言，因此方言测试通过并不等于连接驱动已经对齐。README 中的“支持 11 种数据库”容易造成过度承诺。建议将产品能力拆成“方言支持”和“可连接驱动支持”，并优先补齐 Oracle、Dameng、OceanBase Oracle 的连接、元数据、事务和导入导出测试。
 
+### P2 认证状态字段兼容
+
+`/api/auth/status` 现在补充原前端使用的 `enabled`、`displayName`、`provider`、`passwordLogin`、`loginUrl`、`csrfToken`、`csrfHeaderName` 和 `redirectLoopbackHost` 字段。本地模式继续提供密码登录，OIDC 仍未接入 Rust 服务端。
+
 ### P1 OIDC 与原版本认证模式缺口
 
 `crates/zql-server/src/auth.rs` 的 `AuthMode` 只有 `Disabled` 和 `Local`。原版本包含 OAuth2/OIDC 登录和组织级 SSO 配置。当前本地认证和 PAT/MCP 权限路径已有实现，但无法替代 OIDC 的发现、回调、令牌刷新、用户映射和登出语义。
