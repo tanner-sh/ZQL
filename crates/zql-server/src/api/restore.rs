@@ -3,7 +3,9 @@ use crate::auth::AuthContext;
 use axum::body::Bytes;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use std::collections::BTreeMap;
-use zql_ops::RestoreStartRequest;
+use std::str::FromStr;
+use zql_core::RestoreConflictMode;
+use zql_ops::{RestoreNativeOptions, RestoreStartRequest};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,10 +24,35 @@ struct JsonUpload {
 }
 
 fn check_format(format: Option<&str>) -> ApiResult<()> {
-    if format.is_some_and(|f| !f.eq_ignore_ascii_case("SQL")) {
-        return Err(ZqlError::bad_request("当前恢复接口仅支持 SQL 文件。").into());
+    if let Some(f) = format.map(str::trim).filter(|s| !s.is_empty()) {
+        let up = f.to_ascii_uppercase();
+        if !matches!(
+            up.as_str(),
+            "SQL" | "PG_DUMP" | "PGDUMP" | "DUMP" | "ORACLE_DMP" | "DMP" | "MYSQL"
+        ) {
+            return Err(ZqlError::bad_request(
+                "不支持的恢复文件格式（支持 SQL / PG_DUMP / ORACLE_DMP / MYSQL）。",
+            )
+            .into());
+        }
     }
     Ok(())
+}
+
+fn parse_conflict_mode(raw: Option<&str>) -> ApiResult<(RestoreConflictMode, String)> {
+    let text = raw.unwrap_or("SAFE").trim().to_ascii_uppercase();
+    if text == "FAIL" || text.is_empty() {
+        return Ok((RestoreConflictMode::Safe, "SAFE".into()));
+    }
+    let parsed = RestoreConflictMode::from_str(&text).map_err(|_| {
+        ZqlError::bad_request("不支持的恢复冲突策略（支持 SAFE / APPEND / OVERWRITE）。")
+    })?;
+    let label = match parsed {
+        RestoreConflictMode::Safe => "SAFE",
+        RestoreConflictMode::Append => "APPEND",
+        RestoreConflictMode::Overwrite => "OVERWRITE",
+    };
+    Ok((parsed, label.into()))
 }
 
 pub(super) async fn post_restore_upload(
@@ -83,17 +110,33 @@ pub(super) struct RestoreRequest {
     plan_token: Option<String>,
     tool_path: Option<String>,
     extra_args: Option<String>,
+    native_connect_name: Option<String>,
+    schema_name: Option<String>,
+    #[serde(default)]
+    use_native_tool: bool,
     #[serde(default)]
     unscoped_mutation_confirmed: bool,
 }
 
 impl RestoreRequest {
+    fn native_options(&self) -> RestoreNativeOptions {
+        RestoreNativeOptions {
+            file_format: self.file_format.clone(),
+            tool_path: None,
+            extra_args: None,
+            native_connect_name: self.native_connect_name.clone(),
+            schema_name: self.schema_name.clone(),
+            use_native_tool: self.use_native_tool,
+        }
+    }
+
     async fn resolve(
         &self,
         state: &ServerState,
         ctx: &AuthContext,
     ) -> ApiResult<(
         RestoreStartRequest,
+        RestoreConflictMode,
         String,
         Option<zql_ops::backup::BackupFile>,
     )> {
@@ -107,14 +150,7 @@ impl RestoreRequest {
         if self.tool_path.is_some() || self.extra_args.is_some() {
             return Err(ZqlError::bad_request("远程恢复禁止指定本机程序路径和参数。").into());
         }
-        let mode = self
-            .conflict_mode
-            .as_deref()
-            .unwrap_or("SAFE")
-            .to_ascii_uppercase();
-        if !matches!(mode.as_str(), "SAFE" | "FAIL") {
-            return Err(ZqlError::bad_request("当前 SQL 恢复仅支持 SAFE 冲突策略。").into());
-        }
+        let (conflict_enum, mode) = parse_conflict_mode(self.conflict_mode.as_deref())?;
         let (kind, id) = match (
             &self.source,
             self.upload_id,
@@ -127,7 +163,7 @@ impl RestoreRequest {
             _ => return Err(ZqlError::bad_request("请指定唯一的恢复来源。").into()),
         };
         let owner = ctx.user.as_ref().map(|u| u.id);
-        let mut materialized = None;
+        let materialized = None;
         let (kind, name, path, expected) = match kind.to_ascii_uppercase().as_str() {
             "UPLOAD" => {
                 let file = store.get_restore_upload(id)?;
@@ -156,10 +192,18 @@ impl RestoreRequest {
                 if file.status != "SUCCESS" {
                     return Err(ZqlError::bad_request("只能恢复成功的备份历史。").into());
                 }
-                let handle = state.services.ops.backup.materialize(&file).await?;
-                let name = format!("backup-{}.sql", file.id);
-                let path = handle.path.display().to_string();
-                materialized = Some(handle);
+                let cached_path = state
+                    .services
+                    .ops
+                    .restore
+                    .materialize_history_cached(&file)
+                    .await?;
+                let ext = cached_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("sql");
+                let name = format!("backup-{}.{ext}", file.id);
+                let path = cached_path.display().to_string();
                 ("HISTORY", name, path, file.checksum_sha256)
             }
             _ => return Err(ZqlError::bad_request("恢复来源应为 UPLOAD 或 HISTORY。").into()),
@@ -205,11 +249,14 @@ impl RestoreRequest {
             owner,
             checksum,
             self.source_db_type,
+            self.file_format,
+            self.use_native_tool,
             target.updated_at,
             target.jdbc_url
         ]);
         Ok((
             request,
+            conflict_enum,
             format!("{:x}", Sha256::digest(binding.to_string())),
             materialized,
         ))
@@ -222,12 +269,20 @@ pub(super) async fn post_restore_preflight(
     Json(req): Json<RestoreRequest>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    let (request, binding, _file) = req.resolve(&state, &ctx).await?;
-    let preflight = state.services.ops.restore.preflight(
-        std::path::Path::new(&request.source_file_path),
-        request.target_connection_id,
-        req.source_db_type.as_deref(),
-    )?;
+    let (request, conflict_enum, binding, _file) = req.resolve(&state, &ctx).await?;
+    let preflight = state
+        .services
+        .ops
+        .restore
+        .preflight_inspect(
+            std::path::Path::new(&request.source_file_path),
+            request.target_connection_id,
+            req.source_db_type.as_deref(),
+            req.file_format.as_deref(),
+            request.namespace_mapping.as_deref(),
+            Some(conflict_enum),
+        )
+        .await?;
     if preflight.valid {
         let now = Utc::now().timestamp();
         let mut plans = state.restore_plans.lock().await;
@@ -256,7 +311,8 @@ pub(super) async fn post_restore_start(
     Json(req): Json<RestoreRequest>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    let (mut request, binding, file) = req.resolve(&state, &ctx).await?;
+    let (mut request, _conflict_enum, binding, file) = req.resolve(&state, &ctx).await?;
+    let native_opts = req.native_options();
     request.production_confirmation = req
         .production_confirmation
         .or_else(|| extract_production_confirmation(&headers));
@@ -290,7 +346,12 @@ pub(super) async fn post_restore_start(
         .services
         .ops
         .restore
-        .submit(&request, req.unscoped_mutation_confirmed, file)
+        .submit_with_options(
+            &request,
+            req.unscoped_mutation_confirmed,
+            native_opts,
+            file,
+        )
         .await?;
     Ok((StatusCode::ACCEPTED, Json(public_job(&job))))
 }
@@ -321,13 +382,11 @@ pub(super) async fn get_restore_jobs(
         .filter(|job| {
             q.connection_id
                 .is_none_or(|id| id == job.target_connection_id)
-                && ctx
-                    .require_permissions(
-                        &state.services.store,
-                        job.target_connection_id,
-                        &[Perm::BackupRestore],
-                    )
-                    .is_ok()
+                && ctx.has_permissions(
+                    &state.services.store,
+                    job.target_connection_id,
+                    &[Perm::BackupRestore],
+                )
         })
         .skip(page.saturating_mul(size))
         .take(size + 1)

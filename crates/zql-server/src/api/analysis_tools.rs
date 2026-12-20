@@ -80,6 +80,51 @@ pub(super) async fn transfer_data(
     Ok(Json(json!(result)))
 }
 
+pub(super) async fn prepare_transfer_data(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(mut req): Json<zql_ops::DataTransferRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_permissions(
+        &state.services.store,
+        req.source_connection_id,
+        &[Perm::Query, Perm::Export],
+    )?;
+    ctx.require_permissions(
+        &state.services.store,
+        req.target_connection_id,
+        &[Perm::DataWrite],
+    )?;
+    req.actor = Some(ctx.actor);
+    req.target_production_confirmation = req
+        .target_production_confirmation
+        .or_else(|| extract_production_confirmation(&headers));
+    req.source_production_confirmation = req
+        .source_production_confirmation
+        .or_else(|| {
+            headers
+                .get("x-source-production-confirmation")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        })
+        .or_else(|| extract_production_confirmation(&headers));
+    let prepared = state
+        .services
+        .ops
+        .data_transfer
+        .prepare_transfer(&req)
+        .await?;
+    let mut val = json!(prepared);
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("filePath");
+        if let Some(exec) = obj.get_mut("execution").and_then(Value::as_object_mut) {
+            exec.remove("filePath");
+        }
+    }
+    Ok((StatusCode::ACCEPTED, Json(val)))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Comparison {
@@ -143,7 +188,7 @@ pub(super) async fn compare_data(
         "keyColumns":result.key_columns,"columns":result.compared_columns,"summary":{
             "onlyInSource":result.source_only_count,"onlyInTarget":result.target_only_count,
             "different":result.modified_count,"identical":result.identical_count},
-        "rows":rows,"script":result.sync_script.lines().collect::<Vec<_>>(),"truncated":false,"warnings":result.warnings}),
+        "rows":rows,"script":result.sync_script.lines().collect::<Vec<_>>(),"truncated":result.truncated,"warnings":result.warnings}),
     ))
 }
 
@@ -190,7 +235,7 @@ pub(super) async fn snapshot_drift(
         .drift_to(baseline.connection_id, id, q.target_snapshot_id, &ctx.actor)
         .await?;
     let diff = drift.diff;
-    let audit = if ctx.require_admin().is_ok() {
+    let audit = if ctx.is_admin() {
         drift.audit_events
     } else {
         vec![]

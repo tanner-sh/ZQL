@@ -480,19 +480,40 @@ pub(super) async fn object_detail(
     authorize(&s, &h, id, false, &[Perm::ViewMetadata])?;
     let key = q.object_key.as_deref().unwrap_or_default();
     let d = load_object(&s, id, key).await?;
-    let mut operations = vec!["DROP"];
-    if matches!(d.kind, Kind::Procedure | Kind::Function) {
-        operations.push("INVOKE");
-    }
+    let operations: Vec<Value> = if !d.operations.is_empty() {
+        d.operations.iter().map(|op| json!(op)).collect()
+    } else {
+        let mut ops = vec![json!("DROP")];
+        if matches!(d.kind, Kind::Procedure | Kind::Function) {
+            ops.push(json!("INVOKE"));
+        }
+        ops
+    };
     let deps: Vec<_> = d
         .dependencies
         .iter()
         .map(|name| json!({"name":name}))
         .collect();
-    Ok(Json(
-        json!({"object":{"kind":d.kind,"objectKey":key,"schemaName":d.schema_name,"name":d.name,"displayName":d.name},
- "source":d.source,"sourceAvailable":true,"structureVersion":version(&json!(d.source)),"parameters":[],"dependencies":deps,"dependenciesAvailable":!deps.is_empty(),"operations":operations,"properties":{},"compilationErrors":d.compilation_errors}),
-    ))
+    Ok(Json(json!({
+        "object": {
+            "kind": d.kind,
+            "objectKey": key,
+            "schemaName": d.schema_name,
+            "name": d.name,
+            "displayName": d.name,
+            "targetTable": d.target_table,
+        },
+        "source": d.source,
+        "sourceAvailable": true,
+        "structureVersion": version(&json!(d.source)),
+        "parameters": d.parameters,
+        "targetTable": d.target_table,
+        "dependencies": deps,
+        "dependenciesAvailable": !deps.is_empty(),
+        "operations": operations,
+        "properties": {},
+        "compilationErrors": d.compilation_errors
+    })))
 }
 pub(super) async fn object_template(
     State(s): State<ServerState>,
@@ -681,9 +702,10 @@ pub(super) async fn invoke_routine<const BACKGROUND: bool>(
         execution_id: if BACKGROUND {
             Some(exec_id.clone())
         } else {
-            d.execution_id.map(|v|ctx.execution_key(&v))
+            d.execution_id.map(|v| ctx.execution_key(&v))
         },
-        timeout_secs: None,
+        // 后台例程调用取消 60s 前台超时限制，使用后台长语句超时（3600s）
+        timeout_secs: if BACKGROUND { Some(3600) } else { None },
         production_confirmation: prod,
         actor: Some(actor.clone()),
     };
@@ -699,9 +721,16 @@ pub(super) async fn invoke_routine<const BACKGROUND: bool>(
             .iter()
             .map(|v| json!({"kind":"RESULT_SET","result":v}))
             .collect();
-        return Ok(Json(
-            json!({"status":"SUCCESS","elapsedMs":r.elapsed_ms,"returnValue":r.return_value,"outParameters":out,"results":results,"messages":r.output_lines,"truncated":r.result_sets.iter().any(|v|v.has_more)}),
-        ));
+        return Ok(Json(json!({
+            "status": "SUCCESS",
+            "elapsedMs": r.elapsed_ms,
+            "returnValue": r.return_value,
+            "outParameters": out,
+            "results": results,
+            "messages": r.output_lines,
+            "warnings": r.warnings,
+            "truncated": r.result_sets.iter().any(|v| v.has_more)
+        })));
     }
     let op_id = format!("routine:{exec_id}");
     let guard = s
@@ -733,6 +762,7 @@ pub(super) async fn invoke_routine<const BACKGROUND: bool>(
             created_at: now,
             ..Default::default()
         })?;
+    let _ = s.services.store.create_sql_command_job(rec.id, "STOP");
     if let Ok(mut ids) = s.script_op_ids.write() {
         ids.insert(rec.id, op_id);
     }
@@ -742,15 +772,114 @@ pub(super) async fn invoke_routine<const BACKGROUND: bool>(
         let invoke = s.services.engine.routines.invoke(&req);
         tokio::pin!(invoke);
         let result = tokio::select! {
-            result=&mut invoke=>result,
-            _=cancel.cancelled()=>{s.services.engine.executions.cancel(&exec_id).await;invoke.await}
+            result = &mut invoke => result,
+            _ = cancel.cancelled() => {
+                s.services.engine.executions.cancel(&exec_id).await;
+                invoke.await
+            }
         };
         match result {
-            Ok(_) => {
+            Ok(resp) => {
+                let elapsed = Some(resp.elapsed_ms as i64);
+                if let Some(ref rv) = resp.return_value {
+                    let _ = s.services.store.append_sql_command_log(
+                        rec.id,
+                        "RETURN",
+                        Some(1),
+                        None,
+                        None,
+                        elapsed,
+                        &format!("RETURN_VALUE: {}", json!(rv)),
+                    );
+                }
+                if !resp.out_params.is_empty() {
+                    let out_json: Vec<Value> = resp
+                        .out_params
+                        .iter()
+                        .map(|(n, v)| json!({"name": n, "value": v}))
+                        .collect();
+                    let _ = s.services.store.append_sql_command_log(
+                        rec.id,
+                        "OUT_PARAMS",
+                        Some(1),
+                        None,
+                        None,
+                        elapsed,
+                        &format!("OUT_PARAMS: {}", json!(out_json)),
+                    );
+                }
+                for (idx, rs) in resp.result_sets.iter().enumerate() {
+                    let _ = s.services.store.append_sql_command_log(
+                        rec.id,
+                        "RESULT_SET",
+                        Some((idx + 1) as i64),
+                        None,
+                        None,
+                        Some(rs.elapsed_ms as i64),
+                        &format!(
+                            "RESULT_SET #{}: {}",
+                            idx + 1,
+                            json!({
+                                "columns": rs.columns,
+                                "rows": rs.rows,
+                                "affectedRows": rs.affected_rows,
+                                "hasMore": rs.has_more,
+                            })
+                        ),
+                    );
+                }
+                for line in &resp.output_lines {
+                    let _ = s.services.store.append_sql_command_log(
+                        rec.id,
+                        "OUTPUT",
+                        Some(1),
+                        None,
+                        None,
+                        None,
+                        line,
+                    );
+                }
+                for warn in &resp.warnings {
+                    let _ = s.services.store.append_sql_command_log(
+                        rec.id,
+                        "WARN",
+                        Some(1),
+                        None,
+                        None,
+                        None,
+                        warn,
+                    );
+                }
+                let _ = s.services.store.append_sql_command_log(
+                    rec.id,
+                    "SUCCESS",
+                    Some(1),
+                    None,
+                    None,
+                    elapsed,
+                    &format!(
+                        "例程 {} 执行成功（{}ms，结果集 {} 个，输出 {} 行，警告 {} 条）",
+                        req.name,
+                        resp.elapsed_ms,
+                        resp.result_sets.len(),
+                        resp.output_lines.len(),
+                        resp.warnings.len()
+                    ),
+                );
                 rec.status = "SUCCESS".into();
                 rec.statement_done = 1;
+                rec.message = Some(format!("例程 {} 执行成功（{}ms）", req.name, resp.elapsed_ms));
             }
             Err(err) => {
+                let _ = s.services.store.append_sql_command_log(
+                    rec.id,
+                    "ERROR",
+                    Some(1),
+                    None,
+                    None,
+                    None,
+                    &err.message,
+                );
                 rec.status = if cancel.is_cancelled() {
                     "CANCELLED"
                 } else {

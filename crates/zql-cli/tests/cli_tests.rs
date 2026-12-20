@@ -1664,3 +1664,118 @@ fn f09_sql_result_dto_preserves_explain_insights_and_omits_for_query() {
     let q_serialized = serde_json::to_value(&query).unwrap();
     assert!(q_serialized.get("insights").is_none());
 }
+
+#[tokio::test]
+async fn cli_ctrl_c_and_timeout_send_server_cancel_and_preserve_exit_codes() {
+    use std::sync::{Arc, Mutex};
+    use zql_cli::commands::sql::request_json_with_cancel_signal;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cancelled_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let paths_srv = cancelled_paths.clone();
+
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let paths = paths_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+
+                if path == "/api/system/info" {
+                    let body = r#"{"product":"ZQL","version":"1.0.3","apiVersion":1,"mode":"web","authMode":"DISABLED"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if path.starts_with("/api/sql/executions/") && path.ends_with("/cancel") {
+                    paths.lock().unwrap().push(path.to_string());
+                    let body = r#"{"ok":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else {
+                    // Simulate slow query that blocks until cancelled or timed out
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+            });
+        }
+    });
+
+    let instance = ResolvedInstance {
+        label: "test-server".into(),
+        url: format!("http://{addr}"),
+        source: InstanceSource::Flag,
+        token: None,
+        headers: BTreeMap::new(),
+        basic_auth: None,
+        ca_file: None,
+        cert_file: None,
+        key_file: None,
+    };
+
+    // 1. Simulated Ctrl-C cancels in-flight query -> sends POST /api/sql/executions/exec-ctrlc/cancel and exits 130
+    let client = ApiClient::new(instance.clone(), Duration::from_secs(30), true, HashMap::new()).unwrap();
+    let mut opts = RequestOptions::post();
+    opts.json_body = Some(json!({"connectionId": 1, "sql": "SELECT 1", "executionId": "exec-ctrlc"}));
+    let ctrl_c_err = request_json_with_cancel_signal::<Value, _>(
+        &client,
+        "/api/sql/query",
+        &opts,
+        "exec-ctrlc",
+        async { tokio::time::sleep(Duration::from_millis(60)).await },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(ctrl_c_err.exit_code, ExitCode::Interrupted);
+    assert_eq!(ctrl_c_err.exit_code.as_i32(), 130);
+    assert!(
+        cancelled_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p == "/api/sql/executions/exec-ctrlc/cancel"),
+        "expected server cancel for exec-ctrlc, got {:?}",
+        cancelled_paths.lock().unwrap()
+    );
+
+    // 2. Timeout cancels in-flight query -> sends POST /api/sql/executions/exec-timeout/cancel and exits 5
+    let short_client = ApiClient::new(instance, Duration::from_millis(120), true, HashMap::new()).unwrap();
+    let mut opts2 = RequestOptions::post();
+    opts2.json_body = Some(json!({"connectionId": 1, "sql": "SELECT 1", "executionId": "exec-timeout"}));
+    let timeout_err = request_json_with_cancel_signal::<Value, _>(
+        &short_client,
+        "/api/sql/explain",
+        &opts2,
+        "exec-timeout",
+        std::future::pending::<()>(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(timeout_err.exit_code, ExitCode::Unreachable);
+    assert_eq!(timeout_err.code, "REQUEST_TIMEOUT");
+    assert!(
+        cancelled_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p == "/api/sql/executions/exec-timeout/cancel"),
+        "expected server cancel for exec-timeout, got {:?}",
+        cancelled_paths.lock().unwrap()
+    );
+
+    server_task.abort();
+}

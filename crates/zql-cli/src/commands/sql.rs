@@ -1,5 +1,7 @@
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -7,7 +9,7 @@ use crate::cli::{
     ScriptCommand, ScriptSubmitArgs, ScriptTxModeArg, SqlCommand, SqlExecArgs, SqlExplainArgs,
     SqlQueryArgs, TxCommand,
 };
-use crate::client::RequestOptions;
+use crate::client::{ApiClient, RequestOptions, encode_query_component};
 use crate::commands::{
     CommandContext, bind_sql_params, bind_sql_params_for_db, params_to_json_map, parse_sql_params,
     read_sql_input, resolve_conn_arg, resolve_connection,
@@ -18,6 +20,78 @@ use crate::types::{
     ActiveTransactionResponseDto, OutputFormat, SqlFileTaskDto, SqlResultDto, SqlScriptResultDto,
     SqlTransactionDto,
 };
+
+const CANCEL_REQUEST_TIMEOUT_SECS: u64 = 5;
+
+/// Best-effort server-side cancel call: `POST /api/sql/executions/{execution_id}/cancel`.
+pub async fn cancel_server_execution(client: &ApiClient, execution_id: &str) {
+    let encoded_id = encode_query_component(execution_id);
+    let path = format!("/api/sql/executions/{encoded_id}/cancel");
+    let mut cancel_opts = RequestOptions::post();
+    cancel_opts.timeout = Some(Duration::from_secs(CANCEL_REQUEST_TIMEOUT_SECS));
+    let _ = client.request_raw(&path, &cancel_opts).await;
+}
+
+/// Execute a cancellable SQL JSON request that listens for `tokio::signal::ctrl_c()` and client
+/// timeout. On either trigger, immediately calls `POST /api/sql/executions/{execution_id}/cancel`
+/// before returning the preserved exit code (`Interrupted = 130` or `Unreachable = 5`).
+pub async fn request_json_cancellable<T: DeserializeOwned>(
+    client: &ApiClient,
+    api_path: &str,
+    opts: &RequestOptions,
+    execution_id: &str,
+) -> CliResult<T> {
+    request_json_with_cancel_signal(client, api_path, opts, execution_id, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+}
+
+/// Testable core of `request_json_cancellable` taking an injectable cancellation signal future.
+pub async fn request_json_with_cancel_signal<T, F>(
+    client: &ApiClient,
+    api_path: &str,
+    opts: &RequestOptions,
+    execution_id: &str,
+    cancel_signal: F,
+) -> CliResult<T>
+where
+    T: DeserializeOwned,
+    F: Future<Output = ()>,
+{
+    let effective_timeout = opts.timeout.unwrap_or(client.timeout);
+    let req_fut = client.request_json::<T>(api_path, opts);
+    tokio::pin!(req_fut);
+    tokio::pin!(cancel_signal);
+
+    tokio::select! {
+        res = &mut req_fut => {
+            if let Err(ref err) = res
+                && err.code == "REQUEST_TIMEOUT"
+            {
+                cancel_server_execution(client, execution_id).await;
+            }
+            res
+        }
+        _ = &mut cancel_signal => {
+            cancel_server_execution(client, execution_id).await;
+            Err(CliError::interrupted(
+                "INTERRUPTED",
+                "Operation interrupted by Ctrl-C; cancel request sent to server.",
+            ))
+        }
+        _ = tokio::time::sleep(effective_timeout) => {
+            cancel_server_execution(client, execution_id).await;
+            Err(CliError::unreachable(
+                "REQUEST_TIMEOUT",
+                format!(
+                    "Request timed out after {}s; cancel request sent to server.",
+                    effective_timeout.as_secs()
+                ),
+            ))
+        }
+    }
+}
 
 pub async fn handle_sql_command(ctx: &CommandContext, action: &SqlCommand) -> CliResult<()> {
     match action {
@@ -114,7 +188,8 @@ async fn execute_sql_query_with_params(
     opts.json_body = Some(Value::Object(body));
     opts.production_confirmation = confirm_prod.map(ToOwned::to_owned);
 
-    let result: SqlResultDto = ctx.client.request_json("/api/sql/query", &opts).await?;
+    let result: SqlResultDto =
+        request_json_cancellable(&ctx.client, "/api/sql/query", &opts, &execution_id).await?;
     render_sql_result(ctx, &result);
     Ok(())
 }
@@ -173,10 +248,13 @@ pub async fn handle_sql_exec(ctx: &CommandContext, args: &SqlExecArgs) -> CliRes
         }
         body.insert("largeScriptConfirmed".into(), json!(args.allow_large_script));
         opts.json_body = Some(Value::Object(body));
-        let script: SqlScriptResultDto = ctx
-            .client
-            .request_json("/api/sql/execute-script", &opts)
-            .await?;
+        let script: SqlScriptResultDto = request_json_cancellable(
+            &ctx.client,
+            "/api/sql/execute-script",
+            &opts,
+            &execution_id,
+        )
+        .await?;
         render_sql_script_result(ctx, &script, true)?;
         return Ok(());
     }
@@ -186,7 +264,8 @@ pub async fn handle_sql_exec(ctx: &CommandContext, args: &SqlExecArgs) -> CliRes
         body.insert("params".into(), Value::Object(params_to_json_map(&params)));
     }
     opts.json_body = Some(Value::Object(body));
-    let result: SqlResultDto = ctx.client.request_json("/api/sql/execute", &opts).await?;
+    let result: SqlResultDto =
+        request_json_cancellable(&ctx.client, "/api/sql/execute", &opts, &execution_id).await?;
     render_sql_result(ctx, &result);
     Ok(())
 }
@@ -206,10 +285,11 @@ pub async fn execute_sql_exec_inline(
         ));
     }
     let connection = resolve_connection(&ctx.client, conn_ref).await?;
+    let execution_id = Uuid::new_v4().to_string();
     let mut body = Map::new();
     body.insert("connectionId".into(), json!(connection.id));
     body.insert("sql".into(), json!(sql));
-    body.insert("executionId".into(), json!(Uuid::new_v4().to_string()));
+    body.insert("executionId".into(), json!(execution_id));
     body.insert("unscopedMutationConfirmed".into(), json!(confirm_unscoped));
     if let Some(s) = schema {
         body.insert("schemaName".into(), json!(s));
@@ -217,7 +297,8 @@ pub async fn execute_sql_exec_inline(
     let mut opts = RequestOptions::post();
     opts.json_body = Some(Value::Object(body));
     opts.production_confirmation = confirm_prod.map(ToOwned::to_owned);
-    let result: SqlResultDto = ctx.client.request_json("/api/sql/execute", &opts).await?;
+    let result: SqlResultDto =
+        request_json_cancellable(&ctx.client, "/api/sql/execute", &opts, &execution_id).await?;
     render_sql_result(ctx, &result);
     Ok(())
 }
@@ -228,9 +309,11 @@ pub async fn handle_sql_explain(ctx: &CommandContext, args: &SqlExplainArgs) -> 
     let params = parse_sql_params(&args.params)?;
     let connection = resolve_connection(&ctx.client, &conn_ref).await?;
     let sql = bind_sql_params_for_db(&raw_sql, &params, Some(&connection.db_type));
+    let execution_id = Uuid::new_v4().to_string();
     let mut body = Map::new();
     body.insert("connectionId".into(), json!(connection.id));
     body.insert("sql".into(), json!(sql));
+    body.insert("executionId".into(), json!(execution_id));
     if let Some(s) = args.schema.as_deref() {
         body.insert("schemaName".into(), json!(s));
     }
@@ -238,7 +321,8 @@ pub async fn handle_sql_explain(ctx: &CommandContext, args: &SqlExplainArgs) -> 
     opts.json_body = Some(Value::Object(body));
     opts.production_confirmation = args.confirm_prod.clone();
 
-    let result: SqlResultDto = ctx.client.request_json("/api/sql/explain", &opts).await?;
+    let result: SqlResultDto =
+        request_json_cancellable(&ctx.client, "/api/sql/explain", &opts, &execution_id).await?;
     render_sql_result(ctx, &result);
     Ok(())
 }
@@ -251,9 +335,11 @@ pub async fn execute_sql_explain_inner(
     confirm_prod: Option<&str>,
 ) -> CliResult<()> {
     let connection = resolve_connection(&ctx.client, conn_ref).await?;
+    let execution_id = Uuid::new_v4().to_string();
     let mut body = Map::new();
     body.insert("connectionId".into(), json!(connection.id));
     body.insert("sql".into(), json!(sql));
+    body.insert("executionId".into(), json!(execution_id));
     if let Some(s) = schema {
         body.insert("schemaName".into(), json!(s));
     }
@@ -261,7 +347,8 @@ pub async fn execute_sql_explain_inner(
     opts.json_body = Some(Value::Object(body));
     opts.production_confirmation = confirm_prod.map(ToOwned::to_owned);
 
-    let result: SqlResultDto = ctx.client.request_json("/api/sql/explain", &opts).await?;
+    let result: SqlResultDto =
+        request_json_cancellable(&ctx.client, "/api/sql/explain", &opts, &execution_id).await?;
     render_sql_result(ctx, &result);
     Ok(())
 }

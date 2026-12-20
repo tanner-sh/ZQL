@@ -3,7 +3,11 @@ name = "zql-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Embedded Axum HTTP loopback server exposing /mcp (20 tools) and /api/* endpoints for ZQL"
+description = "Embedded Axum HTTP loopback server and standalone zql-web server exposing /mcp (20 tools) and /api/* endpoints for ZQL"
+
+[[bin]]
+name = "zql-web"
+path = "src/bin/zql-web.rs"
 
 [dependencies]
 zql-core.workspace = true
@@ -21,12 +25,14 @@ serde_json.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 tracing.workspace = true
+tracing-subscriber.workspace = true
 sha2.workspace = true
 base64.workspace = true
+clap.workspace = true
+rustls.workspace = true
 
 [dev-dependencies]
 reqwest.workspace = true
-rustls.workspace = true
 
 [lints]
 workspace = true

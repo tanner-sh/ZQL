@@ -1,0 +1,592 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ZQL Web 工作台与管理控制台</title>
+<style>
+:root {
+  --bg: #14161a;
+  --surface: #1b1e24;
+  --surface-subtle: #171a20;
+  --border: #2a2f3a;
+  --text: #e6e9ef;
+  --muted: #8c95a6;
+  --accent: #4c8dff;
+  --danger: #e5534b;
+  --ok: #3fb950;
+  --warn: #d29922;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+[data-theme="light"] {
+  --bg: #f4f5f7;
+  --surface: #ffffff;
+  --surface-subtle: #f8f9fb;
+  --border: #d9dde4;
+  --text: #1c2128;
+  --muted: #57606a;
+  --accent: #0969da;
+  --danger: #cf222e;
+  --ok: #1a7f37;
+  --warn: #9a6700;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+  background: var(--bg); color: var(--text); font-size: 13px; line-height: 1.45;
+}
+header {
+  height: 40px; padding: 0 12px; display: flex; align-items: center; justify-content: space-between;
+  background: var(--surface-subtle); border-bottom: 1px solid var(--border);
+}
+.brand { display: flex; align-items: center; gap: 8px; font-weight: 600; letter-spacing: 0.4px; }
+.badge { font-size: 11px; padding: 1px 6px; border-radius: 3px; border: 1px solid var(--border); color: var(--muted); }
+.badge.prod { border-color: var(--danger); color: var(--danger); }
+.badge.ro { border-color: var(--warn); color: var(--warn); }
+.layout { display: grid; grid-template-columns: 200px 1fr; height: calc(100vh - 40px); }
+nav {
+  background: var(--surface-subtle); border-right: 1px solid var(--border); padding: 8px;
+  display: flex; flex-direction: column; gap: 4px; overflow-y: auto;
+}
+nav button {
+  text-align: left; background: transparent; color: var(--text); border: 1px solid transparent;
+  padding: 7px 10px; border-radius: 4px; cursor: pointer; font-size: 13px;
+}
+nav button:hover { background: var(--surface); }
+nav button.active { background: var(--surface); border-color: var(--border); color: var(--accent); font-weight: 600; }
+main { padding: 14px; overflow-y: auto; background: var(--surface); }
+.panel { display: none; }
+.panel.active { display: block; }
+h2 { margin: 0 0 12px; font-size: 15px; font-weight: 600; }
+h3 { margin: 14px 0 8px; font-size: 13px; font-weight: 600; color: var(--muted); }
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+input, select, textarea {
+  background: var(--bg); color: var(--text); border: 1px solid var(--border);
+  border-radius: 4px; padding: 6px 8px; font-size: 13px;
+}
+textarea { width: 100%; font-family: var(--mono); min-height: 120px; }
+button.btn {
+  background: var(--surface-subtle); color: var(--text); border: 1px solid var(--border);
+  border-radius: 4px; padding: 6px 10px; cursor: pointer; font-size: 12px;
+}
+button.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.btn.danger { border-color: var(--danger); color: var(--danger); }
+button.btn:hover { opacity: 0.9; }
+table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }
+th, td { border: 1px solid var(--border); padding: 5px 8px; text-align: left; vertical-align: top; }
+th { background: var(--surface-subtle); font-weight: 600; color: var(--muted); }
+pre {
+  background: var(--bg); border: 1px solid var(--border); border-radius: 4px; padding: 10px;
+  overflow: auto; max-height: 320px; font-family: var(--mono); font-size: 12px;
+}
+.card { border: 1px solid var(--border); border-radius: 4px; padding: 12px; background: var(--surface-subtle); margin-bottom: 12px; }
+.login-wrap { max-width: 360px; margin: 10vh auto; }
+.msg { padding: 8px 10px; border-radius: 4px; margin-bottom: 10px; font-size: 12px; border: 1px solid var(--border); }
+.msg.err { border-color: var(--danger); color: var(--danger); }
+.msg.ok { border-color: var(--ok); color: var(--ok); }
+.hidden { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>ZQL Web</span>
+    <span id="sysVersion" class="badge">v1</span>
+    <span id="authBadge" class="badge">未登录</span>
+  </div>
+  <div class="row" style="margin:0">
+    <button class="btn" id="themeBtn" type="button">切换主题</button>
+    <button class="btn hidden" id="logoutBtn" type="button">退出登录</button>
+  </div>
+</header>
+
+<div id="loginView" class="login-wrap card hidden">
+  <h2>本地账号登录</h2>
+  <div id="loginMsg" class="msg err hidden"></div>
+  <form id="loginForm">
+    <div style="margin-bottom:8px">
+      <label>用户名</label><br/>
+      <input id="loginUser" style="width:100%" autocomplete="username" required />
+    </div>
+    <div style="margin-bottom:12px">
+      <label>密码</label><br/>
+      <input id="loginPass" type="password" style="width:100%" autocomplete="current-password" required />
+    </div>
+    <button class="btn primary" style="width:100%" type="submit">登录</button>
+  </form>
+</div>
+
+<div id="appView" class="layout hidden">
+  <nav>
+    <button data-tab="sql" class="active">SQL 工作台</button>
+    <button data-tab="connections">连接管理</button>
+    <button data-tab="tokens">PAT 令牌</button>
+    <button data-tab="users" class="admin-only">用户与 RBAC</button>
+    <button data-tab="archive" class="admin-only">配置加密归档</button>
+    <button data-tab="mcp" class="admin-only">MCP 治理</button>
+    <button data-tab="audit" class="admin-only">审计与哈希链</button>
+  </nav>
+  <main>
+    <div id="globalMsg" class="msg hidden"></div>
+
+    <section id="tab-sql" class="panel active">
+      <h2>SQL 执行与历史</h2>
+      <div class="row">
+        <select id="sqlConn"></select>
+        <input id="sqlProdConfirm" placeholder="生产确认（输入连接名）" />
+        <label><input id="sqlUnscoped" type="checkbox" /> 确认无 WHERE 变更</label>
+        <button class="btn primary" id="btnSqlQuery" type="button">只读查询</button>
+        <button class="btn" id="btnSqlExec" type="button">执行 SQL</button>
+        <button class="btn" id="btnSqlHistory" type="button">刷新历史</button>
+      </div>
+      <textarea id="sqlInput" placeholder="SELECT 1;"></textarea>
+      <div id="sqlResult"></div>
+      <h3>最近执行历史</h3>
+      <div id="sqlHistory"></div>
+    </section>
+
+    <section id="tab-connections" class="panel">
+      <h2>连接管理</h2>
+      <div class="card">
+        <h3>新建连接</h3>
+        <div class="row">
+          <input id="cName" placeholder="连接名" />
+          <select id="cType">
+            <option value="sqlite">sqlite</option>
+            <option value="postgresql">postgresql</option>
+            <option value="mysql">mysql</option>
+            <option value="mariadb">mariadb</option>
+            <option value="sqlserver">sqlserver</option>
+            <option value="clickhouse">clickhouse</option>
+            <option value="oracle">oracle</option>
+            <option value="dm">dm</option>
+            <option value="h2">h2</option>
+          </select>
+          <select id="cEnv">
+            <option value="dev">dev</option>
+            <option value="test">test</option>
+            <option value="prod">prod</option>
+          </select>
+          <label><input id="cRo" type="checkbox" /> 只读</label>
+        </div>
+        <div class="row">
+          <input id="cUrl" style="flex:1;min-width:260px" placeholder="JDBC URL（如 jdbc:sqlite:/path/to.db）" />
+          <input id="cUser" placeholder="用户名" />
+          <input id="cPass" type="password" placeholder="密码" />
+          <button class="btn" id="btnConnTestDraft" type="button">测试草稿</button>
+          <button class="btn primary" id="btnConnCreate" type="button">创建连接</button>
+        </div>
+      </div>
+      <div id="connList"></div>
+    </section>
+
+    <section id="tab-tokens" class="panel">
+      <h2>个人访问令牌（PAT）</h2>
+      <div class="row">
+        <input id="patName" placeholder="令牌名称" />
+        <input id="patDays" type="number" min="1" max="365" value="30" style="width:90px" />
+        <button class="btn primary" id="btnPatCreate" type="button">生成令牌</button>
+        <button class="btn" id="btnPatReload" type="button">刷新</button>
+      </div>
+      <div id="patCreated" class="msg ok hidden"></div>
+      <div id="patList"></div>
+    </section>
+
+    <section id="tab-users" class="panel">
+      <h2>用户与访问控制（RBAC）</h2>
+      <div class="card">
+        <h3>创建本地用户</h3>
+        <div class="row">
+          <input id="uName" placeholder="用户名" />
+          <input id="uDisplay" placeholder="显示名" />
+          <input id="uPass" type="password" placeholder="密码（>=12位）" />
+          <select id="uRole">
+            <option value="VIEWER">VIEWER</option>
+            <option value="OPERATOR">OPERATOR</option>
+            <option value="ADMIN">ADMIN</option>
+          </select>
+          <button class="btn primary" id="btnUserCreate" type="button">创建用户</button>
+          <button class="btn" id="btnUsersReload" type="button">刷新</button>
+        </div>
+      </div>
+      <div id="userList"></div>
+    </section>
+
+    <section id="tab-archive" class="panel">
+      <h2>配置加密归档导入导出</h2>
+      <div class="card">
+        <h3>导出加密归档</h3>
+        <div class="row">
+          <input id="archExpPass" type="password" placeholder="归档口令（至少 12 位）" />
+          <label><input id="archExpMcp" type="checkbox" checked /> 包含 MCP 配置与代理</label>
+          <button class="btn primary" id="btnArchExport" type="button">导出归档</button>
+        </div>
+        <textarea id="archPayload" placeholder="导出或待导入的 JSON 加密归档内容"></textarea>
+      </div>
+      <div class="card">
+        <h3>导入加密归档</h3>
+        <div class="row">
+          <input id="archImpPass" type="password" placeholder="解密口令" />
+          <select id="archStrategy">
+            <option value="skip">skip（跳过同名）</option>
+            <option value="rename">rename（自动重命名）</option>
+            <option value="overwrite">overwrite（覆盖同名）</option>
+          </select>
+          <label><input id="archImpMcp" type="checkbox" checked /> 导入 MCP</label>
+          <button class="btn primary" id="btnArchImport" type="button">导入归档</button>
+        </div>
+        <pre id="archResult" class="hidden"></pre>
+      </div>
+    </section>
+
+    <section id="tab-mcp" class="panel">
+      <h2>MCP 服务与代理治理</h2>
+      <div class="row">
+        <button class="btn" id="btnMcpReload" type="button">刷新 MCP 配置</button>
+        <button class="btn primary" id="btnMcpToggle" type="button">切换启停</button>
+      </div>
+      <pre id="mcpView"></pre>
+    </section>
+
+    <section id="tab-audit" class="panel">
+      <h2>防篡改审计日志与哈希链校验</h2>
+      <div class="row">
+        <input id="auditKeyword" placeholder="关键词筛选" />
+        <input id="auditFromId" type="number" placeholder="增量校验 fromId（可选）" style="width:180px" />
+        <button class="btn" id="btnAuditReload" type="button">查询日志</button>
+        <button class="btn primary" id="btnAuditVerify" type="button">校验哈希链</button>
+        <button class="btn" id="btnAuditExport" type="button">导出 CSV</button>
+      </div>
+      <pre id="auditChainOut" class="hidden"></pre>
+      <div id="auditList"></div>
+    </section>
+  </main>
+</div>
+
+<script>
+let csrfToken = null;
+let authState = null;
+let mcpEnabled = false;
+
+function showMsg(text, isErr = false) {
+  const el = document.getElementById('globalMsg');
+  el.textContent = text;
+  el.className = 'msg ' + (isErr ? 'err' : 'ok');
+}
+function clearMsg() { document.getElementById('globalMsg').className = 'msg hidden'; }
+function esc(v) {
+  if (v === null || v === undefined) return '<span style="color:var(--muted)">NULL</span>';
+  return String(v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({'Accept': 'application/json'}, opts.headers || {});
+  if (opts.body && !(opts.body instanceof FormData) && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (csrfToken && opts.method && opts.method !== 'GET') {
+    headers['X-CSRF-Token'] = csrfToken;
+  }
+  const resp = await fetch(path, Object.assign({credentials: 'same-origin'}, opts, {headers}));
+  if (!resp.ok) {
+    let errText = 'HTTP ' + resp.status;
+    try { const j = await resp.json(); errText = `[${j.code || resp.status}] ${j.message || errText}`; } catch {}
+    throw new Error(errText);
+  }
+  const ct = resp.headers.get('content-type') || '';
+  if (ct.includes('application/json')) return resp.json();
+  return resp.text();
+}
+
+async function bootstrap() {
+  const info = await api('/api/system/info');
+  document.getElementById('sysVersion').textContent = `v${info.version} · ${info.mode}`;
+  const status = await api('/api/auth/status');
+  authState = status;
+  csrfToken = status.csrfToken || null;
+  if (status.enabled && !status.authenticated) {
+    document.getElementById('loginView').classList.remove('hidden');
+    document.getElementById('appView').classList.add('hidden');
+    document.getElementById('logoutBtn').classList.add('hidden');
+    document.getElementById('authBadge').textContent = '未登录';
+    return;
+  }
+  document.getElementById('loginView').classList.add('hidden');
+  document.getElementById('appView').classList.remove('hidden');
+  document.getElementById('authBadge').textContent = `${status.username || 'desktop'} (${status.role || 'ADMIN'})`;
+  if (status.enabled) document.getElementById('logoutBtn').classList.remove('hidden');
+  const isAdmin = !status.enabled || status.role === 'ADMIN';
+  document.querySelectorAll('.admin-only').forEach(el => el.classList.toggle('hidden', !isAdmin));
+  await loadConnections();
+}
+
+async function loadConnections() {
+  const conns = await api('/api/connections');
+  const sel = document.getElementById('sqlConn');
+  sel.innerHTML = conns.map(c => `<option value="${c.id}">#${c.id} ${esc(c.name)} (${esc(c.dbType)}/${esc(c.environment)}${c.readonly ? '/RO' : ''})</option>`).join('');
+  document.getElementById('connList').innerHTML = `<table><thead><tr><th>ID</th><th>名称</th><th>类型</th><th>环境</th><th>只读</th><th>操作</th></tr></thead><tbody>` +
+    conns.map(c => `<tr><td>${c.id}</td><td>${esc(c.name)}</td><td>${esc(c.dbType)}</td><td>${esc(c.environment)}</td><td>${c.readonly ? '是' : '否'}</td><td>` +
+      `<button class="btn" onclick="testConn(${c.id})">测试</button> ` +
+      `<button class="btn danger" onclick="delConn(${c.id})">删除</button></td></tr>`).join('') + `</tbody></table>`;
+}
+
+window.testConn = async (id) => {
+  try { const r = await api(`/api/connections/${id}/test`, {method: 'POST'}); showMsg(r.message || (r.ok ? '连接成功' : '连接失败'), !r.ok); }
+  catch (e) { showMsg(e.message, true); }
+};
+window.delConn = async (id) => {
+  if (!confirm(`确认删除连接 #${id}？`)) return;
+  try { await api(`/api/connections/${id}`, {method: 'DELETE'}); showMsg('连接已删除'); await loadConnections(); }
+  catch (e) { showMsg(e.message, true); }
+};
+
+function renderSqlTable(res) {
+  if (!res.columns || !res.columns.length) {
+    return `<div class="msg ok">执行成功：影响 ${res.affectedRows || 0} 行（${res.elapsedMs || 0} ms）</div>`;
+  }
+  const head = res.columns.map(c => `<th>${esc(c.label || c.key)}</th>`).join('');
+  const body = (res.rows || []).map(r => `<tr>${r.map(v => `<td>${esc(v)}</td>`).join('')}</tr>`).join('');
+  return `<div style="margin:6px 0;color:var(--muted)">返回 ${(res.rows||[]).length} 行 · ${res.elapsedMs||0} ms</div><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+}
+
+async function runSql(endpoint) {
+  clearMsg();
+  const connId = Number(document.getElementById('sqlConn').value);
+  if (!connId) return showMsg('请先创建并选择连接', true);
+  const prod = document.getElementById('sqlProdConfirm').value.trim();
+  const body = {
+    connectionId: connId,
+    sql: document.getElementById('sqlInput').value,
+    unscopedMutationConfirmed: document.getElementById('sqlUnscoped').checked,
+    productionConfirmation: prod || null
+  };
+  try {
+    const res = await api(endpoint, {method: 'POST', body: JSON.stringify(body)});
+    document.getElementById('sqlResult').innerHTML = renderSqlTable(res);
+  } catch (e) { showMsg(e.message, true); }
+}
+
+async function loadHistory() {
+  const connId = Number(document.getElementById('sqlConn').value);
+  if (!connId) return;
+  const rows = await api(`/api/sql/history?connectionId=${connId}&limit=20`);
+  document.getElementById('sqlHistory').innerHTML = `<table><thead><tr><th>时间</th><th>状态</th><th>耗时</th><th>SQL</th></tr></thead><tbody>` +
+    rows.map(r => `<tr><td>${esc(r.createdAt)}</td><td>${esc(r.status)}</td><td>${r.elapsedMs||0}ms</td><td><code>${esc(r.sql || r.sqlText)}</code></td></tr>`).join('') + `</tbody></table>`;
+}
+
+async function loadTokens() {
+  const list = await api('/api/tokens');
+  document.getElementById('patList').innerHTML = `<table><thead><tr><th>ID</th><th>名称</th><th>范围</th><th>状态</th><th>过期</th><th>操作</th></tr></thead><tbody>` +
+    list.map(t => `<tr><td>${esc(t.id)}</td><td>${esc(t.name)}</td><td>${esc(t.connectionScope)}</td><td>${t.active ? '有效' : '失效'}</td><td>${esc(t.expiresAt)}</td><td><button class="btn danger" onclick="revokePat('${esc(t.id)}')">吊销</button></td></tr>`).join('') + `</tbody></table>`;
+}
+window.revokePat = async (id) => {
+  try { await api(`/api/tokens/${encodeURIComponent(id)}`, {method: 'DELETE'}); showMsg('已吊销令牌'); await loadTokens(); }
+  catch (e) { showMsg(e.message, true); }
+};
+
+async function loadUsers() {
+  const users = await api('/api/admin/users');
+  document.getElementById('userList').innerHTML = `<table><thead><tr><th>ID</th><th>用户名</th><th>显示名</th><th>角色</th><th>启用</th><th>操作</th></tr></thead><tbody>` +
+    users.map(u => `<tr><td>${u.id}</td><td>${esc(u.username)}</td><td>${esc(u.displayName)}</td><td>${esc(u.role)}</td><td>${u.enabled ? '是' : '否'}</td><td><button class="btn danger" onclick="delUser(${u.id})">删除</button></td></tr>`).join('') + `</tbody></table>`;
+}
+window.delUser = async (id) => {
+  if (!confirm(`确认删除用户 #${id}？`)) return;
+  try { await api(`/api/admin/users/${id}`, {method: 'DELETE'}); showMsg('用户已删除'); await loadUsers(); }
+  catch (e) { showMsg(e.message, true); }
+};
+
+async function loadMcp() {
+  const cfg = await api('/api/mcp/config');
+  mcpEnabled = !!cfg.enabled;
+  document.getElementById('mcpView').textContent = JSON.stringify(cfg, null, 2);
+}
+
+async function loadAudit() {
+  const kw = encodeURIComponent(document.getElementById('auditKeyword').value.trim());
+  const data = await api(`/api/audit?limit=50${kw ? '&keyword=' + kw : ''}`);
+  const items = data.items || [];
+  document.getElementById('auditList').innerHTML = `<table><thead><tr><th>ID</th><th>时间</th><th>操作人</th><th>动作</th><th>IP</th><th>Request ID</th><th>目标</th></tr></thead><tbody>` +
+    items.map(e => `<tr><td>${e.id}</td><td>${esc(e.createdAt)}</td><td>${esc(e.actor)}</td><td>${esc(e.action)}</td><td>${esc(e.remoteAddress)}</td><td><code>${esc(e.requestId)}</code></td><td>${esc(e.target)}</td></tr>`).join('') + `</tbody></table>`;
+}
+
+document.getElementById('themeBtn').onclick = () => {
+  const next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+  document.documentElement.setAttribute('data-theme', next);
+};
+
+document.getElementById('loginForm').onsubmit = async (ev) => {
+  ev.preventDefault();
+  const errEl = document.getElementById('loginMsg');
+  errEl.classList.add('hidden');
+  try {
+    await api('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({
+        username: document.getElementById('loginUser').value,
+        password: document.getElementById('loginPass').value
+      })
+    });
+    document.getElementById('loginPass').value = '';
+    await bootstrap();
+  } catch (e) {
+    errEl.textContent = e.message;
+    errEl.classList.remove('hidden');
+  }
+};
+
+document.getElementById('logoutBtn').onclick = async () => {
+  try { await api('/api/auth/logout', {method: 'POST'}); } catch {}
+  csrfToken = null;
+  await bootstrap();
+};
+
+document.querySelectorAll('nav button').forEach(btn => {
+  btn.onclick = async () => {
+    clearMsg();
+    document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+    btn.classList.add('active');
+    const tab = btn.dataset.tab;
+    document.getElementById('tab-' + tab).classList.add('active');
+    try {
+      if (tab === 'connections') await loadConnections();
+      else if (tab === 'tokens') await loadTokens();
+      else if (tab === 'users') await loadUsers();
+      else if (tab === 'mcp') await loadMcp();
+      else if (tab === 'audit') await loadAudit();
+    } catch (e) { showMsg(e.message, true); }
+  };
+});
+
+document.getElementById('btnSqlQuery').onclick = () => runSql('/api/sql/query');
+document.getElementById('btnSqlExec').onclick = () => runSql('/api/sql/execute');
+document.getElementById('btnSqlHistory').onclick = () => loadHistory().catch(e => showMsg(e.message, true));
+
+document.getElementById('btnConnTestDraft').onclick = async () => {
+  try {
+    const r = await api('/api/connections/test', {
+      method: 'POST',
+      body: JSON.stringify({
+        dbType: document.getElementById('cType').value,
+        jdbcUrl: document.getElementById('cUrl').value,
+        username: document.getElementById('cUser').value,
+        password: document.getElementById('cPass').value || null
+      })
+    });
+    showMsg(r.message || (r.ok ? '测试成功' : '测试失败'), !r.ok);
+  } catch (e) { showMsg(e.message, true); }
+};
+
+document.getElementById('btnConnCreate').onclick = async () => {
+  try {
+    await api('/api/connections', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: document.getElementById('cName').value,
+        dbType: document.getElementById('cType').value,
+        jdbcUrl: document.getElementById('cUrl').value,
+        username: document.getElementById('cUser').value,
+        password: document.getElementById('cPass').value || null,
+        environment: document.getElementById('cEnv').value,
+        readonly: document.getElementById('cRo').checked
+      })
+    });
+    showMsg('连接创建成功');
+    await loadConnections();
+  } catch (e) { showMsg(e.message, true); }
+};
+
+document.getElementById('btnPatCreate').onclick = async () => {
+  try {
+    const r = await api('/api/tokens', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: document.getElementById('patName').value,
+        expiresInDays: Number(document.getElementById('patDays').value) || 30
+      })
+    });
+    const box = document.getElementById('patCreated');
+    box.textContent = '请立即保存令牌明文（仅展示一次）：' + r.plaintext;
+    box.classList.remove('hidden');
+    await loadTokens();
+  } catch (e) { showMsg(e.message, true); }
+};
+document.getElementById('btnPatReload').onclick = () => loadTokens().catch(e => showMsg(e.message, true));
+
+document.getElementById('btnUserCreate').onclick = async () => {
+  try {
+    await api('/api/admin/users', {
+      method: 'POST',
+      body: JSON.stringify({
+        username: document.getElementById('uName').value,
+        displayName: document.getElementById('uDisplay').value || document.getElementById('uName').value,
+        password: document.getElementById('uPass').value,
+        role: document.getElementById('uRole').value,
+        enabled: true
+      })
+    });
+    showMsg('用户已创建');
+    await loadUsers();
+  } catch (e) { showMsg(e.message, true); }
+};
+document.getElementById('btnUsersReload').onclick = () => loadUsers().catch(e => showMsg(e.message, true));
+
+document.getElementById('btnArchExport').onclick = async () => {
+  try {
+    const res = await api('/api/admin/connections/archive/export', {
+      method: 'POST',
+      body: JSON.stringify({
+        passphrase: document.getElementById('archExpPass').value,
+        includeMcp: document.getElementById('archExpMcp').checked
+      })
+    });
+    document.getElementById('archPayload').value = JSON.stringify(res, null, 2);
+    showMsg('配置加密归档导出成功');
+  } catch (e) { showMsg(e.message, true); }
+};
+
+document.getElementById('btnArchImport').onclick = async () => {
+  try {
+    const archive = JSON.parse(document.getElementById('archPayload').value);
+    const res = await api('/api/admin/connections/archive/import', {
+      method: 'POST',
+      body: JSON.stringify({
+        archive,
+        passphrase: document.getElementById('archImpPass').value,
+        conflictStrategy: document.getElementById('archStrategy').value,
+        includeMcp: document.getElementById('archImpMcp').checked
+      })
+    });
+    const pre = document.getElementById('archResult');
+    pre.textContent = JSON.stringify(res, null, 2);
+    pre.classList.remove('hidden');
+    showMsg('配置加密归档导入完成');
+    await loadConnections();
+  } catch (e) { showMsg(e.message, true); }
+};
+
+document.getElementById('btnMcpReload').onclick = () => loadMcp().catch(e => showMsg(e.message, true));
+document.getElementById('btnMcpToggle').onclick = async () => {
+  try { await api('/api/mcp/status', {method: 'PUT', body: JSON.stringify({enabled: !mcpEnabled})}); await loadMcp(); }
+  catch (e) { showMsg(e.message, true); }
+};
+
+document.getElementById('btnAuditReload').onclick = () => loadAudit().catch(e => showMsg(e.message, true));
+document.getElementById('btnAuditVerify').onclick = async () => {
+  try {
+    const fromId = document.getElementById('auditFromId').value.trim();
+    const res = await api(`/api/audit/chain${fromId ? '?fromId=' + encodeURIComponent(fromId) : ''}`);
+    const out = document.getElementById('auditChainOut');
+    out.textContent = JSON.stringify(res, null, 2);
+    out.classList.remove('hidden');
+  } catch (e) { showMsg(e.message, true); }
+};
+document.getElementById('btnAuditExport').onclick = () => {
+  const kw = encodeURIComponent(document.getElementById('auditKeyword').value.trim());
+  window.location.href = `/api/audit/export${kw ? '?keyword=' + kw : ''}`;
+};
+
+bootstrap().catch(e => showMsg(e.message, true));
+</script>
+</body>
+</html>

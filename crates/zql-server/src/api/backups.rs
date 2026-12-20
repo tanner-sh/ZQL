@@ -15,12 +15,11 @@ pub(super) async fn get_backup_tasks(
     let tasks: Vec<_> = tasks
         .into_iter()
         .filter(|task| {
-            ctx.require_permissions(
+            ctx.has_permissions(
                 &state.services.store,
                 task.connection_id,
                 &[Perm::BackupRestore],
             )
-            .is_ok()
         })
         .collect();
     Ok(Json(
@@ -593,16 +592,8 @@ pub(super) async fn update_pool_settings(
     }
     let result = state
         .services
-        .store
-        .update_remote_pool_settings(q.maximum_pool_size)?;
-    state
-        .services
-        .store
-        .append_audit_log(&zql_store::NewAuditEvent {
-            actor: ctx.actor,
-            action: "POOL_SETTINGS_UPDATE".into(),
-            detail: Some(format!("maximumPoolSize={}", q.maximum_pool_size)),
-            ..Default::default()
-        })?;
+        .engine
+        .update_pool_settings(q.maximum_pool_size, &ctx.actor)
+        .await?;
     Ok(Json(json!(result)))
 }

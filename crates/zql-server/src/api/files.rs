@@ -1,8 +1,30 @@
 use super::*;
 use crate::auth::AuthContext;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
+use futures::StreamExt;
+use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
 use zql_core::{ImportConflictMode, ZqlResult};
 use zql_engine::{ImportFormat, ImportRequest};
+use zql_ops::sql_file::{
+    CommandWindowRequest, StreamingSqlFileReader, compute_file_checksum_and_charset,
+};
+
+const MAX_STREAMING_SQL_UPLOAD_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+
+pub(super) fn can_access_file(
+    state: &ServerState,
+    ctx: &AuthContext,
+    rec: &SqlFileExecutionRecord,
+) -> bool {
+    if !ctx.authenticated {
+        return false;
+    }
+    if rec.actor != ctx.actor && !ctx.is_admin() {
+        return false;
+    }
+    ctx.has_permissions(&state.services.store, rec.connection_id, &[Perm::Query])
+}
 
 pub(super) fn check_file(
     state: &ServerState,
@@ -10,7 +32,7 @@ pub(super) fn check_file(
     rec: &SqlFileExecutionRecord,
 ) -> ZqlResult<()> {
     ctx.require_authenticated()?;
-    if rec.actor != ctx.actor && ctx.require_admin().is_err() {
+    if rec.actor != ctx.actor && !ctx.is_admin() {
         return Err(ZqlError::forbidden(
             ErrorCode::AccessDenied,
             "无权查看或操作他人的任务。",
@@ -18,29 +40,57 @@ pub(super) fn check_file(
     }
     ctx.require_permissions(&state.services.store, rec.connection_id, &[Perm::Query])
 }
+
+pub(super) fn parse_compilation_errors_value(raw: Option<&str>) -> Value {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return json!([]);
+    };
+    if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+        return parsed;
+    }
+    json!(s.lines().collect::<Vec<_>>())
+}
+
 pub(super) fn file_view(rec: &SqlFileExecutionRecord) -> Value {
     let mut view = json!(ScriptTaskResponse::from(rec));
-    let errors = rec
-        .compilation_errors
-        .as_deref()
-        .map(|s| s.lines().collect::<Vec<_>>())
-        .unwrap_or_default();
-    let additional = json!({"connectionId":rec.connection_id,"connectionName":rec.connection_name,"targetDbType":rec.target_db_type,
-        "fileName":rec.file_name,"fileSize":rec.file_size,"checksumSha256":rec.checksum_sha256,"detectedCharset":rec.detected_charset,
-        "processedBytes":rec.processed_bytes,"statementDelimiter":rec.statement_delimiter,"cancelRequested":rec.cancel_requested,
-        "startedAt":rec.started_at,"createdAt":rec.created_at,"finishedAt":rec.finished_at,"compilationErrors":errors,
-        "failedSqlPreview":rec.failed_sql.as_ref().map(|s|s.chars().take(500).collect::<String>()),
-        "transaction":{"mode":rec.transaction_mode,"endOfFileAction":rec.end_of_file_action,"commitCount":rec.commit_count,"rollbackCount":rec.rollback_count,"outcome":rec.transaction_outcome}});
+    let errors = parse_compilation_errors_value(rec.compilation_errors.as_deref());
+    let additional = json!({
+        "connectionId": rec.connection_id,
+        "connectionName": rec.connection_name,
+        "targetDbType": rec.target_db_type,
+        "fileName": rec.file_name,
+        "fileSize": rec.file_size,
+        "checksumSha256": rec.checksum_sha256,
+        "detectedCharset": rec.detected_charset,
+        "processedBytes": rec.processed_bytes,
+        "statementDelimiter": rec.statement_delimiter,
+        "cancelRequested": rec.cancel_requested,
+        "startedAt": rec.started_at,
+        "createdAt": rec.created_at,
+        "finishedAt": rec.finished_at,
+        "compilationErrors": errors,
+        "failedSqlPreview": rec.failed_sql.as_ref().map(|s| s.chars().take(500).collect::<String>()),
+        "transaction": {
+            "mode": rec.transaction_mode,
+            "endOfFileAction": rec.end_of_file_action,
+            "transactionControlCount": rec.transaction_control_count,
+            "opaqueCount": rec.opaque_count,
+            "commitCount": rec.commit_count,
+            "rollbackCount": rec.rollback_count,
+            "lastCommitIndex": rec.last_commit_index,
+            "outcome": rec.transaction_outcome
+        }
+    });
     if let (Some(to), Value::Object(from)) = (view.as_object_mut(), additional) {
         to.extend(from);
     }
     view
 }
+
 pub(super) async fn persist_script(
     state: &ServerState,
     sql: &str,
 ) -> ZqlResult<std::path::PathBuf> {
-    use tokio::io::AsyncWriteExt;
     let dir = state.services.store.home().sql_files_dir();
     tokio::fs::create_dir_all(&dir)
         .await
@@ -72,7 +122,207 @@ pub(super) struct Upload {
     #[serde(default)]
     conflict_mode: ImportConflictMode,
 }
-pub(super) async fn upload_file<const FORMAT: u8>(
+
+struct SqlFileScanSummary {
+    charset: String,
+    stmt_count: i64,
+    required_perms: HashSet<ConnectionPermission>,
+    worst_kind: StatementKind,
+    unscoped_mutations: Vec<String>,
+}
+
+/// Inspect a SQL file on disk using `StreamingSqlFileReader` without loading the whole file into
+/// RAM, collecting statement count, required RBAC permissions, and worst statement kind.
+fn scan_sql_file_streaming(
+    path: &std::path::Path,
+    db_type: DbType,
+    delimiter: Option<&str>,
+) -> ZqlResult<SqlFileScanSummary> {
+    let (mut reader, charset) = StreamingSqlFileReader::open(path, db_type, delimiter)?;
+    let mut stmt_count: i64 = 0;
+    let mut required_perms = HashSet::new();
+    let mut worst_kind = StatementKind::Query;
+    let mut unscoped_mutations = Vec::new();
+
+    while let Some(stmt) = reader.next_statement()? {
+        stmt_count += 1;
+        let c = SqlClassifier::classify(&stmt.sql, db_type);
+        required_permissions_for_classification(&c, &mut required_perms);
+        match c.kind {
+            StatementKind::Ddl => worst_kind = StatementKind::Ddl,
+            StatementKind::Mutation => {
+                if worst_kind != StatementKind::Ddl {
+                    worst_kind = StatementKind::Mutation;
+                }
+            }
+            StatementKind::Unknown => {
+                if worst_kind == StatementKind::Query {
+                    worst_kind = StatementKind::Unknown;
+                }
+            }
+            StatementKind::Query => {
+                if !c.readonly_safe && worst_kind == StatementKind::Query {
+                    worst_kind = StatementKind::Unknown;
+                }
+            }
+        }
+        if c.is_unscoped_mutation && unscoped_mutations.len() < 20 {
+            unscoped_mutations.push(stmt.sql.chars().take(500).collect());
+        }
+    }
+    Ok(SqlFileScanSummary {
+        charset,
+        stmt_count,
+        required_perms,
+        worst_kind,
+        unscoped_mutations,
+    })
+}
+
+/// Stream-upload a SQL file directly to disk chunk-by-chunk (supports UTF-8 / UTF-8-BOM /
+/// UTF-16LE / UTF-16BE) without buffering the full payload in memory.
+pub(super) async fn upload_sql_file(
+    State(s): State<ServerState>,
+    h: HeaderMap,
+    Query(q): Query<Upload>,
+    body: Body,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let ctx = resolve_auth_context(&s, &h, true)?;
+    let id = q.connection_id;
+    let store = &s.services.store;
+    ctx.require_permissions(store, id, &[Perm::Query])?;
+    let profile = store.get_connection(id)?;
+    let name = q.file_name.unwrap_or_else(|| "script.sql".into());
+    if name.trim().is_empty()
+        || name.len() > 255
+        || name.contains(['/', '\\', '\0'])
+        || q.delimiter
+            .as_ref()
+            .is_some_and(|d| d.len() > 16 || d.trim().is_empty())
+    {
+        return Err(ZqlError::bad_request("文件名或分隔符不合法。").into());
+    }
+
+    let dir = store.home().sql_files_dir();
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|_| ZqlError::internal("无法创建 SQL 文件目录。"))?;
+    let part_path = dir.join(format!(".upload_{}.part", Uuid::new_v4()));
+    let final_path = dir.join(format!("script_{}.sql", Uuid::new_v4()));
+
+    let mut open_opts = tokio::fs::OpenOptions::new();
+    open_opts.create_new(true).write(true);
+    #[cfg(unix)]
+    open_opts.mode(0o600);
+    let mut file = open_opts
+        .open(&part_path)
+        .await
+        .map_err(|_| ZqlError::internal("无法创建 SQL 临时文件。"))?;
+
+    let mut hasher = Sha256::new();
+    let mut total_bytes: u64 = 0;
+    let mut stream = body.into_data_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(ZqlError::bad_request(format!("读取上传数据流失败：{e}")).into());
+            }
+        };
+        total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+        if total_bytes > MAX_STREAMING_SQL_UPLOAD_BYTES {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(ZqlError::bad_request("SQL 文件超过 512 MiB 上限。").into());
+        }
+        hasher.update(&chunk);
+        if let Err(e) = file.write_all(&chunk).await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(ZqlError::internal(format!("写入 SQL 文件失败：{e}")).into());
+        }
+    }
+    if let Err(e) = file.sync_all().await {
+        drop(file);
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(ZqlError::internal(format!("刷盘 SQL 文件失败：{e}")).into());
+    }
+    drop(file);
+
+    if total_bytes == 0 {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(ZqlError::bad_request("上传的 SQL 文件不能为空。").into());
+    }
+
+    if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(ZqlError::internal(format!("发布 SQL 文件失败：{e}")).into());
+    }
+
+    let checksum = format!("{:x}", hasher.finalize());
+    let scan_path = final_path.clone();
+    let db_type = profile.db_type;
+    let delim_owned = q.delimiter.clone();
+    let scan_res = tokio::task::spawn_blocking(move || {
+        scan_sql_file_streaming(&scan_path, db_type, delim_owned.as_deref())
+    })
+    .await
+    .map_err(|_| ZqlError::internal("流式扫描 SQL 文件任务失败。"))?;
+
+    let scan = match scan_res {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&final_path).await;
+            return Err(err.into());
+        }
+    };
+    if scan.stmt_count == 0 {
+        let _ = tokio::fs::remove_file(&final_path).await;
+        return Err(ZqlError::bad_request("文件中没有可执行的语句。").into());
+    }
+    if let Err(err) = ctx.require_permissions(
+        store,
+        id,
+        &scan.required_perms.into_iter().collect::<Vec<_>>(),
+    ) {
+        let _ = tokio::fs::remove_file(&final_path).await;
+        return Err(err.into());
+    }
+
+    let rec = store.create_sql_file_execution(&SqlFileExecutionRecord {
+        connection_id: id,
+        connection_name: profile.name,
+        target_db_type: profile.db_type.code().into(),
+        file_name: name,
+        file_path: final_path.display().to_string(),
+        file_size: total_bytes as i64,
+        checksum_sha256: checksum,
+        detected_charset: scan.charset,
+        statement_delimiter: q.delimiter,
+        transaction_mode: "AUTOCOMMIT".into(),
+        end_of_file_action: "ROLLBACK".into(),
+        status: "READY".into(),
+        phase: Some("READY".into()),
+        statement_total: scan.stmt_count,
+        actor: ctx.actor,
+        created_at: Utc::now().to_rfc3339(),
+        ..Default::default()
+    });
+    let rec = match rec {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&final_path).await;
+            return Err(e.into());
+        }
+    };
+    Ok((StatusCode::ACCEPTED, Json(file_view(&rec))))
+}
+
+/// Upload CSV (`FORMAT == 1`) or XLSX (`FORMAT == 2`) import payload and generate target-dialect
+/// SQL file ready for execution.
+pub(super) async fn upload_import_file<const FORMAT: u8>(
     State(s): State<ServerState>,
     h: HeaderMap,
     Query(q): Query<Upload>,
@@ -81,7 +331,7 @@ pub(super) async fn upload_file<const FORMAT: u8>(
     let ctx = resolve_auth_context(&s, &h, true)?;
     let id = q.connection_id;
     let store = &s.services.store;
-    ctx.require_permissions(store, id, &[Perm::Query])?;
+    ctx.require_permissions(store, id, &[Perm::Query, Perm::DataWrite])?;
     let profile = store.get_connection(id)?;
     let name = q
         .file_name
@@ -89,47 +339,39 @@ pub(super) async fn upload_file<const FORMAT: u8>(
     if name.trim().is_empty()
         || name.len() > 255
         || name.contains(['/', '\\', '\0'])
-        || q.delimiter
-            .as_ref()
-            .is_some_and(|d| d.len() > 16 || d.trim().is_empty() || FORMAT != 0)
+        || q.delimiter.is_some()
     {
         return Err(ZqlError::bad_request("文件名或分隔符不合法。").into());
     }
-    let sql = if FORMAT == 0 {
-        String::from_utf8(body.to_vec())
-            .map_err(|_| ZqlError::bad_request("请上传 UTF-8 SQL 文件。"))?
-    } else {
-        ctx.require_permissions(store, id, &[Perm::DataWrite])?;
-        let req = ImportRequest {
-            connection_id: id,
-            schema_name: q.schema_name,
-            table_name: q
-                .table_name
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| ZqlError::bad_request("请指定导入目标表。"))?,
-            format: if FORMAT == 1 {
-                ImportFormat::Csv
-            } else {
-                ImportFormat::Xlsx
-            },
-            conflict_mode: q.conflict_mode,
-            payload: body.to_vec(),
-            actor: Some(ctx.actor.clone()),
-            production_confirmation: None,
-        };
-        let (stmts, _) = s
-            .services
-            .engine
-            .import
-            .generate_import_statements(&req)
-            .await?;
-        stmts.join(";\n")
+
+    let req = ImportRequest {
+        connection_id: id,
+        schema_name: q.schema_name,
+        table_name: q
+            .table_name
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| ZqlError::bad_request("请指定导入目标表。"))?,
+        format: if FORMAT == 1 {
+            ImportFormat::Csv
+        } else {
+            ImportFormat::Xlsx
+        },
+        conflict_mode: q.conflict_mode,
+        payload: body.to_vec(),
+        actor: Some(ctx.actor.clone()),
+        production_confirmation: None,
     };
+    let (sql, _) = s
+        .services
+        .engine
+        .import
+        .generate_import_script(&req)
+        .await?;
     if sql.len() > 64 * 1024 * 1024 {
         return Err(ZqlError::bad_request("SQL 超过 64 MiB。").into());
     }
-    authorize_sql(&s, &ctx, id, &sql, q.delimiter.as_deref())?;
-    let spans = SqlSplitter::split(&sql, profile.db_type, q.delimiter.as_deref());
+    authorize_sql(&s, &ctx, id, &sql, None)?;
+    let spans = SqlSplitter::split(&sql, profile.db_type, None);
     if spans.is_empty() {
         return Err(ZqlError::bad_request("文件中没有可执行的语句。").into());
     }
@@ -143,7 +385,7 @@ pub(super) async fn upload_file<const FORMAT: u8>(
         file_size: sql.len() as i64,
         checksum_sha256: format!("{:x}", Sha256::digest(sql.as_bytes())),
         detected_charset: "UTF-8".into(),
-        statement_delimiter: q.delimiter,
+        statement_delimiter: None,
         transaction_mode: "AUTOCOMMIT".into(),
         end_of_file_action: "ROLLBACK".into(),
         status: "READY".into(),
@@ -160,14 +402,7 @@ pub(super) async fn upload_file<const FORMAT: u8>(
             return Err(e.into());
         }
     };
-    Ok((
-        if FORMAT == 0 {
-            StatusCode::ACCEPTED
-        } else {
-            StatusCode::OK
-        },
-        Json(file_view(&rec)),
-    ))
+    Ok((StatusCode::OK, Json(file_view(&rec))))
 }
 
 #[derive(Default, Deserialize)]
@@ -178,6 +413,43 @@ pub(super) struct Start {
     end_of_file_action: ScriptEofAction,
     unscoped_mutation_confirmed: bool,
 }
+
+struct ClaimGuard {
+    set: Arc<std::sync::Mutex<HashSet<i64>>>,
+    id: i64,
+    armed: bool,
+}
+
+impl ClaimGuard {
+    fn acquire(set: &Arc<std::sync::Mutex<HashSet<i64>>>, id: i64) -> ZqlResult<Self> {
+        let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.insert(id) {
+            return Err(ZqlError::conflict(
+                ErrorCode::SqlFileNotReady,
+                "该任务已在启动或执行中。",
+            ));
+        }
+        Ok(Self {
+            set: set.clone(),
+            id,
+            armed: true,
+        })
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = self.set.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.id);
+        }
+    }
+}
+
 pub(super) async fn start_file(
     State(s): State<ServerState>,
     h: HeaderMap,
@@ -195,49 +467,274 @@ pub(super) async fn start_file(
     if req.transaction_mode == ScriptTransactionMode::Script {
         ctx.require_permissions(store, rec.connection_id, &[Perm::DataWrite])?;
     }
-    let path = std::path::Path::new(&rec.file_path);
-    let meta = tokio::fs::symlink_metadata(path)
+
+    // Atomic in-process claim prevents concurrent double-start races before spawning `execute_existing`
+    let mut claim_guard = ClaimGuard::acquire(&s.claiming_sql_files, id)?;
+
+    // Re-read after acquiring claim guard to confirm still READY
+    let rec = store.get_sql_file_execution(id)?;
+    if rec.status != "READY" || rec.cancel_requested {
+        return Err(ZqlError::conflict(ErrorCode::SqlFileNotReady, "该任务不能启动。").into());
+    }
+
+    let path = std::path::Path::new(&rec.file_path).to_path_buf();
+    let meta = tokio::fs::symlink_metadata(&path)
         .await
         .map_err(|_| ZqlError::bad_request("SQL 文件不存在。"))?;
     if !meta.is_file()
-        || meta.len() > 64 * 1024 * 1024
+        || meta.len() > MAX_STREAMING_SQL_UPLOAD_BYTES
         || path.parent() != Some(store.home().sql_files_dir().as_path())
     {
         return Err(ZqlError::bad_request("SQL 文件路径或大小异常。").into());
     }
-    let sql = tokio::fs::read_to_string(path)
+
+    let profile = store.get_connection(rec.connection_id)?;
+    let path_for_verify = path.clone();
+    let delim_for_verify = rec.statement_delimiter.clone();
+    let db_type = profile.db_type;
+    let (checksum, scan) =
+        tokio::task::spawn_blocking(move || -> ZqlResult<(String, SqlFileScanSummary)> {
+            let (csum, _) = compute_file_checksum_and_charset(&path_for_verify)?;
+            let summary =
+                scan_sql_file_streaming(&path_for_verify, db_type, delim_for_verify.as_deref())?;
+            Ok((csum, summary))
+        })
         .await
-        .map_err(|_| ZqlError::bad_request("无法读取 SQL 文件。"))?;
-    if format!("{:x}", Sha256::digest(sql.as_bytes())) != rec.checksum_sha256 {
+        .map_err(|_| ZqlError::internal("流式校验 SQL 文件失败。"))??;
+
+    if !checksum.eq_ignore_ascii_case(&rec.checksum_sha256) {
         return Err(ZqlError::bad_request("SQL 文件已变化，请重新上传。").into());
     }
-    authorize_sql(
-        &s,
-        &ctx,
+    if scan.stmt_count == 0 {
+        return Err(ZqlError::bad_request("文件中没有可执行的语句。").into());
+    }
+
+    ctx.require_permissions(
+        store,
         rec.connection_id,
-        &sql,
-        rec.statement_delimiter.as_deref(),
+        &scan.required_perms.into_iter().collect::<Vec<_>>(),
     )?;
-    let rec = run_script(
-        &s,
-        BackgroundScriptSpec {
-            connection_id: rec.connection_id,
-            sql,
-            delimiter: rec.statement_delimiter.clone(),
-            tx_mode: req.transaction_mode,
-            eof_action: req.end_of_file_action,
-            on_error: "STOP".into(),
-            prod_confirm: req
-                .production_confirmation
-                .or_else(|| extract_production_confirmation(&h)),
-            unscoped_confirmed: req.unscoped_mutation_confirmed,
-            actor: ctx.actor,
-            owner_agent_id: None,
-        },
-        Some(rec),
-    )
-    .await?;
-    Ok((StatusCode::ACCEPTED, Json(file_view(&rec))))
+
+    let prod_confirm = req
+        .production_confirmation
+        .or_else(|| extract_production_confirmation(&h));
+    ExecutionGuard::check_execution(
+        &profile,
+        scan.worst_kind,
+        prod_confirm.as_deref(),
+        &scan.unscoped_mutations,
+        req.unscoped_mutation_confirmed,
+    )?;
+
+    // Persist requested transaction_mode & end_of_file_action on the READY row before `execute_existing` claims it
+    let tx_mode_str = format!("{:?}", req.transaction_mode).to_ascii_uppercase();
+    let eof_str = format!("{:?}", req.end_of_file_action).to_ascii_uppercase();
+    store.with_conn(|conn| {
+        let updated = conn
+            .execute(
+                "UPDATE sql_file_execution SET transaction_mode = ?1, end_of_file_action = ?2 WHERE id = ?3 AND status = 'READY'",
+                (&tx_mode_str, &eof_str, id),
+            )
+            .map_err(|e| ZqlError::internal(format!("更新 SQL 文件执行模式失败：{e}")))?;
+        if updated != 1 {
+            return Err(ZqlError::conflict(ErrorCode::SqlFileNotReady, "该任务不能启动。"));
+        }
+        Ok(())
+    })?;
+
+    if store.sql_command_job(id)?.is_none() {
+        store.create_sql_command_job(id, "STOP")?;
+    }
+
+    {
+        let mut fin = s.finalizing_sql_files.lock().unwrap_or_else(|e| e.into_inner());
+        fin.insert(id);
+    }
+
+    // Disarm sync drop guard; ownership moves to background task
+    claim_guard.disarm();
+    let mut preview = rec.clone();
+    preview.status = "RUNNING".into();
+    preview.phase = Some("EXECUTING".into());
+    preview.transaction_mode = tx_mode_str;
+    preview.end_of_file_action = eof_str;
+    preview.started_at = Some(Utc::now().to_rfc3339());
+
+    let state_bg = s.clone();
+    let actor = ctx.actor.clone();
+    let unscoped_confirmed = req.unscoped_mutation_confirmed;
+    let file_path_bg = path;
+    let delim_bg = rec.statement_delimiter.clone();
+
+    tokio::spawn(async move {
+        let result = state_bg
+            .services
+            .ops
+            .sql_file
+            .execute_existing(id, prod_confirm.as_deref(), unscoped_confirmed, Some(&actor))
+            .await;
+
+        // Populate per-statement `sql_command_log` entries via streaming reader so command-log API
+        // remains consistent with streaming execution without buffering the SQL file in memory.
+        let final_rec = match result {
+            Ok(done_rec) => Some(done_rec),
+            Err(err) => {
+                let _ = state_bg.services.store.append_sql_command_log(
+                    id,
+                    "ERROR",
+                    Some(1),
+                    None,
+                    None,
+                    None,
+                    &err.message,
+                );
+                state_bg.services.store.get_sql_file_execution(id).ok()
+            }
+        };
+
+        if let Some(done_rec) = final_rec {
+            let store_sync = state_bg.services.store.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                sync_command_logs_for_streamed_file(
+                    &store_sync,
+                    &done_rec,
+                    &file_path_bg,
+                    db_type,
+                    delim_bg.as_deref(),
+                );
+            })
+            .await;
+        }
+
+        {
+            let mut fin = state_bg
+                .finalizing_sql_files
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            fin.remove(&id);
+        }
+        {
+            let mut claiming = state_bg
+                .claiming_sql_files
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            claiming.remove(&id);
+        }
+    });
+
+    Ok((StatusCode::ACCEPTED, Json(file_view(&preview))))
+}
+
+fn sync_command_logs_for_streamed_file(
+    store: &zql_store::Store,
+    done_rec: &SqlFileExecutionRecord,
+    path: &std::path::Path,
+    db_type: DbType,
+    delimiter: Option<&str>,
+) {
+    let existing = store
+        .list_sql_command_logs(done_rec.id, 0, 1)
+        .unwrap_or_default();
+    if !existing.is_empty() {
+        return;
+    }
+    let Ok((mut reader, _)) = StreamingSqlFileReader::open(path, db_type, delimiter) else {
+        return;
+    };
+    let succeeded = done_rec.statement_done.max(0);
+    let mut idx: i64 = 0;
+    let mut logged: i64 = 0;
+    let mut failed_count: i64 = 0;
+    let mut first_failed: Option<i64> = None;
+
+    while let Ok(Some(stmt)) = reader.next_statement() {
+        idx += 1;
+        if idx <= succeeded {
+            let _ = store.append_sql_command_log(
+                done_rec.id,
+                "SUCCESS",
+                Some(idx),
+                Some(stmt.start_line),
+                Some(stmt.end_line),
+                None,
+                "执行成功",
+            );
+            logged += 1;
+        } else if done_rec.status == "FAILED" {
+            failed_count = 1;
+            first_failed = Some(idx);
+            let _ = store.append_sql_command_log(
+                done_rec.id,
+                "ERROR",
+                Some(idx),
+                Some(stmt.start_line),
+                Some(stmt.end_line),
+                None,
+                done_rec.message.as_deref().unwrap_or("执行失败"),
+            );
+            logged += 1;
+            break;
+        } else {
+            break;
+        }
+    }
+
+    let _ = store.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sql_command_job SET failed_count = ?1, first_failed_index = COALESCE(?2, first_failed_index), log_count = MAX(log_count, ?3) WHERE job_id = ?4",
+            (failed_count, first_failed, logged, done_rec.id),
+        )
+        .map_err(|e| ZqlError::internal(e.to_string()))?;
+        Ok(())
+    });
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CommandWindowBody {
+    connection_id: i64,
+    #[serde(alias = "sql")]
+    script: String,
+    delimiter: Option<String>,
+    on_error: Option<String>,
+    production_confirmation: Option<String>,
+    #[serde(default)]
+    unscoped_mutation_confirmed: bool,
+}
+
+/// `POST /api/sql-file-executions/commands` — submit a Command Window job.
+pub(super) async fn post_command_window(
+    State(s): State<ServerState>,
+    h: HeaderMap,
+    Json(req): Json<CommandWindowBody>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&s, &h, true)?;
+    authorize_sql(&s, &ctx, req.connection_id, &req.script, req.delimiter.as_deref())?;
+    let prod_confirm = req
+        .production_confirmation
+        .or_else(|| extract_production_confirmation(&h));
+    let on_error = req.on_error.unwrap_or_else(|| "STOP".into());
+    let view = s
+        .services
+        .ops
+        .sql_file
+        .run_command_window(&CommandWindowRequest {
+            connection_id: req.connection_id,
+            script: req.script,
+            delimiter: req.delimiter,
+            on_error,
+            production_confirmation: prod_confirm,
+            unscoped_mutation_confirmed: req.unscoped_mutation_confirmed,
+            actor: Some(ctx.actor),
+        })
+        .await?;
+    Ok(Json(json!({
+        "id": view.execution.id,
+        "status": view.execution.status,
+        "job": file_view(&view.execution),
+        "command": view.job,
+        "entries": view.logs,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -249,6 +746,7 @@ pub(super) struct FileQuery {
     after: Option<i64>,
     limit: Option<usize>,
 }
+
 pub(super) async fn list_files(
     State(s): State<ServerState>,
     h: HeaderMap,
@@ -265,7 +763,7 @@ pub(super) async fn list_files(
     let mut items: Vec<_> = store
         .list_sql_file_executions(q.connection_id, 10000)?
         .iter()
-        .filter(|r| check_file(&s, &ctx, r).is_ok())
+        .filter(|r| can_access_file(&s, &ctx, r))
         .skip(page.saturating_mul(size))
         .take(size + 1)
         .map(file_view)
@@ -276,6 +774,7 @@ pub(super) async fn list_files(
         json!({"items":items,"page":page,"pageSize":size,"hasMore":more}),
     ))
 }
+
 pub(super) async fn command_log(
     State(s): State<ServerState>,
     h: HeaderMap,
@@ -284,13 +783,27 @@ pub(super) async fn command_log(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&s, &h, false)?;
     let store = &s.services.store;
-    let rec = store.get_sql_file_execution(id)?;
+    let mut rec = store.get_sql_file_execution(id)?;
     check_file(&s, &ctx, &rec)?;
+    // If post-`execute_existing` log synchronization is still finishing (<1ms), keep status RUNNING
+    // so polling callers never observe terminal status before command-log entries are committed.
+    let finalizing = s
+        .finalizing_sql_files
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&id);
+    if finalizing {
+        rec.status = "RUNNING".into();
+        rec.phase = Some("EXECUTING".into());
+    }
     let size = q.limit.unwrap_or(500).clamp(1, 1000);
     let mut entries = store.list_sql_command_logs(id, q.after.unwrap_or(0).max(0), size + 1)?;
     let more = entries.len() > size;
     entries.truncate(size);
-    Ok(Json(
-        json!({"job":file_view(&rec),"command":store.sql_command_job(id)?,"entries":entries,"hasMore":more}),
-    ))
+    Ok(Json(json!({
+        "job": file_view(&rec),
+        "command": store.sql_command_job(id)?,
+        "entries": entries,
+        "hasMore": more
+    })))
 }
