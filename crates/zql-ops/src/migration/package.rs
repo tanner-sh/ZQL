@@ -135,12 +135,18 @@ impl ZqlbCell {
         let type_lower = col_hint
             .map(|c| c.type_name.to_ascii_lowercase())
             .unwrap_or_default();
+        let is_boolean_hint = col_hint.is_some_and(|c| {
+            zql_dialects::type_mapping::normalize_type(&c.type_name).kind
+                == zql_dialects::type_mapping::CanonicalTypeKind::Boolean
+        });
 
         match value {
             CellValue::Null => Self::Null,
             CellValue::Bool(b) => Self::Bool(*b),
             CellValue::Int(i) => {
-                if type_lower.contains("dec") || type_lower.contains("num") || type_lower.contains("money") {
+                if is_boolean_hint && (*i == 0 || *i == 1) {
+                    Self::Bool(*i != 0)
+                } else if type_lower.contains("dec") || type_lower.contains("num") || type_lower.contains("money") {
                     Self::Decimal(i.to_string())
                 } else {
                     Self::Int64(*i)

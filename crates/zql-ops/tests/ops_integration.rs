@@ -1535,3 +1535,81 @@ async fn qa_regressions_bug11_bug15_bug25_sql_file_migration_and_zqlb_limits() {
         bomb_err.message
     );
 }
+
+#[tokio::test]
+async fn f08_sqlite_trigger_execute_script_and_f06_clickhouse_restore_preflight() {
+    let env = TestEnv::new("f08-f06");
+    let (sqlite_id, _) = env.create_sqlite_conn("sqlite_trg", Environment::Dev, false);
+
+    // F-08: SQLite CREATE TRIGGER ... BEGIN ... END; via execute_script must succeed without splitting body
+    let script_sql = "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, updated_count INTEGER DEFAULT 0);\n\
+                      CREATE TRIGGER trg_users_touch AFTER UPDATE ON users \
+                      BEGIN \
+                        UPDATE users SET updated_count = CASE WHEN NEW.updated_count >= 0 THEN NEW.updated_count + 1 ELSE 1 END WHERE id = NEW.id; \
+                      END;\n\
+                      INSERT INTO users (id, name) VALUES (1, 'Alice');";
+    let res = env
+        .services
+        .engine
+        .sql
+        .execute_script(&zql_engine::SqlScriptRequest {
+            connection_id: sqlite_id,
+            script: script_sql.into(),
+            schema_name: None,
+            delimiter: None,
+            transaction_mode: ScriptTransactionMode::default(),
+            end_of_file_action: ScriptEofAction::Commit,
+            max_rows: None,
+            timeout_secs: Some(15),
+            execution_id: None,
+            production_confirmation: None,
+            unscoped_mutation_confirmed: false,
+            actor: Some("tester".into()),
+        })
+        .await
+        .expect("execute_script with SQLite trigger should succeed");
+    assert_eq!(res.status, "SUCCESS", "script results: {:?}", res.results);
+    assert_eq!(res.results.len(), 3);
+
+    // F-06: ClickHouse restore preflight warns explicitly about lack of manual transactions
+    let ch_conn = env
+        .services
+        .store
+        .create_connection(&ConnectionRequest {
+            name: "ch-dev".into(),
+            db_type: DbType::ClickHouse,
+            jdbc_url: "jdbc:clickhouse://127.0.0.1:8123/default".into(),
+            username: "default".into(),
+            password: None,
+            environment: Environment::Dev,
+            readonly: false,
+            driver_mode: zql_core::DriverMode::Auto,
+            group_name: None,
+            tags: None,
+            default_schema: Some("default".into()),
+            init_sql: None,
+            description: None,
+            ssh: None,
+        })
+        .expect("create clickhouse conn");
+    let sql_path = env.root.join("ch_backup.sql");
+    std::fs::write(
+        &sql_path,
+        "CREATE TABLE t (id Int32) ENGINE = MergeTree() ORDER BY id;\nINSERT INTO t VALUES (1);\n",
+    )
+    .unwrap();
+    let preflight = env
+        .services
+        .ops
+        .restore
+        .preflight(&sql_path, ch_conn.id, Some("clickhouse"))
+        .expect("clickhouse preflight");
+    assert!(preflight.valid);
+    assert!(preflight.ddl_commits_implicitly);
+    assert_eq!(preflight.statement_count, 2);
+    assert!(
+        preflight.warnings.iter().any(|w| w.contains("不支持跨语句手动事务")),
+        "expected non-transactional warning, got: {:?}",
+        preflight.warnings
+    );
+}

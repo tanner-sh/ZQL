@@ -54,6 +54,7 @@ impl SqlSplitter {
 
         let is_sqlserver = db_type == DbType::SqlServer && custom_delimiter.is_none();
         let is_oracle_family = db_type.is_oracle_family() && custom_delimiter.is_none();
+        let is_sqlite = db_type == DbType::Sqlite && custom_delimiter.is_none();
         let is_mysql_family = db_type.is_mysql_compatible();
         let backslash_escapes_quote = is_mysql_family || db_type == DbType::ClickHouse;
         let supports_dollar_quote = matches!(db_type, DbType::PostgreSql | DbType::H2);
@@ -65,6 +66,9 @@ impl SqlSplitter {
         let mut i: usize = 0;
         let mut in_plsql_block = false;
         let mut plsql_checked = false;
+        let mut is_sqlite_trigger = false;
+        let mut sqlite_trigger_checked = false;
+        let mut sqlite_block_depth: usize = 0;
 
         let push_stmt = |out: &mut Vec<SqlStatementSpan>, start: usize, end: usize| {
             let trimmed = sql[start..end].trim();
@@ -177,6 +181,9 @@ impl SqlSplitter {
                 stmt_start = Some(i);
                 plsql_checked = false;
                 in_plsql_block = false;
+                sqlite_trigger_checked = false;
+                is_sqlite_trigger = false;
+                sqlite_block_depth = 0;
             }
 
             // Detect Oracle/Dameng PL/SQL block header once per statement
@@ -184,6 +191,13 @@ impl SqlSplitter {
                 plsql_checked = true;
                 let head = &sql[stmt_start.unwrap()..];
                 in_plsql_block = looks_like_plsql_block(head);
+            }
+
+            // Detect SQLite CREATE [TEMP|TEMPORARY] TRIGGER statement once per statement
+            if is_sqlite && !sqlite_trigger_checked {
+                sqlite_trigger_checked = true;
+                let head = &sql[stmt_start.unwrap()..];
+                is_sqlite_trigger = looks_like_sqlite_trigger(head);
             }
 
             // Single-quoted string literal
@@ -269,9 +283,29 @@ impl SqlSplitter {
                 continue;
             }
 
-            // Check statement delimiter (not active inside SQL Server default GO mode or Oracle PL/SQL blocks)
+            // Track BEGIN / CASE ... END nesting inside SQLite CREATE TRIGGER statements
+            if is_sqlite && is_sqlite_trigger && delimiter == ";" && (b.is_ascii_alphabetic() || b == b'_') {
+                let word_start = i;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &sql[word_start..i];
+                if word.eq_ignore_ascii_case("BEGIN")
+                    || (sqlite_block_depth > 0 && word.eq_ignore_ascii_case("CASE"))
+                {
+                    sqlite_block_depth += 1;
+                } else if sqlite_block_depth > 0 && word.eq_ignore_ascii_case("END") {
+                    sqlite_block_depth -= 1;
+                }
+                last_non_ws_end = i;
+                continue;
+            }
+
+            // Check statement delimiter (not active inside SQL Server default GO mode, Oracle PL/SQL blocks,
+            // or SQLite trigger BEGIN..END bodies)
             let split_on_delim = (!is_sqlserver || split_sqlserver_semicolons)
-                && !(is_oracle_family && in_plsql_block && delimiter == ";");
+                && !(is_oracle_family && in_plsql_block && delimiter == ";")
+                && !(is_sqlite && is_sqlite_trigger && sqlite_block_depth > 0 && delimiter == ";");
             if split_on_delim && sql[i..].starts_with(&delimiter) {
                 if let Some(st) = stmt_start.take() {
                     push_stmt(&mut out, st, last_non_ws_end);
@@ -279,6 +313,9 @@ impl SqlSplitter {
                 i += delimiter.len();
                 in_plsql_block = false;
                 plsql_checked = false;
+                is_sqlite_trigger = false;
+                sqlite_trigger_checked = false;
+                sqlite_block_depth = 0;
                 continue;
             }
 
@@ -318,6 +355,26 @@ fn looks_like_plsql_block(head: &str) -> bool {
         });
     }
     false
+}
+
+fn looks_like_sqlite_trigger(head: &str) -> bool {
+    let words: Vec<String> = head
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .take(4)
+        .map(|w| w.to_ascii_uppercase())
+        .collect();
+    match words.as_slice() {
+        [w0, w1, ..] if w0 == "CREATE" && w1 == "TRIGGER" => true,
+        [w0, w1, w2, ..]
+            if w0 == "CREATE"
+                && matches!(w1.as_str(), "TEMP" | "TEMPORARY")
+                && w2 == "TRIGGER" =>
+        {
+            true
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn match_dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
@@ -463,5 +520,27 @@ mod tests {
         assert!(cls_stmts[0].sql.contains("'a;b'"));
         assert_eq!(cls_stmts[1].sql, "DELETE FROM dbo.orders");
         assert_eq!(cls_stmts[2].sql, "SELECT 2");
+    }
+
+    #[test]
+    fn f08_sqlite_create_trigger_begin_end_not_split() {
+        let sql = "CREATE TRIGGER trg_users_touch AFTER UPDATE ON users \
+                   BEGIN \
+                     UPDATE users SET created_at = CASE WHEN NEW.id > 0 THEN created_at ELSE 'END;' END WHERE id = NEW.id; \
+                     INSERT INTO audit(msg) VALUES ('updated; ok'); \
+                   END;\n\
+                   SELECT 1;";
+        let stmts = SqlSplitter::split(sql, DbType::Sqlite, None);
+        assert_eq!(stmts.len(), 2, "got: {stmts:#?}");
+        assert!(stmts[0].sql.starts_with("CREATE TRIGGER trg_users_touch"));
+        assert!(stmts[0].sql.ends_with("END"));
+        assert!(stmts[0].sql.contains("INSERT INTO audit(msg) VALUES ('updated; ok');"));
+        assert_eq!(stmts[1].sql, "SELECT 1");
+
+        let temp_sql = "CREATE TEMPORARY TRIGGER IF NOT EXISTS trg_tmp AFTER INSERT ON t BEGIN SELECT 1; END; SELECT 2;";
+        let temp_stmts = SqlSplitter::split(temp_sql, DbType::Sqlite, None);
+        assert_eq!(temp_stmts.len(), 2);
+        assert!(temp_stmts[0].sql.ends_with("END"));
+        assert_eq!(temp_stmts[1].sql, "SELECT 2");
     }
 }

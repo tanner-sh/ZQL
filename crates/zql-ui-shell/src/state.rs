@@ -106,6 +106,7 @@ pub struct CatalogObjectItem {
 
 #[derive(Clone, Debug, Default)]
 pub struct SchemaCatalog {
+    pub active_schema: Option<String>,
     pub schemas: Vec<String>,
     pub tables: Vec<CatalogObjectItem>,
     pub views: Vec<CatalogObjectItem>,
@@ -119,6 +120,21 @@ pub struct SchemaCatalog {
 }
 
 impl SchemaCatalog {
+    /// Returns true if this catalog's objects were loaded for `schema` (or if `schema` is unset).
+    pub fn matches_schema(&self, schema: Option<&str>) -> bool {
+        let want = schema.map(str::trim).filter(|s| !s.is_empty());
+        let have = self
+            .active_schema
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (want, have) {
+            (Some(w), Some(h)) => w.eq_ignore_ascii_case(h),
+            (None, _) => true,
+            (Some(_), None) => false,
+        }
+    }
+
     pub fn all_items(&self) -> Vec<&CatalogObjectItem> {
         let mut out = Vec::new();
         out.extend(self.tables.iter());

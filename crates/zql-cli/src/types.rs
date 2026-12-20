@@ -316,6 +316,17 @@ impl ResultColumnDto {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainInsightDto {
+    #[serde(default)]
+    pub severity: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SqlResultDto {
@@ -339,6 +350,8 @@ pub struct SqlResultDto {
     pub truncation_reason: Option<String>,
     #[serde(default)]
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insights: Option<Vec<ExplainInsightDto>>,
 }
 
 impl SqlResultDto {
@@ -403,8 +416,29 @@ pub struct ActiveTransactionResponseDto {
     pub transaction: Option<SqlTransactionDto>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawSqlFileTaskDto {
+    id: i64,
+    status: String,
+    #[serde(default)]
+    phase: Option<String>,
+    #[serde(default)]
+    statement_total: Option<i64>,
+    #[serde(default)]
+    statement_current: Option<i64>,
+    #[serde(default)]
+    statement_done: Option<i64>,
+    #[serde(default)]
+    success_count: i64,
+    #[serde(default)]
+    failed_count: i64,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "RawSqlFileTaskDto")]
 pub struct SqlFileTaskDto {
     pub id: i64,
     pub status: String,
@@ -412,7 +446,7 @@ pub struct SqlFileTaskDto {
     pub phase: Option<String>,
     #[serde(default)]
     pub statement_total: Option<i64>,
-    #[serde(default, alias = "statementDone")]
+    #[serde(default)]
     pub statement_current: i64,
     #[serde(default)]
     pub success_count: i64,
@@ -420,6 +454,21 @@ pub struct SqlFileTaskDto {
     pub failed_count: i64,
     #[serde(default)]
     pub message: Option<String>,
+}
+
+impl From<RawSqlFileTaskDto> for SqlFileTaskDto {
+    fn from(raw: RawSqlFileTaskDto) -> Self {
+        Self {
+            id: raw.id,
+            status: raw.status,
+            phase: raw.phase,
+            statement_total: raw.statement_total,
+            statement_current: raw.statement_current.or(raw.statement_done).unwrap_or(0),
+            success_count: raw.success_count,
+            failed_count: raw.failed_count,
+            message: raw.message,
+        }
+    }
 }
 
 impl SqlFileTaskDto {
@@ -431,16 +480,45 @@ impl SqlFileTaskDto {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawMetadataObjectItemDto {
+    #[serde(default)]
+    schema_name: Option<String>,
+    name: String,
+    #[serde(default, rename = "type")]
+    r#type: Option<String>,
+    #[serde(default)]
+    object_type: Option<String>,
+    #[serde(default)]
+    remarks: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "RawMetadataObjectItemDto")]
 pub struct MetadataObjectItemDto {
     #[serde(default)]
     pub schema_name: Option<String>,
     pub name: String,
-    #[serde(default, alias = "objectType")]
+    #[serde(default)]
     pub r#type: String,
     #[serde(default)]
     pub remarks: Option<String>,
+}
+
+impl From<RawMetadataObjectItemDto> for MetadataObjectItemDto {
+    fn from(raw: RawMetadataObjectItemDto) -> Self {
+        Self {
+            schema_name: raw.schema_name,
+            name: raw.name,
+            r#type: raw
+                .r#type
+                .filter(|s| !s.is_empty())
+                .or(raw.object_type)
+                .unwrap_or_default(),
+            remarks: raw.remarks,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -496,13 +574,33 @@ pub struct ObjectIndexDto {
     pub columns: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawObjectDetailDto {
+    #[serde(default)]
+    schema_name: Option<String>,
+    name: String,
+    #[serde(default)]
+    object_type: Option<String>,
+    #[serde(default, rename = "type")]
+    legacy_type: Option<String>,
+    #[serde(default)]
+    columns: Vec<ObjectColumnDto>,
+    #[serde(default)]
+    indexes: Vec<ObjectIndexDto>,
+    #[serde(default)]
+    primary_keys: Vec<String>,
+    #[serde(default)]
+    remarks: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "RawObjectDetailDto")]
 pub struct ObjectDetailDto {
     #[serde(default)]
     pub schema_name: Option<String>,
     pub name: String,
-    #[serde(default, alias = "type")]
+    #[serde(default)]
     pub object_type: String,
     #[serde(default)]
     pub columns: Vec<ObjectColumnDto>,
@@ -512,6 +610,24 @@ pub struct ObjectDetailDto {
     pub primary_keys: Vec<String>,
     #[serde(default)]
     pub remarks: Option<String>,
+}
+
+impl From<RawObjectDetailDto> for ObjectDetailDto {
+    fn from(raw: RawObjectDetailDto) -> Self {
+        Self {
+            schema_name: raw.schema_name,
+            name: raw.name,
+            object_type: raw
+                .object_type
+                .filter(|s| !s.is_empty())
+                .or(raw.legacy_type)
+                .unwrap_or_default(),
+            columns: raw.columns,
+            indexes: raw.indexes,
+            primary_keys: raw.primary_keys,
+            remarks: raw.remarks,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

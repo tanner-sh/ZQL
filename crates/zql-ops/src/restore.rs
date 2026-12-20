@@ -111,7 +111,12 @@ impl RestoreService {
 
         let mut warnings = Vec::new();
         let implicit_ddl = dialect.ddl_commits_implicitly();
-        if implicit_ddl {
+        if !dialect.supports_transactions() {
+            warnings.push(format!(
+                "{} 暂不支持跨语句手动事务：恢复过程将逐条执行，若中途失败或取消，已执行的建表与写入无法回滚。",
+                profile.db_type.label()
+            ));
+        } else if implicit_ddl {
             warnings.push(format!(
                 "{} 的 DDL 语句会隐式提交事务：若恢复中途失败或取消，已执行的结构变更无法回滚。",
                 profile.db_type.label()
@@ -268,7 +273,7 @@ impl RestoreService {
         }
 
         // Wrap in a transaction when the target dialect supports transactional DDL
-        let use_tx = !dialect.ddl_commits_implicitly();
+        let use_tx = dialect.supports_transactions() && !dialect.ddl_commits_implicitly();
         if use_tx {
             session.begin_transaction().await?;
         }

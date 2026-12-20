@@ -1600,3 +1600,67 @@ fn bug30_repl_statement_complete_and_readonly_detection() {
     assert!(!is_readonly_sql_statement("SELECT 1; DELETE FROM users"));
     assert!(!is_readonly_sql_statement("SELECT * FROM users FOR UPDATE"));
 }
+
+#[test]
+fn f05_object_detail_dto_accepts_both_object_type_and_legacy_type_fields() {
+    let payload = serde_json::json!({
+        "schemaName": "public",
+        "name": "users",
+        "objectType": "TABLE",
+        "type": "TABLE",
+        "columns": [
+            { "name": "id", "typeName": "integer", "nullable": false, "primaryKey": true }
+        ],
+        "indexes": [],
+        "primaryKeys": ["id"]
+    });
+    let dto: zql_cli::types::ObjectDetailDto = serde_json::from_value(payload).unwrap();
+    assert_eq!(dto.name, "users");
+    assert_eq!(dto.object_type, "TABLE");
+    assert_eq!(dto.columns.len(), 1);
+
+    // Fallback when only legacy `type` is present
+    let legacy: zql_cli::types::ObjectDetailDto =
+        serde_json::from_value(serde_json::json!({ "name": "v1", "type": "VIEW" })).unwrap();
+    assert_eq!(legacy.object_type, "VIEW");
+
+    // MetadataObjectItemDto tolerates both `type` and `objectType`
+    let item: zql_cli::types::MetadataObjectItemDto = serde_json::from_value(serde_json::json!({
+        "name": "users",
+        "type": "TABLE",
+        "objectType": "TABLE"
+    }))
+    .unwrap();
+    assert_eq!(item.r#type, "TABLE");
+}
+
+#[test]
+fn f09_sql_result_dto_preserves_explain_insights_and_omits_for_query() {
+    let explain_json = serde_json::json!({
+        "columns": [{ "key": "QUERY PLAN", "label": "QUERY PLAN" }],
+        "rows": [["Index Scan using users_pkey on users"]],
+        "affectedRows": 0,
+        "elapsedMs": 2,
+        "insights": [
+            { "severity": "info", "title": "主键索引命中", "detail": "使用 users_pkey" }
+        ]
+    });
+    let explain: zql_cli::types::SqlResultDto = serde_json::from_value(explain_json).unwrap();
+    let insights = explain.insights.as_ref().expect("explain insights must be preserved");
+    assert_eq!(insights.len(), 1);
+    assert_eq!(insights[0].title, "主键索引命中");
+    let serialized = serde_json::to_value(&explain).unwrap();
+    assert!(serialized.get("insights").is_some());
+
+    // Normal query without insights must not emit an `insights` key
+    let query_json = serde_json::json!({
+        "columns": [{ "key": "id", "label": "id" }],
+        "rows": [[1]],
+        "affectedRows": 0,
+        "elapsedMs": 1
+    });
+    let query: zql_cli::types::SqlResultDto = serde_json::from_value(query_json).unwrap();
+    assert!(query.insights.is_none());
+    let q_serialized = serde_json::to_value(&query).unwrap();
+    assert!(q_serialized.get("insights").is_none());
+}

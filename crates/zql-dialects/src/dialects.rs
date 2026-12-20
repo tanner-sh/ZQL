@@ -10,6 +10,8 @@ use std::sync::Arc;
 fn quote_sql_str_for(db_type: DbType, s: &str) -> String {
     if db_type.is_mysql_compatible() || db_type == DbType::ClickHouse {
         format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
+    } else if db_type == DbType::SqlServer && !s.is_ascii() {
+        format!("N'{}'", s.replace('\'', "''"))
     } else {
         format!("'{}'", s.replace('\'', "''"))
     }
@@ -406,6 +408,24 @@ fn mysql_script_literal(val: &CellValue) -> String {
         CellValue::Int(n) => n.to_string(),
         CellValue::Float(f) if f.is_finite() => f.to_string(),
         CellValue::Float(f) => format!("'{}'", f),
+    }
+}
+
+fn sqlserver_literal(val: &CellValue) -> String {
+    match val {
+        CellValue::Null => "NULL".into(),
+        CellValue::Bool(b) => if *b { "1" } else { "0" }.into(),
+        CellValue::Int(n) => n.to_string(),
+        CellValue::Float(f) if f.is_finite() => f.to_string(),
+        CellValue::Float(f) => format!("'{}'", f.to_string().replace('\'', "''")),
+        CellValue::String(s) => {
+            let escaped = s.replace('\'', "''");
+            if s.is_ascii() {
+                format!("'{escaped}'")
+            } else {
+                format!("N'{escaped}'")
+            }
+        }
     }
 }
 
@@ -1022,6 +1042,8 @@ impl DatabaseDialect for SqlServerDialect {
         }
     }
     fn cast_to_text(&self, expr: &str) -> String { format!("CAST({expr} AS NVARCHAR(MAX))") }
+    fn literal(&self, val: &CellValue) -> String { sqlserver_literal(val) }
+    fn script_literal(&self, val: &CellValue) -> String { sqlserver_literal(val) }
     fn script_statement_separator(&self) -> &'static str { "\nGO" }
     fn page_query(&self, base_sql: &str, limit: usize, offset: usize) -> String {
         let ordered = if has_top_level_order_by(base_sql) {
@@ -1128,6 +1150,8 @@ impl DatabaseDialect for ClickHouseDialect {
     fn cast_to_text(&self, expr: &str) -> String { format!("toString({expr})") }
     fn literal(&self, val: &CellValue) -> String { mysql_script_literal(val) }
     fn script_literal(&self, val: &CellValue) -> String { mysql_script_literal(val) }
+    fn ddl_commits_implicitly(&self) -> bool { true }
+    fn supports_transactions(&self) -> bool { false }
     fn capabilities(&self) -> DialectCapabilities {
         DialectCapabilities {
             table_browse: true,
@@ -1590,5 +1614,34 @@ mod tests {
             ch.literal(&CellValue::String(r"a\'b".into())),
             r"'a\\''b'"
         );
+    }
+
+    #[test]
+    fn f03_sqlserver_literals_prefix_unicode_strings_with_n() {
+        let mssql = SqlServerDialect;
+        assert_eq!(
+            mssql.script_literal(&CellValue::String("中文😀".into())),
+            "N'中文😀'"
+        );
+        assert_eq!(
+            mssql.literal(&CellValue::String("O'Reilly 你好".into())),
+            "N'O''Reilly 你好'"
+        );
+        assert_eq!(
+            mssql.script_literal(&CellValue::String("1.50".into())),
+            "'1.50'"
+        );
+        assert_eq!(
+            mssql.script_literal(&CellValue::String("plain ascii".into())),
+            "'plain ascii'"
+        );
+    }
+
+    #[test]
+    fn f06_clickhouse_declares_no_manual_transactions_and_implicit_ddl() {
+        let ch = ClickHouseDialect;
+        assert!(!ch.supports_transactions());
+        assert!(ch.ddl_commits_implicitly());
+        assert!(PostgreSqlDialect.supports_transactions());
     }
 }

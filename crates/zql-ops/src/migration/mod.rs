@@ -11,7 +11,7 @@ pub use submit::MigrationTask;
 
 use crate::coordinator::{BackgroundTaskCoordinator, OperationKind};
 use crate::storage::BackupStorageRegistry;
-use chrono::Utc;
+use chrono::{TimeZone, Utc};
 use futures::stream::{self, StreamExt};
 use zql_core::schema_export_order::{ExportOrderEdge, ExportOrderNode, order_schema_export};
 use zql_core::{
@@ -2168,6 +2168,7 @@ async fn copy_table_direct(
         .iter()
         .map(|c| c.target_column.clone())
         .collect();
+    let target_col_kinds = target_column_canonical_kinds(tbl);
     let col_hints: Vec<Option<&ColumnInfo>> = tbl
         .column_mappings
         .iter()
@@ -2217,6 +2218,7 @@ async fn copy_table_direct(
             target_schema,
             &tbl.target_name,
             &target_cols,
+            &target_col_kinds,
             &cells_rows,
             options.production_confirmed,
             cancel,
@@ -2261,6 +2263,7 @@ async fn import_table_from_artifact(
         .iter()
         .map(|c| c.target_column.clone())
         .collect();
+    let target_col_kinds = target_column_canonical_kinds(tbl);
 
     let mut total_rows = 0u64;
     let mut total_bytes = 0u64;
@@ -2279,6 +2282,7 @@ async fn import_table_from_artifact(
             target_schema,
             &tbl.target_name,
             &target_cols,
+            &target_col_kinds,
             &rows,
             options.production_confirmed,
             cancel,
@@ -2303,6 +2307,7 @@ async fn write_rows_lob_batched(
     target_schema: Option<&str>,
     target_table: &str,
     target_cols: &[String],
+    target_col_kinds: &[CanonicalTypeKind],
     rows: &[Vec<ZqlbCell>],
     production_confirmed: bool,
     cancel: &CancellationToken,
@@ -2341,6 +2346,7 @@ async fn write_rows_lob_batched(
                 target_db_type,
                 &qualified,
                 &cols_clause,
+                target_col_kinds,
                 &batch,
                 production_confirmed,
                 cancel,
@@ -2363,6 +2369,7 @@ async fn write_rows_lob_batched(
             target_db_type,
             &qualified,
             &cols_clause,
+            target_col_kinds,
             &batch,
             production_confirmed,
             cancel,
@@ -2383,6 +2390,7 @@ async fn flush_insert_batch(
     target_db_type: DbType,
     qualified_table: &str,
     cols_clause: &str,
+    target_col_kinds: &[CanonicalTypeKind],
     batch: &[&[ZqlbCell]],
     _production_confirmed: bool,
     _cancel: &CancellationToken,
@@ -2390,8 +2398,9 @@ async fn flush_insert_batch(
     let mut tuples = Vec::with_capacity(batch.len());
     for row in batch {
         let mut vals = Vec::with_capacity(row.len());
-        for c in *row {
-            vals.push(format_cell_sql_literal(c, dialect, target_db_type)?);
+        for (col_idx, c) in row.iter().enumerate() {
+            let target_kind = target_col_kinds.get(col_idx).copied();
+            vals.push(format_cell_sql_literal(c, target_kind, dialect, target_db_type)?);
         }
         tuples.push(format!("({})", vals.join(", ")));
     }
@@ -2454,11 +2463,49 @@ pub fn is_valid_sql_decimal(raw: &str) -> bool {
     i == bytes.len()
 }
 
+fn target_column_canonical_kinds(tbl: &TableAssessment) -> Vec<CanonicalTypeKind> {
+    tbl.column_mappings
+        .iter()
+        .map(|m| {
+            let mapped = normalize_type(&m.target_type).kind;
+            if mapped == CanonicalTypeKind::Unknown {
+                m.canonical_kind
+            } else {
+                mapped
+            }
+        })
+        .collect()
+}
+
+fn format_bool_literal(b: bool, target: DbType) -> String {
+    match target {
+        DbType::PostgreSql | DbType::H2 => if b { "TRUE" } else { "FALSE" }.to_string(),
+        _ => if b { "1" } else { "0" }.to_string(),
+    }
+}
+
 fn format_cell_sql_literal(
     cell: &ZqlbCell,
+    target_kind: Option<CanonicalTypeKind>,
     dialect: &dyn zql_dialects::DatabaseDialect,
     target: DbType,
 ) -> ZqlResult<String> {
+    if target_kind == Some(CanonicalTypeKind::Boolean) {
+        match cell {
+            ZqlbCell::Null => return Ok("NULL".to_string()),
+            ZqlbCell::Bool(b) => return Ok(format_bool_literal(*b, target)),
+            ZqlbCell::Int64(v) => return Ok(format_bool_literal(*v != 0, target)),
+            ZqlbCell::String(s) => {
+                let low = s.trim().to_ascii_lowercase();
+                if matches!(low.as_str(), "1" | "true" | "t" | "yes") {
+                    return Ok(format_bool_literal(true, target));
+                } else if matches!(low.as_str(), "0" | "false" | "f" | "no") {
+                    return Ok(format_bool_literal(false, target));
+                }
+            }
+            _ => {}
+        }
+    }
     match cell {
         ZqlbCell::Null => Ok("NULL".to_string()),
         ZqlbCell::Int64(v) => Ok(dialect.script_literal(&CellValue::Int(*v))),
@@ -2478,10 +2525,7 @@ fn format_cell_sql_literal(
             }
             Ok(trimmed.to_string())
         }
-        ZqlbCell::Bool(b) => match target {
-            DbType::PostgreSql => Ok(if *b { "TRUE" } else { "FALSE" }.to_string()),
-            _ => Ok(if *b { "1" } else { "0" }.to_string()),
-        },
+        ZqlbCell::Bool(b) => Ok(format_bool_literal(*b, target)),
         ZqlbCell::String(s)
         | ZqlbCell::Date(s)
         | ZqlbCell::Time(s)
@@ -2597,12 +2641,144 @@ fn hash_canonical_cell(h: &mut Sha256, cell: &CellValue) {
                 h.update(b"\x01");
                 h.update(canonical_decimal_str(trimmed).as_bytes());
                 h.update(b"\x1f");
+            } else if let Some(canonical_ts) = canonical_temporal_str(trimmed) {
+                h.update(b"\x03");
+                h.update(canonical_ts.as_bytes());
+                h.update(b"\x1f");
             } else {
                 h.update(b"\x02");
                 h.update(s.as_bytes());
                 h.update(b"\x1f");
             }
         }
+    }
+}
+
+/// Normalize cross-dialect SQL timestamp and time strings for L3_FULL_HASH comparison:
+/// - `2026-02-03 04:05:06.000` == `2026-02-03 04:05:06` == `2026-02-03T04:05:06.000000`
+/// - `2026-02-03 04:05:06.120` == `2026-02-03 04:05:06.12`
+/// - `04:05:06.000` == `04:05:06`
+/// - Offset timestamps (`Z`, `+00:00`, `+08:00`) are normalized to UTC with trimmed fractional zeros.
+fn canonical_temporal_str(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    // 1. Time-only: HH:MM:SS(.frac)?
+    if bytes.len() >= 8
+        && bytes[2] == b':'
+        && bytes[5] == b':'
+        && bytes[0].is_ascii_digit()
+        && bytes[1].is_ascii_digit()
+        && bytes[3].is_ascii_digit()
+        && bytes[4].is_ascii_digit()
+        && bytes[6].is_ascii_digit()
+        && bytes[7].is_ascii_digit()
+    {
+        let h: u32 = raw[0..2].parse().ok()?;
+        let m: u32 = raw[3..5].parse().ok()?;
+        let s: u32 = raw[6..8].parse().ok()?;
+        if h > 23 || m > 59 || s > 60 {
+            return None;
+        }
+        let rest = &raw[8..];
+        if rest.is_empty() {
+            return Some(raw.to_string());
+        }
+        let frac = rest.strip_prefix('.')?;
+        if frac.is_empty() || frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let frac_trimmed = frac.trim_end_matches('0');
+        return if frac_trimmed.is_empty() {
+            Some(raw[0..8].to_string())
+        } else {
+            Some(format!("{}.{}", &raw[0..8], frac_trimmed))
+        };
+    }
+
+    // 2. Date + Time (+ optional .frac + optional tz): YYYY-MM-DD[ Tt]HH:MM:SS...
+    if bytes.len() < 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b' ' | b'T' | b't')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i32 = raw[0..4].parse().ok()?;
+    let month: u32 = raw[5..7].parse().ok()?;
+    let day: u32 = raw[8..10].parse().ok()?;
+    let hour: u32 = raw[11..13].parse().ok()?;
+    let min: u32 = raw[14..16].parse().ok()?;
+    let sec: u32 = raw[17..19].parse().ok()?;
+    let date = chrono::NaiveDate::from_ymd_opt(year, month, day)?;
+    let _ = chrono::NaiveTime::from_hms_opt(hour, min, sec)?;
+
+    let mut rest = &raw[19..];
+    let mut frac_trimmed = "";
+    let mut nanos: u32 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if frac_len == 0 || frac_len > 9 {
+            return None;
+        }
+        let frac = &after_dot[..frac_len];
+        frac_trimmed = frac.trim_end_matches('0');
+        let padded = format!("{frac:0<9}");
+        nanos = padded.parse::<u32>().ok()?;
+        rest = &after_dot[frac_len..];
+    }
+
+    if rest.is_empty() {
+        let base = format!("{} {}", &raw[0..10], &raw[11..19]);
+        return if frac_trimmed.is_empty() {
+            Some(base)
+        } else {
+            Some(format!("{base}.{frac_trimmed}"))
+        };
+    }
+
+    // Parse explicit timezone suffix: Z / z / ±HH / ±HHMM / ±HH:MM
+    let offset_secs: i32 = if rest.eq_ignore_ascii_case("z") {
+        0
+    } else {
+        let sign = match rest.as_bytes().first().copied() {
+            Some(b'+') => 1,
+            Some(b'-') => -1,
+            _ => return None,
+        };
+        let tz_body = &rest[1..];
+        let (tz_h, tz_m): (i32, i32) = if tz_body.len() == 2 && tz_body.bytes().all(|b| b.is_ascii_digit()) {
+            (tz_body.parse().ok()?, 0)
+        } else if tz_body.len() == 4 && tz_body.bytes().all(|b| b.is_ascii_digit()) {
+            (tz_body[0..2].parse().ok()?, tz_body[2..4].parse().ok()?)
+        } else if tz_body.len() == 5
+            && tz_body.as_bytes()[2] == b':'
+            && tz_body[0..2].bytes().all(|b| b.is_ascii_digit())
+            && tz_body[3..5].bytes().all(|b| b.is_ascii_digit())
+        {
+            (tz_body[0..2].parse().ok()?, tz_body[3..5].parse().ok()?)
+        } else {
+            return None;
+        };
+        if tz_h > 23 || tz_m > 59 {
+            return None;
+        }
+        sign * (tz_h * 3600 + tz_m * 60)
+    };
+
+    let offset = chrono::FixedOffset::east_opt(offset_secs)?;
+    let ndt = date.and_time(chrono::NaiveTime::from_hms_nano_opt(hour, min, sec, nanos)?);
+    let utc = offset.from_local_datetime(&ndt).single()?.with_timezone(&Utc);
+    let base = utc.format("%Y-%m-%d %H:%M:%S").to_string();
+    let utc_nanos = utc.timestamp_subsec_nanos();
+    if utc_nanos == 0 {
+        Some(format!("{base}Z"))
+    } else {
+        let f = format!("{utc_nanos:09}");
+        Some(format!("{base}.{}Z", f.trim_end_matches('0')))
     }
 }
 
@@ -2825,4 +3001,118 @@ fn io_err(err: std::io::Error) -> ZqlError {
         ErrorCode::InternalError,
         format!("迁移文件 I/O 错误: {err}"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zql_dialects::DialectRegistry;
+
+    #[test]
+    fn f04_formats_mysql_tinyint1_boolean_for_postgresql_and_mysql() {
+        let reg = DialectRegistry::new();
+        let pg = reg.dialect_for(DbType::PostgreSql, "");
+        let mysql = reg.dialect_for(DbType::MySql, "");
+
+        // Source column TINYINT(1) read as Int(1)/Int(0) -> ZqlbCell::Bool
+        let col_hint = ColumnInfo {
+            name: "active".into(),
+            type_name: "tinyint(1)".into(),
+            column_size: None,
+            decimal_digits: None,
+            nullable: false,
+            default_value: None,
+            primary_key: false,
+            auto_increment: false,
+            remarks: None,
+            extra: None,
+        };
+        assert_eq!(
+            ZqlbCell::from_cell_value(&CellValue::Int(1), Some(&col_hint)),
+            ZqlbCell::Bool(true)
+        );
+        assert_eq!(
+            ZqlbCell::from_cell_value(&CellValue::Int(0), Some(&col_hint)),
+            ZqlbCell::Bool(false)
+        );
+
+        // Even legacy ZqlbCell::Int64(1/0) converts to TRUE/FALSE when target column is Boolean on PG
+        assert_eq!(
+            format_cell_sql_literal(
+                &ZqlbCell::Int64(1),
+                Some(CanonicalTypeKind::Boolean),
+                pg.as_ref(),
+                DbType::PostgreSql,
+            )
+            .unwrap(),
+            "TRUE"
+        );
+        assert_eq!(
+            format_cell_sql_literal(
+                &ZqlbCell::Int64(0),
+                Some(CanonicalTypeKind::Boolean),
+                pg.as_ref(),
+                DbType::PostgreSql,
+            )
+            .unwrap(),
+            "FALSE"
+        );
+        // Non-boolean Int64 remains numeric on PG
+        assert_eq!(
+            format_cell_sql_literal(
+                &ZqlbCell::Int64(1),
+                Some(CanonicalTypeKind::Int),
+                pg.as_ref(),
+                DbType::PostgreSql,
+            )
+            .unwrap(),
+            "1"
+        );
+        // Target MySQL still receives 1/0
+        assert_eq!(
+            format_cell_sql_literal(
+                &ZqlbCell::Bool(true),
+                Some(CanonicalTypeKind::Boolean),
+                mysql.as_ref(),
+                DbType::MySql,
+            )
+            .unwrap(),
+            "1"
+        );
+    }
+
+    #[test]
+    fn f07_l3_digest_normalizes_temporal_fractional_zeros_and_iso_t() {
+        let mysql_rows = vec![vec![
+            CellValue::Int(1),
+            CellValue::String("2026-02-03 04:05:06.000".into()),
+            CellValue::String("2026-02-03 04:05:06.120".into()),
+            CellValue::String("04:05:06.000".into()),
+            CellValue::String("2026-02-03T12:05:06.000+08:00".into()),
+        ]];
+        let pg_rows = vec![vec![
+            CellValue::Int(1),
+            CellValue::String("2026-02-03 04:05:06".into()),
+            CellValue::String("2026-02-03T04:05:06.12".into()),
+            CellValue::String("04:05:06".into()),
+            CellValue::String("2026-02-03 04:05:06Z".into()),
+        ]];
+        assert_eq!(
+            accumulate_rows_digest(&mysql_rows),
+            accumulate_rows_digest(&pg_rows)
+        );
+
+        // Distinct non-zero milliseconds must still produce distinct digests
+        let diff_rows = vec![vec![
+            CellValue::Int(1),
+            CellValue::String("2026-02-03 04:05:06.123".into()),
+            CellValue::String("2026-02-03 04:05:06.12".into()),
+            CellValue::String("04:05:06".into()),
+            CellValue::String("2026-02-03 04:05:06Z".into()),
+        ]];
+        assert_ne!(
+            accumulate_rows_digest(&mysql_rows),
+            accumulate_rows_digest(&diff_rows)
+        );
+    }
 }

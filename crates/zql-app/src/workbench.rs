@@ -370,6 +370,7 @@ impl WorkbenchRootView {
             app_state.update(cx, |state, cx| match res {
                 Ok(Ok((schemas, active_schema, raw_objects))) => {
                     let mut cat = SchemaCatalog {
+                        active_schema: active_schema.clone(),
                         schemas,
                         loading: false,
                         error: None,

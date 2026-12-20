@@ -620,6 +620,24 @@ pub fn render_sql_result(ctx: &CommandContext, result: &SqlResultDto) {
         .collect();
     println!("{}", format_tabular(ctx.format, &headers, &result.rows, None));
 
+    if ctx.format == OutputFormat::Table
+        && let Some(insights) = result.insights.as_ref().filter(|v| !v.is_empty())
+    {
+        println!("\nInsights:");
+        for ins in insights {
+            let sev = if ins.severity.is_empty() {
+                "INFO".to_string()
+            } else {
+                ins.severity.to_ascii_uppercase()
+            };
+            if ins.detail.is_empty() {
+                println!("  [{sev}] {}", ins.title);
+            } else {
+                println!("  [{sev}] {}: {}", ins.title, ins.detail);
+            }
+        }
+    }
+
     if result.is_truncated() && !ctx.quiet {
         eprintln!("Warning: query result was truncated.");
     }

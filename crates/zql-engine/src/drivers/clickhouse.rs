@@ -502,7 +502,13 @@ impl DbSession for ClickHouseSession {
     async fn inspect_ddl(&self, namespace: Option<&str>, object_name: &str) -> ZqlResult<Option<String>> {
         let db = namespace.unwrap_or(&self.current_db()).replace('`', "``");
         let tbl = object_name.replace('`', "``");
-        let body = self.post_sql(&format!("SHOW CREATE TABLE `{db}`.`{tbl}`"), 15, CancellationToken::new()).await?;
+        let body = self
+            .post_sql(
+                &format!("SHOW CREATE TABLE `{db}`.`{tbl}` FORMAT TabSeparatedRaw"),
+                15,
+                CancellationToken::new(),
+            )
+            .await?;
         Ok(Some(body.trim().to_string()))
     }
 }

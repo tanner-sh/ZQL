@@ -203,6 +203,10 @@ pub trait DatabaseDialect: Send + Sync {
         false
     }
 
+    fn supports_transactions(&self) -> bool {
+        true
+    }
+
     fn create_table_sql(
         &self,
         ns: Option<&str>,

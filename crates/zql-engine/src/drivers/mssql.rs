@@ -191,6 +191,135 @@ fn mssql_err(e: tiberius::error::Error) -> ZqlError {
     ZqlError::bad_request(format!("SQL Server 执行失败：{e}"))
 }
 
+/// Detect T-SQL DDL statements that SQL Server requires to be the first statement of a batch
+/// (e.g., `CREATE [OR ALTER] VIEW/PROCEDURE/FUNCTION/TRIGGER`, `ALTER VIEW/...`, `CREATE SCHEMA`).
+/// Executing these via `tiberius::Query::execute` (`sp_executesql` RPC) fails with syntax error 156;
+/// sending them via `simple_query` (`TDS SQLBatch`) succeeds cleanly.
+fn is_mssql_batch_first_ddl(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut words: Vec<String> = Vec::with_capacity(4);
+
+    while i < len && words.len() < 4 {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            words.push(sql[start..i].to_ascii_uppercase());
+            continue;
+        }
+        break;
+    }
+
+    let is_prog_obj = |w: &str| {
+        matches!(
+            w,
+            "VIEW" | "PROCEDURE" | "PROC" | "FUNCTION" | "TRIGGER"
+        )
+    };
+    match words.as_slice() {
+        [w0, w1, ..] if w0 == "CREATE" && (is_prog_obj(w1) || w1 == "SCHEMA") => true,
+        [w0, w1, ..] if w0 == "ALTER" && is_prog_obj(w1) => true,
+        [w0, w1, w2, w3, ..]
+            if w0 == "CREATE" && w1 == "OR" && w2 == "ALTER" && is_prog_obj(w3) =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Format SQL Server `sys.columns` metadata into full DDL type strings plus `column_size`
+/// and `decimal_digits` so object details and synthesized logical backups remain lossless.
+fn format_mssql_column_type(
+    base_type: &str,
+    max_length: Option<i64>,
+    precision: Option<i64>,
+    scale: Option<i64>,
+    is_user_defined: bool,
+) -> (String, Option<i32>, Option<i32>) {
+    if is_user_defined {
+        return (base_type.to_string(), None, None);
+    }
+    let lower = base_type.to_ascii_lowercase();
+    match lower.as_str() {
+        "nvarchar" | "nchar" => match max_length {
+            Some(-1) => (format!("{base_type}(max)"), Some(-1), None),
+            Some(ml) if ml > 0 => {
+                let chars = (ml / 2).max(1) as i32;
+                (format!("{base_type}({chars})"), Some(chars), None)
+            }
+            _ => (base_type.to_string(), None, None),
+        },
+        "varchar" | "char" | "varbinary" | "binary" => match max_length {
+            Some(-1) => (format!("{base_type}(max)"), Some(-1), None),
+            Some(ml) if ml > 0 => {
+                let len = ml as i32;
+                (format!("{base_type}({len})"), Some(len), None)
+            }
+            _ => (base_type.to_string(), None, None),
+        },
+        "decimal" | "numeric" => match precision.filter(|&p| p > 0) {
+            Some(p) => {
+                let p_i32 = p as i32;
+                let s_i32 = scale.unwrap_or(0).max(0) as i32;
+                (
+                    format!("{base_type}({p_i32},{s_i32})"),
+                    Some(p_i32),
+                    Some(s_i32),
+                )
+            }
+            None => (base_type.to_string(), None, None),
+        },
+        "datetime2" | "datetimeoffset" | "time" => match scale.filter(|&s| (0..=7).contains(&s)) {
+            Some(s) => {
+                let s_i32 = s as i32;
+                (format!("{base_type}({s_i32})"), None, Some(s_i32))
+            }
+            None => (base_type.to_string(), None, None),
+        },
+        "float" => match precision.filter(|&p| p > 0) {
+            Some(p) if p != 53 => (format!("{base_type}({p})"), Some(p as i32), None),
+            Some(p) => (base_type.to_string(), Some(p as i32), None),
+            None => (base_type.to_string(), None, None),
+        },
+        _ => (base_type.to_string(), None, None),
+    }
+}
+
+fn cell_as_i64(cell: Option<&CellValue>) -> Option<i64> {
+    match cell {
+        Some(CellValue::Int(n)) => Some(*n),
+        Some(CellValue::String(s)) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
 fn from_tds_col(data: &ColumnData<'_>) -> CellValue {
     match data {
         ColumnData::Bit(Some(b)) => CellValue::Bool(*b),
@@ -449,7 +578,12 @@ impl DbSession for MsSqlSession {
             translate_question_marks_to_mssql(sql)
         };
         let mut client = self.client.lock().await;
+        let use_simple_batch = params.is_empty() && is_mssql_batch_first_ddl(&translated);
         let fut = async {
+            if use_simple_batch {
+                client.simple_query(&translated).await?.into_results().await?;
+                return Ok::<i64, tiberius::error::Error>(0);
+            }
             let mut q = Query::new(&translated);
             for p in params {
                 match p {
@@ -590,7 +724,8 @@ impl DbSession for MsSqlSession {
 
         let res = self
             .execute_query(
-                "SELECT c.name, ty.name, c.is_nullable, c.is_identity, dc.definition \
+                "SELECT c.name, ty.name, c.max_length, c.precision, c.scale, ty.is_user_defined, \
+                 c.is_nullable, c.is_identity, dc.definition \
                  FROM sys.columns c \
                  JOIN sys.types ty ON ty.user_type_id = c.user_type_id \
                  JOIN sys.objects o ON o.object_id = c.object_id \
@@ -609,15 +744,27 @@ impl DbSession for MsSqlSession {
             .filter_map(|r| {
                 let name = r.first()?.as_display_string();
                 let is_pk = pk_set.contains(&name.to_lowercase());
+                let base_type = r.get(1)?.as_display_string();
+                let max_length = cell_as_i64(r.get(2));
+                let precision = cell_as_i64(r.get(3));
+                let scale = cell_as_i64(r.get(4));
+                let is_user_defined = matches!(r.get(5), Some(CellValue::Bool(true) | CellValue::Int(1)));
+                let (type_name, column_size, decimal_digits) = format_mssql_column_type(
+                    &base_type,
+                    max_length,
+                    precision,
+                    scale,
+                    is_user_defined,
+                );
                 Some(ColumnInfo {
                     name,
-                    type_name: r.get(1)?.as_display_string(),
-                    column_size: None,
-                    decimal_digits: None,
-                    nullable: matches!(r.get(2), Some(CellValue::Bool(true))),
-                    default_value: r.get(4).filter(|v| !v.is_null()).map(|v| v.as_display_string()),
+                    type_name,
+                    column_size,
+                    decimal_digits,
+                    nullable: matches!(r.get(6), Some(CellValue::Bool(true) | CellValue::Int(1))),
+                    default_value: r.get(8).filter(|v| !v.is_null()).map(|v| v.as_display_string()),
                     primary_key: is_pk,
-                    auto_increment: matches!(r.get(3), Some(CellValue::Bool(true))),
+                    auto_increment: matches!(r.get(7), Some(CellValue::Bool(true) | CellValue::Int(1))),
                     remarks: None,
                     extra: None,
                 })
@@ -800,5 +947,53 @@ mod tests {
         // Explicit None returns Null
         assert_eq!(from_tds_col(&ColumnData::Date(None)), CellValue::Null);
         assert_eq!(from_tds_col(&ColumnData::DateTime2(None)), CellValue::Null);
+    }
+
+    #[test]
+    fn f01_detects_mssql_batch_first_ddl_with_leading_comments() {
+        assert!(is_mssql_batch_first_ddl("CREATE VIEW dbo.v_test AS SELECT 1"));
+        assert!(is_mssql_batch_first_ddl("/* comment */\n-- header\nCREATE OR ALTER PROCEDURE dbo.p_test AS BEGIN SELECT 1 END"));
+        assert!(is_mssql_batch_first_ddl("CREATE FUNCTION dbo.fn_add(@a INT) RETURNS INT AS BEGIN RETURN @a + 1 END"));
+        assert!(is_mssql_batch_first_ddl("ALTER TRIGGER dbo.tr_u ON dbo.users AFTER INSERT AS BEGIN SELECT 1 END"));
+        assert!(is_mssql_batch_first_ddl("CREATE SCHEMA reporting"));
+        assert!(!is_mssql_batch_first_ddl("CREATE TABLE dbo.t (id INT)"));
+        assert!(!is_mssql_batch_first_ddl("INSERT INTO dbo.t VALUES (1)"));
+        assert!(!is_mssql_batch_first_ddl("UPDATE dbo.t SET x = 1 WHERE id = 1"));
+    }
+
+    #[test]
+    fn f02_formats_mssql_column_type_with_length_precision_and_scale() {
+        assert_eq!(
+            format_mssql_column_type("nvarchar", Some(200), Some(0), Some(0), false),
+            ("nvarchar(100)".into(), Some(100), None)
+        );
+        assert_eq!(
+            format_mssql_column_type("nvarchar", Some(-1), Some(0), Some(0), false),
+            ("nvarchar(max)".into(), Some(-1), None)
+        );
+        assert_eq!(
+            format_mssql_column_type("varchar", Some(64), Some(0), Some(0), false),
+            ("varchar(64)".into(), Some(64), None)
+        );
+        assert_eq!(
+            format_mssql_column_type("varbinary", Some(-1), Some(0), Some(0), false),
+            ("varbinary(max)".into(), Some(-1), None)
+        );
+        assert_eq!(
+            format_mssql_column_type("decimal", Some(9), Some(10), Some(2), false),
+            ("decimal(10,2)".into(), Some(10), Some(2))
+        );
+        assert_eq!(
+            format_mssql_column_type("datetime2", Some(8), Some(27), Some(3), false),
+            ("datetime2(3)".into(), None, Some(3))
+        );
+        assert_eq!(
+            format_mssql_column_type("int", Some(4), Some(10), Some(0), false),
+            ("int".into(), None, None)
+        );
+        assert_eq!(
+            format_mssql_column_type("my_udt", Some(100), Some(0), Some(0), true),
+            ("my_udt".into(), None, None)
+        );
     }
 }

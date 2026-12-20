@@ -15,7 +15,7 @@ use gpui_kit::{
     },
     div, px,
 };
-use zql_core::{ExportFormat, ImportConflictMode, StatusKind, WorkspaceStatus};
+use zql_core::{DbType, ExportFormat, ImportConflictMode, StatusKind, WorkspaceStatus};
 use zql_engine::TableRelationsView;
 use zql_ops::{
     AppServices, DataDiffRequest, DataDiffResponse, DataSearchRequest, DataSearchResponse,
@@ -350,6 +350,47 @@ impl Render for SchemaDiffPanelView {
 // 2. Schema Snapshots & Drift Panel (`ManagementSection::SchemaSnapshots`)
 // ---------------------------------------------------------------------------
 
+pub fn infer_default_snapshot_schema(state: &AppState) -> String {
+    if let Some(sc) = state
+        .explorer_schema
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return sc.to_string();
+    }
+    if let Some(sc) = state
+        .active_catalog()
+        .and_then(|c| {
+            c.active_schema
+                .as_deref()
+                .or_else(|| c.schemas.first().map(String::as_str))
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return sc.to_string();
+    }
+    if let Some(conn) = state.active_connection() {
+        if let Some(sc) = conn
+            .default_schema
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return sc.to_string();
+        }
+        return match conn.db_type {
+            DbType::Sqlite => "main".to_string(),
+            DbType::SqlServer => "dbo".to_string(),
+            DbType::PostgreSql => "public".to_string(),
+            DbType::ClickHouse => "default".to_string(),
+            _ => String::new(),
+        };
+    }
+    String::new()
+}
+
 pub struct SchemaSnapshotsPanelView {
     services: Arc<AppServices>,
     app_state: Entity<AppState>,
@@ -357,6 +398,8 @@ pub struct SchemaSnapshotsPanelView {
     label_input: Entity<InputState>,
     cron_input: Entity<InputState>,
     keep_input: Entity<InputState>,
+    last_connection_id: Option<i64>,
+    last_auto_schema: String,
     snapshots: Vec<SchemaSnapshotRecord>,
     targets: Vec<SchemaSnapshotTargetRecord>,
     drift: Option<SchemaDriftResponse>,
@@ -372,19 +415,24 @@ impl SchemaSnapshotsPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let default_sc = app_state
-            .read(cx)
-            .explorer_schema
-            .clone()
-            .unwrap_or_else(|| "public".into());
+        let (last_connection_id, default_sc) = {
+            let state = app_state.read(cx);
+            (state.active_connection_id, infer_default_snapshot_schema(state))
+        };
         let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
         let mut view = Self {
             services,
             app_state,
-            schema_input: cx.new(|cx| InputState::new(window, cx).placeholder("Schema 名称").default_value(default_sc)),
+            schema_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Schema / 数据库名称")
+                    .default_value(default_sc.clone())
+            }),
             label_input: cx.new(|cx| InputState::new(window, cx).placeholder("快照标签（可选，如 v1.2 发布前）")),
             cron_input: cx.new(|cx| InputState::new(window, cx).placeholder("定时 Cron").default_value("0 3 * * *")),
             keep_input: cx.new(|cx| InputState::new(window, cx).placeholder("保留份数").default_value("30")),
+            last_connection_id,
+            last_auto_schema: default_sc,
             snapshots: Vec::new(),
             targets: Vec::new(),
             drift: None,
@@ -508,8 +556,29 @@ impl SchemaSnapshotsPanelView {
 }
 
 impl Render for SchemaSnapshotsPanelView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = self.app_state.read(cx).tokens();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (tokens, cid, inferred) = {
+            let state = self.app_state.read(cx);
+            (
+                state.tokens(),
+                state.active_connection_id,
+                infer_default_snapshot_schema(state),
+            )
+        };
+        let conn_changed = cid != self.last_connection_id;
+        if conn_changed || (!inferred.is_empty() && inferred != self.last_auto_schema) {
+            let cur = self.schema_input.read(cx).value().trim().to_string();
+            if conn_changed || cur.is_empty() || cur == self.last_auto_schema {
+                let next_val = inferred.clone();
+                self.schema_input
+                    .update(cx, |st, cx| st.set_value(next_val, window, cx));
+            }
+            self.last_connection_id = cid;
+            self.last_auto_schema = inferred;
+            if conn_changed {
+                self.reload(cx);
+            }
+        }
         div()
             .id("snap-scroll")
             .size_full()
@@ -2533,3 +2602,59 @@ trait DataWhenExt: Sized {
 
 impl DataWhenExt for gpui_kit::Div {}
 impl DataWhenExt for Button {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zql_core::{ConnectionProfile, Environment, SshTunnelSummary};
+
+    fn conn(id: i64, db_type: DbType, default_schema: Option<&str>) -> ConnectionProfile {
+        ConnectionProfile {
+            id,
+            name: format!("c-{id}"),
+            db_type,
+            jdbc_url: "jdbc:sqlite::memory:".into(),
+            username: String::new(),
+            environment: Environment::Dev,
+            readonly: false,
+            driver_mode: zql_core::DriverMode::Auto,
+            group_name: None,
+            tags: vec![],
+            default_schema: default_schema.map(Into::into),
+            init_sql: None,
+            description: None,
+            ssh: SshTunnelSummary::default(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn f12_infers_default_snapshot_schema_without_hardcoding_public() {
+        let mut state = AppState::new(None);
+        state.connections = vec![
+            conn(1, DbType::Sqlite, None),
+            conn(2, DbType::SqlServer, None),
+            conn(3, DbType::MySql, Some("shop")),
+            conn(4, DbType::PostgreSql, None),
+        ];
+
+        // SQLite with unloaded explorer catalog -> "main", not "public"
+        state.active_connection_id = Some(1);
+        assert_eq!(infer_default_snapshot_schema(&state), "main");
+
+        // SQL Server with unloaded catalog -> "dbo"
+        state.active_connection_id = Some(2);
+        assert_eq!(infer_default_snapshot_schema(&state), "dbo");
+
+        // Connection default_schema takes precedence over dialect fallback
+        state.active_connection_id = Some(3);
+        assert_eq!(infer_default_snapshot_schema(&state), "shop");
+
+        // Explicit explorer_schema takes highest precedence
+        state.active_connection_id = Some(4);
+        assert_eq!(infer_default_snapshot_schema(&state), "public");
+        state.explorer_schema = Some("analytics".into());
+        assert_eq!(infer_default_snapshot_schema(&state), "analytics");
+    }
+}

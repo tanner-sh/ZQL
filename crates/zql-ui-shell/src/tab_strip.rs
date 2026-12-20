@@ -23,6 +23,10 @@ use zql_core::Environment;
 pub struct DocumentTabStripView {
     app_state: Entity<AppState>,
     scroll_handle: ScrollHandle,
+    last_scrolled_active_tab: Option<DocumentTabId>,
+    last_tab_count: usize,
+    pending_scroll_ix: Option<usize>,
+    scroll_retry_frames: u8,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -32,6 +36,10 @@ impl DocumentTabStripView {
         Self {
             app_state,
             scroll_handle: ScrollHandle::new(),
+            last_scrolled_active_tab: None,
+            last_tab_count: 0,
+            pending_scroll_ix: None,
+            scroll_retry_frames: 0,
             _subscriptions: vec![obs],
         }
     }
@@ -77,7 +85,7 @@ impl DocumentTabStripView {
 }
 
 impl Render for DocumentTabStripView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (tokens, tabs, active_id, multi_conn, closed_tabs, active_conn_id, conn_map) = {
             let state = self.app_state.read(cx);
             let conn_map = state
@@ -95,6 +103,32 @@ impl Render for DocumentTabStripView {
                 conn_map,
             )
         };
+
+        // Ensure the active tab is scrolled into view on restore, activation, or tab list changes.
+        let active_ix = active_id
+            .as_ref()
+            .and_then(|aid| tabs.iter().position(|t| &t.id == aid));
+        if active_id != self.last_scrolled_active_tab || tabs.len() != self.last_tab_count {
+            self.last_scrolled_active_tab = active_id.clone();
+            self.last_tab_count = tabs.len();
+            self.pending_scroll_ix = active_ix;
+            self.scroll_retry_frames = 0;
+        }
+        if let Some(ix) = self.pending_scroll_ix {
+            self.scroll_handle.scroll_to_item(ix);
+            if self.scroll_handle.bounds_for_item(ix).is_some() {
+                self.pending_scroll_ix = None;
+                self.scroll_retry_frames = 0;
+            } else if self.scroll_retry_frames < 2 {
+                // On the very first frame, child_bounds are populated during prepaint;
+                // schedule one follow-up frame so scroll_to_active_item runs immediately.
+                self.scroll_retry_frames += 1;
+                window.request_animation_frame();
+            } else {
+                self.pending_scroll_ix = None;
+                self.scroll_retry_frames = 0;
+            }
+        }
 
         let sql_tab_count = tabs
             .iter()
