@@ -67,6 +67,7 @@ pub fn api_router() -> Router<ServerState> {
     Router::new()
         // System & Auth
         .route("/api/system/info", get(get_system_info))
+        .route("/api/system/drivers", get(get_system_drivers))
         .route("/api/auth/status", get(get_auth_status))
         .route("/api/auth/whoami", get(get_whoami))
         .route("/api/auth/me", get(get_whoami))
@@ -335,13 +336,30 @@ pub fn api_router() -> Router<ServerState> {
 // ---------------------------------------------------------------------------
 
 async fn get_system_info(State(state): State<ServerState>) -> Json<Value> {
+    let drivers = state.services.engine.driver_overview();
     Json(json!({
         "product": "ZQL",
         "version": SERVER_VERSION,
         "apiVersion": API_VERSION,
         "mode": state.mode.as_str(),
         "authMode": state.auth_mode.as_str(),
+        "driverRuntime": {
+            "jdbcAgentReady": drivers.jdbc_agent_ready,
+            "installedJdbcJars": drivers.installed_jdbc_jars.len(),
+            "installedExternalAgents": drivers.installed_external_agents.len(),
+        },
     }))
+}
+
+async fn get_system_drivers(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let _ctx = resolve_auth_context(&state, &headers, true)?;
+    let overview = state.services.engine.driver_overview();
+    Ok(Json(serde_json::to_value(overview).map_err(|e| {
+        ZqlError::internal(format!("序列化驱动概览失败：{e}"))
+    })?))
 }
 
 async fn get_auth_status(

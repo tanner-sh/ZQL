@@ -699,6 +699,7 @@ mod schedule_tests {
                 password: None,
                 environment: Environment::Dev,
                 readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
                 group_name: None,
                 tags: None,
                 default_schema: None,

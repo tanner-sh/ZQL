@@ -1,16 +1,20 @@
+pub mod agent;
 pub mod clickhouse;
 pub mod mssql;
 pub mod mysql;
 pub mod postgres;
+pub mod registry;
 pub mod sqlite;
 pub mod unsupported;
 
 use async_trait::async_trait;
 use zql_core::{
-    CellValue, ColumnInfo, DbType, ForeignKeyInfo, IndexInfo, ZqlError, ZqlResult, ResultColumn,
+    CellValue, ColumnInfo, DbType, DriverMode, ForeignKeyInfo, IndexInfo, ResultColumn, ZqlError,
+    ZqlResult,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -52,6 +56,8 @@ pub struct ConnectParams {
     pub default_schema: Option<String>,
     pub init_sql: Option<String>,
     pub connect_timeout_secs: u64,
+    pub driver_mode: DriverMode,
+    pub drivers_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -281,29 +287,44 @@ pub fn uses_postgres_wire_protocol(db_type: DbType, jdbc_url: &str) -> bool {
     false
 }
 
-/// Factory creating a live `DbSession` for the given `ConnectParams`.
+/// Factory creating a live `DbSession` for the given `ConnectParams` using ZQL's tiered driver routing.
 pub async fn open_session(params: &ConnectParams) -> ZqlResult<Arc<dyn DbSession>> {
-    let session: Arc<dyn DbSession> = match params.db_type {
-        DbType::Sqlite => Arc::new(sqlite::SqliteSession::connect(params).await?),
-        DbType::PostgreSql => Arc::new(postgres::PostgresSession::connect(params).await?),
-        DbType::MySql | DbType::MariaDb | DbType::OceanBaseMySql => {
-            Arc::new(mysql::MySqlSession::connect(params).await?)
-        }
-        DbType::SqlServer => Arc::new(mssql::MsSqlSession::connect(params).await?),
-        DbType::ClickHouse => Arc::new(clickhouse::ClickHouseSession::connect(params).await?),
-        DbType::H2 => {
-            if uses_postgres_wire_protocol(params.db_type, &params.jdbc_url) {
-                Arc::new(postgres::PostgresSession::connect(params).await?)
-            } else {
-                return Err(unsupported::h2_embedded_diagnostic(&params.jdbc_url));
+    let route = registry::resolve_driver_route(params)?;
+    let session: Arc<dyn DbSession> = match route {
+        registry::DriverRoute::NativeBuiltin => match params.db_type {
+            DbType::Sqlite => Arc::new(sqlite::SqliteSession::connect(params).await?),
+            DbType::PostgreSql => Arc::new(postgres::PostgresSession::connect(params).await?),
+            DbType::MySql | DbType::MariaDb | DbType::OceanBaseMySql => {
+                Arc::new(mysql::MySqlSession::connect(params).await?)
             }
+            DbType::SqlServer => Arc::new(mssql::MsSqlSession::connect(params).await?),
+            DbType::ClickHouse => Arc::new(clickhouse::ClickHouseSession::connect(params).await?),
+            DbType::H2 => {
+                if uses_postgres_wire_protocol(params.db_type, &params.jdbc_url) {
+                    Arc::new(postgres::PostgresSession::connect(params).await?)
+                } else {
+                    return Err(unsupported::h2_embedded_diagnostic(&params.jdbc_url));
+                }
+            }
+            DbType::Oracle | DbType::OceanBaseOracle | DbType::Dameng => {
+                return Err(unsupported::proprietary_driver_diagnostic(
+                    params.db_type,
+                    &params.jdbc_url,
+                ));
+            }
+        },
+        registry::DriverRoute::ExternalBinaryAgent { binary_path } => {
+            Arc::new(agent::AgentSession::connect_binary(&binary_path, params).await?)
         }
-        DbType::Oracle | DbType::OceanBaseOracle | DbType::Dameng => {
-            return Err(unsupported::proprietary_driver_diagnostic(
-                params.db_type,
-                &params.jdbc_url,
-            ));
-        }
+        registry::DriverRoute::JdbcAgent {
+            java_bin,
+            agent_jar,
+            jdbc_dir,
+            extra_jars,
+        } => Arc::new(
+            agent::AgentSession::connect_jdbc(&java_bin, &agent_jar, &jdbc_dir, &extra_jars, params)
+                .await?,
+        ),
     };
 
     if let Some(init_sql) = params.init_sql.as_deref().map(str::trim).filter(|s| !s.is_empty()) {

@@ -9,7 +9,7 @@
 - [ ] **原版接口和桌面功能对齐**。按[对齐审查](docs/PARITY_REVIEW.md)逐项核对请求响应、后台任务、OIDC、托盘恢复与正式发布源检查，静态方法和路径已覆盖 194/194，仍需用原版客户端验证行为和字段。
 
 - [ ] **CI 自动化工作流建设**。建立 `.github/workflows/ci.yml`，覆盖 `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 及跨平台构建基线；落地后在 [验证矩阵](docs/agents/verification.md) 补充 CI 排查章节。
-- [ ] **专有数据库驱动可选桥接**。评估并以可选 Cargo feature 接入 Oracle / OceanBase Oracle（ODPI-C）与达梦 DM8（ODBC）连接能力，保持默认构建纯 Rust 零外部依赖。[架构与契约 §4.1](docs/architecture.md#41-数据库驱动实现矩阵)
+- [ ] **Tier 2/3 专有数据库真库联调与原生升级评估**。分层驱动路由、进程外 JSON-RPC 2.0 `AgentSession`、独立通用 JDBC Agent（`agents/jdbc-agent/`）及嵌入式 H2 端到端测试已落地；后续需在真实 Oracle、OceanBase-Oracle、达梦 DM8 实例上完成实库联调，并评估 Oracle 官方纯 Rust `oracledb` 或独立原生二进制 Agent（`zql-agent-oracle`）平滑升入 Tier 1/2。[ADR-0004](docs/adr/0004-tiered-driver-and-agent-architecture.md)
 - [ ] **补齐 `zql-app` 桌面打包与跨平台发行流程**。全平台产品图标资产（`assets/icons/` 含 SVG/PNG/`.icns`/`.ico` 及 `scripts/generate_icons.py`）已就绪，待补齐 macOS（arm64/x64）、Windows 与 Linux 打包脚本与版本同步规则。
 
 ## 待验证

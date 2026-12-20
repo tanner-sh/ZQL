@@ -51,8 +51,8 @@ pub use sql_dev::{
 mod tests {
     use super::*;
     use zql_core::{
-        ConnectionPermission, ConnectionRequest, DbType, Environment, ErrorCode, McpAccessLevel,
-        PASSWORD_MASK, SshAuthMode, SshTunnelConfig,
+        ConnectionPermission, ConnectionRequest, DbType, DriverMode, Environment, ErrorCode,
+        McpAccessLevel, PASSWORD_MASK, SshAuthMode, SshTunnelConfig,
     };
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -66,6 +66,7 @@ mod tests {
             password: Some("super-secret-pw".to_string()),
             environment: Environment::Dev,
             readonly: false,
+            driver_mode: DriverMode::Auto,
             group_name: Some("Core".to_string()),
             tags: Some("primary,analytics".to_string()),
             default_schema: Some("public".to_string()),
@@ -158,6 +159,9 @@ mod tests {
         assert!(home.migrations_dir().is_dir());
         assert!(home.logs_dir().is_dir());
         assert!(home.runtime_dir().is_dir());
+        assert!(home.drivers_dir().is_dir());
+        assert!(home.agents_dir().is_dir());
+        assert!(home.jdbc_drivers_dir().is_dir());
         assert_eq!(home.db_path(), dir.join("data").join("zql.db"));
         assert_eq!(home.master_key_path(), dir.join("secrets").join("zql-master.key"));
         assert_eq!(home.log_path(), dir.join("logs").join("zql.log"));

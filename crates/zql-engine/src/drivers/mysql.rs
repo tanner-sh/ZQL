@@ -16,6 +16,8 @@ use tokio_util::sync::CancellationToken;
 
 pub struct MySqlSession {
     conn: Mutex<Conn>,
+    kill_opts: OptsBuilder,
+    connection_id: u32,
     db_type: DbType,
     broken: AtomicBool,
 }
@@ -33,6 +35,7 @@ impl MySqlSession {
         if !ep.database.is_empty() {
             builder = builder.db_name(Some(ep.database));
         }
+        let kill_opts = builder.clone();
         let conn = tokio::time::timeout(
             std::time::Duration::from_secs(params.connect_timeout_secs.max(1)),
             Conn::new(builder),
@@ -41,11 +44,32 @@ impl MySqlSession {
         .map_err(|_| ZqlError::new(504, ErrorCode::ConnectionTestFailed, "MySQL 连接超时。"))?
         .map_err(|e| ZqlError::new(502, ErrorCode::ConnectionTestFailed, format!("MySQL 连接失败：{e}")))?;
 
+        let connection_id = conn.id();
         Ok(Self {
             conn: Mutex::new(conn),
+            kill_opts,
+            connection_id,
             db_type: params.db_type,
             broken: AtomicBool::new(false),
         })
+    }
+
+    fn spawn_server_kill_query(&self) {
+        if self.connection_id == 0 {
+            return;
+        }
+        let opts = self.kill_opts.clone();
+        let conn_id = self.connection_id;
+        tokio::spawn(async move {
+            let kill_fut = async {
+                let mut killer = Conn::new(opts).await?;
+                let sql = format!("KILL QUERY {conn_id}");
+                let _ = killer.query_drop(sql).await;
+                let _ = killer.disconnect().await;
+                Ok::<(), mysql_async::Error>(())
+            };
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), kill_fut).await;
+        });
     }
 }
 
@@ -244,10 +268,12 @@ impl DbSession for MySqlSession {
             res = fut => res.map_err(mysql_err)?,
             _ = cancel.cancelled() => {
                 self.broken.store(true, Ordering::Release);
+                self.spawn_server_kill_query();
                 return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"));
             }
             _ = timeout => {
                 self.broken.store(true, Ordering::Release);
+                self.spawn_server_kill_query();
                 return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format!("SQL 执行超时（超过 {timeout_secs} 秒）。")));
             }
         };
@@ -305,10 +331,12 @@ impl DbSession for MySqlSession {
             res = fut => res.map_err(mysql_err),
             _ = cancel.cancelled() => {
                 self.broken.store(true, Ordering::Release);
+                self.spawn_server_kill_query();
                 Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"))
             }
             _ = timeout => {
                 self.broken.store(true, Ordering::Release);
+                self.spawn_server_kill_query();
                 Err(ZqlError::new(408, ErrorCode::SqlTimeout, format!("SQL 执行超时（超过 {timeout_secs} 秒）。")))
             }
         }

@@ -94,20 +94,22 @@
 
 本节覆盖 `zql-engine` 与 `zql-ops` 的驱动、连接池、存储适配器与后台任务契约。
 
-### 4.1 数据库驱动实现矩阵
+### 4.1 数据库驱动实现矩阵（按成熟度分级）
 
-驱动路由源码位于 `crates/zql-engine/src/drivers/mod.rs`：
+驱动路由与运行时探测源码位于 `crates/zql-engine/src/drivers/mod.rs`、`registry.rs` 与 `agent.rs`（决策见 [ADR-0004](adr/0004-tiered-driver-and-agent-architecture.md)）。主程序构建期始终保持 100% 纯 Rust 零外部编译依赖；外置代理与厂商 JAR 存放于 `<ZQL_HOME>/drivers/agents/` 与 `<ZQL_HOME>/drivers/jdbc/`，连接可通过 `driverMode`（`auto` / `native` / `external-agent` / `jdbc-agent`）覆盖路由：
 
-| `DbType` | 方言支持 | 当前纯 Rust 驱动实现 | 说明 |
+| `DbType` | 分级（`DriverTier`） | 方言支持 | 默认驱动路由与降级说明 |
 | --- | --- | --- | --- |
-| `sqlite` | 完整 | 原生内置（`rusqlite` bundled） | 零外部依赖，适合本地与自动化测试 |
-| `postgresql` | 完整 | 原生内置（`tokio-postgres` + `rustls`） | 支持 TLS 与 SSH 隧道重写 |
-| `mysql` / `mariadb` / `oceanbase-mysql` | 完整 | 原生内置（`mysql_async` + `rustls`） | 共用 MySQL 协议会话 |
-| `sqlserver` | 完整 | 原生内置（`tiberius` + `rustls`） | 支持 `jdbc:sqlserver://host:port;databaseName=...` |
-| `clickhouse` | 完整 | 原生内置（HTTP `reqwest` + `rustls`） | 通过 HTTP 接口执行查询与元数据探测 |
-| `h2` | 完整 | 兼容协议模式 | 传入 `postgresql://` 或 `jdbc:postgresql:` 时复用 PostgreSQL 驱动；嵌入式 JVM URL 返回 `501` 诊断 |
-| `oracle` / `oceanbase-oracle` | 完整 | 未内置（返回 `501`） | 需外部 Oracle Instant Client（ODPI-C）或兼容网关 |
-| `dm`（达梦 DM8） | 完整 | 未内置（返回 `501`） | 需达梦 ODBC 桥接，当前纯 Rust 默认构建不引入 C/ODBC 依赖 |
+| `sqlite` | Tier 1（`native`） | 完整 | 原生内置（`rusqlite` bundled），零外部依赖 |
+| `postgresql` | Tier 1（`native`） | 完整 | 原生内置（`tokio-postgres` + `rustls`），支持 TLS、`CancelToken` 与 SSH 隧道 |
+| `mysql` / `mariadb` / `oceanbase-mysql` | Tier 1（`native`） | 完整 | 原生内置（`mysql_async` + `rustls`），取消/超时时触发 `KILL QUERY` |
+| `sqlserver` | Tier 1（`native`） | 完整 | 原生内置（`tiberius` + `rustls`）；老旧 TLS/域认证可按需切换 `jdbc-agent` 兼容降级 |
+| `clickhouse` | Tier 1（`native`） | 完整 | 原生内置（HTTP `reqwest` + `rustls`） |
+| `oracle` / `oceanbase-oracle` | Tier 2（`sidecar-native`） | 完整 | `auto` 优先检测独立原生二进制 Agent（`zql-agent-oracle` 插件位），未部署时自动路由至通用 JDBC Agent（需放入厂商 JAR）；均未就绪时返回 `501` 诊断 |
+| `dm`（达梦 DM8） | Tier 3（`jdbc-agent`） | 完整 | 经隔离进程 `zql-jdbc-agent.jar` 动态加载 `DmJdbcDriver18.jar`；未就绪时返回 `501` 诊断 |
+| `h2` | Tier 3（`jdbc-agent`） | 完整 | 传入 `postgresql://` 或 `jdbc:postgresql:` 时复用 Tier 1 PostgreSQL 驱动；嵌入式 URL（`jdbc:h2:mem:` / `file:`）自动路由至通用 JDBC Agent（加载 `h2-*.jar`），未就绪返回 `501` 诊断 |
+
+> 进程外代理统一通过 `stdin`/`stdout` 换行分隔 JSON-RPC 2.0 协议通信，凭据仅经 `stdin` 传递；`ExecutionGuard`、审计链与 `russh` SSH 隧道端口重写仍在 `zql-engine` 主进程统一强制执行。独立通用代理源码位于 `agents/jdbc-agent/`（未纳入 Rust Workspace 构建）。
 
 ### 4.2 连接池、SSH 隧道与会话生命周期
 - SSH 隧道基于纯 Rust `russh`，绑定到连接池条目生命周期；开启隧道后自动重写目标连接串 `host:port` 为本地回环临时端口。
@@ -163,7 +165,7 @@
   - **连接管理（4）**：`db_test_connection`、`db_create_connection`、`db_update_connection`、`db_delete_connection`（要求开启 `allowConnectionManagement`）
 
 ### 5.4 `zql` CLI 与 REST 契约
-- `zql-server` 提供 `/api/system/info`、`/api/auth/*`、`/api/tokens*`、`/api/connections*`、`/api/sql/*`、`/api/sql-file-executions/*`、`/api/metadata/*`、`/api/data/table/export` 等 REST 端点。
+- `zql-server` 提供 `/api/system/info`、`/api/system/drivers`、`/api/auth/*`、`/api/tokens*`、`/api/connections*`、`/api/sql/*`、`/api/sql-file-executions/*`、`/api/metadata/*`、`/api/data/table/export` 等 REST 端点。
 - `zql` CLI（`crates/zql-cli/src/cli.rs`）提供 10 个顶层子命令：`repl`、`status`、`login`、`logout`、`profile`、`conn`、`sql`、`meta`、`export`、`api`。当显式传入 `--server` / `ZQL_SERVER` 时，仅可搭配 `ZQL_TOKEN`，**绝不继承命名 Profile 的保存凭据**。
 
 ---

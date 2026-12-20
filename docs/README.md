@@ -10,6 +10,7 @@
 - [ADR-0001：纯 Rust + GPUI 重写与零外部原生依赖约束](adr/0001-pure-rust-gpui-rewrite.md)：从 Java/Electron 迁移至纯 Rust 的技术边界、工具链约定与移除旧版内置 AI 助手决策。
 - [ADR-0002：桌面进程内直调与本地回环 HTTP / MCP 双入口](adr/0002-in-process-ui-and-loopback-mcp.md)：桌面 UI 直调 `AppServices`、回环 `127.0.0.1:15173` 服务 `zql` CLI 与 Streamable HTTP `/mcp` 的运行模型与鉴权边界。
 - [ADR-0003：统一安全门禁 `ExecutionGuard` 与 11 方言抽象边界](adr/0003-execution-guard-and-dialect-boundary.md)：全入口只读/生产/无 `WHERE` 拦截、行级乐观并发校验与 `DatabaseDialect` 隔离原则。
+- [ADR-0004：按数据库成熟度分级的混合驱动与进程外 JSON-RPC 2.0 代理架构](adr/0004-tiered-driver-and-agent-architecture.md)：Tier 1 纯 Rust 内置 / Tier 2 独立原生插件位 / Tier 3 通用可选 JDBC 代理的分层策略、安全边界与 `AgentSession` 协议。
 
 ## 开发与验收规范（`docs/agents/`）
 

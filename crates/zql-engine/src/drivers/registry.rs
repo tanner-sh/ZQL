@@ -1,0 +1,663 @@
+use super::{ConnectParams, uses_postgres_wire_protocol};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use zql_core::{
+    DbType, DriverMatrixEntry, DriverMode, DriverRuntimeOverview, DriverRuntimeStatus, DriverTier,
+    ErrorCode, ZqlError, ZqlResult,
+};
+use zql_store::AppHome;
+
+pub const ENV_DRIVERS_DIR: &str = "ZQL_DRIVERS_DIR";
+pub const ENV_JAVA_BIN: &str = "ZQL_JAVA_BIN";
+pub const ENV_JDBC_AGENT_JAR: &str = "ZQL_JDBC_AGENT_JAR";
+pub const ENV_JDBC_EXTRA_JARS: &str = "ZQL_JDBC_EXTRA_JARS";
+
+/// Concrete execution route resolved from `ConnectParams` and local runtime capabilities.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DriverRoute {
+    NativeBuiltin,
+    ExternalBinaryAgent {
+        binary_path: PathBuf,
+    },
+    JdbcAgent {
+        java_bin: PathBuf,
+        agent_jar: PathBuf,
+        jdbc_dir: PathBuf,
+        extra_jars: Vec<PathBuf>,
+    },
+}
+
+/// Resolve the root directory containing `agents/` and `jdbc/`.
+pub fn resolve_drivers_root(explicit: Option<&Path>) -> PathBuf {
+    if let Some(dir) = explicit {
+        return dir.to_path_buf();
+    }
+    if let Ok(env_dir) = std::env::var(ENV_DRIVERS_DIR) {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(home) = AppHome::resolve() {
+        return home.drivers_dir();
+    }
+    std::env::temp_dir().join("zql-drivers")
+}
+
+/// Locate a usable `java` executable (explicit env -> managed JRE -> JAVA_HOME -> PATH).
+pub fn find_java_bin(drivers_root: &Path) -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var(ENV_JAVA_BIN) {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    let exe = if cfg!(windows) { "java.exe" } else { "java" };
+
+    // Optional managed JRE under `<drivers_root>/jre/bin/java`
+    let managed_candidates = [
+        drivers_root.join("jre").join("bin").join(exe),
+        drivers_root
+            .join("jre")
+            .join("Contents")
+            .join("Home")
+            .join("bin")
+            .join(exe),
+    ];
+    for candidate in managed_candidates {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    if let Ok(java_home) = std::env::var("JAVA_HOME") {
+        let trimmed = java_home.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed).join("bin").join(exe);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(exe);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Probe the first banner line from `java -version`.
+pub fn probe_java_version(java_bin: &Path) -> Option<String> {
+    let out = Command::new(java_bin).arg("-version").output().ok()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stderr
+        .lines()
+        .chain(stdout.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(ToString::to_string)
+}
+
+/// Locate the generic `zql-jdbc-agent.jar` binary.
+pub fn find_jdbc_agent_jar(drivers_root: &Path) -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var(ENV_JDBC_AGENT_JAR) {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    let mut candidates = vec![
+        drivers_root.join("agents").join("zql-jdbc-agent.jar"),
+        drivers_root.join("zql-jdbc-agent.jar"),
+    ];
+
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Some(exe_dir) = exe_path.parent()
+    {
+        candidates.push(exe_dir.join("agents").join("zql-jdbc-agent.jar"));
+        candidates.push(exe_dir.join("zql-jdbc-agent.jar"));
+        if let Some(parent) = exe_dir.parent() {
+            candidates.push(parent.join("Resources").join("agents").join("zql-jdbc-agent.jar"));
+            candidates.push(parent.join("agents").join("zql-jdbc-agent.jar"));
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(
+            cwd.join("agents")
+                .join("jdbc-agent")
+                .join("target")
+                .join("zql-jdbc-agent.jar"),
+        );
+    }
+
+    // Development workspace fallback relative to this crate's manifest directory
+    let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent);
+    if let Some(repo_root) = manifest_root {
+        candidates.push(
+            repo_root
+                .join("agents")
+                .join("jdbc-agent")
+                .join("target")
+                .join("zql-jdbc-agent.jar"),
+        );
+    }
+
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Locate an optional standalone native binary agent for `db_type` (Tier 2 extension slot).
+pub fn find_external_agent_bin(db_type: DbType, drivers_root: &Path) -> Option<PathBuf> {
+    let env_key = format!(
+        "ZQL_AGENT_BIN_{}",
+        db_type.code().to_ascii_uppercase().replace('-', "_")
+    );
+    if let Ok(explicit) = std::env::var(&env_key) {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    let agents_dir = drivers_root.join("agents");
+    let suffix = if cfg!(windows) { ".exe" } else { "" };
+    let mut names = vec![format!("zql-agent-{}{suffix}", db_type.code())];
+    if db_type == DbType::OceanBaseOracle {
+        names.push(format!("zql-agent-oracle{suffix}"));
+    }
+    for name in names {
+        let candidate = agents_dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Collect all `.jar` files from `<drivers_root>/jdbc` plus optional `ZQL_JDBC_EXTRA_JARS`.
+pub fn collect_jdbc_jars(drivers_root: &Path) -> Vec<PathBuf> {
+    let mut jars = Vec::new();
+    let jdbc_dir = drivers_root.join("jdbc");
+    if let Ok(entries) = std::fs::read_dir(&jdbc_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("jar"))
+            {
+                jars.push(path);
+            }
+        }
+    }
+    if let Ok(extra) = std::env::var(ENV_JDBC_EXTRA_JARS) {
+        for path in std::env::split_paths(&extra) {
+            if path.is_file() && !jars.contains(&path) {
+                jars.push(path);
+            }
+        }
+    }
+    jars.sort();
+    jars
+}
+
+fn list_installed_external_agents(drivers_root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let agents_dir = drivers_root.join("agents");
+    if let Ok(entries) = std::fs::read_dir(&agents_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && name.starts_with("zql-agent-")
+                && !name.ends_with(".jar")
+            {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+pub fn recommended_jdbc_jar_hint(db_type: DbType) -> &'static str {
+    match db_type {
+        DbType::Oracle => "ojdbc11.jar / ojdbc8.jar",
+        DbType::OceanBaseOracle => "oceanbase-client-*.jar 或 ojdbc11.jar",
+        DbType::Dameng => "DmJdbcDriver18.jar",
+        DbType::H2 => "h2-*.jar（如使用 PG 协议模式则无需 JAR）",
+        DbType::SqlServer => "mssql-jdbc-*.jar 或 jtds-1.3.1.jar（老版本降级）",
+        DbType::PostgreSql => "postgresql-*.jar（仅 JDBC 兼容模式需要）",
+        DbType::MySql | DbType::OceanBaseMySql => "mysql-connector-j-*.jar（仅 JDBC 兼容模式需要）",
+        DbType::MariaDb => "mariadb-java-client-*.jar（仅 JDBC 兼容模式需要）",
+        DbType::Sqlite => "sqlite-jdbc-*.jar（仅 JDBC 兼容模式需要）",
+        DbType::ClickHouse => "clickhouse-jdbc-*.jar（仅 JDBC 兼容模式需要）",
+    }
+}
+
+pub fn match_jdbc_jars_for_db(db_type: DbType, jars: &[PathBuf]) -> Vec<String> {
+    let patterns: &[&str] = match db_type {
+        DbType::Oracle => &["ojdbc", "oracle"],
+        DbType::OceanBaseOracle => &["oceanbase", "ojdbc"],
+        DbType::Dameng => &["dmjdbc", "dm8", "dameng"],
+        DbType::H2 => &["h2-", "h2."],
+        DbType::SqlServer => &["mssql-jdbc", "sqljdbc", "jtds"],
+        DbType::PostgreSql => &["postgresql"],
+        DbType::MySql | DbType::OceanBaseMySql => &["mysql-connector", "oceanbase"],
+        DbType::MariaDb => &["mariadb-java-client"],
+        DbType::Sqlite => &["sqlite-jdbc"],
+        DbType::ClickHouse => &["clickhouse-jdbc"],
+    };
+
+    jars.iter()
+        .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
+        .filter(|name| {
+            let lower = name.to_ascii_lowercase();
+            patterns.iter().any(|pat| lower.contains(pat))
+        })
+        .map(ToString::to_string)
+        .collect()
+}
+
+pub fn has_native_builtin(db_type: DbType, jdbc_url: &str) -> bool {
+    match db_type {
+        DbType::Sqlite
+        | DbType::PostgreSql
+        | DbType::MySql
+        | DbType::MariaDb
+        | DbType::OceanBaseMySql
+        | DbType::SqlServer
+        | DbType::ClickHouse => true,
+        DbType::H2 => uses_postgres_wire_protocol(db_type, jdbc_url),
+        DbType::Oracle | DbType::OceanBaseOracle | DbType::Dameng => false,
+    }
+}
+
+fn endpoint_note(db_type: DbType, jdbc_url: &str) -> String {
+    match super::parse_endpoint(db_type, jdbc_url) {
+        Some(ep) => format!("（目标端点 {}:{}）", ep.host, ep.port),
+        None => String::new(),
+    }
+}
+
+fn resolve_jdbc_route(
+    db_type: DbType,
+    jdbc_url: &str,
+    drivers_root: &Path,
+) -> ZqlResult<DriverRoute> {
+    let jdbc_dir = drivers_root.join("jdbc");
+    let ep_note = endpoint_note(db_type, jdbc_url);
+    let Some(java_bin) = find_java_bin(drivers_root) else {
+        return Err(ZqlError::new(
+            501,
+            ErrorCode::ConnectionTestFailed,
+            format!(
+                "{}{} 的通用 JDBC Agent 需要 Java 17+ 运行时，但当前未检测到 `java`。请安装 JRE/JDK（或设置环境变量 `ZQL_JAVA_BIN` / 将 JRE 放入 `{}`），并将厂商驱动（{}）放入 `{}`。",
+                db_type.label(),
+                ep_note,
+                drivers_root.join("jre").display(),
+                recommended_jdbc_jar_hint(db_type),
+                jdbc_dir.display()
+            ),
+        ));
+    };
+
+    let Some(agent_jar) = find_jdbc_agent_jar(drivers_root) else {
+        return Err(ZqlError::new(
+            501,
+            ErrorCode::ConnectionTestFailed,
+            format!(
+                "{}{} 路由至通用 JDBC Agent，但未找到代理包 `zql-jdbc-agent.jar`。请将编译后的 `zql-jdbc-agent.jar` 放入 `{}`（或设置 `ZQL_JDBC_AGENT_JAR`），并将厂商驱动（{}）放入 `{}`。",
+                db_type.label(),
+                ep_note,
+                drivers_root.join("agents").display(),
+                recommended_jdbc_jar_hint(db_type),
+                jdbc_dir.display()
+            ),
+        ));
+    };
+
+    let extra_jars = if let Ok(extra) = std::env::var(ENV_JDBC_EXTRA_JARS) {
+        std::env::split_paths(&extra)
+            .filter(|p| p.is_file())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    Ok(DriverRoute::JdbcAgent {
+        java_bin,
+        agent_jar,
+        jdbc_dir,
+        extra_jars,
+    })
+}
+
+/// Resolve the driver execution route for `params` according to ZQL's tiered driver strategy.
+pub fn resolve_driver_route(params: &ConnectParams) -> ZqlResult<DriverRoute> {
+    let drivers_root = resolve_drivers_root(params.drivers_dir.as_deref());
+    let native_ok = has_native_builtin(params.db_type, &params.jdbc_url);
+
+    match params.driver_mode {
+        DriverMode::Native => {
+            if native_ok {
+                Ok(DriverRoute::NativeBuiltin)
+            } else if params.db_type == DbType::H2 {
+                Err(super::unsupported::h2_embedded_diagnostic(&params.jdbc_url))
+            } else {
+                Err(super::unsupported::proprietary_driver_diagnostic(
+                    params.db_type,
+                    &params.jdbc_url,
+                ))
+            }
+        }
+        DriverMode::ExternalAgent => {
+            if let Some(binary_path) = find_external_agent_bin(params.db_type, &drivers_root) {
+                Ok(DriverRoute::ExternalBinaryAgent { binary_path })
+            } else {
+                Err(ZqlError::new(
+                    501,
+                    ErrorCode::ConnectionTestFailed,
+                    format!(
+                        "{} 已选择「独立原生 Agent」模式，但在 `{}` 下未找到 `zql-agent-{}`（亦可通过环境变量 `ZQL_AGENT_BIN_{}` 指定路径）。若暂未部署独立原生 Agent，可切换为「自动」或「通用 JDBC Agent」。",
+                        params.db_type.label(),
+                        drivers_root.join("agents").display(),
+                        params.db_type.code(),
+                        params
+                            .db_type
+                            .code()
+                            .to_ascii_uppercase()
+                            .replace('-', "_")
+                    ),
+                ))
+            }
+        }
+        DriverMode::JdbcAgent => resolve_jdbc_route(params.db_type, &params.jdbc_url, &drivers_root),
+        DriverMode::Auto => {
+            if native_ok {
+                return Ok(DriverRoute::NativeBuiltin);
+            }
+            if let Some(binary_path) = find_external_agent_bin(params.db_type, &drivers_root) {
+                return Ok(DriverRoute::ExternalBinaryAgent { binary_path });
+            }
+            match resolve_jdbc_route(params.db_type, &params.jdbc_url, &drivers_root) {
+                Ok(route) => Ok(route),
+                Err(jdbc_err) => {
+                    if params.db_type == DbType::H2 {
+                        Err(ZqlError::new(
+                            501,
+                            ErrorCode::ConnectionTestFailed,
+                            format!(
+                                "{}（如改用 H2 PostgreSQL 兼容模式 `jdbc:postgresql://host:5435/db` 可直连内置驱动）",
+                                jdbc_err.message
+                            ),
+                        ))
+                    } else {
+                        Err(jdbc_err)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Inspect the local driver directory, Java runtime, external agents, and JDBC JAR inventory.
+pub fn inspect_driver_overview(explicit_drivers_dir: Option<&Path>) -> DriverRuntimeOverview {
+    let drivers_root = resolve_drivers_root(explicit_drivers_dir);
+    let agents_dir = drivers_root.join("agents");
+    let jdbc_dir = drivers_root.join("jdbc");
+
+    let java_bin = find_java_bin(&drivers_root);
+    let java_version = java_bin.as_deref().and_then(probe_java_version);
+    let jdbc_agent_jar = find_jdbc_agent_jar(&drivers_root);
+    let jdbc_agent_ready = java_bin.is_some() && jdbc_agent_jar.is_some();
+    let all_jars = collect_jdbc_jars(&drivers_root);
+    let installed_jdbc_jars: Vec<String> = all_jars
+        .iter()
+        .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(ToString::to_string))
+        .collect();
+    let installed_external_agents = list_installed_external_agents(&drivers_root);
+
+    let mut entries = Vec::with_capacity(DbType::ALL.len());
+    for &db_type in DbType::ALL {
+        let tier = db_type.default_driver_tier();
+        let native_builtin = matches!(tier, DriverTier::Native);
+        let external_agent = find_external_agent_bin(db_type, &drivers_root);
+        let matched_jars = match_jdbc_jars_for_db(db_type, &all_jars);
+        let jar_hint = recommended_jdbc_jar_hint(db_type).to_string();
+
+        let mut supported_modes = vec![DriverMode::Auto];
+        if native_builtin || db_type == DbType::H2 {
+            supported_modes.push(DriverMode::Native);
+        }
+        supported_modes.push(DriverMode::ExternalAgent);
+        supported_modes.push(DriverMode::JdbcAgent);
+
+        let (effective_mode, status, summary, action_hint) = if native_builtin {
+            let summary = match db_type {
+                DbType::SqlServer => {
+                    "内置纯 Rust 驱动（tiberius + rustls）；老旧 TLS/域认证可按需切换 JDBC Agent 降级"
+                        .to_string()
+                }
+                DbType::ClickHouse => "内置纯 Rust HTTP 驱动（reqwest + rustls）".to_string(),
+                DbType::Sqlite => "内置零依赖 SQLite（rusqlite bundled）".to_string(),
+                DbType::PostgreSql => "内置纯 Rust 驱动（tokio-postgres + rustls）".to_string(),
+                _ => "内置纯 Rust MySQL 协议驱动（mysql_async + rustls）".to_string(),
+            };
+            (DriverMode::Native, DriverRuntimeStatus::Ready, summary, None)
+        } else if let Some(ref agent_path) = external_agent {
+            (
+                DriverMode::ExternalAgent,
+                DriverRuntimeStatus::Ready,
+                format!(
+                    "已检测到独立原生 Agent：{}",
+                    agent_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("zql-agent")
+                ),
+                None,
+            )
+        } else if java_bin.is_none() {
+            let summary = if db_type == DbType::H2 {
+                "PG 兼容 URL 可直连内置驱动；嵌入式 H2 需 Java + JDBC Agent".to_string()
+            } else {
+                "当前通过通用 JDBC Agent 承接（预留独立原生 Agent 插件位），未检测到 Java 运行时"
+                    .to_string()
+            };
+            (
+                DriverMode::JdbcAgent,
+                DriverRuntimeStatus::MissingRuntime,
+                summary,
+                Some(format!(
+                    "请安装 Java 17+（或设置 ZQL_JAVA_BIN），并将 {} 放入 {}",
+                    jar_hint,
+                    jdbc_dir.display()
+                )),
+            )
+        } else if jdbc_agent_jar.is_none() {
+            (
+                DriverMode::JdbcAgent,
+                DriverRuntimeStatus::MissingAgent,
+                "已检测到 Java，但缺少通用代理包 zql-jdbc-agent.jar".to_string(),
+                Some(format!(
+                    "请构建或放置 zql-jdbc-agent.jar 至 {}",
+                    agents_dir.display()
+                )),
+            )
+        } else if matched_jars.is_empty() {
+            let summary = if db_type == DbType::H2 {
+                "JDBC Agent 已就绪；PG 兼容 URL 可直连，嵌入式 H2 需放入 h2-*.jar".to_string()
+            } else {
+                "JDBC Agent 已就绪，待放入厂商 JDBC 驱动 JAR".to_string()
+            };
+            (
+                DriverMode::JdbcAgent,
+                DriverRuntimeStatus::MissingDriverJar,
+                summary,
+                Some(format!(
+                    "请将 {} 放入 {} 后点击刷新",
+                    jar_hint,
+                    jdbc_dir.display()
+                )),
+            )
+        } else {
+            (
+                DriverMode::JdbcAgent,
+                DriverRuntimeStatus::Ready,
+                format!("通用 JDBC Agent 已就绪（已加载：{}）", matched_jars.join(", ")),
+                None,
+            )
+        };
+
+        entries.push(DriverMatrixEntry {
+            db_type,
+            label: db_type.label().to_string(),
+            tier,
+            native_builtin,
+            effective_mode,
+            supported_modes,
+            status,
+            external_agent_path: external_agent.map(|p| p.display().to_string()),
+            matched_jdbc_jars: matched_jars,
+            recommended_jar_hint: Some(jar_hint),
+            summary,
+            action_hint,
+        });
+    }
+
+    DriverRuntimeOverview {
+        drivers_dir: drivers_root.display().to_string(),
+        agents_dir: agents_dir.display().to_string(),
+        jdbc_drivers_dir: jdbc_dir.display().to_string(),
+        java_bin: java_bin.map(|p| p.display().to_string()),
+        java_version,
+        jdbc_agent_jar: jdbc_agent_jar.map(|p| p.display().to_string()),
+        jdbc_agent_ready,
+        installed_jdbc_jars,
+        installed_external_agents,
+        entries,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    fn sample_params(db_type: DbType, url: &str, mode: DriverMode, dir: PathBuf) -> ConnectParams {
+        ConnectParams {
+            db_type,
+            jdbc_url: url.into(),
+            username: "sa".into(),
+            password: String::new(),
+            default_schema: None,
+            init_sql: None,
+            connect_timeout_secs: 5,
+            driver_mode: mode,
+            drivers_dir: Some(dir),
+        }
+    }
+
+    #[test]
+    fn auto_routes_tier1_and_h2_pg_to_native() {
+        let dir = std::env::temp_dir().join(format!("zql-drv-test-{}", Uuid::new_v4()));
+        let pg = sample_params(
+            DbType::PostgreSql,
+            "jdbc:postgresql://localhost:5432/demo",
+            DriverMode::Auto,
+            dir.clone(),
+        );
+        assert_eq!(resolve_driver_route(&pg).unwrap(), DriverRoute::NativeBuiltin);
+
+        let h2_pg = sample_params(
+            DbType::H2,
+            "jdbc:postgresql://localhost:5435/demo",
+            DriverMode::Auto,
+            dir.clone(),
+        );
+        assert_eq!(resolve_driver_route(&h2_pg).unwrap(), DriverRoute::NativeBuiltin);
+
+        let oracle_native = sample_params(
+            DbType::Oracle,
+            "jdbc:oracle:thin:@//localhost:1521/ORCLPDB1",
+            DriverMode::Native,
+            dir,
+        );
+        let err = resolve_driver_route(&oracle_native).unwrap_err();
+        assert_eq!(err.status, 501);
+    }
+
+    #[test]
+    fn external_agent_slot_takes_priority_in_auto_for_tier2() {
+        let dir = std::env::temp_dir().join(format!("zql-drv-agent-{}", Uuid::new_v4()));
+        let agents_dir = dir.join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        let suffix = if cfg!(windows) { ".exe" } else { "" };
+        let fake_bin = agents_dir.join(format!("zql-agent-oracle{suffix}"));
+        std::fs::write(&fake_bin, b"placeholder").unwrap();
+
+        let ora = sample_params(
+            DbType::Oracle,
+            "jdbc:oracle:thin:@//localhost:1521/ORCLPDB1",
+            DriverMode::Auto,
+            dir.clone(),
+        );
+        assert_eq!(
+            resolve_driver_route(&ora).unwrap(),
+            DriverRoute::ExternalBinaryAgent {
+                binary_path: fake_bin.clone()
+            }
+        );
+
+        // OceanBase-Oracle also reuses `zql-agent-oracle` when present
+        let ob_ora = sample_params(
+            DbType::OceanBaseOracle,
+            "jdbc:oceanbase://localhost:2881/demo",
+            DriverMode::Auto,
+            dir.clone(),
+        );
+        assert_eq!(
+            resolve_driver_route(&ob_ora).unwrap(),
+            DriverRoute::ExternalBinaryAgent {
+                binary_path: fake_bin
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn overview_covers_all_11_db_types_and_matches_jars() {
+        let dir = std::env::temp_dir().join(format!("zql-drv-overview-{}", Uuid::new_v4()));
+        let jdbc_dir = dir.join("jdbc");
+        std::fs::create_dir_all(&jdbc_dir).unwrap();
+        std::fs::write(jdbc_dir.join("DmJdbcDriver18.jar"), b"fake").unwrap();
+        std::fs::write(jdbc_dir.join("ojdbc11.jar"), b"fake").unwrap();
+
+        let ov = inspect_driver_overview(Some(&dir));
+        assert_eq!(ov.entries.len(), DbType::ALL.len());
+        let dm = ov.entries.iter().find(|e| e.db_type == DbType::Dameng).unwrap();
+        assert_eq!(dm.matched_jdbc_jars, vec!["DmJdbcDriver18.jar"]);
+        let ora = ov.entries.iter().find(|e| e.db_type == DbType::Oracle).unwrap();
+        assert_eq!(ora.matched_jdbc_jars, vec!["ojdbc11.jar"]);
+        let pg = ov.entries.iter().find(|e| e.db_type == DbType::PostgreSql).unwrap();
+        assert_eq!(pg.status, DriverRuntimeStatus::Ready);
+        assert_eq!(pg.tier, DriverTier::Native);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

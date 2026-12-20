@@ -114,6 +114,18 @@ impl AppHome {
         self.root.join("secrets")
     }
 
+    pub fn drivers_dir(&self) -> PathBuf {
+        self.root.join("drivers")
+    }
+
+    pub fn agents_dir(&self) -> PathBuf {
+        self.drivers_dir().join("agents")
+    }
+
+    pub fn jdbc_drivers_dir(&self) -> PathBuf {
+        self.drivers_dir().join("jdbc")
+    }
+
     pub fn db_path(&self) -> PathBuf {
         self.data_dir().join("zql.db")
     }
@@ -154,6 +166,9 @@ impl AppHome {
             self.logs_dir(),
             self.runtime_dir(),
             self.secrets_dir(),
+            self.drivers_dir(),
+            self.agents_dir(),
+            self.jdbc_drivers_dir(),
         ];
         for dir in dirs {
             std::fs::create_dir_all(&dir).map_err(|e| {

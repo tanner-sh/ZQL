@@ -7,9 +7,9 @@ use axum::Router;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use zql_core::{
-    CellValue, ConnectionRequest, DbType, Environment, ErrorCode, ExecutionGuard, McpAccessLevel,
-    ZqlError, ZqlResult, SchemaObjectKind, ScriptEofAction, ScriptTransactionMode, StatementKind,
-    TableFilterRule, TableQuery, TableSortRule,
+    CellValue, ConnectionRequest, DbType, DriverMode, Environment, ErrorCode, ExecutionGuard,
+    McpAccessLevel, ZqlError, ZqlResult, SchemaObjectKind, ScriptEofAction, ScriptTransactionMode,
+    StatementKind, TableFilterRule, TableQuery, TableSortRule,
 };
 use zql_dialects::{SqlClassifier, SqlSplitter};
 use zql_engine::{
@@ -1256,6 +1256,11 @@ async fn dispatch_mcp_tool(
                         "当前 MCP 代理禁止操作生产环境连接。",
                     ));
                 }
+                let driver_mode = match opt_str(args, "driverMode") {
+                    Some(raw) => DriverMode::from_str(raw)
+                        .map_err(|_| ZqlError::bad_request(format!("不支持的 driverMode「{raw}」。")))?,
+                    None => DriverMode::Auto,
+                };
                 state
                     .services
                     .engine
@@ -1264,6 +1269,7 @@ async fn dispatch_mcp_tool(
                         jdbc_url: jdbc_url.to_string(),
                         username: opt_str(args, "username").unwrap_or("").to_string(),
                         password: opt_str(args, "password").map(ToOwned::to_owned),
+                        driver_mode,
                         ssh: None,
                     })
                     .await
@@ -1307,6 +1313,11 @@ async fn dispatch_mcp_tool(
             }
             let readonly = opt_bool(args, "readonly").unwrap_or(true);
             let auto_grant = opt_bool(args, "autoGrant").unwrap_or(true);
+            let driver_mode = match opt_str(args, "driverMode") {
+                Some(raw) => DriverMode::from_str(raw)
+                    .map_err(|_| ZqlError::bad_request(format!("不支持的 driverMode「{raw}」。")))?,
+                None => DriverMode::Auto,
+            };
 
             let created = state.services.engine.create_connection(
                 &ConnectionRequest {
@@ -1317,6 +1328,7 @@ async fn dispatch_mcp_tool(
                     password: opt_str(args, "password").map(ToOwned::to_owned),
                     environment,
                     readonly,
+                    driver_mode,
                     group_name: opt_str(args, "groupName").map(ToOwned::to_owned),
                     tags: opt_str(args, "tags").map(ToOwned::to_owned),
                     default_schema: opt_str(args, "defaultSchema").map(ToOwned::to_owned),
@@ -1349,6 +1361,7 @@ async fn dispatch_mcp_tool(
                 "connectionId": created.id,
                 "name": created.name,
                 "dbType": created.db_type,
+                "driverMode": created.driver_mode,
                 "jdbcUrl": created.jdbc_url,
                 "environment": created.environment,
                 "readonly": created.readonly,
@@ -1399,6 +1412,12 @@ async fn dispatch_mcp_tool(
                 None => existing.db_type,
             };
 
+            let next_driver_mode = match opt_str(args, "driverMode") {
+                Some(raw) => DriverMode::from_str(raw)
+                    .map_err(|_| ZqlError::bad_request(format!("不支持的 driverMode「{raw}」。")))?,
+                None => existing.driver_mode,
+            };
+
             let preserved_tags = if existing.tags.is_empty() {
                 None
             } else {
@@ -1416,6 +1435,7 @@ async fn dispatch_mcp_tool(
                 password: opt_str(args, "password").map(ToOwned::to_owned),
                 environment: next_env,
                 readonly: opt_bool(args, "readonly").unwrap_or(existing.readonly),
+                driver_mode: next_driver_mode,
                 group_name: opt_str(args, "groupName")
                     .map(ToOwned::to_owned)
                     .or(existing.group_name),
@@ -1441,6 +1461,7 @@ async fn dispatch_mcp_tool(
                 "connectionId": updated.id,
                 "name": updated.name,
                 "dbType": updated.db_type,
+                "driverMode": updated.driver_mode,
                 "jdbcUrl": updated.jdbc_url,
                 "environment": updated.environment,
                 "readonly": updated.readonly,
@@ -1790,6 +1811,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
             json!({
                 "connectionId": { "type": "integer" },
                 "dbType": { "type": "string" },
+                "driverMode": { "type": "string", "enum": ["auto", "native", "external-agent", "jdbc-agent"] },
                 "jdbcUrl": { "type": "string" },
                 "username": { "type": "string" },
                 "password": { "type": "string" },
@@ -1803,6 +1825,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
             json!({
                 "name": { "type": "string" },
                 "dbType": { "type": "string" },
+                "driverMode": { "type": "string", "enum": ["auto", "native", "external-agent", "jdbc-agent"] },
                 "jdbcUrl": { "type": "string" },
                 "username": { "type": "string" },
                 "password": { "type": "string" },
@@ -1824,6 +1847,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "connectionId": { "type": "integer" },
                 "name": { "type": "string" },
                 "dbType": { "type": "string" },
+                "driverMode": { "type": "string", "enum": ["auto", "native", "external-agent", "jdbc-agent"] },
                 "jdbcUrl": { "type": "string" },
                 "username": { "type": "string" },
                 "password": { "type": "string" },

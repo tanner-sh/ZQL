@@ -6,8 +6,8 @@ use crate::{
 };
 use chrono::Utc;
 use zql_core::{
-    ConnectionProfile, ConnectionRequest, DbType, Environment, ErrorCode, ZqlError, ZqlResult,
-    PASSWORD_MASK, SshAuthMode, SshTunnelConfig, SshTunnelSummary,
+    ConnectionProfile, ConnectionRequest, DbType, DriverMode, Environment, ErrorCode, ZqlError,
+    ZqlResult, PASSWORD_MASK, SshAuthMode, SshTunnelConfig, SshTunnelSummary,
 };
 use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,8 @@ struct ExportedConnectionPayload {
     password: Option<String>,
     environment: Environment,
     readonly: bool,
+    #[serde(default)]
+    driver_mode: DriverMode,
     group_name: Option<String>,
     tags: Option<String>,
     default_schema: Option<String>,
@@ -71,7 +73,8 @@ impl Store {
                         group_name, tags, default_schema, init_sql, description,
                         ssh_enabled, ssh_host, ssh_port, ssh_username, ssh_auth_mode,
                         ssh_encrypted_password, ssh_encrypted_private_key, ssh_encrypted_passphrase,
-                        ssh_server_fingerprint, ssh_skip_host_key_check, created_at, updated_at
+                        ssh_server_fingerprint, ssh_skip_host_key_check, created_at, updated_at,
+                        driver_mode
                  FROM db_connection
                  ORDER BY id ASC",
             )
@@ -93,7 +96,8 @@ impl Store {
                     group_name, tags, default_schema, init_sql, description,
                     ssh_enabled, ssh_host, ssh_port, ssh_username, ssh_auth_mode,
                     ssh_encrypted_password, ssh_encrypted_private_key, ssh_encrypted_passphrase,
-                    ssh_server_fingerprint, ssh_skip_host_key_check, created_at, updated_at
+                    ssh_server_fingerprint, ssh_skip_host_key_check, created_at, updated_at,
+                    driver_mode
              FROM db_connection WHERE id = ?1",
             params![id],
             map_connection_row,
@@ -110,7 +114,8 @@ impl Store {
                     group_name, tags, default_schema, init_sql, description,
                     ssh_enabled, ssh_host, ssh_port, ssh_username, ssh_auth_mode,
                     ssh_encrypted_password, ssh_encrypted_private_key, ssh_encrypted_passphrase,
-                    ssh_server_fingerprint, ssh_skip_host_key_check, created_at, updated_at
+                    ssh_server_fingerprint, ssh_skip_host_key_check, created_at, updated_at,
+                    driver_mode
              FROM db_connection WHERE name = ?1",
             params![name.trim()],
             map_connection_row,
@@ -166,16 +171,16 @@ impl Store {
             conn.execute(
                 "INSERT INTO db_connection (
                     name, db_type, jdbc_url, username, encrypted_password,
-                    environment, readonly, group_name, tags, default_schema, init_sql, description,
+                    environment, readonly, driver_mode, group_name, tags, default_schema, init_sql, description,
                     ssh_enabled, ssh_host, ssh_port, ssh_username, ssh_auth_mode,
                     ssh_encrypted_password, ssh_encrypted_private_key, ssh_encrypted_passphrase,
                     ssh_server_fingerprint, ssh_skip_host_key_check, created_at, updated_at
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5,
-                    ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                    ?13, ?14, ?15, ?16, ?17,
-                    ?18, ?19, ?20,
-                    ?21, ?22, ?23, ?24
+                    ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                    ?14, ?15, ?16, ?17, ?18,
+                    ?19, ?20, ?21,
+                    ?22, ?23, ?24, ?25
                 )",
                 params![
                     name,
@@ -185,6 +190,7 @@ impl Store {
                     enc_pw,
                     env_to_str(req.environment),
                     bool_to_int(req.readonly),
+                    req.driver_mode.code(),
                     opt_trimmed(req.group_name.as_deref()),
                     opt_trimmed(req.tags.as_deref()),
                     opt_trimmed(req.default_schema.as_deref()),
@@ -253,13 +259,13 @@ impl Store {
             conn.execute(
                 "UPDATE db_connection SET
                     name = ?1, db_type = ?2, jdbc_url = ?3, username = ?4, encrypted_password = ?5,
-                    environment = ?6, readonly = ?7, group_name = ?8, tags = ?9,
-                    default_schema = ?10, init_sql = ?11, description = ?12,
-                    ssh_enabled = ?13, ssh_host = ?14, ssh_port = ?15, ssh_username = ?16,
-                    ssh_auth_mode = ?17, ssh_encrypted_password = ?18, ssh_encrypted_private_key = ?19,
-                    ssh_encrypted_passphrase = ?20, ssh_server_fingerprint = ?21,
-                    ssh_skip_host_key_check = ?22, updated_at = ?23
-                 WHERE id = ?24",
+                    environment = ?6, readonly = ?7, driver_mode = ?8, group_name = ?9, tags = ?10,
+                    default_schema = ?11, init_sql = ?12, description = ?13,
+                    ssh_enabled = ?14, ssh_host = ?15, ssh_port = ?16, ssh_username = ?17,
+                    ssh_auth_mode = ?18, ssh_encrypted_password = ?19, ssh_encrypted_private_key = ?20,
+                    ssh_encrypted_passphrase = ?21, ssh_server_fingerprint = ?22,
+                    ssh_skip_host_key_check = ?23, updated_at = ?24
+                 WHERE id = ?25",
                 params![
                     name,
                     req.db_type.code(),
@@ -268,6 +274,7 @@ impl Store {
                     enc_pw,
                     env_to_str(req.environment),
                     bool_to_int(req.readonly),
+                    req.driver_mode.code(),
                     opt_trimmed(req.group_name.as_deref()),
                     opt_trimmed(req.tags.as_deref()),
                     opt_trimmed(req.default_schema.as_deref()),
@@ -294,10 +301,10 @@ impl Store {
             conn.execute(
                 "UPDATE db_connection SET
                     name = ?1, db_type = ?2, jdbc_url = ?3, username = ?4, encrypted_password = ?5,
-                    environment = ?6, readonly = ?7, group_name = ?8, tags = ?9,
-                    default_schema = ?10, init_sql = ?11, description = ?12,
-                    updated_at = ?13
-                 WHERE id = ?14",
+                    environment = ?6, readonly = ?7, driver_mode = ?8, group_name = ?9, tags = ?10,
+                    default_schema = ?11, init_sql = ?12, description = ?13,
+                    updated_at = ?14
+                 WHERE id = ?15",
                 params![
                     name,
                     req.db_type.code(),
@@ -306,6 +313,7 @@ impl Store {
                     enc_pw,
                     env_to_str(req.environment),
                     bool_to_int(req.readonly),
+                    req.driver_mode.code(),
                     opt_trimmed(req.group_name.as_deref()),
                     opt_trimmed(req.tags.as_deref()),
                     opt_trimmed(req.default_schema.as_deref()),
@@ -339,6 +347,7 @@ impl Store {
             password: secrets.password,
             environment: orig.environment,
             readonly: orig.readonly,
+            driver_mode: orig.driver_mode,
             group_name: orig.group_name,
             tags: if orig.tags.is_empty() {
                 None
@@ -476,6 +485,7 @@ impl Store {
                 password: secrets.password,
                 environment: profile.environment,
                 readonly: profile.readonly,
+                driver_mode: profile.driver_mode,
                 group_name: profile.group_name,
                 tags: if profile.tags.is_empty() {
                     None
@@ -577,13 +587,13 @@ impl Store {
                         tx.execute(
                             "UPDATE db_connection SET
                                 name = ?1, db_type = ?2, jdbc_url = ?3, username = ?4, encrypted_password = ?5,
-                                environment = ?6, readonly = ?7, group_name = ?8, tags = ?9,
-                                default_schema = ?10, init_sql = ?11, description = ?12,
-                                ssh_enabled = ?13, ssh_host = ?14, ssh_port = ?15, ssh_username = ?16,
-                                ssh_auth_mode = ?17, ssh_encrypted_password = ?18, ssh_encrypted_private_key = ?19,
-                                ssh_encrypted_passphrase = ?20, ssh_server_fingerprint = ?21,
-                                ssh_skip_host_key_check = ?22, updated_at = ?23
-                             WHERE id = ?24",
+                                environment = ?6, readonly = ?7, driver_mode = ?8, group_name = ?9, tags = ?10,
+                                default_schema = ?11, init_sql = ?12, description = ?13,
+                                ssh_enabled = ?14, ssh_host = ?15, ssh_port = ?16, ssh_username = ?17,
+                                ssh_auth_mode = ?18, ssh_encrypted_password = ?19, ssh_encrypted_private_key = ?20,
+                                ssh_encrypted_passphrase = ?21, ssh_server_fingerprint = ?22,
+                                ssh_skip_host_key_check = ?23, updated_at = ?24
+                             WHERE id = ?25",
                             params![
                                 name,
                                 item.db_type.code(),
@@ -592,6 +602,7 @@ impl Store {
                                 enc_pw,
                                 env_to_str(item.environment),
                                 bool_to_int(item.readonly),
+                                item.driver_mode.code(),
                                 opt_trimmed(item.group_name.as_deref()),
                                 opt_trimmed(item.tags.as_deref()),
                                 opt_trimmed(item.default_schema.as_deref()),
@@ -616,10 +627,10 @@ impl Store {
                         tx.execute(
                             "UPDATE db_connection SET
                                 name = ?1, db_type = ?2, jdbc_url = ?3, username = ?4, encrypted_password = ?5,
-                                environment = ?6, readonly = ?7, group_name = ?8, tags = ?9,
-                                default_schema = ?10, init_sql = ?11, description = ?12,
-                                updated_at = ?13
-                             WHERE id = ?14",
+                                environment = ?6, readonly = ?7, driver_mode = ?8, group_name = ?9, tags = ?10,
+                                default_schema = ?11, init_sql = ?12, description = ?13,
+                                updated_at = ?14
+                             WHERE id = ?15",
                             params![
                                 name,
                                 item.db_type.code(),
@@ -628,6 +639,7 @@ impl Store {
                                 enc_pw,
                                 env_to_str(item.environment),
                                 bool_to_int(item.readonly),
+                                item.driver_mode.code(),
                                 opt_trimmed(item.group_name.as_deref()),
                                 opt_trimmed(item.tags.as_deref()),
                                 opt_trimmed(item.default_schema.as_deref()),
@@ -652,16 +664,16 @@ impl Store {
                 tx.execute(
                     "INSERT INTO db_connection (
                         name, db_type, jdbc_url, username, encrypted_password,
-                        environment, readonly, group_name, tags, default_schema, init_sql, description,
+                        environment, readonly, driver_mode, group_name, tags, default_schema, init_sql, description,
                         ssh_enabled, ssh_host, ssh_port, ssh_username, ssh_auth_mode,
                         ssh_encrypted_password, ssh_encrypted_private_key, ssh_encrypted_passphrase,
                         ssh_server_fingerprint, ssh_skip_host_key_check, created_at, updated_at
                     ) VALUES (
                         ?1, ?2, ?3, ?4, ?5,
-                        ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                        ?13, ?14, ?15, ?16, ?17,
-                        ?18, ?19, ?20,
-                        ?21, ?22, ?23, ?24
+                        ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                        ?14, ?15, ?16, ?17, ?18,
+                        ?19, ?20, ?21,
+                        ?22, ?23, ?24, ?25
                     )",
                     params![
                         name,
@@ -671,6 +683,7 @@ impl Store {
                         enc_pw,
                         env_to_str(item.environment),
                         bool_to_int(item.readonly),
+                        item.driver_mode.code(),
                         opt_trimmed(item.group_name.as_deref()),
                         opt_trimmed(item.tags.as_deref()),
                         opt_trimmed(item.default_schema.as_deref()),
@@ -734,6 +747,11 @@ fn map_connection_row(row: &Row<'_>) -> rusqlite::Result<ConnectionProfile> {
     let ssh_enc_pw: Option<String> = row.get(17)?;
     let ssh_enc_pk: Option<String> = row.get(18)?;
     let ssh_enc_pp: Option<String> = row.get(19)?;
+    let driver_mode_str: Option<String> = row.get(24)?;
+    let driver_mode = driver_mode_str
+        .as_deref()
+        .and_then(|s| DriverMode::from_str(s).ok())
+        .unwrap_or_default();
 
     Ok(ConnectionProfile {
         id: row.get(0)?,
@@ -743,6 +761,7 @@ fn map_connection_row(row: &Row<'_>) -> rusqlite::Result<ConnectionProfile> {
         username: row.get(4)?,
         environment,
         readonly: int_to_bool(row.get(6)?),
+        driver_mode,
         group_name: row.get(7)?,
         tags,
         default_schema: row.get(9)?,
@@ -854,6 +873,7 @@ mod regression_tests {
                 password: Some("db-pass".into()),
                 environment: Environment::Prod,
                 readonly: false,
+                driver_mode: DriverMode::Auto,
                 group_name: None,
                 tags: None,
                 default_schema: Some("public".into()),
@@ -885,6 +905,7 @@ mod regression_tests {
                     password: Some(PASSWORD_MASK.into()),
                     environment: Environment::Prod,
                     readonly: true,
+                    driver_mode: DriverMode::JdbcAgent,
                     group_name: Some("core".into()),
                     tags: None,
                     default_schema: Some("public".into()),
@@ -896,6 +917,7 @@ mod regression_tests {
             .unwrap();
 
         assert!(updated.readonly);
+        assert_eq!(updated.driver_mode, DriverMode::JdbcAgent);
         assert!(updated.ssh.enabled);
         assert_eq!(updated.ssh.host, "bastion.corp");
         assert_eq!(updated.ssh.port, 2222);
@@ -921,6 +943,7 @@ mod regression_tests {
                     password: None,
                     environment: Environment::Dev,
                     readonly: false,
+                    driver_mode: DriverMode::Auto,
                     group_name: None,
                     tags: None,
                     default_schema: None,
@@ -936,6 +959,7 @@ mod regression_tests {
                     password: None,
                     environment: Environment::Dev,
                     readonly: false,
+                    driver_mode: DriverMode::Auto,
                     group_name: None,
                     tags: None,
                     default_schema: None,
