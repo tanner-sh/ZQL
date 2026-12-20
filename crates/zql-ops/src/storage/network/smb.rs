@@ -181,6 +181,18 @@ impl Session for Smb {
             .await
             .map_err(smb_error)
     }
+    async fn size(&mut self, name: &str) -> ZqlResult<u64> {
+        let path = self.path(name);
+        let info = self
+            .client
+            .stat(&mut self.tree, &path)
+            .await
+            .map_err(smb_error)?;
+        if info.is_link() || info.is_directory {
+            return Err(failure(400, "SMB 只允许访问普通文件。"));
+        }
+        Ok(info.size)
+    }
     async fn list(&mut self) -> ZqlResult<Vec<RemoteFileMeta>> {
         let files = self
             .client

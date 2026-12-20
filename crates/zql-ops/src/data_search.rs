@@ -11,6 +11,9 @@ use tokio_util::sync::CancellationToken;
 pub const DEFAULT_SEARCH_MAX_TABLES: usize = 100;
 pub const DEFAULT_SEARCH_ROWS_PER_TABLE: usize = 20;
 pub const DEFAULT_SEARCH_TIME_BUDGET_SECS: u64 = 30;
+pub const MAX_SEARCH_KEYWORD_CHARS: usize = 256;
+pub const DEFAULT_SEARCH_MAX_HIT_TABLES: usize = 50;
+pub const MAX_SEARCH_SAMPLE_VALUE_CHARS: usize = 200;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -83,6 +86,11 @@ impl DataSearchService {
         if needle.is_empty() {
             return Err(ZqlError::bad_request("检索关键字不能为空。"));
         }
+        if needle.chars().count() > MAX_SEARCH_KEYWORD_CHARS {
+            return Err(ZqlError::bad_request(format!(
+                "检索关键字长度不能超过 {MAX_SEARCH_KEYWORD_CHARS} 个字符。"
+            )));
+        }
         let profile = self.store.get_connection(req.connection_id)?;
         // Full-schema search scans many tables; require production confirmation!
         ExecutionGuard::check_production(&profile, req.production_confirmation.as_deref())?;
@@ -125,6 +133,13 @@ impl DataSearchService {
         let pooled = self.engine.pools.borrow(profile.id).await?;
 
         for table in base_tables {
+            if hits.len() >= DEFAULT_SEARCH_MAX_HIT_TABLES {
+                complete = false;
+                stop_reason = Some(format!(
+                    "命中表数已达到上限（{DEFAULT_SEARCH_MAX_HIT_TABLES} 张），其余表未继续扫描，结果不完整。"
+                ));
+                break;
+            }
             if scanned_tables >= max_tables {
                 complete = false;
                 stop_reason = Some(format!(
@@ -197,7 +212,15 @@ impl DataSearchService {
                 ));
             }
 
-            let base_select = format!("SELECT * FROM {qualified} WHERE {}", predicates.join(" OR "));
+            let projection = searchable_cols
+                .iter()
+                .map(|c| dialect.quote_identifier(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let base_select = format!(
+                "SELECT {projection} FROM {qualified} WHERE {}",
+                predicates.join(" OR ")
+            );
             let paged = dialect.page_query(&base_select, max_rows + 1, 0);
             let remaining_secs = budget.saturating_sub(started.elapsed()).as_secs().max(1);
 
@@ -233,8 +256,13 @@ impl DataSearchService {
                                 matched_cols.push(col.label.clone());
                             }
                         }
+                        for row in &mut raw.rows {
+                            for cell in row.iter_mut() {
+                                truncate_sample_cell(cell, MAX_SEARCH_SAMPLE_VALUE_CHARS);
+                            }
+                        }
                         let drill_down_sql = format!(
-                            "SELECT * FROM {qualified} WHERE {}",
+                            "SELECT {projection} FROM {qualified} WHERE {}",
                             drill_predicates.join(" OR ")
                         );
                         hits.push(DataSearchTableHit {
@@ -284,6 +312,16 @@ impl DataSearchService {
             hits,
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
+    }
+}
+
+fn truncate_sample_cell(cell: &mut CellValue, max_chars: usize) {
+    if let CellValue::String(s) = cell
+        && s.chars().count() > max_chars
+    {
+        let mut truncated: String = s.chars().take(max_chars).collect();
+        truncated.push('…');
+        *s = truncated;
     }
 }
 

@@ -2,15 +2,20 @@ use crate::coordinator::{BackgroundTaskCoordinator, OperationKind};
 use crate::diff::is_binary_or_lob;
 use chrono::Utc;
 use zql_core::{
-    CellValue, ErrorCode, ExecutionGuard, ImportConflictMode, ZqlError, ZqlResult, StatementKind,
+    CellValue, ErrorCode, ExecutionGuard, ImportConflictMode, StatementKind, ZqlError, ZqlResult,
 };
 use zql_dialects::{DialectRegistry, SqlClassifier};
 use zql_engine::EngineHub;
-use zql_store::{NewAuditEvent, Store};
+use zql_store::{NewAuditEvent, SqlFileExecutionRecord, Store};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::io::{BufWriter, Write};
 use std::sync::Arc;
 use std::time::Instant;
+use uuid::Uuid;
+
+pub const TRANSFER_STREAM_PAGE_SIZE: usize = 1_000;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -39,13 +44,33 @@ pub struct DataTransferResult {
     pub elapsed_ms: u64,
 }
 
-/// Direct cross-connection streaming data transfer (no CSV intermediate so `NULL` vs `""` is strictly preserved;
-/// binary columns are explicitly rejected; booleans serialized as `'1'`/`'0'`; audit written on both connections).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct DataTransferPreparedTask {
+    pub execution: SqlFileExecutionRecord,
+    pub rows_staged: usize,
+    pub matched_columns: Vec<String>,
+    pub skipped_source_columns: Vec<String>,
+    pub file_path: String,
+    pub file_size: i64,
+    pub elapsed_ms: u64,
+}
+
+/// Cross-connection streaming data transfer supporting both:
+/// - Two-stage streaming SQL file mode (`prepare_transfer` -> staged `SqlFileExecution` task
+///   reusing cancellation, progress tracking, and per-connection concurrency gates)
+/// - Direct paged streaming mode (`transfer`) preserving `NULL` vs `""` without loading full tables into RAM.
 pub struct DataTransferService {
     store: Arc<Store>,
     engine: Arc<EngineHub>,
     dialects: Arc<DialectRegistry>,
     coordinator: Arc<BackgroundTaskCoordinator>,
+}
+
+struct ColumnMatch {
+    matched_indices: Vec<usize>,
+    matched_columns: Vec<String>,
+    skipped_source_columns: Vec<String>,
 }
 
 impl DataTransferService {
@@ -63,6 +88,400 @@ impl DataTransferService {
         }
     }
 
+    fn resolve_read_sql(
+        req: &DataTransferRequest,
+        src_db_type: zql_core::DbType,
+        src_dialect: &dyn zql_dialects::DatabaseDialect,
+    ) -> ZqlResult<String> {
+        if let Some(sql) = req.source_sql.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let trimmed = sql.trim_end_matches(';');
+            if !SqlClassifier::is_readonly_query(trimmed, src_db_type) {
+                return Err(ZqlError::forbidden(
+                    ErrorCode::ReadonlyQueryRequired,
+                    "跨连接传输源 SQL 必须是单条只读查询语句。",
+                ));
+            }
+            Ok(trimmed.to_string())
+        } else if let Some(tbl) = req.source_table.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let q = src_dialect.qualified_name(req.source_schema.as_deref(), tbl);
+            Ok(format!("SELECT * FROM {q}"))
+        } else {
+            Err(ZqlError::bad_request("必须指定源表或源查询 SQL。"))
+        }
+    }
+
+    fn match_columns(
+        raw_columns: &[zql_core::ResultColumn],
+        dst_detail: &zql_core::ObjectDetail,
+    ) -> ZqlResult<ColumnMatch> {
+        for col in raw_columns {
+            if col.type_name.as_deref().is_some_and(is_binary_or_lob) {
+                return Err(ZqlError::bad_request(format!(
+                    "跨连接数据传输暂不支持二进制/大对象列「{}」（请改用「数据库转换」）。",
+                    col.label
+                )));
+            }
+        }
+        let dst_col_set: HashSet<String> = dst_detail
+            .columns
+            .iter()
+            .map(|c| c.name.to_lowercase())
+            .collect();
+        let mut matched_indices = Vec::new();
+        let mut matched_columns = Vec::new();
+        let mut skipped_source_columns = Vec::new();
+        for (i, col) in raw_columns.iter().enumerate() {
+            if dst_col_set.contains(&col.label.to_lowercase()) {
+                matched_indices.push(i);
+                matched_columns.push(col.label.clone());
+            } else {
+                skipped_source_columns.push(col.label.clone());
+            }
+        }
+        if matched_columns.is_empty() {
+            return Err(ZqlError::bad_request(
+                "源结果集与目标表没有任何同名列，请在源 SQL 中使用 AS 对齐列名。",
+            ));
+        }
+        Ok(ColumnMatch {
+            matched_indices,
+            matched_columns,
+            skipped_source_columns,
+        })
+    }
+
+    fn format_insert_batch(
+        dst_dialect: &dyn zql_dialects::DatabaseDialect,
+        conflict: &zql_dialects::ImportConflictStyle,
+        dst_qualified: &str,
+        col_list: &str,
+        matched_indices: &[usize],
+        chunk: &[Vec<CellValue>],
+    ) -> String {
+        let tuples: Vec<String> = chunk
+            .iter()
+            .map(|row| {
+                let vals = matched_indices
+                    .iter()
+                    .map(|&idx| {
+                        let val = row.get(idx).unwrap_or(&CellValue::Null);
+                        // Portable boolean encoding `'1'` / `'0'` accepted by MySQL/PG/MSSQL/Oracle/SQLite
+                        match val {
+                            CellValue::Bool(b) => {
+                                if *b {
+                                    "'1'".into()
+                                } else {
+                                    "'0'".into()
+                                }
+                            }
+                            other => dst_dialect.script_literal(other),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("({vals})")
+            })
+            .collect();
+        let suffix = if conflict.conflict_clause.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", conflict.conflict_clause)
+        };
+        format!(
+            "{} {dst_qualified} ({col_list}) {} {}{suffix}",
+            conflict.insert_keyword,
+            conflict.values_keyword,
+            tuples.join(", ")
+        )
+    }
+
+    /// Stage 1 of two-stage streaming transfer: streams rows page-by-page from source into a
+    /// target-dialect `.sql` script on disk (atomic `.part` -> `.sql`) and registers it as a
+    /// `SqlFileExecution` (`READY`) task so execution reuses cancellation, progress & concurrency gates.
+    pub async fn prepare_transfer(
+        &self,
+        req: &DataTransferRequest,
+    ) -> ZqlResult<DataTransferPreparedTask> {
+        let src_profile = self.store.get_connection(req.source_connection_id)?;
+        let dst_profile = self.store.get_connection(req.target_connection_id)?;
+
+        ExecutionGuard::check_production(&src_profile, req.source_production_confirmation.as_deref())?;
+        ExecutionGuard::check_execution(
+            &dst_profile,
+            StatementKind::Mutation,
+            req.target_production_confirmation.as_deref(),
+            &[],
+            true,
+        )?;
+
+        let src_dialect = self
+            .dialects
+            .dialect_for(src_profile.db_type, &src_profile.jdbc_url);
+        let dst_dialect = self
+            .dialects
+            .dialect_for(dst_profile.db_type, &dst_profile.jdbc_url);
+        let read_sql = Self::resolve_read_sql(req, src_profile.db_type, src_dialect.as_ref())?;
+        let dst_detail = self
+            .engine
+            .metadata
+            .object_detail(dst_profile.id, req.target_schema.as_deref(), &req.target_table)
+            .await?;
+
+        let op_id = format!(
+            "transfer:prepare:{}:{}:{}",
+            src_profile.id,
+            dst_profile.id,
+            Utc::now().timestamp_millis()
+        );
+        let op_guard = self
+            .coordinator
+            .register_guarded(
+                &op_id,
+                OperationKind::DataTransfer,
+                Some(dst_profile.id),
+                format!("准备传输到 {}", req.target_table),
+                100,
+            )
+            .await?;
+        let cancel = op_guard.cancel_token();
+        let started = Instant::now();
+
+        let sql_dir = self.store.home().sql_files_dir();
+        std::fs::create_dir_all(&sql_dir)
+            .map_err(|e| ZqlError::internal(format!("创建传输脚本目录失败：{e}")))?;
+        let file_name = format!(
+            "transfer_{}_to_{}_{}.sql",
+            src_profile.id,
+            dst_profile.id,
+            Uuid::new_v4()
+        );
+        let final_path = sql_dir.join(&file_name);
+        let part_path = sql_dir.join(format!(".{file_name}.part"));
+
+        let stage_res: ZqlResult<(usize, i64, i64, String, ColumnMatch)> = async {
+            let file = std::fs::File::create(&part_path)
+                .map_err(|e| ZqlError::internal(format!("创建传输暂存脚本失败：{e}")))?;
+            let mut writer = BufWriter::with_capacity(64 * 1024, file);
+            let mut hasher = Sha256::new();
+            let mut total_bytes: i64 = 0;
+
+            let mut write_str = |s: &str| -> ZqlResult<()> {
+                let bytes = s.as_bytes();
+                writer
+                    .write_all(bytes)
+                    .map_err(|e| ZqlError::internal(format!("写入传输脚本失败：{e}")))?;
+                hasher.update(bytes);
+                total_bytes += bytes.len() as i64;
+                Ok(())
+            };
+
+            write_str(&format!(
+                "-- ZQL Streaming Data Transfer\n-- Source: {} -> Target: {} ({})\n\n",
+                src_profile.name.replace(['\r', '\n'], " "),
+                dst_profile.name.replace(['\r', '\n'], " "),
+                dst_detail.name.replace(['\r', '\n'], " ")
+            ))?;
+
+            let dst_qualified =
+                dst_dialect.qualified_name(req.target_schema.as_deref(), &dst_detail.name);
+            let batch_size = if dst_dialect.supports_multi_row_values() {
+                100
+            } else {
+                1
+            };
+            let sep = dst_dialect.script_statement_separator();
+            let src_pooled = self.engine.pools.borrow(src_profile.id).await?;
+
+            let mut offset = 0usize;
+            let mut rows_staged = 0usize;
+            let mut stmt_count = 0i64;
+            let mut col_match: Option<ColumnMatch> = None;
+            let mut col_list = String::new();
+            let mut conflict: Option<zql_dialects::ImportConflictStyle> = None;
+
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(ZqlError::new(
+                        409,
+                        ErrorCode::SqlCancelled,
+                        "数据传输准备已取消。",
+                    ));
+                }
+                let paged_sql =
+                    src_dialect.page_query(&read_sql, TRANSFER_STREAM_PAGE_SIZE, offset);
+                let raw = src_pooled
+                    .session()
+                    .execute_query(&paged_sql, &[], TRANSFER_STREAM_PAGE_SIZE, 1800, cancel.clone())
+                    .await?;
+
+                if col_match.is_none() {
+                    let matched = Self::match_columns(&raw.columns, &dst_detail)?;
+                    let c = dst_dialect
+                        .import_conflict_style(
+                            req.conflict_mode,
+                            &matched.matched_columns,
+                            &dst_detail.primary_keys,
+                        )
+                        .ok_or_else(|| {
+                            ZqlError::bad_request(format!(
+                                "{} 不支持导入冲突策略 {:?}。",
+                                dst_profile.db_type.label(),
+                                req.conflict_mode
+                            ))
+                        })?;
+                    col_list = matched
+                        .matched_columns
+                        .iter()
+                        .map(|col| dst_dialect.quote_identifier(col))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    conflict = Some(c);
+                    col_match = Some(matched);
+                }
+
+                let page_rows = raw.rows.len();
+                if page_rows == 0 {
+                    break;
+                }
+                let matched_ref = col_match.as_ref().unwrap();
+                let conflict_ref = conflict.as_ref().unwrap();
+                for chunk in raw.rows.chunks(batch_size) {
+                    let stmt = Self::format_insert_batch(
+                        dst_dialect.as_ref(),
+                        conflict_ref,
+                        &dst_qualified,
+                        &col_list,
+                        &matched_ref.matched_indices,
+                        chunk,
+                    );
+                    write_str(&format!("{stmt}{sep}\n"))?;
+                    stmt_count += 1;
+                }
+                rows_staged += page_rows;
+                offset += page_rows;
+                op_guard
+                    .update_progress(Some("STAGING"), rows_staged as u64, None)
+                    .await;
+
+                if page_rows < TRANSFER_STREAM_PAGE_SIZE {
+                    break;
+                }
+            }
+
+            writer
+                .flush()
+                .map_err(|e| ZqlError::internal(format!("刷新传输脚本失败：{e}")))?;
+            drop(writer);
+            std::fs::rename(&part_path, &final_path)
+                .map_err(|e| ZqlError::internal(format!("发布传输脚本失败：{e}")))?;
+
+            let matched = col_match.unwrap_or(ColumnMatch {
+                matched_indices: Vec::new(),
+                matched_columns: Vec::new(),
+                skipped_source_columns: Vec::new(),
+            });
+            Ok((
+                rows_staged,
+                stmt_count,
+                total_bytes,
+                format!("{:x}", hasher.finalize()),
+                matched,
+            ))
+        }
+        .await;
+
+        let (rows_staged, stmt_count, file_size, checksum, matched) = match stage_res {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = std::fs::remove_file(&part_path);
+                let _ = std::fs::remove_file(&final_path);
+                op_guard.finish();
+                return Err(err);
+            }
+        };
+
+        let actor = req.actor.as_deref().unwrap_or("desktop");
+        let now = Utc::now().to_rfc3339();
+        let execution = self.store.create_sql_file_execution(&SqlFileExecutionRecord {
+            id: 0,
+            connection_id: dst_profile.id,
+            connection_name: dst_profile.name.clone(),
+            target_db_type: dst_profile.db_type.code().into(),
+            file_name,
+            file_path: final_path.display().to_string(),
+            file_size,
+            checksum_sha256: checksum,
+            detected_charset: "UTF-8".into(),
+            statement_delimiter: None,
+            transaction_mode: "SCRIPT".into(),
+            end_of_file_action: "COMMIT".into(),
+            transaction_control_count: 0,
+            opaque_count: 0,
+            commit_count: 0,
+            rollback_count: 0,
+            last_commit_index: None,
+            transaction_outcome: None,
+            status: "READY".into(),
+            phase: Some("READY".into()),
+            processed_bytes: 0,
+            statement_total: stmt_count,
+            statement_done: 0,
+            failed_start_line: None,
+            failed_end_line: None,
+            failed_sql: None,
+            compilation_errors: None,
+            message: Some(format!("已流式生成传输脚本（{rows_staged} 行，{stmt_count} 条语句），等待执行")),
+            cancel_requested: false,
+            actor: actor.into(),
+            owner_agent_id: None,
+            started_at: None,
+            finished_at: None,
+            created_at: now,
+        })?;
+        op_guard.finish();
+
+        let _ = self.store.append_audit_log(&NewAuditEvent {
+            actor: actor.into(),
+            action: "DATA_TRANSFER_READ".into(),
+            connection_id: Some(src_profile.id),
+            target: Some(format!(
+                "connection:{} -> connection:{}",
+                src_profile.id, dst_profile.id
+            )),
+            detail: Some(format!(
+                "rows={rows_staged}, targetTable={}, executionId={}",
+                req.target_table, execution.id
+            )),
+            ..Default::default()
+        });
+        let _ = self.store.append_audit_log(&NewAuditEvent {
+            actor: actor.into(),
+            action: "DATA_TRANSFER_PREPARE".into(),
+            connection_id: Some(dst_profile.id),
+            target: Some(format!(
+                "connection:{} table:{}",
+                dst_profile.id, req.target_table
+            )),
+            detail: Some(format!(
+                "fromConnection={}, rows={rows_staged}, executionId={}",
+                src_profile.id, execution.id
+            )),
+            ..Default::default()
+        });
+
+        Ok(DataTransferPreparedTask {
+            execution,
+            rows_staged,
+            matched_columns: matched.matched_columns,
+            skipped_source_columns: matched.skipped_source_columns,
+            file_path: final_path.display().to_string(),
+            file_size,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// Direct paged streaming transfer (backward-compatible synchronous-style API that never loads
+    /// the entire source table into RAM at once).
     pub async fn transfer(&self, req: &DataTransferRequest) -> ZqlResult<DataTransferResult> {
         let src_profile = self.store.get_connection(req.source_connection_id)?;
         let dst_profile = self.store.get_connection(req.target_connection_id)?;
@@ -77,24 +496,13 @@ impl DataTransferService {
             true,
         )?;
 
-        let src_dialect = self.dialects.dialect_for(src_profile.db_type, &src_profile.jdbc_url);
-        let dst_dialect = self.dialects.dialect_for(dst_profile.db_type, &dst_profile.jdbc_url);
-
-        let read_sql = if let Some(sql) = req.source_sql.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let trimmed = sql.trim_end_matches(';');
-            if !SqlClassifier::is_readonly_query(trimmed, src_profile.db_type) {
-                return Err(ZqlError::forbidden(
-                    ErrorCode::ReadonlyQueryRequired,
-                    "跨连接传输源 SQL 必须是单条只读查询语句。",
-                ));
-            }
-            trimmed.to_string()
-        } else if let Some(tbl) = req.source_table.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let q = src_dialect.qualified_name(req.source_schema.as_deref(), tbl);
-            format!("SELECT * FROM {q}")
-        } else {
-            return Err(ZqlError::bad_request("必须指定源表或源查询 SQL。"));
-        };
+        let src_dialect = self
+            .dialects
+            .dialect_for(src_profile.db_type, &src_profile.jdbc_url);
+        let dst_dialect = self
+            .dialects
+            .dialect_for(dst_profile.db_type, &dst_profile.jdbc_url);
+        let read_sql = Self::resolve_read_sql(req, src_profile.db_type, src_dialect.as_ref())?;
 
         let dst_detail = self
             .engine
@@ -102,7 +510,12 @@ impl DataTransferService {
             .object_detail(dst_profile.id, req.target_schema.as_deref(), &req.target_table)
             .await?;
 
-        let op_id = format!("transfer:{}:{}:{}", src_profile.id, dst_profile.id, Utc::now().timestamp_millis());
+        let op_id = format!(
+            "transfer:{}:{}:{}",
+            src_profile.id,
+            dst_profile.id,
+            Utc::now().timestamp_millis()
+        );
         let op_guard = self
             .coordinator
             .register_guarded(
@@ -114,119 +527,112 @@ impl DataTransferService {
             )
             .await?;
         let cancel = op_guard.cancel_token();
-
         let started = Instant::now();
+
+        let dst_qualified =
+            dst_dialect.qualified_name(req.target_schema.as_deref(), &dst_detail.name);
+        let batch_size = if dst_dialect.supports_multi_row_values() {
+            100
+        } else {
+            1
+        };
+
         let src_pooled = self.engine.pools.borrow(src_profile.id).await?;
-        let raw = src_pooled
-            .session()
-            .execute_query(&read_sql, &[], 0, 1800, cancel.clone())
-            .await?;
-
-        // Reject binary columns explicitly by name
-        for col in &raw.columns {
-            if col.type_name.as_deref().is_some_and(is_binary_or_lob) {
-                self.coordinator.finish(&op_id).await;
-                return Err(ZqlError::bad_request(format!(
-                    "跨连接数据传输暂不支持二进制/大对象列「{}」（请改用「数据库转换」）。",
-                    col.label
-                )));
-            }
-        }
-
-        // Match columns by name against target table
-        let dst_col_set: HashSet<String> = dst_detail
-            .columns
-            .iter()
-            .map(|c| c.name.to_lowercase())
-            .collect();
-        let mut matched_indices = Vec::new();
-        let mut matched_columns = Vec::new();
-        let mut skipped_source_columns = Vec::new();
-        for (i, col) in raw.columns.iter().enumerate() {
-            if dst_col_set.contains(&col.label.to_lowercase()) {
-                matched_indices.push(i);
-                matched_columns.push(col.label.clone());
-            } else {
-                skipped_source_columns.push(col.label.clone());
-            }
-        }
-        if matched_columns.is_empty() {
-            self.coordinator.finish(&op_id).await;
-            return Err(ZqlError::bad_request("源结果集与目标表没有任何同名列，请在源 SQL 中使用 AS 对齐列名。"));
-        }
-
-        let conflict = dst_dialect
-            .import_conflict_style(req.conflict_mode, &matched_columns, &dst_detail.primary_keys)
-            .ok_or_else(|| {
-                ZqlError::bad_request(format!(
-                    "{} 不支持导入冲突策略 {:?}。",
-                    dst_profile.db_type.label(),
-                    req.conflict_mode
-                ))
-            })?;
-
-        let dst_qualified = dst_dialect.qualified_name(req.target_schema.as_deref(), &dst_detail.name);
-        let col_list = matched_columns
-            .iter()
-            .map(|c| dst_dialect.quote_identifier(c))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let batch_size = if dst_dialect.supports_multi_row_values() { 100 } else { 1 };
-        let total_rows = raw.rows.len();
-
         let (dst_session, _tunnel) = self.engine.pools.open_dedicated(dst_profile.id).await?;
         dst_session.begin_transaction().await?;
-        let mut done = 0usize;
 
-        for chunk in raw.rows.chunks(batch_size) {
-            if cancel.is_cancelled() {
-                let _ = dst_session.rollback_transaction().await;
-                self.coordinator.finish(&op_id).await;
-                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "数据传输已取消。"));
-            }
-            let tuples: Vec<String> = chunk
-                .iter()
-                .map(|row| {
-                    let vals = matched_indices
+        let mut offset = 0usize;
+        let mut done = 0usize;
+        let mut col_match: Option<ColumnMatch> = None;
+        let mut col_list = String::new();
+        let mut conflict: Option<zql_dialects::ImportConflictStyle> = None;
+
+        let transfer_res: ZqlResult<()> = async {
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(ZqlError::new(
+                        409,
+                        ErrorCode::SqlCancelled,
+                        "数据传输已取消。",
+                    ));
+                }
+                let paged_sql =
+                    src_dialect.page_query(&read_sql, TRANSFER_STREAM_PAGE_SIZE, offset);
+                let raw = src_pooled
+                    .session()
+                    .execute_query(&paged_sql, &[], TRANSFER_STREAM_PAGE_SIZE, 1800, cancel.clone())
+                    .await?;
+
+                if col_match.is_none() {
+                    let matched = Self::match_columns(&raw.columns, &dst_detail)?;
+                    let c = dst_dialect
+                        .import_conflict_style(
+                            req.conflict_mode,
+                            &matched.matched_columns,
+                            &dst_detail.primary_keys,
+                        )
+                        .ok_or_else(|| {
+                            ZqlError::bad_request(format!(
+                                "{} 不支持导入冲突策略 {:?}。",
+                                dst_profile.db_type.label(),
+                                req.conflict_mode
+                            ))
+                        })?;
+                    col_list = matched
+                        .matched_columns
                         .iter()
-                        .map(|&idx| {
-                            let val = row.get(idx).unwrap_or(&CellValue::Null);
-                            // Portable boolean encoding `'1'` / `'0'` accepted by MySQL/PG/MSSQL/Oracle/SQLite
-                            match val {
-                                CellValue::Bool(b) => if *b { "'1'".into() } else { "'0'".into() },
-                                other => dst_dialect.script_literal(other),
-                            }
-                        })
+                        .map(|col| dst_dialect.quote_identifier(col))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    format!("({vals})")
-                })
-                .collect();
-            let suffix = if conflict.conflict_clause.is_empty() {
-                String::new()
-            } else {
-                format!(" {}", conflict.conflict_clause)
-            };
-            let stmt = format!(
-                "{} {dst_qualified} ({col_list}) {} {}{suffix}",
-                conflict.insert_keyword,
-                conflict.values_keyword,
-                tuples.join(", ")
-            );
-            if let Err(err) = dst_session
-                .execute_update(&stmt, &[], 300, cancel.clone())
-                .await
-            {
-                let _ = dst_session.rollback_transaction().await;
-                self.coordinator.finish(&op_id).await;
-                return Err(err);
+                    conflict = Some(c);
+                    col_match = Some(matched);
+                }
+
+                let page_rows = raw.rows.len();
+                if page_rows == 0 {
+                    break;
+                }
+                let matched_ref = col_match.as_ref().unwrap();
+                let conflict_ref = conflict.as_ref().unwrap();
+                for chunk in raw.rows.chunks(batch_size) {
+                    if cancel.is_cancelled() {
+                        return Err(ZqlError::new(
+                            409,
+                            ErrorCode::SqlCancelled,
+                            "数据传输已取消。",
+                        ));
+                    }
+                    let stmt = Self::format_insert_batch(
+                        dst_dialect.as_ref(),
+                        conflict_ref,
+                        &dst_qualified,
+                        &col_list,
+                        &matched_ref.matched_indices,
+                        chunk,
+                    );
+                    dst_session
+                        .execute_update(&stmt, &[], 300, cancel.clone())
+                        .await?;
+                    done += chunk.len();
+                    op_guard
+                        .update_progress(Some("WRITING"), done as u64, None)
+                        .await;
+                }
+                offset += page_rows;
+                if page_rows < TRANSFER_STREAM_PAGE_SIZE {
+                    break;
+                }
             }
-            done += chunk.len();
-            self.coordinator
-                .update_progress(&op_id, Some("WRITING"), done as u64, Some(total_rows.max(1) as u64))
-                .await;
+            dst_session.commit_transaction().await?;
+            Ok(())
         }
-        dst_session.commit_transaction().await?;
+        .await;
+
+        if let Err(err) = transfer_res {
+            let _ = dst_session.rollback_transaction().await;
+            op_guard.finish();
+            return Err(err);
+        }
         op_guard.finish();
 
         // Audit on BOTH source (`DATA_TRANSFER_READ`) and target (`DATA_TRANSFER_PREPARE`)!
@@ -235,7 +641,10 @@ impl DataTransferService {
             actor: actor.into(),
             action: "DATA_TRANSFER_READ".into(),
             connection_id: Some(src_profile.id),
-            target: Some(format!("connection:{} -> connection:{}", src_profile.id, dst_profile.id)),
+            target: Some(format!(
+                "connection:{} -> connection:{}",
+                src_profile.id, dst_profile.id
+            )),
             detail: Some(format!("rows={done}, targetTable={}", req.target_table)),
             ..Default::default()
         });
@@ -243,15 +652,24 @@ impl DataTransferService {
             actor: actor.into(),
             action: "DATA_TRANSFER_PREPARE".into(),
             connection_id: Some(dst_profile.id),
-            target: Some(format!("connection:{} table:{}", dst_profile.id, req.target_table)),
+            target: Some(format!(
+                "connection:{} table:{}",
+                dst_profile.id, req.target_table
+            )),
             detail: Some(format!("fromConnection={}, rows={done}", src_profile.id)),
             ..Default::default()
         });
 
+        let matched = col_match.unwrap_or(ColumnMatch {
+            matched_indices: Vec::new(),
+            matched_columns: Vec::new(),
+            skipped_source_columns: Vec::new(),
+        });
+
         Ok(DataTransferResult {
             rows_transferred: done,
-            matched_columns,
-            skipped_source_columns,
+            matched_columns: matched.matched_columns,
+            skipped_source_columns: matched.skipped_source_columns,
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
     }

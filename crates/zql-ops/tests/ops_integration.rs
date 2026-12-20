@@ -1613,3 +1613,1049 @@ async fn f08_sqlite_trigger_execute_script_and_f06_clickhouse_restore_preflight(
         preflight.warnings
     );
 }
+
+#[tokio::test]
+async fn wave2_startup_recovery_cleanup_and_config_archive_options() {
+    let env = TestEnv::new("wave2-recovery");
+    let (conn_id, _) = env.create_sqlite_conn("rec_db", Environment::Dev, false);
+
+    // 1. Seed lingering RUNNING backup history + staging file + .part file + .restore-cache + expired restore_upload
+    let backups_dir = env.services.store.home().backups_dir();
+    let exports_dir = env.services.store.home().exports_dir();
+    std::fs::create_dir_all(&backups_dir).unwrap();
+    std::fs::create_dir_all(&exports_dir).unwrap();
+
+    let staging_path = backups_dir.join("half_backup.sql");
+    std::fs::write(&staging_path, "-- incomplete").unwrap();
+    let part_path = exports_dir.join(".export_tmp.csv.part");
+    std::fs::write(&part_path, "a,b\n1,2").unwrap();
+    let cache_dir = env.services.ops.restore.restore_cache_dir();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let cached_file = cache_dir.join("history_99_abcd.sql");
+    std::fs::write(&cached_file, "SELECT 1;").unwrap();
+
+    let task = env
+        .services
+        .ops
+        .backup
+        .create_task(
+            &BackupTaskRequest {
+                name: "rec_backup".into(),
+                connection_id: conn_id,
+                scope: "DATABASE".into(),
+                schema_name: Some("main".into()),
+                table_name: None,
+                table_names: vec![],
+                backup_method: "SQL".into(),
+                tool_path: None,
+                extra_args: None,
+                native_connect_name: None,
+                cron: None,
+                schedule_zone: Some("UTC".into()),
+                retention_count: Some(5),
+                storage_profile_id: None,
+                remote_path: None,
+                enabled: true,
+            },
+            "tester",
+        )
+        .unwrap();
+
+    env.services
+        .store
+        .insert_backup_history(&zql_store::BackupHistoryRecord {
+            id: 0,
+            task_id: task.id,
+            connection_id: conn_id,
+            status: "RUNNING".into(),
+            message: None,
+            file_path: Some(staging_path.display().to_string()),
+            remote_path: None,
+            storage_profile_id: None,
+            staging_file_path: None,
+            upload_status: Some("UPLOADING".into()),
+            file_size: None,
+            checksum_sha256: None,
+            cancel_requested: false,
+            started_at: chrono::Utc::now().to_rfc3339(),
+            finished_at: None,
+        })
+        .unwrap();
+
+    // Insert an expired restore_upload record + file
+    let expired_upload = env
+        .services
+        .ops
+        .restore
+        .register_upload("old.sql", b"SELECT 1;", Some("sqlite"), None)
+        .unwrap();
+    let past = (chrono::Utc::now() - chrono::Duration::hours(48)).to_rfc3339();
+    env.services
+        .store
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE restore_upload SET expires_at = ?1 WHERE id = ?2",
+                rusqlite::params![past, expired_upload.id],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+    // Insert an expired (10-day-old) FAILED upload staging file
+    let old_failed_staging = backups_dir.join("failed_old_staging.sql");
+    std::fs::write(&old_failed_staging, "-- failed upload").unwrap();
+    let old_ts = (chrono::Utc::now() - chrono::Duration::days(10)).to_rfc3339();
+    env.services
+        .store
+        .insert_backup_history(&zql_store::BackupHistoryRecord {
+            id: 0,
+            task_id: task.id,
+            connection_id: conn_id,
+            status: "SUCCESS".into(),
+            message: Some("upload failed".into()),
+            file_path: None,
+            remote_path: None,
+            storage_profile_id: None,
+            staging_file_path: Some(old_failed_staging.display().to_string()),
+            upload_status: Some("FAILED".into()),
+            file_size: Some(16),
+            checksum_sha256: None,
+            cancel_requested: false,
+            started_at: old_ts.clone(),
+            finished_at: Some(old_ts),
+        })
+        .unwrap();
+
+    let report = env
+        .services
+        .recover_interrupted_jobs()
+        .expect("recover interrupted jobs");
+    assert_eq!(report.backup_histories, 1);
+    assert!(report.has_recovered());
+    assert!(!staging_path.exists(), "residual backup file must be removed");
+    assert!(!part_path.exists(), "residual .part file must be removed");
+    assert!(!cached_file.exists(), "restore cache must be swept on startup");
+    assert!(
+        !std::path::Path::new(&expired_upload.file_path).exists(),
+        "expired restore upload file must be deleted"
+    );
+    assert!(
+        !old_failed_staging.exists(),
+        "expired failed upload staging file must be deleted"
+    );
+
+    // 2. Periodic cleanup succeeds cleanly on clean home
+    let periodic = env
+        .services
+        .cleanup_expired_staging_and_uploads()
+        .expect("periodic cleanup");
+    assert_eq!(periodic.total_removed, 0);
+
+    // 3. AppServices config archive with options (Rename strategy)
+    let archive = env
+        .services
+        .export_config_archive_with_options(
+            "StrongPassphrase!1234",
+            &zql_ops::ConfigArchiveExportOptions {
+                connection_ids: Some(vec![conn_id]),
+                include_mcp: false,
+                actor: Some("tester".into()),
+            },
+        )
+        .expect("export archive with options");
+    let summary = env
+        .services
+        .import_config_archive_with_options(
+            &archive,
+            "StrongPassphrase!1234",
+            &zql_ops::ConfigArchiveImportOptions {
+                conflict_strategy: zql_ops::ConfigArchiveConflictStrategy::Rename,
+                include_mcp: false,
+                actor: Some("tester".into()),
+            },
+        )
+        .expect("import archive with rename strategy");
+    assert_eq!(summary.renamed, 1);
+}
+
+#[tokio::test]
+async fn wave2_restore_preflight_conflict_modes_cache_and_retention_pruning() {
+    let env = TestEnv::new("wave2-restore-backup");
+    let (src_id, _) = env.create_sqlite_conn("bk_src", Environment::Dev, false);
+    let (dst_id, _) = env.create_sqlite_conn("bk_dst", Environment::Dev, false);
+    let (prod_id, _) = env.create_sqlite_conn("bk_prod", Environment::Prod, false);
+
+    env.exec(src_id, "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+        .await;
+    env.exec(src_id, "INSERT INTO items VALUES (1, 'one'), (2, 'two')")
+        .await;
+
+    // Configure a LOCAL remote storage profile to exercise upload size verification, cache reuse & retention pruning
+    let remote_dir = env.root.join("remote_store");
+    std::fs::create_dir_all(&remote_dir).unwrap();
+    let sp = env
+        .services
+        .store
+        .create_storage_profile(&zql_store::StorageProfileRequest {
+            name: "local-remote".into(),
+            storage_type: "LOCAL".into(),
+            host: String::new(),
+            port: None,
+            base_path: Some(remote_dir.display().to_string()),
+            username: None,
+            password: None,
+            smb_share: None,
+            smb_domain: None,
+            nfs_export_path: None,
+            nfs_uid: None,
+            nfs_gid: None,
+            nfs_groups: None,
+            ftp_tls_mode: None,
+            sftp_auth_mode: None,
+            private_key: None,
+            private_key_passphrase: None,
+            server_fingerprint: None,
+            skip_server_verification: false,
+            enabled: true,
+        })
+        .unwrap();
+
+    let task = env
+        .services
+        .ops
+        .backup
+        .create_task(
+            &BackupTaskRequest {
+                name: "remote_bk".into(),
+                connection_id: src_id,
+                scope: "DATABASE".into(),
+                schema_name: Some("main".into()),
+                table_name: None,
+                table_names: vec![],
+                backup_method: "SQL".into(),
+                tool_path: None,
+                extra_args: None,
+                native_connect_name: None,
+                cron: None,
+                schedule_zone: Some("UTC".into()),
+                retention_count: Some(2),
+                storage_profile_id: Some(sp.id),
+                remote_path: None,
+                enabled: true,
+            },
+            "tester",
+        )
+        .unwrap();
+
+    let h1 = env.services.ops.backup.run_task(task.id, "tester").await.unwrap();
+    let h2 = env.services.ops.backup.run_task(task.id, "tester").await.unwrap();
+    let h3 = env.services.ops.backup.run_task(task.id, "tester").await.unwrap();
+    assert_eq!(h3.status, "SUCCESS");
+    assert_eq!(h3.upload_status.as_deref(), Some("UPLOADED"));
+    // Retention count=2 should have pruned h1 from BOTH remote_dir AND DB history!
+    let remaining_hist = env.services.ops.backup.list_history(Some(task.id), 20).unwrap();
+    assert_eq!(remaining_hist.len(), 2, "retention_count=2 must prune oldest DB history");
+    assert!(
+        !std::path::Path::new(h1.remote_path.as_deref().unwrap()).exists(),
+        "pruned remote backup file must be deleted"
+    );
+    assert!(std::path::Path::new(h2.remote_path.as_deref().unwrap()).exists());
+
+    // Remote restore cache: first materialize downloads to .restore-cache, second reuses same path
+    let cached1 = env
+        .services
+        .ops
+        .restore
+        .materialize_history_cached(&h3)
+        .await
+        .expect("materialize cached 1");
+    assert!(cached1.starts_with(env.services.ops.restore.restore_cache_dir()));
+    let mtime1 = std::fs::metadata(&cached1).unwrap().modified().unwrap();
+    let cached2 = env
+        .services
+        .ops
+        .restore
+        .materialize_history_cached(&h3)
+        .await
+        .expect("materialize cached 2");
+    assert_eq!(cached1, cached2);
+    assert_eq!(std::fs::metadata(&cached2).unwrap().modified().unwrap(), mtime1);
+
+    // Pre-create conflicting table on target DB with row 100
+    env.exec(dst_id, "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+        .await;
+    env.exec(dst_id, "INSERT INTO items VALUES (100, 'existing')")
+        .await;
+
+    // Preflight inspect detects existing conflicting table
+    let pf = env
+        .services
+        .ops
+        .restore
+        .preflight_inspect(
+            &cached1,
+            dst_id,
+            Some("sqlite"),
+            None,
+            None,
+            Some(zql_core::RestoreConflictMode::Append),
+        )
+        .await
+        .expect("preflight inspect");
+    assert_eq!(pf.target_tables, vec!["items"]);
+    assert_eq!(pf.conflicting_tables, vec!["items"]);
+    assert!(pf.warnings.iter().any(|w| w.contains("APPEND")));
+
+    // Execute APPEND restore -> skips CREATE TABLE, appends rows 1 & 2 alongside existing 100, and cleans cache file!
+    let append_job = env
+        .services
+        .ops
+        .restore
+        .execute_restore(&RestoreStartRequest {
+            source_kind: "BACKUP_HISTORY".into(),
+            source_id: h3.id,
+            source_name: "remote_bk.sql".into(),
+            source_file_path: cached1.display().to_string(),
+            target_connection_id: dst_id,
+            conflict_mode: "APPEND".into(),
+            namespace_mapping: None,
+            production_confirmation: None,
+            actor: Some("tester".into()),
+        })
+        .await
+        .expect("append restore");
+    assert_eq!(append_job.status, "SUCCESS");
+    assert!(!cached1.exists(), "restore cache entry must be removed after restore completes");
+    assert_eq!(
+        env.query(dst_id, "SELECT COUNT(*) FROM items").await[0][0],
+        CellValue::Int(3)
+    );
+
+    // Re-materialize and test OVERWRITE mode: drops existing table (removing row 100) and restores clean rows 1 & 2
+    let cached3 = env
+        .services
+        .ops
+        .restore
+        .materialize_history_cached(&h3)
+        .await
+        .unwrap();
+    let overwrite_job = env
+        .services
+        .ops
+        .restore
+        .execute_restore(&RestoreStartRequest {
+            source_kind: "BACKUP_HISTORY".into(),
+            source_id: h3.id,
+            source_name: "remote_bk.sql".into(),
+            source_file_path: cached3.display().to_string(),
+            target_connection_id: dst_id,
+            conflict_mode: "OVERWRITE".into(),
+            namespace_mapping: None,
+            production_confirmation: None,
+            actor: Some("tester".into()),
+        })
+        .await
+        .expect("overwrite restore");
+    assert_eq!(overwrite_job.status, "SUCCESS");
+    assert_eq!(
+        env.query(dst_id, "SELECT COUNT(*) FROM items").await[0][0],
+        CellValue::Int(2)
+    );
+
+    // OVERWRITE on prod without confirmation must be blocked by ExecutionGuard
+    let cached4 = env
+        .services
+        .ops
+        .restore
+        .materialize_history_cached(&h3)
+        .await
+        .unwrap();
+    let prod_err = env
+        .services
+        .ops
+        .restore
+        .execute_restore(&RestoreStartRequest {
+            source_kind: "BACKUP_HISTORY".into(),
+            source_id: h3.id,
+            source_name: "remote_bk.sql".into(),
+            source_file_path: cached4.display().to_string(),
+            target_connection_id: prod_id,
+            conflict_mode: "OVERWRITE".into(),
+            namespace_mapping: None,
+            production_confirmation: None,
+            actor: Some("tester".into()),
+        })
+        .await
+        .expect_err("prod overwrite without confirmation must fail");
+    assert_eq!(prod_err.status, 409);
+    assert_eq!(prod_err.code, ErrorCode::ProductionConfirmationRequired);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn wave2_native_restore_pg_and_oracle_parfile_no_password_in_argv() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::new("wave2-native-restore");
+    let pg_conn = env
+        .services
+        .store
+        .create_connection(&ConnectionRequest {
+            name: "pg-dev".into(),
+            db_type: DbType::PostgreSql,
+            jdbc_url: "jdbc:postgresql://127.0.0.1:5432/demo".into(),
+            username: "pguser".into(),
+            password: Some("PgSecret!99".into()),
+            environment: Environment::Dev,
+            readonly: false,
+            driver_mode: zql_core::DriverMode::Auto,
+            group_name: None,
+            tags: None,
+            default_schema: Some("public".into()),
+            init_sql: None,
+            description: None,
+            ssh: None,
+        })
+        .unwrap();
+
+    let ora_conn = env
+        .services
+        .store
+        .create_connection(&ConnectionRequest {
+            name: "ora-dev".into(),
+            db_type: DbType::Oracle,
+            jdbc_url: "jdbc:oracle:thin:@//127.0.0.1:1521/ORCLPDB1".into(),
+            username: "scott".into(),
+            password: Some("OraTopSecret!42".into()),
+            environment: Environment::Dev,
+            readonly: false,
+            driver_mode: zql_core::DriverMode::Auto,
+            group_name: None,
+            tags: None,
+            default_schema: Some("SCOTT".into()),
+            init_sql: None,
+            description: None,
+            ssh: None,
+        })
+        .unwrap();
+
+    // Mock pg_restore binary recording argv
+    let pg_log = env.root.join("pg_restore_args.txt");
+    let mock_pg = env.root.join("mock_pg_restore.sh");
+    std::fs::write(
+        &mock_pg,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"pg_restore 16.0\"; exit 0; fi\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+            pg_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_pg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let dump_path = env.root.join("sample.dump");
+    std::fs::write(&dump_path, b"PGDMP\x01\x0e\x00mock-custom-dump").unwrap();
+    assert_eq!(zql_ops::detect_restore_file_format(&dump_path, None), "PG_DUMP");
+
+    let pg_pf = env
+        .services
+        .ops
+        .restore
+        .preflight(&dump_path, pg_conn.id, Some("postgresql"))
+        .unwrap();
+    assert!(pg_pf.valid);
+    assert!(pg_pf.requires_native_tool);
+    assert_eq!(pg_pf.native_tool.as_deref(), Some("pg_restore"));
+
+    let pg_job = env
+        .services
+        .ops
+        .restore
+        .execute_restore_with_options(
+            &RestoreStartRequest {
+                source_kind: "UPLOAD".into(),
+                source_id: 1,
+                source_name: "sample.dump".into(),
+                source_file_path: dump_path.display().to_string(),
+                target_connection_id: pg_conn.id,
+                conflict_mode: "OVERWRITE".into(),
+                namespace_mapping: None,
+                production_confirmation: None,
+                actor: Some("tester".into()),
+            },
+            true,
+            &zql_ops::RestoreNativeOptions {
+                tool_path: Some(mock_pg.display().to_string()),
+                extra_args: Some("--no-owner".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("mock pg_restore");
+    assert_eq!(pg_job.status, "SUCCESS");
+    let recorded_pg = std::fs::read_to_string(&pg_log).unwrap();
+    assert!(recorded_pg.contains("--single-transaction"));
+    assert!(recorded_pg.contains("--clean"));
+    assert!(recorded_pg.contains("--if-exists"));
+    assert!(recorded_pg.contains("--no-owner"));
+    assert!(!recorded_pg.contains("PgSecret!99"), "password must never appear in argv");
+
+    // Mock Oracle imp binary verifying parfile usage & zero password in argv
+    let ora_log = env.root.join("ora_imp_args.txt");
+    let ora_par_copy = env.root.join("ora_par_content.txt");
+    let mock_imp = env.root.join("mock_imp.sh");
+    std::fs::write(
+        &mock_imp,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"help=y\" ]; then echo \"Import: Release 19.0\"; exit 0; fi\nprintf '%s\\n' \"$@\" > \"{}\"\nfor a in \"$@\"; do case \"$a\" in parfile=*) cp \"${{a#parfile=}}\" \"{}\" ;; esac; done\n",
+            ora_log.display(),
+            ora_par_copy.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_imp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let dmp_path = env.root.join("sample.dmp");
+    std::fs::write(&dmp_path, b"EXPORT:V19.00.00 mock-oracle-dmp").unwrap();
+    let ora_job = env
+        .services
+        .ops
+        .restore
+        .execute_restore_with_options(
+            &RestoreStartRequest {
+                source_kind: "UPLOAD".into(),
+                source_id: 2,
+                source_name: "sample.dmp".into(),
+                source_file_path: dmp_path.display().to_string(),
+                target_connection_id: ora_conn.id,
+                conflict_mode: "APPEND".into(),
+                namespace_mapping: None,
+                production_confirmation: None,
+                actor: Some("tester".into()),
+            },
+            true,
+            &zql_ops::RestoreNativeOptions {
+                tool_path: Some(mock_imp.display().to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("mock oracle imp");
+    assert_eq!(ora_job.status, "SUCCESS");
+    let recorded_ora = std::fs::read_to_string(&ora_log).unwrap();
+    assert!(recorded_ora.contains("parfile="));
+    assert!(recorded_ora.contains("ignore=y"));
+    assert!(
+        !recorded_ora.contains("OraTopSecret!42"),
+        "Oracle password MUST NOT appear on process argv"
+    );
+    let par_contents = std::fs::read_to_string(&ora_par_copy).unwrap();
+    assert!(par_contents.contains("userid=scott/OraTopSecret!42@//127.0.0.1:1521/ORCLPDB1"));
+    // Verify the temporary parfile was deleted immediately after imp exited
+    let par_line = recorded_ora
+        .lines()
+        .find_map(|l| l.strip_prefix("parfile="))
+        .unwrap();
+    assert!(!std::path::Path::new(par_line).exists(), "Oracle parfile must be deleted on exit");
+}
+
+#[tokio::test]
+async fn wave2_snapshots_pruning_drift_direction_and_expanded_audit_actions() {
+    let env = TestEnv::new("wave2-snap-drift");
+    let (conn_id, _) = env.create_sqlite_conn("snap_db", Environment::Dev, false);
+
+    env.exec(conn_id, "CREATE TABLE keep_tbl (id INTEGER PRIMARY KEY, val TEXT)")
+        .await;
+    env.exec(conn_id, "CREATE TABLE dropped_tbl (id INTEGER PRIMARY KEY)")
+        .await;
+
+    // Configure retention keep_snapshots = 2
+    let target = env
+        .services
+        .ops
+        .snapshots
+        .save_target(conn_id, "main", "0 * * * *", "UTC", true, 2, "tester")
+        .unwrap();
+
+    let (s1, _) = env
+        .services
+        .ops
+        .snapshots
+        .capture(conn_id, "main", Some("v1"), "tester")
+        .await
+        .unwrap();
+
+    // Evolve schema: add table, drop table, alter table + log SQL_FILE_START audit event
+    env.exec(conn_id, "CREATE TABLE added_tbl (id INTEGER PRIMARY KEY, note TEXT)")
+        .await;
+    env.exec(conn_id, "DROP TABLE dropped_tbl").await;
+    env.exec(conn_id, "ALTER TABLE keep_tbl ADD COLUMN extra INTEGER DEFAULT 0")
+        .await;
+    env.services.engine.metadata.invalidate_connection(conn_id).await;
+
+    let _ = env
+        .services
+        .store
+        .append_audit_log(&zql_store::NewAuditEvent {
+            actor: "dba".into(),
+            action: "SQL_FILE_START".into(),
+            connection_id: Some(conn_id),
+            target: Some("migration.sql".into()),
+            ..Default::default()
+        });
+
+    let drift = env
+        .services
+        .ops
+        .snapshots
+        .drift(conn_id, s1.snapshot.id, "tester")
+        .await
+        .unwrap();
+    // Chronological baseline -> current: added_tbl is ADDED, dropped_tbl is REMOVED, keep_tbl is MODIFIED
+    assert_eq!(drift.diff.added_tables, 1);
+    assert_eq!(drift.diff.removed_tables, 1);
+    assert_eq!(drift.diff.modified_tables, 1);
+    assert!(
+        drift
+            .diff
+            .items
+            .iter()
+            .any(|it| it.table_name == "added_tbl" && it.status == "ADDED")
+    );
+    assert!(
+        drift
+            .diff
+            .items
+            .iter()
+            .any(|it| it.table_name == "dropped_tbl" && it.status == "REMOVED")
+    );
+    assert!(
+        drift.audit_events.iter().any(|e| e.action == "SQL_FILE_START"),
+        "expanded drift audit actions must include SQL_FILE_START"
+    );
+
+    // Capture 2 more distinct schemas via run_target -> timeline must be pruned to keep_snapshots = 2
+    let _ = env
+        .services
+        .ops
+        .snapshots
+        .run_target(&target, "scheduler")
+        .await
+        .unwrap();
+    env.exec(conn_id, "CREATE TABLE third_tbl (id INTEGER PRIMARY KEY)")
+        .await;
+    env.services.engine.metadata.invalidate_connection(conn_id).await;
+    let (_, _, _) = env
+        .services
+        .ops
+        .snapshots
+        .run_target(&target, "scheduler")
+        .await
+        .unwrap();
+
+    let timeline = env
+        .services
+        .ops
+        .snapshots
+        .timeline(conn_id, Some("main"), 50)
+        .unwrap();
+    assert_eq!(
+        timeline.len(),
+        2,
+        "keep_snapshots=2 must prune oldest snapshots after capture/run_target"
+    );
+}
+
+#[tokio::test]
+async fn wave2_schema_diff_options_data_diff_truncation_search_and_two_stage_transfer() {
+    let env = TestEnv::new("wave2-diff-search-transfer");
+    let (src_id, _) = env.create_sqlite_conn("w2_src", Environment::Dev, false);
+    let (dst_id, _) = env.create_sqlite_conn("w2_dst", Environment::Dev, false);
+
+    // 1. Schema diff: default_value + PK + include_drops false vs true + table subset filter
+    env.exec(
+        src_id,
+        "CREATE TABLE t_cfg (id INTEGER PRIMARY KEY, code TEXT DEFAULT 'A', name TEXT)",
+    )
+    .await;
+    env.exec(src_id, "CREATE TABLE t_extra (id INTEGER PRIMARY KEY)")
+        .await;
+    env.exec(
+        dst_id,
+        "CREATE TABLE t_cfg (id INTEGER, code TEXT DEFAULT 'B', name TEXT, PRIMARY KEY (id, code))",
+    )
+    .await;
+    env.exec(dst_id, "CREATE TABLE t_only_dst (id INTEGER PRIMARY KEY)")
+        .await;
+
+    let diff_safe = env
+        .services
+        .ops
+        .schema_diff
+        .compare(&SchemaDiffRequest {
+            source_connection_id: src_id,
+            source_schema: Some("main".into()),
+            target_connection_id: dst_id,
+            target_schema: Some("main".into()),
+            actor: Some("tester".into()),
+        })
+        .await
+        .unwrap();
+    assert!(
+        !diff_safe.migration_script.to_uppercase().contains("DROP TABLE"),
+        "default include_drops=false must not emit DROP TABLE: {}",
+        diff_safe.migration_script
+    );
+    let cfg_item = diff_safe
+        .items
+        .iter()
+        .find(|i| i.table_name == "t_cfg")
+        .unwrap();
+    assert_eq!(cfg_item.status, "MODIFIED");
+    assert!(
+        cfg_item.column_diffs.iter().any(|d| d.contains("默认值变化")),
+        "expected default_value diff, got {:?}",
+        cfg_item.column_diffs
+    );
+    assert!(
+        cfg_item.index_diffs.iter().any(|d| d.contains("主键变化")),
+        "expected PK diff, got {:?}",
+        cfg_item.index_diffs
+    );
+
+    let diff_with_drops = env
+        .services
+        .ops
+        .schema_diff
+        .compare_with_options(
+            &SchemaDiffRequest {
+                source_connection_id: src_id,
+                source_schema: Some("main".into()),
+                target_connection_id: dst_id,
+                target_schema: Some("main".into()),
+                actor: Some("tester".into()),
+            },
+            &zql_ops::SchemaDiffOptions {
+                include_drops: true,
+                tables: Some(vec!["t_only_dst".into()]),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(diff_with_drops.items.len(), 1);
+    assert!(
+        diff_with_drops
+            .migration_script
+            .to_uppercase()
+            .contains("DROP TABLE")
+    );
+
+    // 2. Data diff: unilateral columns on BOTH sides + MAX_DIFFERENCES (2000) truncation
+    env.exec(
+        src_id,
+        "CREATE TABLE big_diff (id INTEGER PRIMARY KEY, v TEXT, src_only_col TEXT)",
+    )
+    .await;
+    env.exec(
+        dst_id,
+        "CREATE TABLE big_diff (id INTEGER PRIMARY KEY, v TEXT, dst_only_col TEXT)",
+    )
+    .await;
+    let mut inserts = String::from("BEGIN;");
+    for i in 1..=2050 {
+        inserts.push_str(&format!("INSERT INTO big_diff VALUES ({i}, 'row_{i}', 's');"));
+    }
+    inserts.push_str("COMMIT;");
+    let bulk_path = env.root.join("bulk_2050.sql");
+    std::fs::write(&bulk_path, &inserts).unwrap();
+    env.services
+        .ops
+        .sql_file
+        .execute_file(&SqlFileSubmitRequest {
+            connection_id: src_id,
+            file_name: "bulk_2050.sql".into(),
+            file_path: bulk_path.display().to_string(),
+            delimiter: None,
+            transaction_mode: ScriptTransactionMode::Autocommit,
+            end_of_file_action: ScriptEofAction::Commit,
+            production_confirmation: None,
+            unscoped_mutation_confirmed: true,
+            actor: Some("tester".into()),
+        })
+        .await
+        .unwrap();
+
+    let dd = env
+        .services
+        .ops
+        .data_diff
+        .compare_data(&DataDiffRequest {
+            source_connection_id: src_id,
+            source_schema: Some("main".into()),
+            source_table: "big_diff".into(),
+            target_connection_id: dst_id,
+            target_schema: Some("main".into()),
+            target_table: "big_diff".into(),
+            include_delete: false,
+            max_rows: Some(5000),
+            actor: Some("tester".into()),
+        })
+        .await
+        .unwrap();
+    assert!(dd.truncated);
+    assert_eq!(dd.source_only_count, 2050);
+    assert_eq!(dd.changes.len(), zql_ops::DATA_DIFF_MAX_DIFFERENCES);
+    assert!(dd.warnings.iter().any(|w| w.contains("src_only_col")));
+    assert!(dd.warnings.iter().any(|w| w.contains("dst_only_col")));
+    assert!(dd.warnings.iter().any(|w| w.contains("截断")));
+
+    // 3. Data search: keyword length cap, non-binary projection (no SELECT *), sample truncation
+    let too_long_kw = "x".repeat(300);
+    let kw_err = env
+        .services
+        .ops
+        .data_search
+        .search(&DataSearchRequest {
+            connection_id: src_id,
+            schema_name: Some("main".into()),
+            keyword: too_long_kw,
+            max_tables: None,
+            max_rows_per_table: None,
+            time_budget_secs: None,
+            production_confirmation: None,
+            actor: Some("tester".into()),
+        })
+        .await
+        .expect_err("keyword > 256 chars must fail");
+    assert_eq!(kw_err.status, 400);
+
+    let long_body = format!("needle_{}", "a".repeat(300));
+    env.exec(
+        src_id,
+        "CREATE TABLE docs_search (id INTEGER PRIMARY KEY, body TEXT, raw_bin BLOB)",
+    )
+    .await;
+    env.exec(
+        src_id,
+        &format!("INSERT INTO docs_search VALUES (1, '{long_body}', X'DEADBEEF')"),
+    )
+    .await;
+    env.services.engine.metadata.invalidate_connection(src_id).await;
+
+    let search_res = env
+        .services
+        .ops
+        .data_search
+        .search(&DataSearchRequest {
+            connection_id: src_id,
+            schema_name: Some("main".into()),
+            keyword: "needle_".into(),
+            max_tables: Some(20),
+            max_rows_per_table: Some(10),
+            time_budget_secs: Some(10),
+            production_confirmation: None,
+            actor: Some("tester".into()),
+        })
+        .await
+        .unwrap();
+    let hit = search_res
+        .hits
+        .iter()
+        .find(|h| h.table_name == "docs_search")
+        .expect("docs_search hit");
+    assert!(
+        !hit.drill_down_sql.contains("SELECT *"),
+        "drill_down_sql must project non-binary columns instead of SELECT *: {}",
+        hit.drill_down_sql
+    );
+    assert!(!hit.columns.iter().any(|c| c == "raw_bin"));
+    let body_idx = hit.columns.iter().position(|c| c == "body").unwrap();
+    let sample_val = hit.sample_rows[0][body_idx].as_display_string();
+    assert!(sample_val.ends_with('…'));
+    assert!(sample_val.chars().count() <= 201);
+
+    // 4. Two-stage streaming data transfer -> prepare_transfer + execute_existing
+    env.exec(
+        src_id,
+        "CREATE TABLE tx_src (id INTEGER PRIMARY KEY, note TEXT)",
+    )
+    .await;
+    env.exec(src_id, "INSERT INTO tx_src VALUES (1, NULL), (2, ''), (3, 'ok')")
+        .await;
+    env.exec(
+        dst_id,
+        "CREATE TABLE tx_dst (id INTEGER PRIMARY KEY, note TEXT)",
+    )
+    .await;
+    env.services.engine.metadata.invalidate_connection(src_id).await;
+    env.services.engine.metadata.invalidate_connection(dst_id).await;
+
+    let prepared = env
+        .services
+        .ops
+        .data_transfer
+        .prepare_transfer(&DataTransferRequest {
+            source_connection_id: src_id,
+            source_schema: Some("main".into()),
+            source_table: Some("tx_src".into()),
+            source_sql: None,
+            target_connection_id: dst_id,
+            target_schema: Some("main".into()),
+            target_table: "tx_dst".into(),
+            conflict_mode: ImportConflictMode::default(),
+            source_production_confirmation: None,
+            target_production_confirmation: None,
+            actor: Some("tester".into()),
+        })
+        .await
+        .expect("prepare two-stage transfer");
+    assert_eq!(prepared.rows_staged, 3);
+    assert_eq!(prepared.execution.status, "READY");
+    assert!(std::path::Path::new(&prepared.file_path).is_file());
+
+    let executed = env
+        .services
+        .ops
+        .sql_file
+        .execute_existing(prepared.execution.id, None, true, Some("tester"))
+        .await
+        .expect("execute staged transfer file");
+    assert_eq!(executed.status, "SUCCESS");
+    assert_eq!(executed.commit_count, 1);
+    assert_eq!(executed.last_commit_index, Some(executed.statement_done));
+    let dst_rows = env.query(dst_id, "SELECT id, note FROM tx_dst ORDER BY id").await;
+    assert_eq!(dst_rows.len(), 3);
+    assert_eq!(dst_rows[0][1], CellValue::Null);
+    assert_eq!(dst_rows[1][1], CellValue::String(String::new()));
+    assert_eq!(dst_rows[2][1], CellValue::String("ok".into()));
+}
+
+#[tokio::test]
+async fn wave2_sql_file_script_counters_command_window_failed_count_and_scheduled_delete() {
+    let env = TestEnv::new("wave2-sqlfile-sched");
+    let (conn_id, _) = env.create_sqlite_conn("sf_sched", Environment::Dev, false);
+
+    env.exec(conn_id, "CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT)")
+        .await;
+
+    // 1. SQL file SCRIPT mode tracks transaction_control_count, opaque_count, last_commit_index
+    let script_path = env.root.join("script_counters.sql");
+    std::fs::write(
+        &script_path,
+        "SAVEPOINT sp1;\nINSERT INTO kv VALUES (1, 'a');\nRELEASE SAVEPOINT sp1;\nPRAGMA user_version = 7;\n",
+    )
+    .unwrap();
+    let rec = env
+        .services
+        .ops
+        .sql_file
+        .execute_file(&SqlFileSubmitRequest {
+            connection_id: conn_id,
+            file_name: "script_counters.sql".into(),
+            file_path: script_path.display().to_string(),
+            delimiter: None,
+            transaction_mode: ScriptTransactionMode::Script,
+            end_of_file_action: ScriptEofAction::Commit,
+            production_confirmation: None,
+            unscoped_mutation_confirmed: true,
+            actor: Some("tester".into()),
+        })
+        .await
+        .expect("execute script with counters");
+    assert_eq!(rec.status, "SUCCESS");
+    assert_eq!(rec.transaction_control_count, 2);
+    assert_eq!(rec.opaque_count, 1);
+    assert_eq!(rec.last_commit_index, Some(4));
+
+    // 2. Command window persists failed_count to sql_command_job table in SQLite
+    let cw = env
+        .services
+        .ops
+        .sql_file
+        .run_command_window(&CommandWindowRequest {
+            connection_id: conn_id,
+            script: "INSERT INTO kv VALUES (2, 'ok');\nINSERT INTO missing_table VALUES (1);\nINSERT INTO kv VALUES (3, 'ok2');".into(),
+            delimiter: None,
+            on_error: "CONTINUE".into(),
+            production_confirmation: None,
+            unscoped_mutation_confirmed: true,
+            actor: Some("tester".into()),
+        })
+        .await
+        .expect("command window continue");
+    assert_eq!(cw.job.failed_count, 1);
+    let persisted_job = env
+        .services
+        .store
+        .sql_command_job(cw.execution.id)
+        .unwrap()
+        .expect("sql_command_job persisted");
+    assert_eq!(persisted_job.failed_count, 1);
+    assert_eq!(persisted_job.first_failed_index, Some(1));
+
+    // 3. Scheduled query: atomic .part publish + safe delete rejecting active task & cleaning export dir
+    let task = env
+        .services
+        .ops
+        .scheduled_query
+        .create(&ScheduledQueryCreateRequest {
+            connection_id: conn_id,
+            name: "kv_export".into(),
+            sql_text: "SELECT k, v FROM kv ORDER BY k".into(),
+            export_format: ExportFormat::Csv,
+            cron: "0 * * * *".into(),
+            schedule_zone: Some("UTC".into()),
+            enabled: true,
+            production_confirmation: None,
+            actor: Some("tester".into()),
+        })
+        .unwrap();
+    let run = env
+        .services
+        .ops
+        .scheduled_query
+        .run_now(&task, "tester")
+        .await
+        .unwrap();
+    assert_eq!(run.status, "SUCCESS");
+    let export_dir = env.services.ops.scheduled_query.task_export_dir(task.id);
+    assert!(export_dir.is_dir());
+    // Ensure no .part files remain
+    let has_part = std::fs::read_dir(&export_dir)
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().ends_with(".part"));
+    assert!(!has_part, "no .part temp files should remain after atomic rename");
+
+    // While task is registered as running in coordinator, delete must fail with 409
+    let active_guard = env
+        .services
+        .ops
+        .coordinator
+        .register_guarded(
+            format!("sched_query:{}", task.id),
+            OperationKind::ScheduledQuery,
+            Some(conn_id),
+            &task.name,
+            1,
+        )
+        .await
+        .unwrap();
+    let busy_err = env
+        .services
+        .ops
+        .scheduled_query
+        .delete(task.id, "tester")
+        .expect_err("deleting active scheduled query must fail");
+    assert_eq!(busy_err.status, 409);
+    assert_eq!(busy_err.code, ErrorCode::ExportAlreadyRunning);
+    active_guard.finish();
+
+    // Once idle, delete removes DB task AND cleans up export directory
+    env.services
+        .ops
+        .scheduled_query
+        .delete(task.id, "tester")
+        .expect("delete idle scheduled query");
+    assert!(!export_dir.exists(), "export directory must be cleaned up on delete");
+}

@@ -4,7 +4,7 @@ use zql_store::Store;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
-use tokio::sync::{Semaphore, broadcast};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 use tokio_util::sync::CancellationToken;
 
 /// Default worker pool bounds (matching ZQL's bounded background executors).
@@ -76,12 +76,14 @@ struct TrackedOp {
     cancel: CancellationToken,
 }
 
-/// RAII guard for a registered background operation. Automatically releases the active slot
-/// and broadcasts `OperationsChanged` on `Drop`, guaranteeing zero leaks on early `?` errors or panics.
+/// RAII guard for a registered background operation. Automatically releases both the active
+/// registry slot and the bounded concurrency semaphore permit on `Drop`, guaranteeing zero leaks
+/// on early `?` errors or panics.
 pub struct OperationGuard {
     coordinator: Arc<BackgroundTaskCoordinator>,
     id: String,
     cancel: CancellationToken,
+    permit: Option<OwnedSemaphorePermit>,
     finished: bool,
 }
 
@@ -104,11 +106,12 @@ impl OperationGuard {
             .await;
     }
 
-    /// Explicitly finish and release the slot before the guard goes out of scope.
+    /// Explicitly finish and release the slot and concurrency permit before the guard goes out of scope.
     pub fn finish(mut self) {
         if !self.finished {
             self.finished = true;
             self.coordinator.finish_sync(&self.id);
+            self.permit = None;
         }
     }
 }
@@ -118,6 +121,7 @@ impl Drop for OperationGuard {
         if !self.finished {
             self.finished = true;
             self.coordinator.finish_sync(&self.id);
+            self.permit = None;
         }
     }
 }
@@ -135,12 +139,28 @@ pub struct BackgroundTaskCoordinator {
 
 impl BackgroundTaskCoordinator {
     pub fn new(store: Arc<Store>, events: broadcast::Sender<BackendEvent>) -> Self {
+        Self::with_worker_limits(
+            store,
+            events,
+            DEFAULT_BACKUP_WORKERS,
+            DEFAULT_SQL_FILE_WORKERS,
+            DEFAULT_MIGRATION_WORKERS,
+        )
+    }
+
+    pub fn with_worker_limits(
+        store: Arc<Store>,
+        events: broadcast::Sender<BackendEvent>,
+        backup_workers: usize,
+        sql_file_workers: usize,
+        migration_workers: usize,
+    ) -> Self {
         Self {
             store,
             active: RwLock::new(HashMap::new()),
-            backup_sem: Arc::new(Semaphore::new(DEFAULT_BACKUP_WORKERS)),
-            sql_file_sem: Arc::new(Semaphore::new(DEFAULT_SQL_FILE_WORKERS)),
-            migration_sem: Arc::new(Semaphore::new(DEFAULT_MIGRATION_WORKERS)),
+            backup_sem: Arc::new(Semaphore::new(backup_workers.max(1))),
+            sql_file_sem: Arc::new(Semaphore::new(sql_file_workers.max(1))),
+            migration_sem: Arc::new(Semaphore::new(migration_workers.clamp(1, MAX_MIGRATION_WORKERS))),
             events,
         }
     }
@@ -165,6 +185,41 @@ impl BackgroundTaskCoordinator {
         self.migration_sem.clone()
     }
 
+    /// Number of currently available global concurrency permits for `kind`.
+    pub fn available_permits(&self, kind: OperationKind) -> usize {
+        self.semaphore_for(kind).available_permits()
+    }
+
+    fn semaphore_for(&self, kind: OperationKind) -> &Arc<Semaphore> {
+        match kind {
+            OperationKind::Backup | OperationKind::Restore | OperationKind::ScheduledQuery => {
+                &self.backup_sem
+            }
+            OperationKind::SqlFile | OperationKind::CommandWindow | OperationKind::DataTransfer => {
+                &self.sql_file_sem
+            }
+            OperationKind::Migration => &self.migration_sem,
+        }
+    }
+
+    /// Non-blocking acquisition of the global concurrency permit for `kind`.
+    /// Returns HTTP `429` with the domain-specific `*_QUEUE_FULL` code when saturated.
+    pub fn try_acquire_permit(&self, kind: OperationKind) -> ZqlResult<OwnedSemaphorePermit> {
+        self.semaphore_for(kind)
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| queue_full_error(kind))
+    }
+
+    /// Async acquisition of the global concurrency permit for `kind`, waiting for a slot to open.
+    pub async fn acquire_permit(&self, kind: OperationKind) -> ZqlResult<OwnedSemaphorePermit> {
+        self.semaphore_for(kind)
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ZqlError::internal("后台任务并发信号量已关闭。"))
+    }
+
     /// Configured per-connection script concurrency limit (1..=16) from `mcp_settings`.
     pub fn script_concurrency_limit(&self) -> usize {
         self.store
@@ -173,8 +228,17 @@ impl BackgroundTaskCoordinator {
             .unwrap_or(1)
     }
 
-    /// Register a new running operation, returning an RAII `OperationGuard` that automatically
-    /// unregisters the task on drop so early `?` errors can never leak active slots.
+    /// Returns `true` if the operation with `id` is currently active.
+    pub fn is_active(&self, id: &str) -> bool {
+        self.active
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(id)
+    }
+
+    /// Register a new running operation, acquiring the matching global concurrency semaphore permit
+    /// and enforcing per-connection heavy-op mutual exclusion & shared script concurrency quotas.
+    /// Returns an RAII `OperationGuard` that automatically releases both the active slot and permit on drop.
     pub async fn register_guarded(
         self: &Arc<Self>,
         id: impl Into<String>,
@@ -184,13 +248,13 @@ impl BackgroundTaskCoordinator {
         progress_total: u64,
     ) -> ZqlResult<OperationGuard> {
         let id = id.into();
-        let cancel = self
-            .register(id.clone(), kind, connection_id, title, progress_total)
-            .await?;
+        let (cancel, permit) =
+            self.register_inner(id.clone(), kind, connection_id, title.into(), progress_total, true)?;
         Ok(OperationGuard {
             coordinator: Arc::clone(self),
             id,
             cancel,
+            permit,
             finished: false,
         })
     }
@@ -204,7 +268,20 @@ impl BackgroundTaskCoordinator {
         title: impl Into<String>,
         progress_total: u64,
     ) -> ZqlResult<CancellationToken> {
-        let id = id.into();
+        let (cancel, _permit) =
+            self.register_inner(id.into(), kind, connection_id, title.into(), progress_total, false)?;
+        Ok(cancel)
+    }
+
+    fn register_inner(
+        &self,
+        id: String,
+        kind: OperationKind,
+        connection_id: Option<i64>,
+        title: String,
+        progress_total: u64,
+        acquire_permit: bool,
+    ) -> ZqlResult<(CancellationToken, Option<OwnedSemaphorePermit>)> {
         let mut guard = self
             .active
             .write()
@@ -216,40 +293,38 @@ impl BackgroundTaskCoordinator {
                 "该任务已经在运行。",
             ));
         }
+
         if let Some(cid) = connection_id {
-            let same_conn_count = guard
-                .values()
-                .filter(|op| op.item.connection_id == Some(cid) && op.item.kind == kind)
-                .count();
-            match kind {
-                OperationKind::SqlFile
-                | OperationKind::CommandWindow
-                | OperationKind::DataTransfer => {
-                    let limit = self.script_concurrency_limit();
-                    if same_conn_count >= limit {
-                        return Err(ZqlError::conflict(
-                            ErrorCode::SqlFileQueueFull,
-                            format!(
-                                "当前连接已有 {same_conn_count} 个脚本任务运行中（同连接并发上限 {limit}），请等待完成后再提交。"
-                            ),
-                        ));
-                    }
+            if is_heavy_connection_op(kind) {
+                if let Some(existing) = guard
+                    .values()
+                    .find(|op| op.item.connection_id == Some(cid) && is_heavy_connection_op(op.item.kind))
+                {
+                    return Err(heavy_op_conflict_error(kind, &existing.item));
                 }
-                OperationKind::Backup if same_conn_count >= 1 => {
-                    return Err(ZqlError::conflict(
-                        ErrorCode::BackupAlreadyRunning,
-                        "当前连接已有备份任务正在运行。",
+            } else if is_script_op(kind) {
+                let same_conn_scripts = guard
+                    .values()
+                    .filter(|op| op.item.connection_id == Some(cid) && is_script_op(op.item.kind))
+                    .count();
+                let limit = self.script_concurrency_limit();
+                if same_conn_scripts >= limit {
+                    return Err(ZqlError::new(
+                        429,
+                        ErrorCode::SqlFileQueueFull,
+                        format!(
+                            "当前连接已有 {same_conn_scripts} 个脚本任务运行中（同连接并发上限 {limit}），请等待完成后再提交。"
+                        ),
                     ));
                 }
-                OperationKind::Restore if same_conn_count >= 1 => {
-                    return Err(ZqlError::conflict(
-                        ErrorCode::RestoreAlreadyRunning,
-                        "当前连接已有恢复任务正在运行。",
-                    ));
-                }
-                _ => {}
             }
         }
+
+        let permit = if acquire_permit {
+            Some(self.try_acquire_permit(kind)?)
+        } else {
+            None
+        };
 
         let cancel = CancellationToken::new();
         guard.insert(
@@ -259,7 +334,7 @@ impl BackgroundTaskCoordinator {
                     id,
                     kind,
                     connection_id,
-                    title: title.into(),
+                    title,
                     status: "RUNNING".into(),
                     phase: Some("PREPARING".into()),
                     progress_current: 0,
@@ -272,7 +347,7 @@ impl BackgroundTaskCoordinator {
         let snap = build_snapshot(&guard, None);
         drop(guard);
         let _ = self.events.send(BackendEvent::OperationsChanged(snap));
-        Ok(cancel)
+        Ok((cancel, permit))
     }
 
     pub async fn update_progress(
@@ -378,5 +453,233 @@ impl ActiveOperationsSnapshot {
         }
         snap.items = items;
         snap
+    }
+}
+
+fn is_heavy_connection_op(kind: OperationKind) -> bool {
+    matches!(
+        kind,
+        OperationKind::Backup | OperationKind::Restore | OperationKind::ScheduledQuery
+    )
+}
+
+fn is_script_op(kind: OperationKind) -> bool {
+    matches!(
+        kind,
+        OperationKind::SqlFile | OperationKind::CommandWindow | OperationKind::DataTransfer
+    )
+}
+
+fn kind_label(kind: OperationKind) -> &'static str {
+    match kind {
+        OperationKind::Backup => "备份任务",
+        OperationKind::Restore => "恢复任务",
+        OperationKind::ScheduledQuery => "定时导出任务",
+        OperationKind::SqlFile => "SQL 文件任务",
+        OperationKind::CommandWindow => "命令窗口任务",
+        OperationKind::DataTransfer => "数据传输任务",
+        OperationKind::Migration => "数据库迁移任务",
+    }
+}
+
+fn queue_full_error(kind: OperationKind) -> ZqlError {
+    match kind {
+        OperationKind::Backup => ZqlError::new(
+            429,
+            ErrorCode::BackupQueueFull,
+            "后台备份/恢复执行队列已满，请等待当前任务完成后重试。",
+        ),
+        OperationKind::Restore => ZqlError::new(
+            429,
+            ErrorCode::RestoreQueueFull,
+            "后台备份/恢复执行队列已满，请等待当前任务完成后重试。",
+        ),
+        OperationKind::ScheduledQuery => ZqlError::new(
+            429,
+            ErrorCode::ExportQueueFull,
+            "后台定时导出执行队列已满，请等待当前任务完成后重试。",
+        ),
+        OperationKind::SqlFile | OperationKind::CommandWindow | OperationKind::DataTransfer => {
+            ZqlError::new(
+                429,
+                ErrorCode::SqlFileQueueFull,
+                "后台脚本执行队列已满，请等待当前任务完成后重试。",
+            )
+        }
+        OperationKind::Migration => ZqlError::new(
+            429,
+            ErrorCode::MigrationQueueFull,
+            "后台迁移执行队列已满，请等待当前任务完成后重试。",
+        ),
+    }
+}
+
+fn heavy_op_conflict_error(incoming: OperationKind, existing: &ActiveOperationItem) -> ZqlError {
+    match (incoming, existing.kind) {
+        (OperationKind::Backup, OperationKind::Backup) => {
+            ZqlError::conflict(ErrorCode::BackupAlreadyRunning, "当前连接已有备份任务正在运行。")
+        }
+        (OperationKind::Restore, OperationKind::Restore) => {
+            ZqlError::conflict(ErrorCode::RestoreAlreadyRunning, "当前连接已有恢复任务正在运行。")
+        }
+        (OperationKind::ScheduledQuery, OperationKind::ScheduledQuery) => {
+            ZqlError::conflict(ErrorCode::ExportAlreadyRunning, "当前连接已有定时导出任务正在运行。")
+        }
+        (_, OperationKind::Restore) => ZqlError::conflict(
+            ErrorCode::ConnectionRestoreRunning,
+            format!(
+                "当前连接正在执行恢复任务「{}」，无法同时启动{}。",
+                existing.title,
+                kind_label(incoming)
+            ),
+        ),
+        (OperationKind::ScheduledQuery, _) => ZqlError::conflict(
+            ErrorCode::ExportConnectionBusy,
+            format!(
+                "当前连接正在执行{}「{}」，无法同时启动定时导出。",
+                kind_label(existing.kind),
+                existing.title
+            ),
+        ),
+        _ => ZqlError::conflict(
+            ErrorCode::ConnectionBackgroundBusy,
+            format!(
+                "当前连接正在执行{}「{}」，同一连接不能同时执行备份、恢复或定时导出。",
+                kind_label(existing.kind),
+                existing.title
+            ),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zql_store::{AppHome, CryptoService};
+
+    fn test_coordinator(backup: usize, sql: usize, mig: usize) -> Arc<BackgroundTaskCoordinator> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = AppHome::new(dir.keep());
+        let crypto = Arc::new(CryptoService::new("coord-test-master-key"));
+        let store = Arc::new(Store::open_with_crypto(home, crypto).expect("open store"));
+        let (tx, _) = broadcast::channel(16);
+        Arc::new(BackgroundTaskCoordinator::with_worker_limits(
+            store, tx, backup, sql, mig,
+        ))
+    }
+
+    #[tokio::test]
+    async fn semaphores_enforce_429_and_release_on_raii_drop() {
+        let coord = test_coordinator(2, 2, 1);
+        assert_eq!(coord.available_permits(OperationKind::Backup), 2);
+        assert_eq!(coord.available_permits(OperationKind::SqlFile), 2);
+        assert_eq!(coord.available_permits(OperationKind::Migration), 1);
+
+        {
+            let _b1 = coord
+                .register_guarded("b1", OperationKind::Backup, Some(1), "backup 1", 10)
+                .await
+                .unwrap();
+            let _b2 = coord
+                .register_guarded("b2", OperationKind::Restore, Some(2), "restore 2", 10)
+                .await
+                .unwrap();
+            assert_eq!(coord.available_permits(OperationKind::Backup), 0);
+
+            // 3rd heavy op across different connection hits backup_sem -> 429
+            let err = coord
+                .register_guarded("b3", OperationKind::ScheduledQuery, Some(3), "sched 3", 10)
+                .await
+                .err()
+                .expect("should hit backup_sem");
+            assert_eq!(err.status, 429);
+            assert_eq!(err.code, ErrorCode::ExportQueueFull);
+
+            // Migration semaphore = 1 -> 2nd migration returns 429
+            let _m1 = coord
+                .register_guarded("m1", OperationKind::Migration, Some(10), "mig 1", 10)
+                .await
+                .unwrap();
+            let merr = coord
+                .register_guarded("m2", OperationKind::Migration, Some(11), "mig 2", 10)
+                .await
+                .err()
+                .expect("should hit migration_sem");
+            assert_eq!(merr.status, 429);
+            assert_eq!(merr.code, ErrorCode::MigrationQueueFull);
+        }
+
+        // Dropping guards restores all permits
+        assert_eq!(coord.available_permits(OperationKind::Backup), 2);
+        assert_eq!(coord.available_permits(OperationKind::Migration), 1);
+    }
+
+    #[tokio::test]
+    async fn cross_type_heavy_ops_exclude_each_other_on_same_connection() {
+        let coord = test_coordinator(4, 4, 2);
+        let g = coord
+            .register_guarded("b1", OperationKind::Backup, Some(7), "nightly", 100)
+            .await
+            .unwrap();
+
+        let restore_err = coord
+            .register_guarded("r1", OperationKind::Restore, Some(7), "restore", 100)
+            .await
+            .err()
+            .expect("restore on same conn as backup must fail");
+        assert_eq!(restore_err.status, 409);
+        assert_eq!(restore_err.code, ErrorCode::ConnectionBackgroundBusy);
+
+        let sched_err = coord
+            .register_guarded("s1", OperationKind::ScheduledQuery, Some(7), "export", 100)
+            .await
+            .err()
+            .expect("scheduled query on same conn as backup must fail");
+        assert_eq!(sched_err.status, 409);
+        assert_eq!(sched_err.code, ErrorCode::ExportConnectionBusy);
+
+        // Different connection is allowed
+        let g2 = coord
+            .register_guarded("r2", OperationKind::Restore, Some(8), "other", 100)
+            .await
+            .unwrap();
+        // Backup on conn 8 while Restore is running -> ConnectionRestoreRunning
+        let b_err = coord
+            .register_guarded("b2", OperationKind::Backup, Some(8), "backup8", 100)
+            .await
+            .err()
+            .expect("backup on conn with restore must fail");
+        assert_eq!(b_err.code, ErrorCode::ConnectionRestoreRunning);
+
+        g.finish();
+        g2.finish();
+    }
+
+    #[tokio::test]
+    async fn sql_file_and_command_window_share_per_connection_script_quota() {
+        let coord = test_coordinator(2, 4, 2);
+        // Default script_max_concurrent_per_connection is 1
+        assert_eq!(coord.script_concurrency_limit(), 1);
+
+        let g1 = coord
+            .register_guarded("sf1", OperationKind::SqlFile, Some(99), "file.sql", 10)
+            .await
+            .unwrap();
+        // CommandWindow on same connection shares the quota -> blocked with 429
+        let cw_err = coord
+            .register_guarded("cw1", OperationKind::CommandWindow, Some(99), "cmd", 10)
+            .await
+            .err()
+            .expect("command window should share SqlFile per-connection quota");
+        assert_eq!(cw_err.status, 429);
+        assert_eq!(cw_err.code, ErrorCode::SqlFileQueueFull);
+
+        g1.finish();
+        // Now CommandWindow succeeds
+        let g2 = coord
+            .register_guarded("cw2", OperationKind::CommandWindow, Some(99), "cmd", 10)
+            .await
+            .unwrap();
+        g2.finish();
     }
 }
