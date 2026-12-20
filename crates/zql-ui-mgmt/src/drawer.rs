@@ -459,6 +459,7 @@ impl Render for ManagementDrawerView {
             .bg(ThemeTokens::color(tokens.surface_subtle))
             .border_r_1()
             .border_color(ThemeTokens::color(tokens.border_subtle))
+            .min_h_0()
             .overflow_y_scrollbar()
             .p(px(12.0))
             .child(
@@ -653,7 +654,20 @@ impl Render for ManagementDrawerView {
             .absolute()
             .inset_0()
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &CloseModal, _, cx| this.close(cx)))
+            .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+                let has_higher_modal = {
+                    let s = this.app_state.read(cx);
+                    s.pending_confirmation.is_some()
+                        || s.command_palette_open
+                        || s.object_search_open
+                        || s.error_center_open
+                };
+                if has_higher_modal {
+                    cx.propagate();
+                } else {
+                    this.close(cx);
+                }
+            }))
             .bg(ThemeTokens::color_alpha(0x000000, 0.42))
             .flex()
             .justify_end()

@@ -79,7 +79,7 @@ fn conn_picker_row<V: 'static>(
             Button::new((id_prefix, cid as usize))
                 .xsmall()
                 .label(c.name.clone())
-                .when(active, |b| b.primary())
+                .when(active, |b| b.secondary())
                 .when(!active, |b| b.ghost())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cb(cid, this, window, cx);
@@ -210,6 +210,7 @@ impl Render for SchemaDiffPanelView {
         div()
             .id("sd-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .child(
                 div()
@@ -280,7 +281,7 @@ impl Render for SchemaDiffPanelView {
                                 .when(!script.trim().is_empty(), |d2| {
                                     d2.child(
                                         Button::new("sd-send-sql")
-                                            .primary()
+                                            .secondary()
                                             .xsmall()
                                             .icon(IconName::FileCode)
                                             .label("发送到 SQL 工作台")
@@ -512,6 +513,7 @@ impl Render for SchemaSnapshotsPanelView {
         div()
             .id("snap-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .child(
                 div()
@@ -553,7 +555,19 @@ impl Render for SchemaSnapshotsPanelView {
                                     .items_center()
                                     .gap(px(8.0))
                                     .child(div().w(px(150.0)).child(Input::new(&self.cron_input).xsmall()))
-                                    .child(div().w(px(90.0)).child(Input::new(&self.keep_input).xsmall()))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_XS))
+                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                    .child("保留份数"),
+                                            )
+                                            .child(div().w(px(72.0)).child(Input::new(&self.keep_input).xsmall())),
+                                    )
                                     .child(
                                         Button::new("snap-save-target")
                                             .secondary()
@@ -859,6 +873,7 @@ impl Render for DataDiffPanelView {
         div()
             .id("dd-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .child(
                 div()
@@ -952,7 +967,7 @@ impl Render for DataDiffPanelView {
                                 .when(!script.trim().is_empty(), |d2| {
                                     d2.child(
                                         Button::new("dd-send-sql")
-                                            .primary()
+                                            .secondary()
                                             .xsmall()
                                             .icon(IconName::FileCode)
                                             .label("发送同步脚本至 SQL 工作台")
@@ -1122,6 +1137,7 @@ impl Render for SchemaExportPanelView {
         div()
             .id("se-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .child(
                 div()
@@ -1164,7 +1180,7 @@ impl Render for SchemaExportPanelView {
                                 Button::new(("se-obj", i))
                                     .xsmall()
                                     .label(name.clone())
-                                    .when(sel, |b| b.primary())
+                                    .when(sel, |b| b.secondary())
                                     .when(!sel, |b| b.ghost())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if !this.selected.remove(&nm) {
@@ -1198,7 +1214,7 @@ impl Render for SchemaExportPanelView {
                                 .gap(px(6.0))
                                 .child(
                                     Button::new("se-open-sql")
-                                        .primary()
+                                        .secondary()
                                         .xsmall()
                                         .icon(IconName::FileCode)
                                         .label("在 SQL 工作台打开")
@@ -1420,6 +1436,7 @@ impl Render for ScheduledExportsPanelView {
         div()
             .id("sq-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .child(
                 div()
@@ -1455,7 +1472,7 @@ impl Render for ScheduledExportsPanelView {
                                             Button::new(("sq-fmt", i))
                                                 .xsmall()
                                                 .label(f.extension().to_uppercase())
-                                                .when(active, |b| b.primary())
+                                                .when(active, |b| b.secondary())
                                                 .when(!active, |b| b.ghost())
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.format = f;
@@ -1533,7 +1550,7 @@ impl Render for ScheduledExportsPanelView {
                                     .gap(px(4.0))
                                     .child(
                                         Button::new(("sq-run", tid as usize))
-                                            .primary()
+                                            .secondary()
                                             .xsmall()
                                             .icon(IconName::Play)
                                             .label("立即执行")
@@ -1798,6 +1815,7 @@ impl Render for DataTransferPanelView {
         div()
             .id("dt-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .child(
                 div()
@@ -1824,7 +1842,7 @@ impl Render for DataTransferPanelView {
                                         Button::new("dt-mode-tbl")
                                             .xsmall()
                                             .label("源表直传")
-                                            .when(!self.use_sql_source, |b| b.primary())
+                                            .when(!self.use_sql_source, |b| b.secondary())
                                             .when(self.use_sql_source, |b| b.ghost())
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.use_sql_source = false;
@@ -1835,7 +1853,7 @@ impl Render for DataTransferPanelView {
                                         Button::new("dt-mode-sql")
                                             .xsmall()
                                             .label("自定义 SELECT 查询")
-                                            .when(self.use_sql_source, |b| b.primary())
+                                            .when(self.use_sql_source, |b| b.secondary())
                                             .when(!self.use_sql_source, |b| b.ghost())
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.use_sql_source = true;
@@ -1876,7 +1894,7 @@ impl Render for DataTransferPanelView {
                                             Button::new(("dt-cm", i))
                                                 .xsmall()
                                                 .label(lbl)
-                                                .when(active, |b| b.primary())
+                                                .when(active, |b| b.secondary())
                                                 .when(!active, |b| b.ghost())
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.conflict_mode = cm;
@@ -2016,6 +2034,7 @@ impl Render for TableRelationsPanelView {
         div()
             .id("tr-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .child(
                 div()
@@ -2157,7 +2176,7 @@ impl Render for TableRelationsPanelView {
                                     .gap(px(4.0))
                                     .child(
                                         Button::new(("tr-conf", i))
-                                            .primary()
+                                            .secondary()
                                             .xsmall()
                                             .label("确认")
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2326,6 +2345,7 @@ impl Render for DataSearchPanelView {
         div()
             .id("ds-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .child(
                 div()
@@ -2478,7 +2498,7 @@ impl Render for DataSearchPanelView {
                                 )
                                 .child(
                                     Button::new(("ds-open-sql", i))
-                                        .primary()
+                                        .secondary()
                                         .xsmall()
                                         .icon(IconName::FileCode)
                                         .label("打开查询")

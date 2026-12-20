@@ -5,8 +5,9 @@ use crate::runtime::{
 };
 use chrono::{Duration, NaiveDate, Utc};
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Render, Styled as _, Subscription, Window,
+    AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, Styled as _, Subscription,
+    Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
@@ -25,11 +26,13 @@ use zql_store::{
 };
 use zql_ui_shell::{
     AppState, FONT_LG, FONT_MD, FONT_SM, FONT_XS, MODAL_FORM_WIDTH, PanelEmpty, ThemeTokens,
-    pill_badge,
+    pill_badge, shortcuts::CloseModal,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+pub const ALL_USER_ROLES: &[&str] = &["VIEWER", "OPERATOR", "ADMIN"];
 
 pub const ALL_CONNECTION_PERMISSIONS: &[(ConnectionPermission, &str)] = &[
     (ConnectionPermission::ViewMetadata, "查看元数据"),
@@ -292,6 +295,7 @@ impl Render for AuditLogPanelView {
         div()
             .id("audit-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .child(
                 div()
@@ -540,7 +544,7 @@ pub struct UserManagementPanelView {
     username_input: Entity<InputState>,
     display_name_input: Entity<InputState>,
     password_input: Entity<InputState>,
-    new_role: String, // ADMIN | OPERATOR
+    new_role: String, // ADMIN | OPERATOR | VIEWER
     reset_pass_input: Entity<InputState>,
     status_msg: Option<(bool, String)>,
     _app_state_sub: Subscription,
@@ -606,6 +610,7 @@ impl Render for UserManagementPanelView {
         div()
             .id("users-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .child(
                 div()
@@ -630,12 +635,12 @@ impl Render for UserManagementPanelView {
                                     .child(div().w(px(140.0)).child(Input::new(&self.username_input).xsmall()))
                                     .child(div().w(px(140.0)).child(Input::new(&self.display_name_input).xsmall()))
                                     .child(div().flex_1().child(Input::new(&self.password_input).xsmall()))
-                                    .children(["OPERATOR", "ADMIN"].into_iter().enumerate().map(|(i, r)| {
+                                    .children(ALL_USER_ROLES.iter().copied().enumerate().map(|(i, r)| {
                                         let active = self.new_role == r;
                                         Button::new(("usr-role", i))
                                             .xsmall()
                                             .label(r)
-                                            .when(active, |b| b.primary())
+                                            .when(active, |b| b.secondary())
                                             .when(!active, |b| b.ghost())
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.new_role = r.into();
@@ -691,9 +696,13 @@ impl Render for UserManagementPanelView {
                                 let uid = u.id;
                                 let enabled = u.enabled;
                                 let role = u.role.clone();
-                                let next_role = if role == "ADMIN" { "OPERATOR" } else { "ADMIN" };
                                 let role_en = role.clone();
                                 let is_local = u.provider == "LOCAL";
+                                let role_color = match u.role.as_str() {
+                                    "ADMIN" => tokens.danger,
+                                    "OPERATOR" => tokens.primary,
+                                    _ => tokens.text_secondary,
+                                };
                                 div()
                                     .p(px(10.0))
                                     .rounded(ThemeTokens::radius_md())
@@ -711,7 +720,7 @@ impl Render for UserManagementPanelView {
                                             .child(pill_badge(u.provider.clone(), tokens.text_secondary, tokens.surface))
                                             .child(pill_badge(
                                                 u.role.clone(),
-                                                if u.role == "ADMIN" { tokens.danger } else { tokens.primary },
+                                                role_color,
                                                 tokens.surface,
                                             ))
                                             .child(
@@ -727,24 +736,33 @@ impl Render for UserManagementPanelView {
                                             .flex()
                                             .items_center()
                                             .gap(px(4.0))
-                                            .child(
-                                                Button::new(("usr-toggle-role", uid as usize))
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .label(format!("切换为 {next_role}"))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                            .children(ALL_USER_ROLES.iter().copied().map(|target_role| {
+                                                let is_cur = role == target_role;
+                                                Button::new(gpui_kit::SharedString::from(format!(
+                                                    "usr-role-{uid}-{target_role}"
+                                                )))
+                                                .xsmall()
+                                                .label(target_role)
+                                                .when(is_cur, |b| b.secondary())
+                                                .when(!is_cur, |b| b.ghost())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if !is_cur {
                                                         let _ = update_user_role_and_enabled(
-                                                            &this.services.store, uid, next_role, enabled,
+                                                            &this.services.store,
+                                                            uid,
+                                                            target_role,
+                                                            enabled,
                                                         );
                                                         this.reload(cx);
-                                                    })),
-                                            )
+                                                    }
+                                                }))
+                                            }))
                                             .child(
                                                 Button::new(("usr-toggle-en", uid as usize))
                                                     .xsmall()
                                                     .label(if enabled { "禁用" } else { "启用" })
                                                     .when(enabled, |b| b.warning())
-                                                    .when(!enabled, |b| b.primary())
+                                                    .when(!enabled, |b| b.secondary())
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         let _ = update_user_role_and_enabled(
                                                             &this.services.store, uid, &role_en, !enabled,
@@ -788,6 +806,8 @@ impl Render for UserManagementPanelView {
 pub struct AccessTokenModal {
     services: Arc<AppServices>,
     app_state: Entity<AppState>,
+    focus_handle: FocusHandle,
+    was_open: bool,
     open: bool,
     users: Vec<AppUserRecord>,
     selected_user_id: Option<i64>,
@@ -812,6 +832,8 @@ impl AccessTokenModal {
         Self {
             services,
             app_state,
+            focus_handle: cx.focus_handle(),
+            was_open: false,
             open: false,
             users: Vec::new(),
             selected_user_id: None,
@@ -824,6 +846,10 @@ impl AccessTokenModal {
             status_msg: None,
             _app_state_sub,
         }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
     }
 
     pub fn open(&mut self, cx: &mut Context<Self>) {
@@ -893,9 +919,14 @@ impl AccessTokenModal {
 }
 
 impl Render for AccessTokenModal {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.open {
+            self.was_open = false;
             return div().into_any_element();
+        }
+        if !self.was_open {
+            self.was_open = true;
+            window.focus(&self.focus_handle, cx);
         }
         let (tokens, connections) = {
             let st = self.app_state.read(cx);
@@ -907,6 +938,14 @@ impl Render for AccessTokenModal {
             .id("pat-modal-backdrop")
             .absolute()
             .inset_0()
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &CloseModal, _, cx| this.close(cx)))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.close(cx);
+                }
+            }))
             .bg(ThemeTokens::color_alpha(0x000000, 0.45))
             .flex()
             .items_center()
@@ -967,6 +1006,7 @@ impl Render for AccessTokenModal {
                         div()
                             .id("pat-scroll")
                             .flex_1()
+                            .min_h_0()
                             .overflow_y_scrollbar()
                             .p(px(16.0))
                             .child(
@@ -987,7 +1027,7 @@ impl Render for AccessTokenModal {
                                             Button::new(("pat-usr", uid as usize))
                                                 .xsmall()
                                                 .label(u.username.clone())
-                                                .when(active, |b| b.primary())
+                                                .when(active, |b| b.secondary())
                                                 .when(!active, |b| b.ghost())
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.selected_user_id = Some(uid);
@@ -1001,7 +1041,19 @@ impl Render for AccessTokenModal {
                                             .items_center()
                                             .gap(px(6.0))
                                             .child(div().flex_1().child(Input::new(&self.token_name_input).xsmall()))
-                                            .child(div().w(px(110.0)).child(Input::new(&self.expiry_days_input).xsmall()))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(FONT_XS))
+                                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                            .child("有效天数"),
+                                                    )
+                                                    .child(div().w(px(76.0)).child(Input::new(&self.expiry_days_input).xsmall())),
+                                            )
                                             .child(
                                                 Button::new("pat-scope-toggle")
                                                     .xsmall()
@@ -1032,7 +1084,7 @@ impl Render for AccessTokenModal {
                                                 Button::new(("pat-conn", cid as usize))
                                                     .xsmall()
                                                     .label(c.name)
-                                                    .when(sel, |b| b.primary())
+                                                    .when(sel, |b| b.secondary())
                                                     .when(!sel, |b| b.ghost())
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         if !this.scoped_conn_ids.remove(&cid) {
@@ -1065,7 +1117,7 @@ impl Render for AccessTokenModal {
                                                 )
                                                 .child(
                                                     Button::new("pat-copy")
-                                                        .primary()
+                                                        .secondary()
                                                         .xsmall()
                                                         .icon(IconName::Copy)
                                                         .label("复制")
@@ -1256,6 +1308,7 @@ impl Render for AccessManagementPanelView {
                 div()
                     .id("access-scroll")
                     .size_full()
+                    .min_h_0()
                     .overflow_y_scrollbar()
                     .child(
                         div()
@@ -1276,7 +1329,7 @@ impl Render for AccessManagementPanelView {
                                     )
                                     .child(
                                         Button::new("acc-open-pat")
-                                            .primary()
+                                            .secondary()
                                             .xsmall()
                                             .icon(IconName::Key)
                                             .label("管理个人访问令牌 (PAT)")
@@ -1395,7 +1448,7 @@ impl Render for AccessManagementPanelView {
                                                     Button::new(gpui_kit::SharedString::from(format!("grp-{gid}-u-{uid}")))
                                                         .xsmall()
                                                         .label(u.username.clone())
-                                                        .when(is_mem, |b| b.primary())
+                                                        .when(is_mem, |b| b.secondary())
                                                         .when(!is_mem, |b| b.ghost())
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             if is_mem {
@@ -1435,7 +1488,7 @@ impl Render for AccessManagementPanelView {
                                                 Button::new(("acc-conn", cid as usize))
                                                     .xsmall()
                                                     .label(c.name)
-                                                    .when(active, |b| b.primary())
+                                                    .when(active, |b| b.secondary())
                                                     .when(!active, |b| b.ghost())
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.selected_conn_id = Some(cid);
@@ -1460,7 +1513,7 @@ impl Render for AccessManagementPanelView {
                                                     Button::new("acc-mode-open")
                                                         .xsmall()
                                                         .label("OPEN（开放）")
-                                                        .when(access_mode == "OPEN", |b| b.primary())
+                                                        .when(access_mode == "OPEN", |b| b.secondary())
                                                         .when(access_mode != "OPEN", |b| b.ghost())
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             let _ = this.services.store.set_connection_access_policy(cid, "OPEN", None);
@@ -1526,7 +1579,7 @@ impl Render for AccessManagementPanelView {
                                                     Button::new(("acc-gid", gid as usize))
                                                         .xsmall()
                                                         .label(name)
-                                                        .when(active, |b| b.primary())
+                                                        .when(active, |b| b.secondary())
                                                         .when(!active, |b| b.ghost())
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             this.selected_grantee_id = Some(gid);
@@ -1585,7 +1638,7 @@ impl Render for AccessManagementPanelView {
                                                         Button::new(("acc-perm", i))
                                                             .xsmall()
                                                             .label(lbl)
-                                                            .when(granted, |b| b.primary())
+                                                            .when(granted, |b| b.secondary())
                                                             .when(!granted, |b| b.ghost())
                                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                                 if granted {
@@ -1640,5 +1693,10 @@ mod tests {
         let end = parse_date_to_ms("2026-01-15", true).unwrap();
         assert!(end > start);
         assert_eq!(parse_date_to_ms("", false), None);
+    }
+
+    #[test]
+    fn user_roles_include_viewer_operator_and_admin() {
+        assert_eq!(ALL_USER_ROLES, &["VIEWER", "OPERATOR", "ADMIN"]);
     }
 }

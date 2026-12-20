@@ -172,4 +172,236 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn wcag_contrast(bg_hex: u32, fg_hex: u32) -> f64 {
+        fn rel_lum(hex: u32) -> f64 {
+            let lin = |c: u32| {
+                let s = (c as f64) / 255.0;
+                if s <= 0.03928 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin((hex >> 16) & 0xff)
+                + 0.7152 * lin((hex >> 8) & 0xff)
+                + 0.0722 * lin(hex & 0xff)
+        }
+        let (l1, l2) = {
+            let a = rel_lum(bg_hex);
+            let b = rel_lum(fg_hex);
+            if a >= b { (a, b) } else { (b, a) }
+        };
+        (l1 + 0.05) / (l2 + 0.05)
+    }
+
+    #[test]
+    fn primary_and_danger_button_colors_meet_wcag_aa_in_both_themes() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let t = ThemeTokens::for_mode(mode);
+            assert!(
+                wcag_contrast(t.primary_button_bg(), t.primary_foreground()) >= 4.5,
+                "mode={mode:?} primary button contrast too low"
+            );
+            assert!(
+                wcag_contrast(t.primary_button_hover(), t.primary_foreground()) >= 4.5,
+                "mode={mode:?} primary hover contrast too low"
+            );
+            assert!(
+                wcag_contrast(t.primary_button_active(), t.primary_foreground()) >= 4.5,
+                "mode={mode:?} primary active contrast too low"
+            );
+            assert!(
+                wcag_contrast(t.danger_button_bg(), t.danger_foreground()) >= 4.5,
+                "mode={mode:?} danger button contrast too low"
+            );
+        }
+    }
+
+    #[test]
+    fn close_tab_switches_active_connection_emits_activate_and_clears_dock_when_empty() {
+        let mut state = AppState::new(None);
+        let t1 = DocumentTabId::Sql("sql-1".into());
+        let t2 = DocumentTabId::Sql("sql-2".into());
+        state.tabs.push(DocumentTab {
+            id: t1.clone(),
+            title: "SQL 1".into(),
+            connection_id: 10,
+            execution_schema: None,
+            dirty: false,
+            initial_sql: None,
+        });
+        state.tabs.push(DocumentTab {
+            id: t2.clone(),
+            title: "SQL 2".into(),
+            connection_id: 20,
+            execution_schema: None,
+            dirty: false,
+            initial_sql: None,
+        });
+        state.active_tab_id = Some(t1.clone());
+        state.active_connection_id = Some(10);
+        state.header_dock = HeaderDockState {
+            actions: vec![HeaderDockAction {
+                id: "sql.run".into(),
+                label: "执行".into(),
+                shortcut: None,
+                primary: true,
+                danger: false,
+                disabled: false,
+            }],
+            badge_text: None,
+        };
+
+        let events = state.apply_close_tab(&t1);
+        assert_eq!(state.active_tab_id.as_ref(), Some(&t2));
+        assert_eq!(state.active_connection_id, Some(20));
+        assert!(events.iter().any(|e| matches!(e, WorkbenchEvent::CloseTab(id) if id == &t1)));
+        assert!(events.iter().any(|e| matches!(e, WorkbenchEvent::ActivateTab(id) if id == &t2)));
+
+        let events_last = state.apply_close_tab(&t2);
+        assert!(state.active_tab_id.is_none());
+        assert!(state.header_dock.actions.is_empty());
+        assert!(events_last.iter().any(|e| matches!(e, WorkbenchEvent::CloseTab(id) if id == &t2)));
+        assert!(!events_last.iter().any(|e| matches!(e, WorkbenchEvent::ActivateTab(_))));
+    }
+
+    #[test]
+    fn sql_tab_dirty_baseline_ignores_initial_empty_and_clears_on_empty_or_save() {
+        let mut state = AppState::new(None);
+        let t1 = DocumentTabId::Sql("sql-1".into());
+        state.tabs.push(DocumentTab {
+            id: t1.clone(),
+            title: "SQL 1".into(),
+            connection_id: 1,
+            execution_schema: None,
+            dirty: false,
+            initial_sql: None,
+        });
+
+        // Initial empty editor mount must NOT mark tab dirty (BUG-18).
+        assert!(!state.apply_sql_tab_content(&t1, String::new()));
+        assert!(!state.tabs[0].dirty);
+
+        // Typing SQL marks tab dirty.
+        assert!(state.apply_sql_tab_content(&t1, "SELECT 1".into()));
+        assert!(state.tabs[0].dirty);
+
+        // Clearing back to empty clears dirty flag.
+        assert!(state.apply_sql_tab_content(&t1, String::new()));
+        assert!(!state.tabs[0].dirty);
+
+        // Editing again and saving updates baseline and clears dirty flag.
+        assert!(state.apply_sql_tab_content(&t1, "SELECT 42".into()));
+        assert!(state.tabs[0].dirty);
+        assert!(state.apply_mark_sql_tab_saved(&t1));
+        assert!(!state.tabs[0].dirty);
+
+        // Changing and reverting to saved baseline clears dirty flag.
+        assert!(state.apply_sql_tab_content(&t1, "SELECT 99".into()));
+        assert!(state.tabs[0].dirty);
+        assert!(state.apply_sql_tab_content(&t1, "SELECT 42".into()));
+        assert!(!state.tabs[0].dirty);
+    }
+
+    #[test]
+    fn set_catalog_backfills_missing_sql_tab_execution_schema() {
+        let mut state = AppState::new(None);
+        state.active_connection_id = Some(1);
+        let t_default = DocumentTabId::Sql("sql-default".into());
+        let t_custom = DocumentTabId::Sql("sql-custom".into());
+        state.tabs.push(DocumentTab {
+            id: t_default.clone(),
+            title: "SQL 1".into(),
+            connection_id: 1,
+            execution_schema: None,
+            dirty: false,
+            initial_sql: None,
+        });
+        state.tabs.push(DocumentTab {
+            id: t_custom.clone(),
+            title: "SQL 2".into(),
+            connection_id: 1,
+            execution_schema: Some("analytics".into()),
+            dirty: false,
+            initial_sql: None,
+        });
+
+        let events = state.apply_set_catalog(
+            1,
+            SchemaCatalog {
+                schemas: vec!["main".into()],
+                ..Default::default()
+            },
+        );
+        assert_eq!(state.tabs[0].execution_schema.as_deref(), Some("main"));
+        assert_eq!(state.tabs[1].execution_schema.as_deref(), Some("analytics"));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WorkbenchEvent::SelectTabSchema { tab_id, schema }
+                if tab_id == &t_default && schema.as_deref() == Some("main")
+        )));
+    }
+
+    #[test]
+    fn set_connections_cleans_ghost_tabs_and_explorer_width_min_is_200() {
+        let dir = std::env::temp_dir().join(format!("zql-shell-ghost-{}", uuid::Uuid::new_v4()));
+        let prefs_store = PreferencesStore::new(dir.join("preferences.json"));
+        let mut prefs = prefs_store.load().unwrap_or_default();
+        prefs.explorer_width = 140.0;
+        prefs.sql_session_tabs = vec![zql_store::SqlSessionTab {
+            id: "ghost".into(),
+            title: "Ghost".into(),
+            connection_id: Some(999),
+            schema_name: None,
+            sql: "SELECT 1".into(),
+            pinned: false,
+        }];
+        prefs_store.save(&prefs).unwrap();
+
+        let mut state = AppState::new(Some(prefs_store));
+        assert_eq!(state.explorer_width, 200.0);
+        assert_eq!(state.tabs.len(), 1);
+        state.header_dock.actions.push(HeaderDockAction {
+            id: "sql.run".into(),
+            label: "执行".into(),
+            shortcut: None,
+            primary: true,
+            danger: false,
+            disabled: false,
+        });
+
+        let events = state.apply_set_connections(vec![sample_profile(1, "valid", Environment::Dev)]);
+        assert!(state.tabs.is_empty());
+        assert!(state.active_tab_id.is_none());
+        assert!(state.header_dock.actions.is_empty());
+        assert_eq!(state.active_connection_id, Some(1));
+        assert!(events.iter().any(|e| matches!(e, WorkbenchEvent::CloseTab(_))));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explorer_context_menu_filters_by_object_kind() {
+        use crate::explorer::explorer_context_menu_capabilities;
+        use zql_core::SchemaObjectKind;
+
+        let table_caps = explorer_context_menu_capabilities(None);
+        assert!(table_caps.can_open_data);
+        assert!(table_caps.can_open_table_design);
+        assert!(table_caps.can_manage_table);
+        assert!(!table_caps.can_open_source);
+
+        let view_caps = explorer_context_menu_capabilities(Some(SchemaObjectKind::View));
+        assert!(view_caps.can_open_data);
+        assert!(view_caps.can_open_source);
+        assert!(!view_caps.can_open_table_design);
+        assert!(!view_caps.can_manage_table);
+
+        let fn_caps = explorer_context_menu_capabilities(Some(SchemaObjectKind::Function));
+        assert!(fn_caps.can_open_source);
+        assert!(!fn_caps.can_open_data);
+        assert!(!fn_caps.can_open_table_design);
+        assert!(!fn_caps.can_manage_table);
+    }
 }

@@ -1,7 +1,8 @@
 use crate::runtime::{ensure_production_confirmation, run_on_tokio, update_weak};
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Render, Styled as _, Subscription, Window,
+    AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, Styled as _, Subscription,
+    Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
@@ -18,7 +19,7 @@ use zql_engine::{
 };
 use zql_ui_shell::{
     AppState, DocumentTab, DocumentTabId, FONT_LG, FONT_MD, FONT_SM, FONT_XS, MODAL_WIDE_WIDTH,
-    ThemeTokens, pill_badge,
+    ThemeTokens, pill_badge, shortcuts::CloseModal,
 };
 use std::sync::Arc;
 use uuid::Uuid;
@@ -210,6 +211,8 @@ struct ParamRowState {
 pub struct RoutineInvokeModal {
     engine: Arc<EngineHub>,
     app_state: Entity<AppState>,
+    focus_handle: Option<FocusHandle>,
+    was_open: bool,
     connection_id: i64,
     schema_name: Option<String>,
     kind: SchemaObjectKind,
@@ -235,6 +238,8 @@ impl RoutineInvokeModal {
         Self {
             engine,
             app_state,
+            focus_handle: None,
+            was_open: false,
             connection_id,
             schema_name: None,
             kind: SchemaObjectKind::Procedure,
@@ -566,9 +571,18 @@ impl RoutineInvokeModal {
 }
 
 impl Render for RoutineInvokeModal {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.open {
+            self.was_open = false;
             return div().into_any_element();
+        }
+        let fh = self
+            .focus_handle
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
+        if !self.was_open {
+            self.was_open = true;
+            window.focus(&fh, cx);
         }
         let tokens = self.app_state.read(cx).tokens();
 
@@ -753,6 +767,7 @@ impl Render for RoutineInvokeModal {
                         .child(
                             div()
                                 .id("ri-console-scroll")
+                                .min_h_0()
                                 .max_h(px(120.0))
                                 .p(px(8.0))
                                 .rounded(ThemeTokens::radius_sm())
@@ -775,6 +790,18 @@ impl Render for RoutineInvokeModal {
             .id("routine-invoke-backdrop")
             .absolute()
             .inset_0()
+            .track_focus(&fh)
+            .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+                if !this.running {
+                    this.close(cx);
+                }
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" && !this.running {
+                    cx.stop_propagation();
+                    this.close(cx);
+                }
+            }))
             .bg(ThemeTokens::color_alpha(0x000000, 0.45))
             .flex()
             .items_center()
@@ -844,6 +871,7 @@ impl Render for RoutineInvokeModal {
                         div()
                             .id("ri-body-scroll")
                             .flex_1()
+                            .min_h_0()
                             .overflow_y_scrollbar()
                             .p(px(16.0))
                             .child(

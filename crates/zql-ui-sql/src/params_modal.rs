@@ -1,6 +1,7 @@
 use gpui_kit::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement as _, Render, SharedString, Styled as _, Subscription,
+    Window,
     assets::IconName,
     component::{
         Icon, IconName as ComponentIconName, Sizable as _,
@@ -12,7 +13,7 @@ use gpui_kit::{
 };
 use zql_core::CellValue;
 use zql_ui_shell::{
-    AppState, FONT_LG, FONT_SM, FONT_XS, MODAL_FORM_WIDTH, ThemeTokens,
+    AppState, FONT_LG, FONT_SM, FONT_XS, MODAL_FORM_WIDTH, ThemeTokens, shortcuts::CloseModal,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -81,6 +82,7 @@ pub type ParamSubmitCallback =
 /// Modal prompting values for `:param` placeholders detected by `SqlParameters::parse`.
 pub struct SqlParameterModal {
     app_state: Entity<AppState>,
+    focus_handle: FocusHandle,
     open: bool,
     entries: Vec<ParamEntry>,
     on_submit: Option<ParamSubmitCallback>,
@@ -92,6 +94,7 @@ impl SqlParameterModal {
         let obs = cx.observe(&app_state, |_, _, cx| cx.notify());
         Self {
             app_state,
+            focus_handle: cx.focus_handle(),
             open: false,
             entries: Vec::new(),
             on_submit: None,
@@ -133,6 +136,11 @@ impl SqlParameterModal {
             .collect();
         self.on_submit = Some(Rc::new(on_submit));
         self.open = true;
+        if let Some(first) = self.entries.first() {
+            first.input.update(cx, |i, cx| i.focus(window, cx));
+        } else {
+            window.focus(&self.focus_handle, cx);
+        }
         cx.notify();
     }
 
@@ -218,6 +226,14 @@ impl Render for SqlParameterModal {
             .id("sql-param-modal-backdrop")
             .absolute()
             .inset_0()
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &CloseModal, _, cx| this.close(cx)))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.close(cx);
+                }
+            }))
             .bg(ThemeTokens::color_alpha(0x000000, 0.45))
             .flex()
             .items_center()
@@ -280,6 +296,7 @@ impl Render for SqlParameterModal {
                     .child(
                         div()
                             .id("sql-param-list")
+                            .min_h_0()
                             .max_h(px(300.0))
                             .overflow_y_scrollbar()
                             .child(

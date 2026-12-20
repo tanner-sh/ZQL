@@ -1040,6 +1040,7 @@ impl Render for TableDefinitionEditor {
                 div()
                     .id("td-scroll-body")
                     .flex_1()
+                    .min_h_0()
                     .overflow_y_scrollbar()
                     .p(px(12.0))
                     .child(

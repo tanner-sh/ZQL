@@ -372,6 +372,7 @@ impl McpPanelView {
         div()
             .id("mcp-set-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .child(
                 div()
@@ -396,7 +397,7 @@ impl McpPanelView {
                                     .child(
                                         Button::new("mcp-enabled-toggle")
                                             .small()
-                                            .when(self.settings.enabled, |b| b.primary())
+                                            .when(self.settings.enabled, |b| b.secondary())
                                             .when(!self.settings.enabled, |b| b.ghost())
                                             .label(if self.settings.enabled {
                                                 "MCP Server 已启用 (/mcp)"
@@ -540,6 +541,7 @@ impl McpPanelView {
         div()
             .id("mcp-agents-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .child(
                 div()
@@ -627,7 +629,7 @@ impl McpPanelView {
                                 )
                                 .child(
                                     Button::new("mcp-copy-key")
-                                        .primary()
+                                        .secondary()
                                         .xsmall()
                                         .icon(IconName::Copy)
                                         .label("复制 Key")
@@ -694,7 +696,7 @@ impl McpPanelView {
                                                 Button::new(("mcp-ag-en", ag_id_row))
                                                     .xsmall()
                                                     .label(if en { "已启用" } else { "已禁用" })
-                                                    .when(en, |b| b.primary())
+                                                    .when(en, |b| b.secondary())
                                                     .when(!en, |b| b.ghost())
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         let _ = this.services.store.update_mcp_agent_flags(
@@ -794,7 +796,7 @@ impl McpPanelView {
                                             .label(format!("{}: {lvl_str}", c.name))
                                             .when(lvl == Some(McpAccessLevel::Full), |b| b.danger())
                                             .when(lvl == Some(McpAccessLevel::DataWrite), |b| b.warning())
-                                            .when(lvl == Some(McpAccessLevel::ReadOnly), |b| b.primary())
+                                            .when(lvl == Some(McpAccessLevel::ReadOnly), |b| b.secondary())
                                             .when(lvl.is_none(), |b| b.ghost())
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.cycle_agent_connection_grant(&ag_c, cid, cx);
@@ -835,7 +837,7 @@ impl McpPanelView {
                                 Button::new(("mcp-gk", i))
                                     .xsmall()
                                     .label(lbl)
-                                    .when(active, |b| b.primary())
+                                    .when(active, |b| b.secondary())
                                     .when(!active, |b| b.ghost())
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.guide_kind = gk;

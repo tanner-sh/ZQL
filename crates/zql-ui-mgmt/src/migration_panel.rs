@@ -483,6 +483,7 @@ impl MigrationPanelView {
         div()
             .id("mig-wizard-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .child(
                 div()
@@ -509,7 +510,7 @@ impl MigrationPanelView {
                                         Button::new(("mig-mode", i))
                                             .xsmall()
                                             .label(lbl)
-                                            .when(active, |b| b.primary())
+                                            .when(active, |b| b.secondary())
                                             .when(!active, |b| b.ghost())
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.mode = m;
@@ -550,7 +551,7 @@ impl MigrationPanelView {
                                         Button::new(("mig-src", cid as usize))
                                             .xsmall()
                                             .label(c.name.clone())
-                                            .when(active, |b| b.primary())
+                                            .when(active, |b| b.secondary())
                                             .when(!active, |b| b.ghost())
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.source_conn_id = Some(cid);
@@ -573,7 +574,7 @@ impl MigrationPanelView {
                                         Button::new(("mig-art", aid as usize))
                                             .xsmall()
                                             .label(format!("#{aid} {} ({} 表)", a.name, a.table_count))
-                                            .when(active, |b| b.primary())
+                                            .when(active, |b| b.secondary())
                                             .when(!active, |b| b.ghost())
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.selected_artifact_id = Some(aid);
@@ -596,7 +597,7 @@ impl MigrationPanelView {
                                         Button::new(("mig-dst", cid as usize))
                                             .xsmall()
                                             .label(c.name.clone())
-                                            .when(active, |b| b.primary())
+                                            .when(active, |b| b.secondary())
                                             .when(!active, |b| b.ghost())
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.target_conn_id = Some(cid);
@@ -613,7 +614,19 @@ impl MigrationPanelView {
                                     .child(div().w(px(140.0)).child(Input::new(&self.src_schema_input).xsmall()))
                                     .child(div().w(px(140.0)).child(Input::new(&self.dst_schema_input).xsmall()))
                                     .child(div().flex_1().child(Input::new(&self.tables_input).xsmall()))
-                                    .child(div().w(px(80.0)).child(Input::new(&self.concurrency_input).xsmall())),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_XS))
+                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                    .child("并发数"),
+                                            )
+                                            .child(div().w(px(64.0)).child(Input::new(&self.concurrency_input).xsmall())),
+                                    ),
                             )
                             .when(self.mode == MigrationWizardMode::ExportArtifact, |d| {
                                 d.child(Input::new(&self.artifact_name_input).xsmall())
@@ -640,7 +653,7 @@ impl MigrationPanelView {
                                                 Button::new(("mig-cm", i))
                                                     .xsmall()
                                                     .label(lbl)
-                                                    .when(active, |b| b.primary())
+                                                    .when(active, |b| b.secondary())
                                                     .when(!active, |b| b.ghost())
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.conflict_mode = cm;
@@ -823,6 +836,7 @@ impl MigrationPanelView {
         div()
             .id("mig-jobs-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .child(
                 div()
@@ -1078,6 +1092,7 @@ impl MigrationPanelView {
         div()
             .id("mig-arts-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .child(div().flex().flex_col().gap(px(6.0)).children(arts.into_iter().map(|a| {
                 let aid = a.id;
@@ -1114,7 +1129,7 @@ impl MigrationPanelView {
                     )
                     .child(
                         Button::new(("mig-use-art", aid as usize))
-                            .primary()
+                            .secondary()
                             .xsmall()
                             .label("用于导入")
                             .on_click(cx.listener(move |this, _, _, cx| {

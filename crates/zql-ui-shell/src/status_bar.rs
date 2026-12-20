@@ -102,7 +102,14 @@ impl Render for WorkspaceStatusBarView {
             );
         }
         if let Some(schema) = active_schema {
-            right = right.child(div().child(format!("Schema: {schema}")));
+            right = right.child(
+                div()
+                    .max_w(px(180.0))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .truncate()
+                    .child(format!("Schema: {schema}")),
+            );
         }
         if tab_count > 0 {
             right = right.child(div().child(format!("{tab_count} 个标签")));

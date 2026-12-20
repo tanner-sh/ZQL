@@ -1,11 +1,13 @@
 use crate::{
     primitives::PanelEmpty,
+    shortcuts::CloseModal,
     state::{AppState, ConfirmationPrompt, ConfirmationResult, PendingConfirmation},
     theme::{FONT_LG, FONT_MD, FONT_SM, FONT_XS, MODAL_FORM_WIDTH, ThemeTokens},
 };
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Render, Styled as _, Subscription, Window,
+    AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, Styled as _, Subscription,
+    Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
@@ -21,6 +23,7 @@ use gpui_kit::{
 pub struct TypedConfirmationModal {
     app_state: Entity<AppState>,
     confirm_input: Entity<InputState>,
+    focus_handle: FocusHandle,
     last_prompt_key: String,
     _subscriptions: Vec<Subscription>,
 }
@@ -43,6 +46,7 @@ impl TypedConfirmationModal {
         Self {
             app_state,
             confirm_input,
+            focus_handle: cx.focus_handle(),
             last_prompt_key: String::new(),
             _subscriptions: vec![input_sub, app_obs],
         }
@@ -115,14 +119,23 @@ impl Render for TypedConfirmationModal {
             (state.tokens(), state.pending_confirmation.clone())
         };
         let Some(pending) = pending else {
+            self.last_prompt_key.clear();
             return div().into_any_element();
         };
 
         let key = Self::prompt_key(&pending.prompt);
         if self.last_prompt_key != key {
             self.last_prompt_key = key;
-            self.confirm_input
-                .update(cx, |input, cx| input.set_value("", window, cx));
+            let needs_input = Self::required_text(&pending.prompt).is_some();
+            self.confirm_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+                if needs_input {
+                    input.focus(window, cx);
+                }
+            });
+            if !needs_input {
+                window.focus(&self.focus_handle, cx);
+            }
         }
 
         let (title, description, statements, required_label) = match &pending.prompt {
@@ -179,6 +192,7 @@ impl Render for TypedConfirmationModal {
                 div()
                     .id("unscoped-sql-preview")
                     .max_h(px(220.0))
+                    .min_h_0()
                     .p(px(10.0))
                     .rounded(ThemeTokens::radius_md())
                     .bg(ThemeTokens::color(tokens.surface_subtle))
@@ -220,6 +234,14 @@ impl Render for TypedConfirmationModal {
             .id("typed-confirm-backdrop")
             .absolute()
             .inset_0()
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &CloseModal, _, cx| this.cancel(cx)))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.cancel(cx);
+                }
+            }))
             .bg(ThemeTokens::color_alpha(0x000000, 0.48))
             .flex()
             .items_center()
@@ -304,6 +326,8 @@ impl Render for TypedConfirmationModal {
 /// Modal showing aggregated recent errors with copy-all and clear actions.
 pub struct ErrorCenterModal {
     app_state: Entity<AppState>,
+    focus_handle: FocusHandle,
+    was_open: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -312,6 +336,8 @@ impl ErrorCenterModal {
         let obs = cx.observe(&app_state, |_, _, cx| cx.notify());
         Self {
             app_state,
+            focus_handle: cx.focus_handle(),
+            was_open: false,
             _subscriptions: vec![obs],
         }
     }
@@ -325,7 +351,7 @@ impl ErrorCenterModal {
 }
 
 impl Render for ErrorCenterModal {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (open, tokens, logs) = {
             let state = self.app_state.read(cx);
             (
@@ -335,7 +361,12 @@ impl Render for ErrorCenterModal {
             )
         };
         if !open {
+            self.was_open = false;
             return div().into_any_element();
+        }
+        if !self.was_open {
+            self.was_open = true;
+            window.focus(&self.focus_handle, cx);
         }
 
         let copy_text: String = logs
@@ -358,6 +389,7 @@ impl Render for ErrorCenterModal {
             div()
                 .id("error-center-list")
                 .flex_1()
+                .min_h_0()
                 .overflow_y_scrollbar()
                 .child(
                     div()
@@ -405,6 +437,14 @@ impl Render for ErrorCenterModal {
             .id("error-center-backdrop")
             .absolute()
             .inset_0()
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &CloseModal, _, cx| this.close(cx)))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.close(cx);
+                }
+            }))
             .bg(ThemeTokens::color_alpha(0x000000, 0.45))
             .flex()
             .items_center()

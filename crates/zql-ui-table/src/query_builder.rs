@@ -1,6 +1,7 @@
 use gpui_kit::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement as _, Render, SharedString, Styled as _, Subscription,
+    Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
@@ -17,6 +18,7 @@ use zql_core::{
 };
 use zql_ui_shell::{
     AppState, DRAWER_FORM_WIDTH, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ThemeTokens,
+    shortcuts::CloseModal,
 };
 use std::sync::Arc;
 
@@ -108,6 +110,8 @@ pub type OnCloseDrawer = Arc<dyn Fn(&mut Window, &mut gpui_kit::App) + 'static>;
 /// and multi-column `ASC`/`DESC` sorting.
 pub struct TableQueryBuilderDrawer {
     app_state: Entity<AppState>,
+    focus_handle: Option<FocusHandle>,
+    was_open: bool,
     open: bool,
     columns: Vec<String>,
     filter_logic: FilterLogic,
@@ -123,6 +127,8 @@ impl TableQueryBuilderDrawer {
     pub fn new(app_state: Entity<AppState>) -> Self {
         Self {
             app_state,
+            focus_handle: None,
+            was_open: false,
             open: false,
             columns: Vec::new(),
             filter_logic: FilterLogic::And,
@@ -344,9 +350,18 @@ impl TableQueryBuilderDrawer {
 }
 
 impl Render for TableQueryBuilderDrawer {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.open {
+            self.was_open = false;
             return div().into_any_element();
+        }
+        let fh = self
+            .focus_handle
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
+        if !self.was_open {
+            self.was_open = true;
+            window.focus(&fh, cx);
         }
         let tokens = self.app_state.read(cx).tokens();
         let columns = self.columns.clone();
@@ -647,6 +662,14 @@ impl Render for TableQueryBuilderDrawer {
             .id("table-query-builder-backdrop")
             .absolute()
             .inset_0()
+            .track_focus(&fh)
+            .on_action(cx.listener(|this, _: &CloseModal, window, cx| this.close(window, cx)))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.close(window, cx);
+                }
+            }))
             .bg(ThemeTokens::color_alpha(0x000000, 0.35))
             .flex()
             .justify_end()
@@ -709,6 +732,7 @@ impl Render for TableQueryBuilderDrawer {
                         div()
                             .id("qb-scroll-body")
                             .flex_1()
+                            .min_h_0()
                             .overflow_y_scrollbar()
                             .p(px(16.0))
                             .child(

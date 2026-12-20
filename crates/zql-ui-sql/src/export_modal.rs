@@ -1,6 +1,7 @@
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, SharedString, Styled as _,
+    Subscription, Window,
     assets::IconName,
     component::{
         Icon, IconName as ComponentIconName, Sizable as _,
@@ -16,6 +17,7 @@ use zql_core::{
 use zql_engine::{EngineHub, QueryExportRequest};
 use zql_ui_shell::{
     AppState, ConfirmationPrompt, FONT_LG, FONT_SM, FONT_XS, MODAL_FORM_WIDTH, ThemeTokens,
+    shortcuts::CloseModal,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,6 +33,7 @@ pub enum SqlExportScope {
 pub struct SqlExportModal {
     engine: Arc<EngineHub>,
     app_state: Entity<AppState>,
+    focus_handle: FocusHandle,
     open: bool,
     format: ExportFormat,
     scope: SqlExportScope,
@@ -61,6 +64,7 @@ impl SqlExportModal {
         Self {
             engine,
             app_state,
+            focus_handle: cx.focus_handle(),
             open: false,
             format: ExportFormat::Csv,
             scope: SqlExportScope::LoadedBatch,
@@ -96,6 +100,7 @@ impl SqlExportModal {
         self.exporting = false;
         self.last_message = None;
         self.open = true;
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -358,6 +363,14 @@ impl Render for SqlExportModal {
             .id("sql-export-backdrop")
             .absolute()
             .inset_0()
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &CloseModal, _, cx| this.close(cx)))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.close(cx);
+                }
+            }))
             .bg(ThemeTokens::color_alpha(0x000000, 0.45))
             .flex()
             .items_center()

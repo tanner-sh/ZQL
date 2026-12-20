@@ -286,6 +286,7 @@ pub struct AppState {
     pub tabs: Vec<DocumentTab>,
     pub active_tab_id: Option<DocumentTabId>,
     pub closed_tabs: Vec<DocumentTab>,
+    saved_sql_baselines: HashMap<DocumentTabId, String>,
     next_sql_tab_seq: usize,
 
     pub header_dock: HeaderDockState,
@@ -319,10 +320,13 @@ impl AppState {
         let favorite_connection_ids = prefs.favorite_connection_ids.iter().copied().collect();
 
         let mut tabs = Vec::new();
+        let mut saved_sql_baselines = HashMap::new();
         for st in &prefs.sql_session_tabs {
             if let Some(cid) = st.connection_id {
+                let id = DocumentTabId::Sql(st.id.clone());
+                saved_sql_baselines.insert(id.clone(), st.sql.clone());
                 tabs.push(DocumentTab {
-                    id: DocumentTabId::Sql(st.id.clone()),
+                    id,
                     title: st.title.clone(),
                     connection_id: cid,
                     execution_schema: st.schema_name.clone(),
@@ -343,7 +347,7 @@ impl AppState {
             active_connection_id: prefs.selected_connection_id,
             favorite_connection_ids,
             explorer_collapsed: prefs.explorer_collapsed,
-            explorer_width: prefs.explorer_width.clamp(180.0, 560.0),
+            explorer_width: prefs.explorer_width.clamp(200.0, 480.0),
             explorer_schema: None,
             catalogs: HashMap::new(),
             favorite_objects: prefs.favorite_objects,
@@ -352,6 +356,7 @@ impl AppState {
             tabs,
             active_tab_id,
             closed_tabs: Vec::new(),
+            saved_sql_baselines,
             next_sql_tab_seq: prefs.sql_session_tabs.len() + 1,
             header_dock: HeaderDockState::default(),
             active_operations: ActiveOperations::default(),
@@ -425,21 +430,75 @@ impl AppState {
             .and_then(|cid| self.catalogs.get(&cid))
     }
 
-    pub fn set_connections(&mut self, connections: Vec<ConnectionProfile>, cx: &mut Context<Self>) {
+    /// Pure connection-list reconciliation: updates active connection, schema,
+    /// removes ghost tabs pointing at deleted connections, and returns events to emit.
+    pub fn apply_set_connections(&mut self, connections: Vec<ConnectionProfile>) -> Vec<WorkbenchEvent> {
+        let mut events = Vec::new();
+        let prev_active = self.active_connection_id;
         self.connections = connections;
+        let valid_ids: HashSet<i64> = self.connections.iter().map(|c| c.id).collect();
         if let Some(active) = self.active_connection_id
-            && !self.connections.iter().any(|c| c.id == active)
+            && !valid_ids.contains(&active)
         {
             self.active_connection_id = self.connections.first().map(|c| c.id);
         } else if self.active_connection_id.is_none() {
             self.active_connection_id = self.connections.first().map(|c| c.id);
         }
-        if self.explorer_schema.is_none()
+        if self.active_connection_id != prev_active {
+            self.explorer_schema = self
+                .active_connection()
+                .and_then(|conn| conn.default_schema.clone());
+        } else if self.explorer_schema.is_none()
             && let Some(conn) = self.active_connection()
         {
             self.explorer_schema = conn.default_schema.clone();
         }
-        cx.emit(WorkbenchEvent::ConnectionsChanged);
+
+        // Remove ghost tabs whose connections have been deleted or no longer exist.
+        let removed_tabs: Vec<DocumentTabId> = self
+            .tabs
+            .iter()
+            .filter(|t| !valid_ids.contains(&t.connection_id))
+            .map(|t| t.id.clone())
+            .collect();
+        if !removed_tabs.is_empty() {
+            for tid in &removed_tabs {
+                self.saved_sql_baselines.remove(tid);
+            }
+            self.tabs.retain(|t| valid_ids.contains(&t.connection_id));
+            self.closed_tabs
+                .retain(|t| valid_ids.contains(&t.connection_id));
+            let active_removed = self
+                .active_tab_id
+                .as_ref()
+                .is_some_and(|aid| !self.tabs.iter().any(|t| &t.id == aid));
+            let mut next_activated = None;
+            if active_removed {
+                if let Some(next) = self.tabs.first() {
+                    self.active_tab_id = Some(next.id.clone());
+                    self.active_connection_id = Some(next.connection_id);
+                    next_activated = Some(next.id.clone());
+                } else {
+                    self.active_tab_id = None;
+                    self.header_dock = HeaderDockState::default();
+                }
+            }
+            self.persist_preferences();
+            for tid in removed_tabs {
+                events.push(WorkbenchEvent::CloseTab(tid));
+            }
+            if let Some(next_id) = next_activated {
+                events.push(WorkbenchEvent::ActivateTab(next_id));
+            }
+        }
+        events.push(WorkbenchEvent::ConnectionsChanged);
+        events
+    }
+
+    pub fn set_connections(&mut self, connections: Vec<ConnectionProfile>, cx: &mut Context<Self>) {
+        for ev in self.apply_set_connections(connections) {
+            cx.emit(ev);
+        }
         cx.notify();
     }
 
@@ -472,11 +531,52 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn set_catalog(&mut self, connection_id: i64, catalog: SchemaCatalog, cx: &mut Context<Self>) {
+    /// Pure catalog update that also backfills missing `execution_schema` on SQL tabs
+    /// belonging to `connection_id`.
+    pub fn apply_set_catalog(
+        &mut self,
+        connection_id: i64,
+        catalog: SchemaCatalog,
+    ) -> Vec<WorkbenchEvent> {
         if self.active_connection_id == Some(connection_id) && self.explorer_schema.is_none() {
             self.explorer_schema = catalog.schemas.first().cloned();
         }
+        let fallback_schema = if self.active_connection_id == Some(connection_id) {
+            self.explorer_schema
+                .clone()
+                .or_else(|| catalog.schemas.first().cloned())
+        } else {
+            catalog.schemas.first().cloned()
+        };
+        let mut backfilled_tabs = Vec::new();
+        if let Some(ref schema) = fallback_schema {
+            for tab in &mut self.tabs {
+                if tab.connection_id == connection_id
+                    && matches!(tab.id, DocumentTabId::Sql(_))
+                    && tab.execution_schema.is_none()
+                {
+                    tab.execution_schema = Some(schema.clone());
+                    backfilled_tabs.push(tab.id.clone());
+                }
+            }
+        }
         self.catalogs.insert(connection_id, catalog);
+        let mut events = Vec::new();
+        if let Some(schema) = fallback_schema {
+            for tab_id in backfilled_tabs {
+                events.push(WorkbenchEvent::SelectTabSchema {
+                    tab_id,
+                    schema: Some(schema.clone()),
+                });
+            }
+        }
+        events
+    }
+
+    pub fn set_catalog(&mut self, connection_id: i64, catalog: SchemaCatalog, cx: &mut Context<Self>) {
+        for ev in self.apply_set_catalog(connection_id, catalog) {
+            cx.emit(ev);
+        }
         cx.notify();
     }
 
@@ -509,6 +609,10 @@ impl AppState {
             cx.emit(WorkbenchEvent::ActivateTab(existing.id.clone()));
         } else {
             let id = tab.id.clone();
+            if matches!(id, DocumentTabId::Sql(_)) {
+                self.saved_sql_baselines
+                    .insert(id.clone(), tab.initial_sql.clone().unwrap_or_default());
+            }
             self.active_connection_id = Some(tab.connection_id);
             self.tabs.push(tab.clone());
             self.active_tab_id = Some(id);
@@ -557,24 +661,48 @@ impl AppState {
         }
     }
 
-    pub fn close_tab(&mut self, id: &DocumentTabId, cx: &mut Context<Self>) {
+    /// Pure tab-closing transition returning emitted events (`CloseTab` + optional `ActivateTab`).
+    pub fn apply_close_tab(&mut self, id: &DocumentTabId) -> Vec<WorkbenchEvent> {
         let Some(pos) = self.tabs.iter().position(|t| &t.id == id) else {
-            return;
+            return Vec::new();
         };
         let removed = self.tabs.remove(pos);
+        self.saved_sql_baselines.remove(id);
         self.closed_tabs.insert(0, removed);
         self.closed_tabs.truncate(20);
 
+        let mut next_activated: Option<DocumentTabId> = None;
         if self.active_tab_id.as_ref() == Some(id) {
-            let next_id = if pos < self.tabs.len() {
-                self.tabs.get(pos).map(|t| t.id.clone())
+            let next_tab = if pos < self.tabs.len() {
+                self.tabs.get(pos)
             } else {
-                self.tabs.last().map(|t| t.id.clone())
+                self.tabs.last()
             };
-            self.active_tab_id = next_id;
+            if let Some(next) = next_tab {
+                self.active_tab_id = Some(next.id.clone());
+                self.active_connection_id = Some(next.connection_id);
+                next_activated = Some(next.id.clone());
+            } else {
+                self.active_tab_id = None;
+                self.header_dock = HeaderDockState::default();
+            }
         }
         self.persist_preferences();
-        cx.emit(WorkbenchEvent::CloseTab(id.clone()));
+        let mut events = vec![WorkbenchEvent::CloseTab(id.clone())];
+        if let Some(next_id) = next_activated {
+            events.push(WorkbenchEvent::ActivateTab(next_id));
+        }
+        events
+    }
+
+    pub fn close_tab(&mut self, id: &DocumentTabId, cx: &mut Context<Self>) {
+        let events = self.apply_close_tab(id);
+        if events.is_empty() {
+            return;
+        }
+        for ev in events {
+            cx.emit(ev);
+        }
         cx.notify();
     }
 
@@ -592,9 +720,14 @@ impl AppState {
         }
     }
 
-    /// Keep the SQL buffer in the persisted session model. `initial_sql` is
-    /// also used as the restore payload, so only tracking the dirty flag would
-    /// reopen a tab with its original text after a restart.
+    /// Pure SQL content update returning `true` if state changed.
+    pub fn apply_sql_tab_content(&mut self, id: &DocumentTabId, sql: String) -> bool {
+        self.record_sql_buffer(id, sql)
+    }
+
+    /// Keep the SQL buffer in the persisted session model without marking an
+    /// untouched empty tab dirty. Dirty state is evaluated against the tab's
+    /// saved/persisted baseline and clears automatically when emptied or saved.
     pub fn update_sql_tab_content(
         &mut self,
         id: &DocumentTabId,
@@ -615,15 +748,45 @@ impl AppState {
         }
     }
 
+    /// Pure save baseline update returning `true` if the tab exists.
+    pub fn apply_mark_sql_tab_saved(&mut self, id: &DocumentTabId) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| &t.id == id) else {
+            return false;
+        };
+        let saved_sql = tab.initial_sql.clone().unwrap_or_default();
+        self.saved_sql_baselines.insert(id.clone(), saved_sql);
+        tab.dirty = false;
+        self.persist_preferences();
+        true
+    }
+
+    /// Mark the current SQL tab draft as saved/persisted, updating its dirty
+    /// baseline and clearing the dirty flag.
+    pub fn mark_sql_tab_saved(&mut self, id: &DocumentTabId, cx: &mut Context<Self>) {
+        if self.apply_mark_sql_tab_saved(id) {
+            cx.notify();
+        }
+    }
+
     fn record_sql_buffer(&mut self, id: &DocumentTabId, sql: String) -> bool {
         let Some(tab) = self.tabs.iter_mut().find(|t| &t.id == id) else {
             return false;
         };
-        if !matches!(tab.id, DocumentTabId::Sql(_)) || tab.initial_sql.as_deref() == Some(&sql) {
+        if !matches!(tab.id, DocumentTabId::Sql(_)) {
             return false;
         }
-        tab.initial_sql = Some(sql);
-        tab.dirty = true;
+        let current = tab.initial_sql.as_deref().unwrap_or("");
+        if current == sql.as_str() {
+            return false;
+        }
+        let baseline = self
+            .saved_sql_baselines
+            .get(id)
+            .map(String::as_str)
+            .unwrap_or("");
+        let is_dirty = !sql.is_empty() && sql.as_str() != baseline;
+        tab.initial_sql = if sql.is_empty() { None } else { Some(sql) };
+        tab.dirty = is_dirty;
         self.session_save_pending.set(true);
         true
     }

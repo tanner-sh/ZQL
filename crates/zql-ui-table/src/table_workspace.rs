@@ -9,7 +9,8 @@ use crate::{
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    KeyDownEvent, MouseButton, ParentElement as _, Render, SharedString, Styled as _, Subscription,
+    Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
@@ -31,10 +32,12 @@ use zql_engine::{
 use zql_ui_shell::{
     AppState, DocumentTab, DocumentTabId, ErrorBanner, FONT_LG, FONT_SM, FONT_XS,
     HeaderDockAction, HeaderDockState, MODAL_FORM_WIDTH, PanelLoading, ThemeTokens,
-    WIDE_DOCK_BREAKPOINT, WorkbenchEvent, pill_badge, shortcuts::SaveActiveTab,
+    WIDE_DOCK_BREAKPOINT, WorkbenchEvent, pill_badge,
+    shortcuts::{CloseModal, SaveActiveTab},
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const PAGE_SIZE_OPTIONS: &[usize] = &[50, 100, 200, 500];
@@ -1428,6 +1431,22 @@ impl TableWorkspaceView {
                 .id("table-commit-preview-backdrop")
                 .absolute()
                 .inset_0()
+                .track_focus(&self.focus_handle)
+                .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+                    if this.commit_modal.as_ref().is_some_and(|m| !m.committing) {
+                        this.commit_modal = None;
+                        cx.notify();
+                    }
+                }))
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    if ev.keystroke.key == "escape"
+                        && this.commit_modal.as_ref().is_some_and(|m| !m.committing)
+                    {
+                        cx.stop_propagation();
+                        this.commit_modal = None;
+                        cx.notify();
+                    }
+                }))
                 .bg(ThemeTokens::color_alpha(0x000000, 0.45))
                 .flex()
                 .items_center()
@@ -1576,6 +1595,22 @@ impl TableWorkspaceView {
                 .id("table-export-backdrop")
                 .absolute()
                 .inset_0()
+                .track_focus(&self.focus_handle)
+                .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+                    if this.export_modal.as_ref().is_some_and(|m| !m.exporting) {
+                        this.export_modal = None;
+                        cx.notify();
+                    }
+                }))
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    if ev.keystroke.key == "escape"
+                        && this.export_modal.as_ref().is_some_and(|m| !m.exporting)
+                    {
+                        cx.stop_propagation();
+                        this.export_modal = None;
+                        cx.notify();
+                    }
+                }))
                 .bg(ThemeTokens::color_alpha(0x000000, 0.45))
                 .flex()
                 .items_center()
@@ -1794,6 +1829,22 @@ impl TableWorkspaceView {
                 .id("table-import-backdrop")
                 .absolute()
                 .inset_0()
+                .track_focus(&self.focus_handle)
+                .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+                    if this.import_modal.as_ref().is_some_and(|m| !m.importing) {
+                        this.import_modal = None;
+                        cx.notify();
+                    }
+                }))
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    if ev.keystroke.key == "escape"
+                        && this.import_modal.as_ref().is_some_and(|m| !m.importing)
+                    {
+                        cx.stop_propagation();
+                        this.import_modal = None;
+                        cx.notify();
+                    }
+                }))
                 .bg(ThemeTokens::color_alpha(0x000000, 0.45))
                 .flex()
                 .items_center()
@@ -1935,6 +1986,7 @@ impl TableWorkspaceView {
                             d.child(
                                 div()
                                     .id("imp-sql-preview")
+                                    .min_h_0()
                                     .max_h(px(110.0))
                                     .p(px(8.0))
                                     .rounded(ThemeTokens::radius_sm())
@@ -2367,14 +2419,18 @@ impl Render for TableWorkspaceView {
         let export_modal = self.render_export_modal(&tokens, cx);
         let import_modal = self.render_import_modal(&tokens, cx);
         let conflict_modal = self.conflict_modal.as_ref().map(|c| {
+            let weak_cancel = cx.weak_entity();
             render_conflict_resolution_modal(
                 c,
+                &self.focus_handle,
                 &tokens,
                 cx.listener(|this, _, window, cx| this.resolve_conflict(true, window, cx)),
                 cx.listener(|this, _, window, cx| this.resolve_conflict(false, window, cx)),
-                cx.listener(|this, _, _, cx| {
-                    this.conflict_modal = None;
-                    cx.notify();
+                Rc::new(move |_, cx| {
+                    let _ = weak_cancel.update(cx, |this, cx| {
+                        this.conflict_modal = None;
+                        cx.notify();
+                    });
                 }),
             )
         });
@@ -2389,6 +2445,23 @@ impl Render for TableWorkspaceView {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &SaveActiveTab, window, cx| {
                 this.open_commit_preview(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+                if this.import_modal.as_ref().is_some_and(|m| !m.importing) {
+                    this.import_modal = None;
+                    cx.notify();
+                } else if this.export_modal.as_ref().is_some_and(|m| !m.exporting) {
+                    this.export_modal = None;
+                    cx.notify();
+                } else if this.conflict_modal.is_some() {
+                    this.conflict_modal = None;
+                    cx.notify();
+                } else if this.commit_modal.as_ref().is_some_and(|m| !m.committing) {
+                    this.commit_modal = None;
+                    cx.notify();
+                } else {
+                    cx.propagate();
+                }
             }))
             .flex()
             .flex_col()

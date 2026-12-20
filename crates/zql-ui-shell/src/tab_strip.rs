@@ -199,6 +199,11 @@ impl Render for DocumentTabStripView {
                 };
                 item = item.child(
                     div()
+                        .max_w(px(120.0))
+                        .min_w_0()
+                        .overflow_hidden()
+                        .truncate()
+                        .flex_shrink_0()
                         .px(px(4.0))
                         .py(px(1.0))
                         .rounded(px(3.0))
@@ -226,6 +231,7 @@ impl Render for DocumentTabStripView {
             if let Some(kind_lbl) = kind_badge {
                 item = item.child(
                     div()
+                        .flex_shrink_0()
                         .px(px(4.0))
                         .py(px(1.0))
                         .rounded(px(3.0))
@@ -234,7 +240,7 @@ impl Render for DocumentTabStripView {
                         } else {
                             ThemeTokens::color(tokens.surface_subtle)
                         })
-                        .text_size(px(10.0))
+                        .text_size(px(FONT_XS))
                         .text_color(ThemeTokens::color(if is_active {
                             tokens.primary
                         } else {

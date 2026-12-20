@@ -557,6 +557,7 @@ impl BackupPanelView {
         div()
             .id("bk-tasks-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .child(
                 div()
@@ -593,7 +594,7 @@ impl BackupPanelView {
                                             Button::new(("bk-sc", i))
                                                 .xsmall()
                                                 .label(sc)
-                                                .when(active, |b| b.primary())
+                                                .when(active, |b| b.secondary())
                                                 .when(!active, |b| b.ghost())
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.task_scope = sc.into();
@@ -642,7 +643,19 @@ impl BackupPanelView {
                                     .gap(px(8.0))
                                     .child(div().w(px(160.0)).child(Input::new(&self.task_schema_input).xsmall()))
                                     .child(div().flex_1().child(Input::new(&self.task_tables_input).xsmall()))
-                                    .child(div().w(px(90.0)).child(Input::new(&self.task_retention_input).xsmall())),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_XS))
+                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                    .child("保留份数"),
+                                            )
+                                            .child(div().w(px(72.0)).child(Input::new(&self.task_retention_input).xsmall())),
+                                    ),
                             )
                             .child(
                                 div()
@@ -685,7 +698,7 @@ impl BackupPanelView {
                                         Button::new("bk-sp-local")
                                             .xsmall()
                                             .label("仅本地")
-                                            .when(self.task_storage_id.is_none(), |b| b.primary())
+                                            .when(self.task_storage_id.is_none(), |b| b.secondary())
                                             .when(self.task_storage_id.is_some(), |b| b.ghost())
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.task_storage_id = None;
@@ -698,7 +711,7 @@ impl BackupPanelView {
                                         Button::new(("bk-sp", spid as usize))
                                             .xsmall()
                                             .label(format!("{} ({})", sp.name, sp.storage_type))
-                                            .when(active, |b| b.primary())
+                                            .when(active, |b| b.secondary())
                                             .when(!active, |b| b.ghost())
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.task_storage_id = Some(spid);
@@ -779,7 +792,7 @@ impl BackupPanelView {
                                             .gap(px(4.0))
                                             .child(
                                                 Button::new(("bk-run", tid as usize))
-                                                    .primary()
+                                                    .secondary()
                                                     .xsmall()
                                                     .icon(IconName::Play)
                                                     .label("立即备份")
@@ -815,6 +828,7 @@ impl BackupPanelView {
         div()
             .id("bk-hist-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .child(
                 div()
@@ -992,6 +1006,7 @@ impl BackupPanelView {
         div()
             .id("bk-restore-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .child(
                 div()
@@ -1028,7 +1043,7 @@ impl BackupPanelView {
                                             Button::new(("rst-cm", i))
                                                 .xsmall()
                                                 .label(cm)
-                                                .when(active, |b| b.primary())
+                                                .when(active, |b| b.secondary())
                                                 .when(!active, |b| b.ghost())
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.restore_conflict_mode = cm.into();
@@ -1161,6 +1176,7 @@ impl BackupPanelView {
         div()
             .id("bk-sp-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .child(
                 div()
@@ -1188,7 +1204,7 @@ impl BackupPanelView {
                                             Button::new(("sp-type", i))
                                                 .xsmall()
                                                 .label(st)
-                                                .when(active, |b| b.primary())
+                                                .when(active, |b| b.secondary())
                                                 .when(!active, |b| b.ghost())
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.sp_type = st.into();
@@ -1307,6 +1323,7 @@ impl BackupPanelView {
         div()
             .id("bk-tools-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .child(
                 div()

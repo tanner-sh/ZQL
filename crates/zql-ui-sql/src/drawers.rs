@@ -1,6 +1,7 @@
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement as _, Render, SharedString, Styled as _, Subscription,
+    Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
@@ -19,7 +20,7 @@ use zql_store::{
 };
 use zql_ui_shell::{
     AppState, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, FONT_LG, FONT_SM, FONT_XS, PanelEmpty,
-    ThemeTokens,
+    ThemeTokens, shortcuts::CloseModal,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -58,6 +59,8 @@ pub enum HistoryDrawerTab {
 pub struct SqlHistoryDrawer {
     engine: Arc<EngineHub>,
     app_state: Entity<AppState>,
+    focus_handle: FocusHandle,
+    was_open: bool,
     open: bool,
     tab: HistoryDrawerTab,
     search_input: Entity<InputState>,
@@ -90,6 +93,8 @@ impl SqlHistoryDrawer {
         Self {
             engine,
             app_state,
+            focus_handle: cx.focus_handle(),
+            was_open: false,
             open: false,
             tab: HistoryDrawerTab::Records,
             search_input,
@@ -134,9 +139,14 @@ impl SqlHistoryDrawer {
 }
 
 impl Render for SqlHistoryDrawer {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.open {
+            self.was_open = false;
             return div().into_any_element();
+        }
+        if !self.was_open {
+            self.was_open = true;
+            window.focus(&self.focus_handle, cx);
         }
         let tokens = self.app_state.read(cx).tokens();
 
@@ -350,13 +360,17 @@ impl Render for SqlHistoryDrawer {
             }
         };
 
+        let close_weak = cx.weak_entity();
         drawer_shell(
             "sql-history-drawer",
             "SQL 执行历史与统计",
             IconName::Clock,
             DRAWER_BROWSE_WIDTH,
+            &self.focus_handle,
             &tokens,
-            cx.listener(|this, _, _, cx| this.close(cx)),
+            Rc::new(move |_, cx| {
+                let _ = close_weak.update(cx, |this, cx| this.close(cx));
+            }),
             div()
                 .size_full()
                 .flex()
@@ -448,6 +462,8 @@ impl Render for SqlHistoryDrawer {
 pub struct SqlSnippetDrawer {
     engine: Arc<EngineHub>,
     app_state: Entity<AppState>,
+    focus_handle: FocusHandle,
+    was_open: bool,
     open: bool,
     search_input: Entity<InputState>,
     name_input: Entity<InputState>,
@@ -488,6 +504,8 @@ impl SqlSnippetDrawer {
         Self {
             engine,
             app_state,
+            focus_handle: cx.focus_handle(),
+            was_open: false,
             open: false,
             search_input,
             name_input,
@@ -570,9 +588,14 @@ impl SqlSnippetDrawer {
 }
 
 impl Render for SqlSnippetDrawer {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.open {
+            self.was_open = false;
             return div().into_any_element();
+        }
+        if !self.was_open {
+            self.was_open = true;
+            window.focus(&self.focus_handle, cx);
         }
         let tokens = self.app_state.read(cx).tokens();
 
@@ -766,13 +789,17 @@ impl Render for SqlSnippetDrawer {
                 .into_any_element()
         };
 
+        let close_weak = cx.weak_entity();
         drawer_shell(
             "sql-snippet-drawer",
             "SQL 片段与参数模板",
             IconName::BookOpen,
             DRAWER_BROWSE_WIDTH,
+            &self.focus_handle,
             &tokens,
-            cx.listener(|this, _, _, cx| this.close(cx)),
+            Rc::new(move |_, cx| {
+                let _ = close_weak.update(cx, |this, cx| this.close(cx));
+            }),
             div()
                 .size_full()
                 .flex()
@@ -792,6 +819,8 @@ impl Render for SqlSnippetDrawer {
 pub struct SqlFileExecutionDrawer {
     engine: Arc<EngineHub>,
     app_state: Entity<AppState>,
+    focus_handle: FocusHandle,
+    was_open: bool,
     open: bool,
     connection_id: i64,
     schema_name: Option<String>,
@@ -823,6 +852,8 @@ impl SqlFileExecutionDrawer {
         Self {
             engine,
             app_state,
+            focus_handle: cx.focus_handle(),
+            was_open: false,
             open: false,
             connection_id: 0,
             schema_name: None,
@@ -1310,9 +1341,14 @@ impl SqlFileExecutionDrawer {
 }
 
 impl Render for SqlFileExecutionDrawer {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.open {
+            self.was_open = false;
             return div().into_any_element();
+        }
+        if !self.was_open {
+            self.was_open = true;
+            window.focus(&self.focus_handle, cx);
         }
         let tokens = self.app_state.read(cx).tokens();
 
@@ -1469,13 +1505,17 @@ impl Render for SqlFileExecutionDrawer {
                 .into_any_element()
         };
 
+        let close_weak = cx.weak_entity();
         drawer_shell(
             "sql-file-drawer",
             "大 SQL 文件执行",
             IconName::FileCode,
             DRAWER_BROWSE_WIDTH,
+            &self.focus_handle,
             &tokens,
-            cx.listener(|this, _, _, cx| this.close(cx)),
+            Rc::new(move |_, cx| {
+                let _ = close_weak.update(cx, |this, cx| this.close(cx));
+            }),
             div()
                 .size_full()
                 .flex()
@@ -1514,22 +1554,40 @@ fn stat_card(label: &str, value: i64, accent: u32, tokens: &ThemeTokens) -> impl
         )
 }
 
+type DrawerCloseCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+#[allow(clippy::too_many_arguments)]
 fn drawer_shell(
     id: &'static str,
     title: &'static str,
     icon: IconName,
     width: f32,
+    focus_handle: &FocusHandle,
     tokens: &ThemeTokens,
-    on_close: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+    on_close: DrawerCloseCallback,
     body: impl IntoElement,
 ) -> impl IntoElement {
+    let close_backdrop = on_close.clone();
+    let close_action = on_close.clone();
+    let close_key = on_close.clone();
     div()
         .id(SharedString::from(format!("{id}-backdrop")))
         .absolute()
         .inset_0()
+        .track_focus(focus_handle)
+        .on_action(move |_: &CloseModal, window, cx| close_action(window, cx))
+        .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+            if ev.keystroke.key == "escape" {
+                cx.stop_propagation();
+                close_key(window, cx);
+            }
+        })
         .bg(ThemeTokens::color_alpha(0x000000, 0.35))
         .flex()
         .justify_end()
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            close_backdrop(window, cx);
+        })
         .child(
             div()
                 .id(SharedString::from(id))
@@ -1572,7 +1630,7 @@ fn drawer_shell(
                                 .ghost()
                                 .xsmall()
                                 .icon(ComponentIconName::Close)
-                                .on_click(on_close),
+                                .on_click(move |_, window, cx| on_close(window, cx)),
                         ),
                 )
                 .child(div().flex_1().min_h_0().w_full().child(body)),

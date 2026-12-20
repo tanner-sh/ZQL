@@ -903,7 +903,7 @@ impl ConnectionsPanelView {
                                 .text_size(px(FONT_XS))
                                 .text_color(ThemeTokens::color(tokens.text_secondary))
                                 .truncate()
-                                .child(format!("{}  ·  用户: {}", conn.jdbc_url, conn.username)),
+                                .child(format_connection_subtitle(&conn.jdbc_url, &conn.username)),
                         ),
                 )
                 .child(
@@ -1027,7 +1027,7 @@ impl ConnectionsPanelView {
                             .xsmall()
                             .icon(IconName::Star)
                             .label("收藏")
-                            .when(self.favorites_only, |b| b.primary())
+                            .when(self.favorites_only, |b| b.secondary())
                             .when(!self.favorites_only, |b| b.outline())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.favorites_only = !this.favorites_only;
@@ -1088,6 +1088,7 @@ impl ConnectionsPanelView {
         div()
             .id("conn-form-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .child(
                 div()
@@ -1158,7 +1159,7 @@ impl ConnectionsPanelView {
                                     Button::new(("cf-dbtype", i))
                                         .xsmall()
                                         .label(dt.label())
-                                        .when(active, |b| b.primary())
+                                        .when(active, |b| b.secondary())
                                         .when(!active, |b| b.ghost())
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.db_type = dt;
@@ -1232,7 +1233,7 @@ impl ConnectionsPanelView {
                                             .xsmall()
                                             .label(lbl)
                                             .when(active && env == Environment::Prod, |b| b.danger())
-                                            .when(active && env != Environment::Prod, |b| b.primary())
+                                            .when(active && env != Environment::Prod, |b| b.secondary())
                                             .when(!active, |b| b.ghost())
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.environment = env;
@@ -1304,7 +1305,7 @@ impl ConnectionsPanelView {
                                         Button::new("cf-ssh-toggle")
                                             .xsmall()
                                             .label(if self.ssh_enabled { "已启用 SSH 隧道" } else { "启用 SSH 隧道" })
-                                            .when(self.ssh_enabled, |b| b.primary())
+                                            .when(self.ssh_enabled, |b| b.secondary())
                                             .when(!self.ssh_enabled, |b| b.ghost())
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.ssh_enabled = !this.ssh_enabled;
@@ -1331,7 +1332,7 @@ impl ConnectionsPanelView {
                                             Button::new("cf-ssh-auth-pwd")
                                                 .xsmall()
                                                 .label("密码认证")
-                                                .when(self.ssh_auth_mode == SshAuthMode::Password, |b| b.primary())
+                                                .when(self.ssh_auth_mode == SshAuthMode::Password, |b| b.secondary())
                                                 .when(self.ssh_auth_mode != SshAuthMode::Password, |b| b.ghost())
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.ssh_auth_mode = SshAuthMode::Password;
@@ -1342,7 +1343,7 @@ impl ConnectionsPanelView {
                                             Button::new("cf-ssh-auth-key")
                                                 .xsmall()
                                                 .label("私钥认证")
-                                                .when(self.ssh_auth_mode == SshAuthMode::PrivateKey, |b| b.primary())
+                                                .when(self.ssh_auth_mode == SshAuthMode::PrivateKey, |b| b.secondary())
                                                 .when(self.ssh_auth_mode != SshAuthMode::PrivateKey, |b| b.ghost())
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.ssh_auth_mode = SshAuthMode::PrivateKey;
@@ -1395,6 +1396,7 @@ impl ConnectionsPanelView {
         div()
             .id("conn-archive-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .child(
                 div()
@@ -1430,7 +1432,7 @@ impl ConnectionsPanelView {
                                     Button::new(("arch-sel", cid as usize))
                                         .xsmall()
                                         .label(c.name)
-                                        .when(sel, |b| b.primary())
+                                        .when(sel, |b| b.secondary())
                                         .when(!sel, |b| b.ghost())
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if !this.archive_selected_ids.remove(&cid) {
@@ -1696,6 +1698,15 @@ trait ConnWhenExt: Sized {
     }
 }
 
+/// Format connection card subtitle without a trailing `· 用户:` when username is blank (e.g. SQLite).
+pub fn format_connection_subtitle(jdbc_url: &str, username: &str) -> String {
+    if username.trim().is_empty() {
+        jdbc_url.to_string()
+    } else {
+        format!("{jdbc_url}  ·  用户: {username}")
+    }
+}
+
 impl ConnWhenExt for gpui_kit::Div {}
 impl ConnWhenExt for Button {}
 
@@ -1743,5 +1754,21 @@ mod tests {
         assert_eq!(filter_connections(&list, "shop", Some(Environment::Prod), "核心").len(), 1);
         assert_eq!(filter_connections(&list, "shop", Some(Environment::Dev), "").len(), 0);
         assert_eq!(filter_connections(&list, "", None, "orders").len(), 1);
+    }
+
+    #[test]
+    fn connection_subtitle_omits_empty_username() {
+        assert_eq!(
+            format_connection_subtitle("jdbc:sqlite:/tmp/demo.db", ""),
+            "jdbc:sqlite:/tmp/demo.db"
+        );
+        assert_eq!(
+            format_connection_subtitle("jdbc:sqlite:/tmp/demo.db", "   "),
+            "jdbc:sqlite:/tmp/demo.db"
+        );
+        assert_eq!(
+            format_connection_subtitle("jdbc:postgresql://localhost:5432/app", "postgres"),
+            "jdbc:postgresql://localhost:5432/app  ·  用户: postgres"
+        );
     }
 }

@@ -291,6 +291,7 @@ impl Render for SessionsPanelView {
                 div()
                     .id("sess-scroll")
                     .flex_1()
+                    .min_h_0()
                     .overflow_y_scrollbar()
                     .child(
                         div()
@@ -578,6 +579,7 @@ impl Render for ServerInfoPanelView {
             div()
                 .id("si-scroll")
                 .flex_1()
+                .min_h_0()
                 .overflow_y_scrollbar()
                 .child(
                     div()
@@ -892,6 +894,7 @@ impl Render for PoolPanelView {
                 div()
                     .id("pool-list-scroll")
                     .flex_1()
+                    .min_h_0()
                     .overflow_y_scrollbar()
                     .child(
                         div()

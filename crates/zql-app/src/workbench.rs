@@ -499,10 +499,12 @@ impl WorkbenchRootView {
                 TabView::Sql(view)
             }
             DocumentTabId::CommandWindow(_) => {
+                let tid = tab.id.clone();
                 let cid = tab.connection_id;
                 let schema = tab.execution_schema.clone();
+                let init_sql = tab.initial_sql.clone();
                 let view = cx.new(|cx| {
-                    CommandConsoleView::new(cid, schema, engine, app_state, window, cx)
+                    CommandConsoleView::new(tid, cid, schema, init_sql, engine, app_state, window, cx)
                 });
                 TabView::CommandWindow(view)
             }
@@ -690,10 +692,26 @@ impl WorkbenchRootView {
 
     fn trigger_active_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let active_id = self.app_state.read(cx).active_tab_id.clone();
-        if let Some(id) = active_id
-            && let Some(TabView::TableData(table_view)) = self.tab_views.get(&id).cloned()
-        {
-            table_view.update(cx, |tv, cx| tv.open_commit_preview(window, cx));
+        if let Some(id) = active_id {
+            match self.tab_views.get(&id).cloned() {
+                Some(TabView::TableData(table_view)) => {
+                    table_view.update(cx, |tv, cx| tv.open_commit_preview(window, cx));
+                }
+                Some(TabView::Sql(_)) => {
+                    self.app_state.update(cx, |s, cx| {
+                        s.mark_sql_tab_saved(&id, cx);
+                        s.set_status(
+                            WorkspaceStatus {
+                                kind: StatusKind::Success,
+                                text: "已保存当前 SQL 标签页草稿".to_string(),
+                                detail: None,
+                            },
+                            cx,
+                        );
+                    });
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1105,23 +1123,65 @@ impl Render for WorkbenchRootView {
                     this.invalidate_and_refresh(cid, sc, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+            .on_action(cx.listener(|this, _: &CloseModal, window, cx| {
+                // Close only the single topmost active overlay layer in strict visual z-order.
+                let has_pending_confirm = this.app_state.read(cx).pending_confirmation.is_some();
+                if has_pending_confirm {
+                    this.app_state.update(cx, |s, cx| {
+                        if let Some(pending) = s.pending_confirmation.take() {
+                            pending.resolve(None);
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+                if this.access_token_modal.read(cx).is_open() {
+                    this.access_token_modal.update(cx, |m, cx| m.close(cx));
+                    window.focus(&this.focus_handle, cx);
+                    return;
+                }
+                let (err_open, obj_open, cmd_open) = {
+                    let s = this.app_state.read(cx);
+                    (
+                        s.error_center_open,
+                        s.object_search_open,
+                        s.command_palette_open,
+                    )
+                };
+                if err_open {
+                    this.app_state.update(cx, |s, cx| {
+                        s.error_center_open = false;
+                        cx.notify();
+                    });
+                    window.focus(&this.focus_handle, cx);
+                    return;
+                }
+                if obj_open {
+                    this.app_state.update(cx, |s, cx| {
+                        s.object_search_open = false;
+                        cx.notify();
+                    });
+                    window.focus(&this.focus_handle, cx);
+                    return;
+                }
+                if cmd_open {
+                    this.app_state.update(cx, |s, cx| {
+                        s.command_palette_open = false;
+                        cx.notify();
+                    });
+                    window.focus(&this.focus_handle, cx);
+                    return;
+                }
                 if let Some(panel) = this.lifecycle_panel.take() {
                     panel.update(cx, |p, cx| p.close(cx));
                     this._lifecycle_sub = None;
+                    window.focus(&this.focus_handle, cx);
+                    return;
                 }
-                this.access_token_modal.update(cx, |m, cx| m.close(cx));
-                this.app_state.update(cx, |s, cx| {
-                    if s.command_palette_open
-                        || s.object_search_open
-                        || s.error_center_open
-                        || s.pending_confirmation.is_some()
-                    {
-                        s.close_all_modals(cx);
-                    } else if s.management_open {
-                        s.close_management(cx);
-                    }
-                });
+                if this.app_state.read(cx).management_open {
+                    this.app_state.update(cx, |s, cx| s.close_management(cx));
+                    window.focus(&this.focus_handle, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ActivateTab1, _, cx| {
                 this.app_state.update(cx, |s, cx| s.activate_tab_index(0, cx));

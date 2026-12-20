@@ -1,5 +1,6 @@
 use crate::{
     primitives::PanelEmpty,
+    shortcuts::CloseModal,
     state::{AppState, CatalogObjectItem, DocumentTab, DocumentTabId, WorkbenchEvent},
     theme::{FONT_MD, FONT_SM, FONT_XS, MODAL_FORM_WIDTH, ThemeTokens},
 };
@@ -173,6 +174,9 @@ impl CommandPaletteModal {
     }
 
     fn execute_selected(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.app_state.read(cx).command_palette_open {
+            return;
+        }
         let items = self.filtered(cx);
         let idx = self.selected_idx.unwrap_or(0);
         if let Some(sc) = items.get(idx)
@@ -333,6 +337,8 @@ impl Render for CommandPaletteModal {
             }
             div()
                 .id("cmd-palette-scroll")
+                .flex_1()
+                .min_h_0()
                 .max_h(px(360.0))
                 .overflow_y_scrollbar()
                 .child(body)
@@ -343,6 +349,7 @@ impl Render for CommandPaletteModal {
             .id("cmd-palette-backdrop")
             .absolute()
             .inset_0()
+            .on_action(cx.listener(|this, _: &CloseModal, _, cx| this.close(cx)))
             .bg(ThemeTokens::color_alpha(0x000000, 0.40))
             .flex()
             .justify_center()
@@ -351,9 +358,12 @@ impl Render for CommandPaletteModal {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.close(cx)),
             )
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 match ev.keystroke.key.as_str() {
-                    "escape" => this.close(cx),
+                    "escape" => {
+                        cx.stop_propagation();
+                        this.close(cx);
+                    }
                     "down" => {
                         let items = this.filtered(cx);
                         this.selected_idx = move_command_selection(this.selected_idx, 1, &items);
@@ -364,7 +374,6 @@ impl Render for CommandPaletteModal {
                         this.selected_idx = move_command_selection(this.selected_idx, -1, &items);
                         cx.notify();
                     }
-                    "enter" => this.execute_selected(window, cx),
                     _ => {}
                 }
             }))
@@ -543,6 +552,9 @@ impl ObjectSearchModal {
     }
 
     fn open_selected(&mut self, structure_only: bool, cx: &mut Context<Self>) {
+        if !self.app_state.read(cx).object_search_open {
+            return;
+        }
         let items = self.matches(cx);
         if let Some(item) = items.get(self.selected_idx) {
             self.open_item(item, structure_only, cx);
@@ -586,6 +598,8 @@ impl Render for ObjectSearchModal {
         } else {
             div()
                 .id("obj-search-scroll")
+                .flex_1()
+                .min_h_0()
                 .max_h(px(360.0))
                 .overflow_y_scrollbar()
                 .child(
@@ -676,6 +690,7 @@ impl Render for ObjectSearchModal {
             .id("obj-search-backdrop")
             .absolute()
             .inset_0()
+            .on_action(cx.listener(|this, _: &CloseModal, _, cx| this.close(cx)))
             .bg(ThemeTokens::color_alpha(0x000000, 0.40))
             .flex()
             .justify_center()
@@ -687,7 +702,10 @@ impl Render for ObjectSearchModal {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 let len = this.matches(cx).len();
                 match ev.keystroke.key.as_str() {
-                    "escape" => this.close(cx),
+                    "escape" => {
+                        cx.stop_propagation();
+                        this.close(cx);
+                    }
                     "down" if len > 0 => {
                         this.selected_idx = (this.selected_idx + 1) % len;
                         cx.notify();
@@ -700,7 +718,6 @@ impl Render for ObjectSearchModal {
                         };
                         cx.notify();
                     }
-                    "enter" => this.open_selected(false, cx),
                     _ => {}
                 }
             }))

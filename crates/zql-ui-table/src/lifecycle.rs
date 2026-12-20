@@ -3,8 +3,9 @@ use crate::{
     table_designer::{TableDesignDraft, supports_column_comments},
 };
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Render, Styled as _, Subscription, Window,
+    AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, Styled as _, Subscription,
+    Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
@@ -18,7 +19,7 @@ use zql_core::{DbType, StatusKind, WorkspaceStatus};
 use zql_engine::{EngineHub, TableLifecycleAction};
 use zql_ui_shell::{
     AppState, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, FONT_LG, FONT_MD, FONT_SM, FONT_XS,
-    ThemeTokens, WorkbenchEvent,
+    ThemeTokens, WorkbenchEvent, shortcuts::CloseModal,
 };
 use std::sync::Arc;
 
@@ -57,6 +58,8 @@ struct CreateIdxInputs {
 pub struct TableLifecyclePanel {
     engine: Arc<EngineHub>,
     app_state: Entity<AppState>,
+    focus_handle: FocusHandle,
+    was_open: bool,
     connection_id: i64,
     schema_name: Option<String>,
     table_name: String,
@@ -127,6 +130,8 @@ impl TableLifecyclePanel {
         let mut panel = Self {
             engine,
             app_state,
+            focus_handle: cx.focus_handle(),
+            was_open: false,
             connection_id,
             schema_name,
             table_name,
@@ -474,9 +479,14 @@ impl TableLifecyclePanel {
 }
 
 impl Render for TableLifecyclePanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.open {
+            self.was_open = false;
             return div().into_any_element();
+        }
+        if !self.was_open {
+            self.was_open = true;
+            window.focus(&self.focus_handle, cx);
         }
         let tokens = self.app_state.read(cx).tokens();
         let show_comments = supports_column_comments(self.draft.db_type);
@@ -762,6 +772,22 @@ impl Render for TableLifecyclePanel {
             .id("table-lifecycle-backdrop")
             .absolute()
             .inset_0()
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+                if this.app_state.read(cx).pending_confirmation.is_some() {
+                    cx.propagate();
+                } else {
+                    this.close(cx);
+                }
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape"
+                    && this.app_state.read(cx).pending_confirmation.is_none()
+                {
+                    cx.stop_propagation();
+                    this.close(cx);
+                }
+            }))
             .bg(ThemeTokens::color_alpha(0x000000, 0.40))
             .flex()
             .justify_end()
@@ -828,6 +854,7 @@ impl Render for TableLifecyclePanel {
                         div()
                             .id("lc-scroll-body")
                             .flex_1()
+                            .min_h_0()
                             .overflow_y_scrollbar()
                             .p(px(16.0))
                             .child(

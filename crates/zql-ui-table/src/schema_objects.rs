@@ -3,8 +3,8 @@ use crate::{
     runtime::{ensure_production_confirmation, request_confirmation, run_on_tokio, update_weak},
 };
 use gpui_kit::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Render, Styled as _, Subscription, Window,
+    AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement as _, Render, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
@@ -24,7 +24,7 @@ use zql_engine::{
 use zql_ui_shell::{
     AppState, ConfirmationPrompt, DocumentTabId, ErrorBanner, FONT_LG, FONT_MD, FONT_SM, FONT_XS,
     HeaderDockAction, HeaderDockState, MODAL_FORM_WIDTH, PanelEmpty, PanelLoading, ThemeTokens,
-    WIDE_DOCK_BREAKPOINT, WorkbenchEvent, pill_badge,
+    WIDE_DOCK_BREAKPOINT, WorkbenchEvent, pill_badge, shortcuts::CloseModal,
 };
 use std::sync::Arc;
 
@@ -118,6 +118,7 @@ pub fn supported_schema_object_kinds(report: Option<&CapabilityReport>) -> Vec<S
 pub struct SchemaObjectManagerView {
     engine: Arc<EngineHub>,
     app_state: Entity<AppState>,
+    preview_focus: FocusHandle,
     tab_id: DocumentTabId,
     connection_id: i64,
     schema_name: Option<String>,
@@ -250,6 +251,7 @@ impl SchemaObjectManagerView {
         let mut view = Self {
             engine,
             app_state,
+            preview_focus: cx.focus_handle(),
             tab_id,
             connection_id,
             schema_name,
@@ -747,6 +749,25 @@ impl SchemaObjectManagerView {
                 .id("so-preview-backdrop")
                 .absolute()
                 .inset_0()
+                .track_focus(&self.preview_focus)
+                .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+                    if this.app_state.read(cx).pending_confirmation.is_some() {
+                        cx.propagate();
+                    } else if this.preview_modal.as_ref().is_some_and(|m| !m.executing) {
+                        this.preview_modal = None;
+                        cx.notify();
+                    }
+                }))
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    if ev.keystroke.key == "escape"
+                        && this.app_state.read(cx).pending_confirmation.is_none()
+                        && this.preview_modal.as_ref().is_some_and(|m| !m.executing)
+                    {
+                        cx.stop_propagation();
+                        this.preview_modal = None;
+                        cx.notify();
+                    }
+                }))
                 .bg(ThemeTokens::color_alpha(0x000000, 0.45))
                 .flex()
                 .items_center()
@@ -978,6 +999,7 @@ impl Render for SchemaObjectManagerView {
                 div()
                     .id("so-list-scroll")
                     .flex_1()
+                    .min_h_0()
                     .overflow_y_scrollbar()
                     .p(px(6.0))
                     .child(
@@ -1068,6 +1090,7 @@ impl Render for SchemaObjectManagerView {
                     div()
                         .id("so-params-scroll")
                         .flex_1()
+                        .min_h_0()
                         .overflow_y_scrollbar()
                         .p(px(12.0))
                         .child(div().flex().flex_col().gap(px(6.0)).children(
@@ -1112,6 +1135,7 @@ impl Render for SchemaObjectManagerView {
                     div()
                         .id("so-deps-scroll")
                         .flex_1()
+                        .min_h_0()
                         .overflow_y_scrollbar()
                         .p(px(12.0))
                         .child(div().flex().flex_col().gap(px(6.0)).children(
@@ -1175,6 +1199,7 @@ impl Render for SchemaObjectManagerView {
                         div()
                             .id("so-diag-scroll")
                             .flex_1()
+                            .min_h_0()
                             .overflow_y_scrollbar()
                             .p(px(8.0))
                             .child(div().flex().flex_col().gap(px(4.0)).children(

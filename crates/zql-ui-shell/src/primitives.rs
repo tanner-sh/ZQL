@@ -177,6 +177,8 @@ impl ErrorBanner {
     ) -> Div {
         let mut bar = div()
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .px(px(12.0))
             .py(px(8.0))
             .rounded(ThemeTokens::radius_md())
@@ -194,13 +196,19 @@ impl ErrorBanner {
                     .gap(px(8.0))
                     .min_w_0()
                     .flex_1()
+                    .overflow_hidden()
                     .child(
                         Icon::new(IconName::CircleAlert)
                             .size(px(15.0))
+                            .flex_shrink_0()
                             .text_color(ThemeTokens::color(tokens.danger)),
                     )
                     .child(
                         div()
+                            .min_w_0()
+                            .flex_1()
+                            .overflow_hidden()
+                            .truncate()
                             .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.danger))
                             .child(message.into()),
@@ -208,12 +216,14 @@ impl ErrorBanner {
             );
         if let Some(handler) = on_retry {
             bar = bar.child(
-                Button::new(id)
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::RefreshCw)
-                    .label("重试")
-                    .on_click(handler),
+                div().flex_shrink_0().child(
+                    Button::new(id)
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::RefreshCw)
+                        .label("重试")
+                        .on_click(handler),
+                ),
             );
         }
         bar

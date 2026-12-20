@@ -1,6 +1,7 @@
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement as _, Render, Styled as _, Subscription, Window,
+    App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
+    Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
@@ -19,8 +20,10 @@ use zql_core::{
 use zql_engine::{DataChangeBatch, RowDeleteChange, RowUpdateChange};
 use zql_ui_shell::{
     AppState, FONT_LG, FONT_SM, FONT_XS, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, ThemeTokens,
+    shortcuts::CloseModal,
 };
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use uuid::Uuid;
 
 /// Maximum local file size (10 MiB) staged directly as pending inserts for CSV/JSON import.
@@ -1029,7 +1032,7 @@ impl TableDelegate for EditableTableDelegate {
                             d.child(
                                 Icon::new(IconName::Check)
                                     .size(px(10.0))
-                                    .text_color(ThemeTokens::color(0xffffff)),
+                                    .text_color(ThemeTokens::color(tokens.primary_foreground())),
                             )
                         }),
                 )
@@ -1172,7 +1175,7 @@ impl TableDelegate for EditableTableDelegate {
                             d.child(
                                 Icon::new(IconName::Check)
                                     .size(px(9.0))
-                                    .text_color(ThemeTokens::color(0xffffff)),
+                                    .text_color(ThemeTokens::color(tokens.primary_foreground())),
                             )
                         }),
                 );
@@ -1509,6 +1512,7 @@ pub struct EditableTableView {
     batch_col: Option<String>,
     batch_value_input: Entity<InputState>,
     cell_modal: Option<CellEditorModalState>,
+    cell_modal_focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -1578,6 +1582,7 @@ impl EditableTableView {
             batch_col: None,
             batch_value_input,
             cell_modal: None,
+            cell_modal_focus: cx.focus_handle(),
             _subs: vec![sub_table, sub_input, sub_app_state],
         }
     }
@@ -1995,6 +2000,18 @@ impl EditableTableView {
                 .id("cell-editor-modal-backdrop")
                 .absolute()
                 .inset_0()
+                .track_focus(&self.cell_modal_focus)
+                .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+                    this.cell_modal = None;
+                    cx.notify();
+                }))
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    if ev.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        this.cell_modal = None;
+                        cx.notify();
+                    }
+                }))
                 .bg(ThemeTokens::color_alpha(0x000000, 0.45))
                 .flex()
                 .items_center()
@@ -2252,13 +2269,17 @@ impl Render for EditableTableView {
     }
 }
 
+/// Callback invoked when cancelling or dismissing a modal overlay.
+pub type ModalCancelCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
 /// Render the side-by-side optimistic concurrency Conflict Resolution Modal.
 pub fn render_conflict_resolution_modal(
     conflict: &ConflictModalState,
+    focus_handle: &FocusHandle,
     tokens: &ThemeTokens,
     on_keep_mine: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
     on_take_latest: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
-    on_cancel: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+    on_cancel: ModalCancelCallback,
 ) -> impl IntoElement {
     let deleted_remotely = conflict.latest.is_none();
 
@@ -2297,6 +2318,7 @@ pub fn render_conflict_resolution_modal(
             .child(
                 div()
                     .w(px(140.0))
+                    .flex_shrink_0()
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .text_color(ThemeTokens::color(tokens.text))
                     .truncate()
@@ -2305,6 +2327,8 @@ pub fn render_conflict_resolution_modal(
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .text_color(ThemeTokens::color(tokens.text_secondary))
                     .truncate()
                     .child(format_cell_copy(&orig)),
@@ -2312,6 +2336,8 @@ pub fn render_conflict_resolution_modal(
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .text_color(ThemeTokens::color(tokens.primary))
                     .truncate()
                     .child(format_cell_copy(&mine)),
@@ -2319,6 +2345,8 @@ pub fn render_conflict_resolution_modal(
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .text_color(ThemeTokens::color(if deleted_remotely {
                         tokens.danger
                     } else {
@@ -2333,14 +2361,30 @@ pub fn render_conflict_resolution_modal(
             )
     });
 
+    let cancel_backdrop = on_cancel.clone();
+    let cancel_action = on_cancel.clone();
+    let cancel_key = on_cancel.clone();
+    let cancel_btn = on_cancel;
+
     div()
         .id("conflict-resolution-backdrop")
         .absolute()
         .inset_0()
+        .track_focus(focus_handle)
+        .on_action(move |_: &CloseModal, window, cx| cancel_action(window, cx))
+        .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+            if ev.keystroke.key == "escape" {
+                cx.stop_propagation();
+                cancel_key(window, cx);
+            }
+        })
         .bg(ThemeTokens::color_alpha(0x000000, 0.48))
         .flex()
         .items_center()
         .justify_center()
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cancel_backdrop(window, cx);
+        })
         .child(
             div()
                 .id("conflict-resolution-card")
@@ -2353,6 +2397,7 @@ pub fn render_conflict_resolution_modal(
                 .shadow_lg()
                 .flex()
                 .flex_col()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .px(px(18.0))
@@ -2398,17 +2443,17 @@ pub fn render_conflict_resolution_modal(
                         .text_size(px(FONT_XS))
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(div().w(px(140.0)).child("列名"))
-                        .child(div().flex_1().child("原始值 (Original)"))
-                        .child(div().flex_1().child("我的修改 (Mine)"))
-                        .child(div().flex_1().child("数据库最新值 (Latest)")),
+                        .child(div().w(px(140.0)).flex_shrink_0().child("列名"))
+                        .child(div().flex_1().min_w_0().overflow_hidden().child("原始值 (Original)"))
+                        .child(div().flex_1().min_w_0().overflow_hidden().child("我的修改 (Mine)"))
+                        .child(div().flex_1().min_w_0().overflow_hidden().child("数据库最新值 (Latest)")),
                 )
                 .child(
                     div()
                         .id("conflict-diff-scroll")
                         .mx(px(18.0))
                         .flex_1()
-                        .min_h(px(160.0))
+                        .min_h_0()
                         .max_h(px(340.0))
                         .border_x_1()
                         .border_b_1()
@@ -2432,7 +2477,7 @@ pub fn render_conflict_resolution_modal(
                                 .ghost()
                                 .small()
                                 .label("取消")
-                                .on_click(on_cancel),
+                                .on_click(move |_, window, cx| cancel_btn(window, cx)),
                         )
                         .child(
                             Button::new("conflict-take-latest")

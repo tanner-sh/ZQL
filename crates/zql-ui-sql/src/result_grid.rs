@@ -1,10 +1,11 @@
 use crate::{chart::ResultChartView, explain::ExplainInsightsView, workspace::ResultsPaneMode};
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, SharedString, Styled as _,
+    Subscription, Window,
     assets::IconName,
     component::{
-        Disableable as _, Sizable as _,
+        Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
         menu::{PopupMenu, PopupMenuItem},
@@ -22,8 +23,8 @@ use zql_engine::{
     DataChangeBatch, EngineHub, ExplainResponse, RowUpdateChange, SqlStatementResult,
 };
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, ErrorBanner, FONT_SM, FONT_XS, PanelEmpty, PanelLoading,
-    ThemeTokens, pill_badge,
+    AppState, ConfirmationPrompt, ErrorBanner, FONT_LG, FONT_SM, FONT_XS, MODAL_WIDE_WIDTH,
+    PanelEmpty, PanelLoading, ThemeTokens, pill_badge, shortcuts::CloseModal,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -532,6 +533,16 @@ impl TableDelegate for SqlResultTableDelegate {
     }
 }
 
+/// State for the inline result-grid concurrent edit conflict comparison modal.
+#[derive(Clone, Debug)]
+pub struct ResultConflictState {
+    pub message: String,
+    pub columns: Vec<String>,
+    pub original: HashMap<String, CellValue>,
+    pub mine: HashMap<String, CellValue>,
+    pub latest: Option<HashMap<String, CellValue>>,
+}
+
 /// Results pane supporting multi-result tabs, Script Log tab, virtualized `DataTable`,
 /// pushdown/local paging & filter, inline cell editing & commit, stale-result Retry banner,
 /// GPUI Canvas `ResultChartView`, and `ExplainInsightsView`.
@@ -541,6 +552,9 @@ pub struct ResultGridView {
     table_state: Entity<TableState<SqlResultTableDelegate>>,
     filter_input: Entity<InputState>,
     cell_edit_input: Entity<InputState>,
+    conflict_focus: FocusHandle,
+    conflict_focused: bool,
+    pub conflict_modal: Option<ResultConflictState>,
     /// Currently open inline cell editor target in raw `(row_ix, data_col)` coordinates.
     pub editing_cell: Option<(usize, usize)>,
     pub chart_view: Entity<ResultChartView>,
@@ -682,6 +696,9 @@ impl ResultGridView {
             table_state,
             filter_input,
             cell_edit_input,
+            conflict_focus: cx.focus_handle(),
+            conflict_focused: false,
+            conflict_modal: None,
             editing_cell: None,
             chart_view,
             explain_view,
@@ -944,10 +961,35 @@ impl ResultGridView {
             .connection_by_id(conn_id)
             .map(|c| c.name.clone())
             .unwrap_or_else(|| format!("conn#{conn_id}"));
+        let col_names: Vec<String> = res
+            .columns
+            .iter()
+            .map(|c| c.source_column.clone().unwrap_or_else(|| c.label.clone()))
+            .collect();
+        struct ConflictCandidate {
+            locator: String,
+            original: HashMap<String, CellValue>,
+            mine: HashMap<String, CellValue>,
+        }
+        let conflict_candidates: Vec<ConflictCandidate> = updates
+            .iter()
+            .map(|u| {
+                let mut mine = u.original_values.clone();
+                for (k, v) in &u.updates {
+                    mine.insert(k.clone(), v.clone());
+                }
+                ConflictCandidate {
+                    locator: u.row_locator.clone(),
+                    original: u.original_values.clone(),
+                    mine,
+                }
+            })
+            .collect();
+        let edit_schema = res.edit_schema.or_else(|| self.schema_name.clone());
         let batch = DataChangeBatch {
             connection_id: conn_id,
-            schema_name: res.edit_schema.or_else(|| self.schema_name.clone()),
-            table_name,
+            schema_name: edit_schema.clone(),
+            table_name: table_name.clone(),
             inserts: Vec::new(),
             updates,
             deletes: Vec::new(),
@@ -957,13 +999,15 @@ impl ResultGridView {
         let engine = self.engine.clone();
         let app_state = self.app_state.clone();
         cx.spawn(async move |this, cx| {
+            let eng_commit = engine.clone();
             let outcome = tokio::runtime::Handle::current()
-                .spawn(async move { engine.data_edit.commit_changes(&batch).await })
+                .spawn(async move { eng_commit.data_edit.commit_changes(&batch).await })
                 .await;
             match outcome {
                 Ok(Ok(resp)) => {
                     let _ = this.update(cx, |this, cx| {
                         this.editing_cell = None;
+                        this.conflict_modal = None;
                         this.table_state.update(cx, |st, cx| {
                             let edits: Vec<_> =
                                 st.delegate_mut().pending_edits.drain().collect();
@@ -1011,6 +1055,72 @@ impl ResultGridView {
                         });
                     }
                 }
+                Ok(Err(e)) if e.code == ErrorCode::DataEditConflict => {
+                    let eng_probe = engine.clone();
+                    let sc_probe = edit_schema.clone();
+                    let tbl_probe = table_name.clone();
+                    let probed = tokio::runtime::Handle::current()
+                        .spawn(async move {
+                            let mut fallback = None;
+                            for cand in conflict_candidates {
+                                let latest = eng_probe
+                                    .data_edit
+                                    .fetch_conflict_row(
+                                        conn_id,
+                                        sc_probe.as_deref(),
+                                        &tbl_probe,
+                                        &cand.locator,
+                                        "desktop",
+                                    )
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                let differs = match latest.as_ref() {
+                                    None => true,
+                                    Some(live) => cand
+                                        .original
+                                        .iter()
+                                        .any(|(k, v)| live.get(k) != Some(v)),
+                                };
+                                if differs {
+                                    return Some((cand.original, cand.mine, latest));
+                                }
+                                if fallback.is_none() {
+                                    fallback = Some((cand.original, cand.mine, latest));
+                                }
+                            }
+                            fallback
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+
+                    let _ = this.update(cx, |this, cx| {
+                        this.conflict_focused = false;
+                        if let Some((original, mine, latest)) = probed {
+                            this.conflict_modal = Some(ResultConflictState {
+                                message: e.message.clone(),
+                                columns: col_names,
+                                original,
+                                mine,
+                                latest,
+                            });
+                        } else {
+                            this.set_error(format!("[{}] {}", e.code, e.message), cx);
+                        }
+                        app_state.update(cx, |s, cx| {
+                            s.set_status(
+                                WorkspaceStatus {
+                                    kind: StatusKind::Error,
+                                    text: format!("检测到并发修改冲突：{}", e.message),
+                                    detail: None,
+                                },
+                                cx,
+                            );
+                        });
+                        cx.notify();
+                    });
+                }
                 Ok(Err(e)) => {
                     let _ = this.update(cx, |this, cx| {
                         this.set_error(format!("[{}] {}", e.code, e.message), cx);
@@ -1028,7 +1138,7 @@ impl ResultGridView {
 }
 
 impl Render for ResultGridView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
         let active_res = self.active_result().cloned();
         let (can_pushdown, pending_edit_count, selected_editable_cell) = {
@@ -1514,6 +1624,7 @@ impl Render for ResultGridView {
                 ResultSubTab::ScriptLog => div()
                     .id("script-log-scroll")
                     .size_full()
+                    .min_h_0()
                     .overflow_y_scrollbar()
                     .child(
                         div()
@@ -1610,7 +1721,268 @@ impl Render for ResultGridView {
             }
         };
 
+        let conflict_overlay = if let Some(ref conflict) = self.conflict_modal {
+            if !self.conflict_focused {
+                self.conflict_focused = true;
+                window.focus(&self.conflict_focus, cx);
+            }
+            let conflict_clone = conflict.clone();
+            let rows: Vec<_> = conflict_clone
+                .columns
+                .iter()
+                .map(|col| {
+                    let orig = conflict_clone
+                        .original
+                        .get(col)
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "NULL".into());
+                    let mine = conflict_clone
+                        .mine
+                        .get(col)
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "NULL".into());
+                    let live = conflict_clone
+                        .latest
+                        .as_ref()
+                        .and_then(|m| m.get(col))
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| {
+                            if conflict_clone.latest.is_none() {
+                                "(行已删除)".into()
+                            } else {
+                                "NULL".into()
+                            }
+                        });
+                    let mine_changed = mine != orig;
+                    let live_changed = live != orig;
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .border_b_1()
+                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(FONT_XS))
+                        .child(
+                            div()
+                                .w(px(120.0))
+                                .flex_shrink_0()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text))
+                                .truncate()
+                                .child(col.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .truncate()
+                                .child(orig),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .px(px(4.0))
+                                .rounded(px(3.0))
+                                .bg(if mine_changed {
+                                    ThemeTokens::color_alpha(tokens.warning, 0.14)
+                                } else {
+                                    ThemeTokens::color(tokens.surface)
+                                })
+                                .text_color(ThemeTokens::color(tokens.text))
+                                .truncate()
+                                .child(mine),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .px(px(4.0))
+                                .rounded(px(3.0))
+                                .bg(if live_changed {
+                                    ThemeTokens::color_alpha(tokens.danger, 0.14)
+                                } else {
+                                    ThemeTokens::color(tokens.surface)
+                                })
+                                .text_color(ThemeTokens::color(if live_changed {
+                                    tokens.danger
+                                } else {
+                                    tokens.text
+                                }))
+                                .truncate()
+                                .child(live),
+                        )
+                })
+                .collect();
+
+            let retry_cb = self.on_retry.clone();
+            Some(
+                div()
+                    .id("res-conflict-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .track_focus(&self.conflict_focus)
+                    .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+                        this.conflict_modal = None;
+                        this.conflict_focused = false;
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                        if ev.keystroke.key == "escape" {
+                            cx.stop_propagation();
+                            this.conflict_modal = None;
+                            this.conflict_focused = false;
+                            cx.notify();
+                        }
+                    }))
+                    .bg(ThemeTokens::color_alpha(0x000000, 0.50))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.conflict_modal = None;
+                            this.conflict_focused = false;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("res-conflict-card")
+                            .w(px(MODAL_WIDE_WIDTH.min(760.0)))
+                            .max_h(px(560.0))
+                            .rounded(ThemeTokens::radius_lg())
+                            .bg(ThemeTokens::color(tokens.surface_raised))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.danger))
+                            .shadow_lg()
+                            .p(px(18.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                Icon::new(IconName::TriangleAlert)
+                                                    .size(px(16.0))
+                                                    .text_color(ThemeTokens::color(tokens.danger)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_LG))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(ThemeTokens::color(tokens.text))
+                                                    .child("行内编辑并发冲突"),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("res-conflict-close-x")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(ComponentIconName::Close)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.conflict_modal = None;
+                                                this.conflict_focused = false;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.danger))
+                                    .child(conflict_clone.message),
+                            )
+                            .child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                                    .rounded(ThemeTokens::radius_sm())
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .text_size(px(FONT_XS))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(div().w(px(120.0)).flex_shrink_0().child("列"))
+                                    .child(div().flex_1().min_w_0().overflow_hidden().child("原始值"))
+                                    .child(div().flex_1().min_w_0().overflow_hidden().child("我的修改"))
+                                    .child(div().flex_1().min_w_0().overflow_hidden().child("线上最新")),
+                            )
+                            .child(
+                                div()
+                                    .id("res-conflict-rows")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .max_h(px(300.0))
+                                    .overflow_y_scrollbar()
+                                    .child(div().flex().flex_col().children(rows)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(8.0))
+                                    .child(
+                                        Button::new("res-conflict-dismiss")
+                                            .ghost()
+                                            .small()
+                                            .label("稍后处理")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.conflict_modal = None;
+                                                this.conflict_focused = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("res-conflict-refresh")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::RefreshCw)
+                                            .label("放弃修改并刷新最新行")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.conflict_modal = None;
+                                                this.conflict_focused = false;
+                                                this.editing_cell = None;
+                                                this.table_state.update(cx, |st, cx| {
+                                                    st.delegate_mut().pending_edits.clear();
+                                                    st.refresh(cx);
+                                                });
+                                                if let Some(ref cb) = retry_cb {
+                                                    cb(window, cx);
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+        } else {
+            self.conflict_focused = false;
+            None
+        };
+
         div()
+            .relative()
             .size_full()
             .min_w_0()
             .min_h_0()
@@ -1623,5 +1995,6 @@ impl Render for ResultGridView {
             .children(error_strip)
             .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(content))
             .children(pagination_bar)
+            .children(conflict_overlay)
     }
 }

@@ -13,7 +13,10 @@ use gpui_kit::{
 use zql_core::{CompilationError, ErrorCode, StatusKind, WorkspaceStatus};
 use zql_dialects::SqlSplitter;
 use zql_engine::{EngineHub, SqlExecuteRequest};
-use zql_ui_shell::{AppState, ConfirmationPrompt, FONT_SM, FONT_XS, PanelEmpty, ThemeTokens};
+use zql_ui_shell::{
+    AppState, ConfirmationPrompt, DocumentTabId, FONT_SM, FONT_XS, HeaderDockAction,
+    HeaderDockState, PanelEmpty, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent,
+};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -38,6 +41,7 @@ pub struct ConsoleLogEntry {
 /// Dedicated Command Window tab (`DocumentTabId::CommandWindow`) with `STOP`/`CONTINUE` on-error policy,
 /// live statement-by-statement streaming log, line-jump (`located_line`), compilation errors, and cancel.
 pub struct CommandConsoleView {
+    tab_id: DocumentTabId,
     engine: Arc<EngineHub>,
     app_state: Entity<AppState>,
     connection_id: i64,
@@ -53,23 +57,57 @@ pub struct CommandConsoleView {
 }
 
 impl CommandConsoleView {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
+        tab_id: DocumentTabId,
         connection_id: i64,
         schema_name: Option<String>,
+        initial_sql: Option<String>,
         engine: Arc<EngineHub>,
         app_state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let editor_state = cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut st = EditorState::new(window, cx)
                 .language("sql")
                 .line_number(true)
                 .soft_wrap(false)
-                .searchable(true)
+                .searchable(true);
+            if let Some(sql) = initial_sql.filter(|s| !s.is_empty()) {
+                st = st.default_value(sql);
+            }
+            st
+        });
+        let tid_for_sub = tab_id.clone();
+        let app_sub = cx.subscribe(&app_state, move |this, _, ev: &WorkbenchEvent, cx| match ev {
+            WorkbenchEvent::ActivateTab(id) if id == &tid_for_sub => {
+                this.sync_header_dock(cx);
+                cx.notify();
+            }
+            WorkbenchEvent::HeaderDockActionClicked(action_id)
+                if this.app_state.read(cx).active_tab_id.as_ref() == Some(&this.tab_id) =>
+            {
+                match action_id.as_str() {
+                    "cmd.run" => this.run_script(cx),
+                    "cmd.cancel" => this.cancel_script(cx),
+                    "cmd.on_error" => {
+                        this.toggle_on_error(cx);
+                    }
+                    "cmd.clear" => {
+                        this.logs.clear();
+                        this.located_line = None;
+                        this.sync_header_dock(cx);
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
         });
         let obs = cx.observe(&app_state, |_, _, cx| cx.notify());
-        Self {
+        let view = Self {
+            tab_id,
             engine,
             app_state,
             connection_id,
@@ -81,8 +119,72 @@ impl CommandConsoleView {
             active_stmt_exec_id: Arc::new(Mutex::new(None)),
             logs: Vec::new(),
             located_line: None,
-            _subscriptions: vec![obs],
+            _subscriptions: vec![app_sub, obs],
+        };
+        view.sync_header_dock(cx);
+        view
+    }
+
+    pub fn sql_text(&self, cx: &gpui_kit::App) -> String {
+        self.editor_state.read(cx).value().to_string()
+    }
+
+    fn toggle_on_error(&mut self, cx: &mut Context<Self>) {
+        self.on_error = match self.on_error {
+            CommandOnError::Stop => CommandOnError::Continue,
+            CommandOnError::Continue => CommandOnError::Stop,
+        };
+        self.sync_header_dock(cx);
+        cx.notify();
+    }
+
+    fn sync_header_dock(&self, cx: &mut Context<Self>) {
+        if self.app_state.read(cx).active_tab_id.as_ref() != Some(&self.tab_id) {
+            return;
         }
+        let mut actions = vec![
+            HeaderDockAction {
+                id: "cmd.on_error".into(),
+                label: match self.on_error {
+                    CommandOnError::Stop => "遇错停止".into(),
+                    CommandOnError::Continue => "继续执行".into(),
+                },
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: false,
+            },
+            HeaderDockAction {
+                id: "cmd.clear".into(),
+                label: "清空日志".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: self.logs.is_empty(),
+            },
+        ];
+        if self.running {
+            actions.push(HeaderDockAction {
+                id: "cmd.cancel".into(),
+                label: "停止".into(),
+                shortcut: None,
+                primary: false,
+                danger: true,
+                disabled: false,
+            });
+        }
+        actions.push(HeaderDockAction {
+            id: "cmd.run".into(),
+            label: "执行脚本".into(),
+            shortcut: None,
+            primary: true,
+            danger: false,
+            disabled: self.running,
+        });
+        let badge_text = self.located_line.map(|ln| format!("第 {ln} 行"));
+        self.app_state.update(cx, |s, cx| {
+            s.set_header_dock(HeaderDockState { actions, badge_text }, cx);
+        });
     }
 
     fn run_script(&mut self, cx: &mut Context<Self>) {
@@ -111,6 +213,7 @@ impl CommandConsoleView {
             *g = None;
         }
         self.logs.clear();
+        self.sync_header_dock(cx);
         cx.notify();
 
         let engine = self.engine.clone();
@@ -287,6 +390,7 @@ impl CommandConsoleView {
             let _ = this.update(cx, |this, cx| {
                 this.running = false;
                 this.active_exec_id = None;
+                this.sync_header_dock(cx);
                 app_state.update(cx, |s, cx| {
                     s.set_status(
                         WorkspaceStatus {
@@ -324,13 +428,15 @@ impl CommandConsoleView {
                 let _ = engine.sql.cancel(&eid).await;
             });
         }
+        self.sync_header_dock(cx);
         cx.notify();
     }
 }
 
 impl Render for CommandConsoleView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
+        let is_wide = f32::from(window.viewport_size().width) >= WIDE_DOCK_BREAKPOINT;
 
         let toolbar = div()
             .w_full()
@@ -374,11 +480,7 @@ impl Render for CommandConsoleView {
                                 CommandOnError::Continue => "出错策略: 继续执行 (CONTINUE)",
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.on_error = match this.on_error {
-                                    CommandOnError::Stop => CommandOnError::Continue,
-                                    CommandOnError::Continue => CommandOnError::Stop,
-                                };
-                                cx.notify();
+                                this.toggle_on_error(cx);
                             })),
                     ),
             )
@@ -401,6 +503,8 @@ impl Render for CommandConsoleView {
                             .label("清空日志")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.logs.clear();
+                                this.located_line = None;
+                                this.sync_header_dock(cx);
                                 cx.notify();
                             })),
                     ),
@@ -418,6 +522,7 @@ impl Render for CommandConsoleView {
             div()
                 .id("cmd-console-log-scroll")
                 .size_full()
+                .min_h_0()
                 .overflow_y_scrollbar()
                 .child(
                     div()
@@ -490,6 +595,7 @@ impl Render for CommandConsoleView {
                                                     MouseButton::Left,
                                                     cx.listener(move |this, _, window, cx| {
                                                         this.located_line = Some(start_ln);
+                                                        this.sync_header_dock(cx);
                                                         let line_0 =
                                                             start_ln.saturating_sub(1) as u32;
                                                         this.editor_state.update(cx, |ed, cx| {
@@ -529,20 +635,23 @@ impl Render for CommandConsoleView {
                 .into_any_element()
         };
 
-        div()
+        let mut root = div()
             .size_full()
             .bg(ThemeTokens::color(tokens.surface))
             .flex()
-            .flex_col()
-            .child(toolbar)
-            .child(
-                div()
-                    .h(px(240.0))
-                    .w_full()
-                    .border_b_1()
-                    .border_color(ThemeTokens::color(tokens.border))
-                    .child(Editor::new(&self.editor_state).h_full().bordered(false)),
-            )
-            .child(div().flex_1().min_h_0().w_full().child(log_panel))
+            .flex_col();
+        if !is_wide {
+            root = root.child(toolbar);
+        }
+        root.child(
+            div()
+                .h(px(240.0))
+                .w_full()
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(ThemeTokens::color(tokens.border))
+                .child(Editor::new(&self.editor_state).h_full().bordered(false)),
+        )
+        .child(div().flex_1().min_h_0().w_full().child(log_panel))
     }
 }

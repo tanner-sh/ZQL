@@ -16,6 +16,20 @@ pub const WINDOW_DEFAULT_HEIGHT: f32 = 920.0;
 pub const WINDOW_MIN_WIDTH: f32 = 1040.0;
 pub const WINDOW_MIN_HEIGHT: f32 = 700.0;
 
+/// Parse an optional `WxH` window size override from `ZQL_WINDOW_SIZE` (e.g. `1080x760`).
+pub fn parse_window_size_override(raw: &str) -> Option<(f32, f32)> {
+    let trimmed = raw.trim();
+    let (w_str, h_str) = trimmed
+        .split_once('x')
+        .or_else(|| trimmed.split_once('X'))?;
+    let w = w_str.trim().parse::<f32>().ok()?;
+    let h = h_str.trim().parse::<f32>().ok()?;
+    if !w.is_finite() || !h.is_finite() || w < 640.0 || h < 480.0 || w > 7680.0 || h > 4320.0 {
+        return None;
+    }
+    Some((w, h))
+}
+
 /// Launch the native GPUI desktop application bound to `runtime`.
 pub fn run_desktop_app(runtime: DesktopRuntime) {
     // Enter the shared Tokio runtime on the GPUI main thread so all sibling UI crates
@@ -41,6 +55,10 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
             "dark" => Some(ThemeMode::Dark),
             _ => None,
         });
+
+    let window_size_override = std::env::var("ZQL_WINDOW_SIZE")
+        .ok()
+        .and_then(|v| parse_window_size_override(&v));
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -80,14 +98,14 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
                 });
             }
 
-            let bounds = Bounds::centered(
-                None,
-                size(px(WINDOW_DEFAULT_WIDTH), px(WINDOW_DEFAULT_HEIGHT)),
-                cx,
-            );
+            let (win_w, win_h) = window_size_override
+                .unwrap_or((WINDOW_DEFAULT_WIDTH, WINDOW_DEFAULT_HEIGHT));
+            let min_w = WINDOW_MIN_WIDTH.min(win_w);
+            let min_h = WINDOW_MIN_HEIGHT.min(win_h);
+            let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
             let window_options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(WINDOW_MIN_WIDTH), px(WINDOW_MIN_HEIGHT))),
+                window_min_size: Some(size(px(min_w), px(min_h))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("ZQL".into()),
                     appears_transparent: false,
@@ -172,4 +190,25 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
         });
 
     runtime.shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_window_size_override_accepts_valid_wxh() {
+        assert_eq!(parse_window_size_override("1080x760"), Some((1080.0, 760.0)));
+        assert_eq!(parse_window_size_override(" 1180X740 "), Some((1180.0, 740.0)));
+        assert_eq!(parse_window_size_override("1440x920"), Some((1440.0, 920.0)));
+    }
+
+    #[test]
+    fn parse_window_size_override_rejects_invalid_values() {
+        assert_eq!(parse_window_size_override(""), None);
+        assert_eq!(parse_window_size_override("1080"), None);
+        assert_eq!(parse_window_size_override("300x200"), None);
+        assert_eq!(parse_window_size_override("abcx760"), None);
+        assert_eq!(parse_window_size_override("-1080x760"), None);
+    }
 }

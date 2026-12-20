@@ -137,6 +137,7 @@ impl Render for ExplainInsightsView {
         div()
             .id("explain-insights-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .child(
                 div()

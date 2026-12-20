@@ -849,6 +849,7 @@ impl ObjectDetailWorkspaceView {
                 div()
                     .id("od-cols-scroll")
                     .flex_1()
+                    .min_h_0()
                     .overflow_y_scrollbar()
                     .child(div().flex().flex_col().children(rows)),
             )
@@ -915,6 +916,7 @@ impl ObjectDetailWorkspaceView {
         div()
             .id("od-idx-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .child(div().flex().flex_col().children(rows))
             .into_any_element()
@@ -1016,6 +1018,7 @@ impl ObjectDetailWorkspaceView {
         div()
             .id("od-mysql-props-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .p(px(16.0))
             .child(
@@ -1176,6 +1179,7 @@ impl ObjectDetailWorkspaceView {
         div()
             .id("od-relations-scroll")
             .size_full()
+            .min_h_0()
             .overflow_y_scrollbar()
             .p(px(16.0))
             .child(

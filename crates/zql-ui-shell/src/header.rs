@@ -80,6 +80,10 @@ fn icon_for_dock_action(id: &str) -> Option<IconName> {
         Some(IconName::HardDrive)
     } else if low.contains("back") || low.contains("return") {
         Some(IconName::ArrowLeft)
+    } else if low.ends_with(".clear") {
+        Some(IconName::Trash)
+    } else if low.ends_with(".on_error") {
+        Some(IconName::ShieldAlert)
     } else {
         None
     }
@@ -144,7 +148,7 @@ impl Render for AppHeaderView {
                 .rounded(px(8.0))
                 .bg(ThemeTokens::color(tokens.primary))
                 .border_1()
-                .border_color(ThemeTokens::color_alpha(0xffffff, 0.20))
+                .border_color(ThemeTokens::color_alpha(tokens.primary_foreground(), 0.20))
                 .shadow_sm()
                 .flex()
                 .items_center()
@@ -153,7 +157,7 @@ impl Render for AppHeaderView {
                 .child(
                     Icon::new(IconName::Database)
                         .size(px(16.0))
-                        .text_color(ThemeTokens::color(0xffffff)),
+                        .text_color(ThemeTokens::color(tokens.primary_foreground())),
                 ),
         );
         if show_brand_copy || header_dock.actions.is_empty() {
@@ -333,18 +337,24 @@ impl Render for AppHeaderView {
 
                 if show_label && show_keycap {
                     let keycap = action.shortcut.clone().unwrap_or_default();
-                    let label_fg = if action.primary || action.danger {
-                        ThemeTokens::color(0xffffff)
+                    let label_fg = if action.primary {
+                        ThemeTokens::color(tokens.primary_foreground())
+                    } else if action.danger {
+                        ThemeTokens::color(tokens.danger_foreground())
                     } else {
                         ThemeTokens::color(tokens.text)
                     };
-                    let kbd_bg = if action.primary || action.danger {
-                        ThemeTokens::color_alpha(0xffffff, 0.18)
+                    let kbd_bg = if action.primary {
+                        ThemeTokens::color_alpha(tokens.primary_foreground(), 0.16)
+                    } else if action.danger {
+                        ThemeTokens::color_alpha(tokens.danger_foreground(), 0.16)
                     } else {
                         ThemeTokens::color(tokens.surface_subtle)
                     };
-                    let kbd_fg = if action.primary || action.danger {
-                        ThemeTokens::color_alpha(0xffffff, 0.92)
+                    let kbd_fg = if action.primary {
+                        ThemeTokens::color_alpha(tokens.primary_foreground(), 0.90)
+                    } else if action.danger {
+                        ThemeTokens::color_alpha(tokens.danger_foreground(), 0.90)
                     } else {
                         ThemeTokens::color(tokens.text_secondary)
                     };

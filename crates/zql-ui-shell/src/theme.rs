@@ -1,5 +1,5 @@
 use gpui_kit::{
-    App, Hsla, Pixels,
+    App, Hsla, Pixels, WindowAppearance,
     component::{Theme, ThemeMode as GpuiThemeMode},
     px, rgb,
 };
@@ -159,6 +159,65 @@ impl ThemeTokens {
         }
     }
 
+    /// Primary button fill color (WCAG AA >= 4.5:1 against `primary_foreground`).
+    pub const fn primary_button_bg(&self) -> u32 {
+        match self.mode {
+            ThemeMode::Light => 0x2769d3,
+            ThemeMode::Dark => 0x69a1ff,
+        }
+    }
+
+    pub const fn primary_button_hover(&self) -> u32 {
+        match self.mode {
+            ThemeMode::Light => 0x1f58b8,
+            ThemeMode::Dark => 0x80b0ff,
+        }
+    }
+
+    pub const fn primary_button_active(&self) -> u32 {
+        match self.mode {
+            ThemeMode::Light => 0x184799,
+            ThemeMode::Dark => 0x528ff5,
+        }
+    }
+
+    /// High-contrast foreground color paired with `primary` / `primary_button_bg`.
+    pub const fn primary_foreground(&self) -> u32 {
+        match self.mode {
+            ThemeMode::Light => 0xffffff,
+            ThemeMode::Dark => 0x0b1220,
+        }
+    }
+
+    /// Danger button fill / hover / active / foreground colors (WCAG AA >= 4.5:1).
+    pub const fn danger_button_bg(&self) -> u32 {
+        match self.mode {
+            ThemeMode::Light => 0xd73a49,
+            ThemeMode::Dark => 0xff6b77,
+        }
+    }
+
+    pub const fn danger_button_hover(&self) -> u32 {
+        match self.mode {
+            ThemeMode::Light => 0xc02c3b,
+            ThemeMode::Dark => 0xff828c,
+        }
+    }
+
+    pub const fn danger_button_active(&self) -> u32 {
+        match self.mode {
+            ThemeMode::Light => 0xa72230,
+            ThemeMode::Dark => 0xe85662,
+        }
+    }
+
+    pub const fn danger_foreground(&self) -> u32 {
+        match self.mode {
+            ThemeMode::Light => 0xffffff,
+            ThemeMode::Dark => 0x16090b,
+        }
+    }
+
     pub fn color(hex: u32) -> Hsla {
         rgb(hex).into()
     }
@@ -184,13 +243,23 @@ impl ThemeTokens {
 
 /// Synchronize `gpui-kit`'s global `Theme` with ZQL's exact Light/Dark palette.
 pub fn sync_gpui_theme(mode: ThemeMode, cx: &mut App) {
-    let gpui_mode = match mode {
-        ThemeMode::Light => GpuiThemeMode::Light,
-        ThemeMode::Dark => GpuiThemeMode::Dark,
+    let (gpui_mode, window_appearance) = match mode {
+        ThemeMode::Light => (GpuiThemeMode::Light, WindowAppearance::Light),
+        ThemeMode::Dark => (GpuiThemeMode::Dark, WindowAppearance::Dark),
     };
+    cx.set_window_appearance(Some(window_appearance));
     Theme::change(gpui_mode, None, cx);
 
     let tokens = ThemeTokens::for_mode(mode);
+    let primary_bg = ThemeTokens::color(tokens.primary_button_bg());
+    let primary_hover = ThemeTokens::color(tokens.primary_button_hover());
+    let primary_active = ThemeTokens::color(tokens.primary_button_active());
+    let primary_fg = ThemeTokens::color(tokens.primary_foreground());
+    let danger_bg = ThemeTokens::color(tokens.danger_button_bg());
+    let danger_hover = ThemeTokens::color(tokens.danger_button_hover());
+    let danger_active = ThemeTokens::color(tokens.danger_button_active());
+    let danger_fg = ThemeTokens::color(tokens.danger_foreground());
+
     Theme::update(cx, |theme| {
         theme.font_size = px(FONT_MD);
         theme.mono_font_size = px(FONT_SM);
@@ -201,10 +270,44 @@ pub fn sync_gpui_theme(mode: ThemeMode, cx: &mut App) {
         theme.colors.border = ThemeTokens::color(tokens.border);
         theme.colors.muted = ThemeTokens::color(tokens.surface_subtle);
         theme.colors.muted_foreground = ThemeTokens::color(tokens.text_secondary);
-        theme.colors.primary = ThemeTokens::color(tokens.primary);
+
+        theme.colors.primary = primary_bg;
+        theme.colors.primary_hover = primary_hover;
+        theme.colors.primary_active = primary_active;
+        theme.colors.primary_foreground = primary_fg;
+        theme.colors.button_primary = primary_bg;
+        theme.colors.button_primary_hover = primary_hover;
+        theme.colors.button_primary_active = primary_active;
+        theme.colors.button_primary_foreground = primary_fg;
+        theme.tokens.primary = primary_bg.into();
+        theme.tokens.primary_hover = primary_hover.into();
+        theme.tokens.primary_active = primary_active.into();
+        theme.tokens.primary_foreground = primary_fg.into();
+        theme.tokens.button_primary = primary_bg.into();
+        theme.tokens.button_primary_hover = primary_hover.into();
+        theme.tokens.button_primary_active = primary_active.into();
+        theme.tokens.button_primary_foreground = primary_fg.into();
+
         theme.colors.accent = ThemeTokens::color(tokens.surface_hover);
         theme.colors.accent_foreground = ThemeTokens::color(tokens.text);
-        theme.colors.danger = ThemeTokens::color(tokens.danger);
+
+        theme.colors.danger = danger_bg;
+        theme.colors.danger_hover = danger_hover;
+        theme.colors.danger_active = danger_active;
+        theme.colors.danger_foreground = danger_fg;
+        theme.colors.button_danger = danger_bg;
+        theme.colors.button_danger_hover = danger_hover;
+        theme.colors.button_danger_active = danger_active;
+        theme.colors.button_danger_foreground = danger_fg;
+        theme.tokens.danger = danger_bg.into();
+        theme.tokens.danger_hover = danger_hover.into();
+        theme.tokens.danger_active = danger_active.into();
+        theme.tokens.danger_foreground = danger_fg.into();
+        theme.tokens.button_danger = danger_bg.into();
+        theme.tokens.button_danger_hover = danger_hover.into();
+        theme.tokens.button_danger_active = danger_active.into();
+        theme.tokens.button_danger_foreground = danger_fg.into();
+
         theme.colors.warning = ThemeTokens::color(tokens.warning);
         theme.colors.success = ThemeTokens::color(tokens.success);
         theme.colors.popover = ThemeTokens::color(tokens.surface_raised);
