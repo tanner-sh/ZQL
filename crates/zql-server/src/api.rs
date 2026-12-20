@@ -15,8 +15,8 @@ use zql_engine::{
     QueryExportRequest, SqlExecuteRequest, SqlPageRequest, SqlScriptRequest, TableExportRequest,
     TestConnectionRequest,
 };
-use zql_ops::{BackendEvent, OperationKind};
-use zql_store::SqlFileExecutionRecord;
+use zql_ops::{BackendEvent, OperationKind, SchemaDiffRequest};
+use zql_store::{BackupTaskRequest, SqlFileExecutionRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -49,6 +49,21 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/auth/tokens/{id}", delete(revoke_my_token))
         .route("/api/admin/users", get(list_admin_users))
         .route("/api/admin/mcp/settings", get(get_admin_mcp_settings))
+        // Operations compatibility endpoints
+        .route("/api/native-tools", get(get_native_tools))
+        .route(
+            "/api/backups",
+            get(get_backup_tasks).post(post_backup_task),
+        )
+        .route("/api/backups/preview-cron", post(post_backup_cron_preview))
+        .route("/api/backups/{id}", delete(delete_backup_task))
+        .route("/api/backups/{id}/run", post(post_backup_run))
+        .route("/api/backups/{id}/history", get(get_backup_history))
+        .route("/api/schema-diff", post(post_schema_diff))
+        .route(
+            "/api/schema-snapshots",
+            get(get_schema_snapshots).post(post_schema_snapshot),
+        )
         // Connections & Pools
         .route("/api/connections", get(list_connections).post(create_connection))
         .route("/api/connections/pools", get(get_pool_overview))
@@ -355,6 +370,207 @@ async fn get_admin_mcp_settings(
     ctx.require_admin()?;
     let settings = state.services.store.get_mcp_settings()?;
     Ok(Json(serde_json::to_value(settings).unwrap_or_else(|_| json!({}))))
+}
+
+// ---------------------------------------------------------------------------
+// Operations compatibility handlers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupTaskQuery {
+    connection_id: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LimitQuery {
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupCronPreviewRequest {
+    cron: String,
+    schedule_zone: Option<String>,
+    count: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SchemaSnapshotQuery {
+    connection_id: i64,
+    schema_name: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SchemaSnapshotCaptureRequest {
+    connection_id: i64,
+    schema_name: String,
+    label: Option<String>,
+}
+
+async fn get_native_tools(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    let response = state.services.ops.native_tools.detect_all().await;
+    Ok(Json(serde_json::to_value(response).unwrap_or_else(|_| json!({}))))
+}
+
+async fn get_backup_tasks(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<BackupTaskQuery>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    if let Some(connection_id) = query.connection_id {
+        ctx.check_connection_scope(connection_id)?;
+    }
+    let tasks = state.services.ops.backup.list_tasks(query.connection_id)?;
+    let tasks: Vec<_> = tasks
+        .into_iter()
+        .filter(|task| ctx.allows_connection(task.connection_id))
+        .collect();
+    Ok(Json(serde_json::to_value(tasks).unwrap_or_else(|_| json!([]))))
+}
+
+async fn post_backup_task(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(mut request): Json<BackupTaskRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_authenticated()?;
+    ctx.check_connection_scope(request.connection_id)?;
+    request.name = request.name.trim().to_string();
+    if request.name.is_empty() {
+        return Err(ApiError::from(ZqlError::bad_request("备份任务名称不能为空。")));
+    }
+    let task = state.services.ops.backup.create_task(&request, &ctx.actor)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(task).unwrap_or_else(|_| json!({}))),
+    ))
+}
+
+async fn post_backup_cron_preview(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(request): Json<BackupCronPreviewRequest>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    let response = state.services.ops.backup.preview_cron(
+        &request.cron,
+        request.schedule_zone.as_deref(),
+        request.count.unwrap_or(5),
+    )?;
+    Ok(Json(serde_json::to_value(response).unwrap_or_else(|_| json!({}))))
+}
+
+async fn delete_backup_task(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_authenticated()?;
+    let task = state.services.store.get_backup_task(id)?;
+    ctx.check_connection_scope(task.connection_id)?;
+    state.services.ops.backup.delete_task(id, &ctx.actor)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn post_backup_run(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_authenticated()?;
+    let task = state.services.store.get_backup_task(id)?;
+    ctx.check_connection_scope(task.connection_id)?;
+    let history = state.services.ops.backup.run_task(id, &ctx.actor).await?;
+    Ok(Json(serde_json::to_value(history).unwrap_or_else(|_| json!({}))))
+}
+
+async fn get_backup_history(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Query(query): Query<LimitQuery>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    let task = state.services.store.get_backup_task(id)?;
+    ctx.check_connection_scope(task.connection_id)?;
+    let history = state
+        .services
+        .ops
+        .backup
+        .list_history(Some(id), query.limit.unwrap_or(100).min(1_000))?;
+    Ok(Json(serde_json::to_value(history).unwrap_or_else(|_| json!([]))))
+}
+
+async fn post_schema_diff(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(mut request): Json<SchemaDiffRequest>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    ctx.check_connection_scope(request.source_connection_id)?;
+    ctx.check_connection_scope(request.target_connection_id)?;
+    request.actor = Some(ctx.actor);
+    let response = state.services.ops.schema_diff.compare(&request).await?;
+    Ok(Json(serde_json::to_value(response).unwrap_or_else(|_| json!({}))))
+}
+
+async fn get_schema_snapshots(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<SchemaSnapshotQuery>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    ctx.check_connection_scope(query.connection_id)?;
+    let snapshots = state.services.ops.snapshots.timeline(
+        query.connection_id,
+        query.schema_name.as_deref(),
+        query.limit.unwrap_or(100).min(200),
+    )?;
+    Ok(Json(serde_json::to_value(snapshots).unwrap_or_else(|_| json!([]))))
+}
+
+async fn post_schema_snapshot(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(request): Json<SchemaSnapshotCaptureRequest>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    ctx.check_connection_scope(request.connection_id)?;
+    let (snapshot, warnings) = state
+        .services
+        .ops
+        .snapshots
+        .capture(
+            request.connection_id,
+            &request.schema_name,
+            request.label.as_deref(),
+            &ctx.actor,
+        )
+        .await?;
+    Ok(Json(json!({
+        "snapshot": snapshot,
+        "warnings": warnings,
+    })))
 }
 
 // ---------------------------------------------------------------------------
