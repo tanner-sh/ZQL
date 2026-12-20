@@ -153,7 +153,8 @@ impl RoutineInvocationService {
             .execution_id
             .clone()
             .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let cancel = self.executions.register(&exec_id).await;
+        let lease = self.executions.acquire(&exec_id)?;
+        let cancel = lease.token.clone();
         let timeout = req.timeout_secs.unwrap_or(60);
         let started = Instant::now();
 
@@ -189,7 +190,7 @@ impl RoutineInvocationService {
         if is_session_desynced {
             pooled.mark_broken();
         }
-        self.executions.unregister(&exec_id).await;
+        drop(lease);
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let actor = req.actor.as_deref().unwrap_or("desktop");

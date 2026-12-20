@@ -242,10 +242,7 @@ impl SqlWorkspaceView {
             }
         });
 
-        // Persist the actual editor buffer on every editor change. The shell
-        // stores SQL text in `DocumentTab::initial_sql` as the session restore
-        // payload, so a dirty marker alone is insufficient for crash/restart
-        // recovery.
+        // 缓冲区立即同步，工作台合并短时间内的磁盘写入。
         let editor_tab_id = tab_id.clone();
         let editor_state = app_state.clone();
         let editor_obs = cx.observe(&editor, move |_, editor, cx| {

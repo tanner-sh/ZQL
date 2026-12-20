@@ -1284,7 +1284,7 @@ async fn post_sql_query(
                 page_size,
                 query: req.query.unwrap_or_default(),
                 params: req.params,
-                execution_id: req.execution_id,
+                execution_id: req.execution_id.map(|id| ctx.execution_key(&id)),
                 production_confirmation: prod_confirm,
                 actor: Some(ctx.actor),
             })
@@ -1301,7 +1301,7 @@ async fn post_sql_query(
                     schema_name: req.schema_name,
                     max_rows: req.max_rows.or(req.page_size),
                     timeout_secs: req.timeout_secs,
-                    execution_id: req.execution_id,
+                    execution_id: req.execution_id.map(|id| ctx.execution_key(&id)),
                     params: req.params,
                     production_confirmation: prod_confirm,
                     unscoped_mutation_confirmed: false,
@@ -1361,7 +1361,7 @@ async fn post_sql_execute(
                 schema_name: req.schema_name,
                 max_rows: req.max_rows.or(req.page_size),
                 timeout_secs: req.timeout_secs,
-                execution_id: req.execution_id,
+                execution_id: req.execution_id.map(|id| ctx.execution_key(&id)),
                 params: req.params,
                 production_confirmation: prod_confirm,
                 unscoped_mutation_confirmed: req.unscoped_mutation_confirmed,
@@ -1416,7 +1416,7 @@ async fn post_sql_execute_script(
             end_of_file_action: req.end_of_file_action.unwrap_or_default(),
             max_rows: req.max_rows,
             timeout_secs: req.timeout_secs,
-            execution_id: req.execution_id,
+            execution_id: req.execution_id.map(|id| ctx.execution_key(&id)),
             production_confirmation: prod_confirm,
             unscoped_mutation_confirmed: req.unscoped_mutation_confirmed,
             actor: Some(ctx.actor),
@@ -1488,7 +1488,7 @@ async fn post_sql_explain(
             schema_name: req.schema_name,
             max_rows: req.max_rows,
             timeout_secs: req.timeout_secs,
-            execution_id: req.execution_id,
+            execution_id: req.execution_id.map(|id| ctx.execution_key(&id)),
             params: req.params,
             production_confirmation: prod_confirm,
             unscoped_mutation_confirmed: false,
@@ -1537,7 +1537,7 @@ async fn post_sql_cancel_body(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_authenticated()?;
-    let ok = state.services.engine.executions.cancel(&body.execution_id).await;
+    let ok = state.services.engine.executions.cancel(&ctx.execution_key(&body.execution_id)).await;
     Ok(Json(json!({ "ok": ok })))
 }
 
@@ -1548,7 +1548,7 @@ async fn post_sql_cancel_path(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_authenticated()?;
-    let ok = state.services.engine.executions.cancel(&id).await;
+    let ok = state.services.engine.executions.cancel(&ctx.execution_key(&id)).await;
     Ok(Json(json!({ "ok": ok })))
 }
 

@@ -208,6 +208,16 @@ pub struct AuthContext {
 }
 
 impl AuthContext {
+    /// 客户端可复用执行编号，取消范围限定到原会话或原令牌。
+    pub(crate) fn execution_key(&self, id: &str) -> String {
+        let scope = serde_json::json!([
+            self.auth_type, self.actor, self.session_id,
+            self.user.as_ref().map(|u|u.id), self.pat.as_ref().map(|p|&p.id), id,
+        ]);
+        format!("http:{}",zql_store::CryptoService::sha256_hex(scope.to_string().as_bytes()))
+    }
+
+
     pub fn is_pat(&self) -> bool {
         self.pat.is_some()
     }
@@ -465,3 +475,23 @@ impl IntoResponse for ApiError {
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;
+
+#[cfg(test)]
+mod cancellation_scope_tests {
+    use super::*;
+
+    #[test]
+    fn same_execution_number_is_isolated_between_sessions() {
+        let mut caller = AuthContext {
+            actor: "employee".into(),
+            auth_type: "SESSION".into(),
+            session_id: Some("one".into()),
+            user: None, csrf_token: None, authenticated: true, pat: None,
+        };
+        let key = caller.execution_key("sql-1");
+        assert_eq!(key, caller.execution_key("sql-1"));
+        caller.session_id = Some("two".into());
+        assert_ne!(key, caller.execution_key("sql-1"));
+        assert_ne!(key, caller.execution_key(&key));
+    }
+}

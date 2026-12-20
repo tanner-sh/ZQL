@@ -144,25 +144,48 @@ pub struct SqlTransactionScriptResponse {
 /// Registry tracking active foreground SQL executions for cancellation by `execution_id`.
 #[derive(Default)]
 pub struct SqlExecutionRegistry {
-    tokens: RwLock<HashMap<String, CancellationToken>>,
+    tokens: std::sync::Mutex<HashMap<String, CancellationToken>>,
+}
+
+/// 在执行 future 提前返回或被丢弃时也释放注册项。
+pub(crate) struct ExecutionLease<'a> {
+    registry: &'a SqlExecutionRegistry,
+    id: &'a str,
+    pub(crate) token: CancellationToken,
+}
+
+impl Drop for ExecutionLease<'_> {
+    fn drop(&mut self) {
+        self.registry.lock_tokens().remove(self.id);
+    }
 }
 
 impl SqlExecutionRegistry {
-    pub async fn register(&self, execution_id: &str) -> CancellationToken {
+    fn lock_tokens(&self) -> std::sync::MutexGuard<'_, HashMap<String, CancellationToken>> {
+        self.tokens.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn acquire<'a>(&'a self, id: &'a str) -> ZqlResult<ExecutionLease<'a>> {
+        let mut active = self.lock_tokens();
+        if active.contains_key(id) {
+            return Err(ZqlError::conflict(ErrorCode::SqlFileAlreadyRunning, "该执行编号正在使用。"));
+        }
         let token = CancellationToken::new();
-        self.tokens
-            .write()
-            .await
-            .insert(execution_id.to_string(), token.clone());
-        token
+        active.insert(id.to_owned(),token.clone());
+        Ok(ExecutionLease { registry:self, id, token })
+    }
+
+    pub async fn register(&self, execution_id: &str) -> CancellationToken {
+        self.lock_tokens().entry(execution_id.to_string()).or_default().clone()
     }
 
     pub async fn unregister(&self, execution_id: &str) {
-        self.tokens.write().await.remove(execution_id);
+        self.lock_tokens().remove(execution_id);
     }
 
     pub async fn cancel(&self, execution_id: &str) -> bool {
-        if let Some(tok) = self.tokens.read().await.get(execution_id) {
+        let token = self.lock_tokens().get(execution_id).cloned();
+        if let Some(tok) = token {
             tok.cancel();
             true
         } else {
@@ -289,7 +312,8 @@ impl SqlService {
             .execution_id
             .clone()
             .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let cancel = self.executions.register(&exec_id).await;
+        let lease = self.executions.acquire(&exec_id)?;
+        let cancel = lease.token.clone();
         let max_rows = req
             .max_rows
             .unwrap_or(DEFAULT_SQL_MAX_ROWS)
@@ -301,13 +325,7 @@ impl SqlService {
         // database session fails. Otherwise a later cancel request can keep a
         // dead token alive indefinitely and the caller receives no useful
         // cancellation target.
-        let mut pooled = match self.pools.borrow(profile.id).await {
-            Ok(pooled) => pooled,
-            Err(err) => {
-                self.executions.unregister(&exec_id).await;
-                return Err(err);
-            }
-        };
+        let mut pooled = self.pools.borrow(profile.id).await?;
         let orig_ns = pooled.session().current_namespace().await.ok().flatten();
         if let Some(ns) = req.schema_name.as_deref().filter(|s| !s.is_empty()) {
             let _ = pooled.session().activate_namespace(ns).await;
@@ -341,7 +359,7 @@ impl SqlService {
         } else if let Some(ns) = orig_ns.as_deref() {
             let _ = pooled.session().activate_namespace(ns).await;
         }
-        self.executions.unregister(&exec_id).await;
+        drop(lease);
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let sql_type_label = format!("{:?}", classified.detailed_kind);
@@ -469,7 +487,8 @@ impl SqlService {
             .execution_id
             .clone()
             .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let cancel = self.executions.register(&exec_id).await;
+        let lease = self.executions.acquire(&exec_id)?;
+        let cancel = lease.token.clone();
         let max_rows = req
             .max_rows
             .unwrap_or(DEFAULT_SQL_MAX_ROWS)
@@ -477,21 +496,14 @@ impl SqlService {
         let timeout_secs = req.timeout_secs.unwrap_or(DEFAULT_SQL_TIMEOUT_SECS);
         let started = Instant::now();
 
-        let (session, _tunnel) = match self.pools.open_dedicated(profile.id).await {
-            Ok(value) => value,
-            Err(err) => {
-                self.executions.unregister(&exec_id).await;
-                return Err(err);
-            }
-        };
+        let (session, _tunnel) = self.pools.open_dedicated(profile.id).await?;
         if let Some(ns) = req.schema_name.as_deref().filter(|s| !s.is_empty()) {
             let _ = session.activate_namespace(ns).await;
         }
 
         let use_tx = req.transaction_mode == ScriptTransactionMode::Script;
-        if use_tx && let Err(err) = session.begin_transaction().await {
-            self.executions.unregister(&exec_id).await;
-            return Err(err);
+        if use_tx {
+            session.begin_transaction().await?;
         }
 
         let mut results = Vec::with_capacity(spans.len());
@@ -578,7 +590,7 @@ impl SqlService {
             None
         };
 
-        self.executions.unregister(&exec_id).await;
+        drop(lease);
         if metadata_changed {
             self.metadata.invalidate_connection(profile.id).await;
         }
@@ -646,16 +658,11 @@ impl SqlService {
             .execution_id
             .clone()
             .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let cancel = self.executions.register(&exec_id).await;
+        let lease = self.executions.acquire(&exec_id)?;
+        let cancel = lease.token.clone();
         let started = Instant::now();
 
-        let mut pooled = match self.pools.borrow(profile.id).await {
-            Ok(pooled) => pooled,
-            Err(err) => {
-                self.executions.unregister(&exec_id).await;
-                return Err(err);
-            }
-        };
+        let mut pooled = self.pools.borrow(profile.id).await?;
         let orig_ns = pooled.session().current_namespace().await.ok().flatten();
         if let Some(ns) = req.schema_name.as_deref().filter(|s| !s.is_empty()) {
             let _ = pooled.session().activate_namespace(ns).await;
@@ -673,7 +680,7 @@ impl SqlService {
         } else if let Some(ns) = orig_ns.as_deref() {
             let _ = pooled.session().activate_namespace(ns).await;
         }
-        self.executions.unregister(&exec_id).await;
+        drop(lease);
 
         let mut raw = raw_res?;
         // Strip Oracle ROWNUM pagination helper column if present
@@ -1239,4 +1246,22 @@ fn analyze_explain_rows(rows: &[Vec<CellValue>]) -> Vec<ExplainInsight> {
         });
     }
     insights
+}
+
+#[cfg(test)]
+mod execution_lifetime_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn duplicate_id_does_not_replace_live_execution_and_drop_releases_it() {
+        let registry = SqlExecutionRegistry::default();
+        let first = registry.acquire("query").unwrap();
+        assert!(registry.acquire("query").is_err());
+        assert!(registry.cancel("query").await);
+        assert!(first.token.is_cancelled());
+        drop(first);
+        assert!(!registry.cancel("query").await);
+        let second = registry.acquire("query").unwrap();
+        assert!(!second.token.is_cancelled());
+    }
 }

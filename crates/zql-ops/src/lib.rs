@@ -65,14 +65,12 @@ pub use storage::{
     MountBackedStorage, RemoteFileMeta, SftpBackupStorage,
 };
 
-use chrono::{DateTime, Utc};
-use chrono_tz::Tz;
-use zql_core::{ZqlError, ZqlResult};
+use chrono::Utc;
+use zql_core::ZqlResult;
 use zql_dialects::DialectRegistry;
 use zql_engine::EngineHub;
 use zql_store::{AppHome, ConfigArchiveImportSummary, EncryptedConfigArchive, Store};
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
@@ -242,36 +240,13 @@ impl AppServices {
 }
 
 /// Validates a 5-field or 6-field cron expression and computes the next `count` fire times
-/// in the given IANA timezone (defaulting to UTC).
+/// in the given IANA timezone (defaulting to the host zone).
 pub fn preview_cron_schedule(
     expr: &str,
     zone: Option<&str>,
     count: usize,
 ) -> ZqlResult<Vec<String>> {
-    let normalized = normalize_cron_expr(expr);
-    let schedule = cron::Schedule::from_str(&normalized)
-        .map_err(|e| ZqlError::bad_request(format!("无效的 Cron 表达式 `{expr}`: {e}")))?;
-    let tz: Tz = zone
-        .filter(|z| !z.trim().is_empty())
-        .map(|z| {
-            z.parse::<Tz>()
-                .map_err(|_| ZqlError::bad_request(format!("无效的时区 `{z}`")))
-        })
-        .transpose()?
-        .unwrap_or(chrono_tz::UTC);
-    let now: DateTime<Tz> = Utc::now().with_timezone(&tz);
-    Ok(schedule
-        .after(&now)
-        .take(count.clamp(1, 20))
-        .map(|dt| dt.to_rfc3339())
-        .collect())
-}
-
-fn normalize_cron_expr(expr: &str) -> String {
-    let parts: Vec<&str> = expr.split_whitespace().collect();
-    if parts.len() == 5 {
-        format!("0 {}", parts.join(" "))
-    } else {
-        expr.trim().to_string()
-    }
+    let schedule = zql_core::cron_eval::CronSchedule::parse(expr)?;
+    let tz = zql_core::cron_eval::parse_timezone(zone)?;
+    Ok(schedule.preview_runs(Utc::now(), tz, count.clamp(1, 20)))
 }

@@ -239,6 +239,7 @@ impl WorkbenchRootView {
     /// Handle window close or Quit action with Quit Guard confirmation when active work exists.
     /// Returns `true` if the application may close immediately, or `false` if confirmation is shown.
     pub fn request_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        self.app_state.read(cx).flush_sql_session();
         if self.force_quit_confirmed {
             self.shutdown_handle.shutdown();
             return true;
@@ -267,6 +268,7 @@ impl WorkbenchRootView {
             if let Ok(Some(_)) = rx.await {
                 let _ = this.update(cx, |this, cx| {
                     this.force_quit_confirmed = true;
+                    this.app_state.read(cx).flush_sql_session();
                     shutdown_handle.shutdown();
                     cx.quit();
                 });

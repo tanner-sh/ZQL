@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
-use chrono_tz::Tz;
+use zql_core::cron_eval::{CronSchedule, parse_timezone};
+use std::collections::HashMap;
 use zql_core::{ErrorCode, ZqlError, ZqlResult};
 use zql_ops::AppServices;
 use zql_server::{ZqlServer, ServerHandle};
@@ -9,7 +10,6 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::runtime::Runtime;
@@ -387,50 +387,59 @@ pub fn is_cron_due(
     scheduler_started_at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> bool {
-    let trimmed = expr.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let normalized = {
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.len() == 5 {
-            format!("0 {}", parts.join(" "))
-        } else {
-            trimmed.to_string()
-        }
-    };
-    let Ok(schedule) = cron::Schedule::from_str(&normalized) else {
+    let Ok(schedule) = CronSchedule::parse(expr) else {
         return false;
     };
-    let tz: Tz = zone
-        .filter(|z| !z.trim().is_empty())
-        .and_then(|z| z.parse::<Tz>().ok())
-        .unwrap_or(chrono_tz::UTC);
-
-    let last_dt = last_run_at
+    let Ok(tz) = parse_timezone(zone).or_else(|_| parse_timezone(None)) else {
+        return false;
+    };
+    let last = last_run_at
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| dt.with_timezone(&Utc));
-    let reference = match last_dt {
-        Some(prev) if prev > scheduler_started_at => prev,
-        Some(prev) => prev,
-        None => scheduler_started_at,
-    };
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|| scheduler_started_at.min(now - chrono::Duration::seconds(60)));
+    schedule.is_due(tz, Some(last), now)
+}
 
-    if reference >= now {
-        return false;
+#[derive(Default)]
+struct ScheduleSweep {
+    active: HashMap<(&'static str, i64), tokio::task::JoinHandle<()>>,
+    fired: HashMap<(&'static str, i64), DateTime<Utc>>,
+}
+
+impl ScheduleSweep {
+    fn due(
+        &self,
+        key: (&'static str, i64),
+        expr: &str,
+        zone: Option<&str>,
+        last: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        if self.active.contains_key(&key) {
+            return false;
+        }
+        let previous = self.fired.get(&key).copied();
+        let latest = last
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|v| v.with_timezone(&Utc))
+            .max(previous);
+        let text = latest.map(|dt| dt.to_rfc3339());
+        is_cron_due(expr, zone, text.as_deref(), now, now)
     }
-    let ref_tz = reference.with_timezone(&tz);
-    let now_tz = now.with_timezone(&tz);
-    schedule
-        .after(&ref_tz)
-        .next()
-        .is_some_and(|next_fire| next_fire <= now_tz)
+    fn start(
+        &mut self,
+        key: (&'static str, i64),
+        now: DateTime<Utc>,
+        task: impl Future<Output = ()> + Send + 'static,
+    ) {
+        self.fired.insert(key, now);
+        self.active.insert(key, tokio::spawn(task));
+    }
 }
 
 fn spawn_cron_scheduler(rt: &Runtime, services: Arc<AppServices>, cancel: CancellationToken) {
     rt.spawn(async move {
-        let started_at = Utc::now();
-        let mut last_tick = started_at;
+        let mut sweep = ScheduleSweep::default();
         let mut interval = tokio::time::interval(Duration::from_secs(CRON_SWEEP_INTERVAL_SECS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Consume immediate initial tick so startup doesn't fire jobs instantaneously
@@ -444,8 +453,7 @@ fn spawn_cron_scheduler(rt: &Runtime, services: Arc<AppServices>, cancel: Cancel
                 }
                 _ = interval.tick() => {
                     let now = Utc::now();
-                    sweep_due_schedules(&services, last_tick, now).await;
-                    last_tick = now;
+                    sweep_due_schedules(&services, &mut sweep, now).await;
                 }
             }
         }
@@ -454,9 +462,11 @@ fn spawn_cron_scheduler(rt: &Runtime, services: Arc<AppServices>, cancel: Cancel
 
 async fn sweep_due_schedules(
     services: &Arc<AppServices>,
-    window_start: DateTime<Utc>,
+    sweep: &mut ScheduleSweep,
     now: DateTime<Utc>,
 ) {
+    sweep.active.retain(|_, worker| !worker.is_finished());
+    let mut known = std::collections::HashSet::new();
     // 1. Scheduled backup tasks
     if let Ok(tasks) = services.ops.backup.list_tasks(None) {
         for task in tasks {
@@ -466,17 +476,19 @@ async fn sweep_due_schedules(
             let Some(cron_expr) = task.cron.as_deref() else {
                 continue;
             };
-            if is_cron_due(
+            let key = ("backup", task.id);
+            known.insert(key);
+            if sweep.due(
+                key,
                 cron_expr,
                 task.schedule_zone.as_deref(),
                 task.last_run_at.as_deref(),
-                window_start,
                 now,
             ) {
                 let svc = services.clone();
                 let tid = task.id;
                 let tname = task.name.clone();
-                tokio::spawn(async move {
+                sweep.start(key,now,async move {
                     tracing::info!(target: "zql_app", task_id = tid, task = %tname, "Running scheduled backup task");
                     if let Err(err) = svc.ops.backup.run_task(tid, "scheduler").await {
                         tracing::warn!(target: "zql_app", task_id = tid, error = %err, "Scheduled backup failed");
@@ -489,15 +501,17 @@ async fn sweep_due_schedules(
     // 2. Scheduled query exports
     if let Ok(queries) = list_enabled_scheduled_queries(&services.store) {
         for sq in queries {
-            if is_cron_due(
+            let key = ("query", sq.id);
+            known.insert(key);
+            if sweep.due(
+                key,
                 &sq.cron,
                 Some(&sq.schedule_zone),
                 sq.last_run_at.as_deref(),
-                window_start,
                 now,
             ) {
                 let svc = services.clone();
-                tokio::spawn(async move {
+                sweep.start(key,now,async move {
                     tracing::info!(target: "zql_app", task_id = sq.id, task = %sq.name, "Running scheduled query export");
                     if let Err(err) = svc.ops.scheduled_query.run_now(&sq, "scheduler").await {
                         tracing::warn!(target: "zql_app", task_id = sq.id, error = %err, "Scheduled query failed");
@@ -510,15 +524,17 @@ async fn sweep_due_schedules(
     // 3. Scheduled schema snapshot targets
     if let Ok(targets) = list_enabled_snapshot_targets(&services.store) {
         for target in targets {
-            if is_cron_due(
+            let key = ("snapshot", target.id);
+            known.insert(key);
+            if sweep.due(
+                key,
                 &target.cron,
                 Some(&target.schedule_zone),
                 target.last_run_at.as_deref(),
-                window_start,
                 now,
             ) {
                 let svc = services.clone();
-                tokio::spawn(async move {
+                sweep.start(key, now, async move {
                     tracing::info!(
                         target: "zql_app",
                         target_id = target.id,
@@ -552,6 +568,7 @@ async fn sweep_due_schedules(
             }
         }
     }
+    sweep.fired.retain(|key, _| known.contains(key));
 }
 
 fn list_enabled_scheduled_queries(
@@ -649,4 +666,105 @@ fn update_snapshot_target_run(
         .map_err(|e| ZqlError::internal(e.to_string()))?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod schedule_tests {
+    use super::*;
+    use zql_core::{ConnectionRequest, DbType, Environment, ExportFormat};
+    use zql_store::{CryptoService, Store};
+
+    #[tokio::test]
+    async fn sweep_rereads_history_after_restart_and_collapses_missed_windows() {
+        let dir = std::env::temp_dir().join(format!("zql-schedule-{}", uuid::Uuid::new_v4()));
+        let open = || {
+            AppServices::from_store(Arc::new(
+                Store::open_with_crypto(
+                    AppHome::new(dir.clone()),
+                    Arc::new(CryptoService::new("schedule-test-key")),
+                )
+                .unwrap(),
+            ))
+        };
+        let services = open();
+        let db = services
+            .store
+            .create_connection(&ConnectionRequest {
+                name: "scheduled".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: format!("jdbc:sqlite:{}", dir.join("test.sqlite").display()),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+        let task = services
+            .ops
+            .scheduled_query
+            .create(&zql_ops::ScheduledQueryCreateRequest {
+                connection_id: db.id,
+                name: "reload".into(),
+                sql_text: "SELECT 42 AS n".into(),
+                export_format: ExportFormat::Csv,
+                cron: "0 * * * * *".into(),
+                schedule_zone: Some("UTC".into()),
+                enabled: true,
+                production_confirmation: None,
+                actor: None,
+            })
+            .unwrap();
+        let mut sweep = ScheduleSweep::default();
+        let now = Utc::now();
+        sweep_due_schedules(&services, &mut sweep, now).await;
+        sweep_due_schedules(&services, &mut sweep, now).await;
+        assert_eq!(sweep.active.len(), 1);
+        for (_, worker) in sweep.active.drain() {
+            worker.await.unwrap();
+        }
+        let runs = services
+            .store
+            .list_scheduled_query_runs(task.id, 10)
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "SUCCESS");
+        let finished = services
+            .store
+            .get_scheduled_query(task.id)
+            .unwrap()
+            .last_run_at
+            .unwrap();
+        let last = DateTime::parse_from_rfc3339(&finished)
+            .unwrap()
+            .with_timezone(&Utc);
+        drop(sweep);
+        drop(services);
+        let services = open();
+        let mut sweep = ScheduleSweep::default();
+        sweep_due_schedules(&services, &mut sweep, last).await;
+        assert!(sweep.active.is_empty());
+        let later = last + chrono::Duration::hours(2);
+        sweep_due_schedules(&services, &mut sweep, later).await;
+        for (_, worker) in sweep.active.drain() {
+            worker.await.unwrap();
+        }
+        sweep_due_schedules(&services, &mut sweep, later).await;
+        assert!(sweep.active.is_empty());
+        assert_eq!(
+            services
+                .store
+                .list_scheduled_query_runs(task.id, 10)
+                .unwrap()
+                .len(),
+            2
+        );
+        drop(services);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

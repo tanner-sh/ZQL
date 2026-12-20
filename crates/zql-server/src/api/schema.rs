@@ -641,7 +641,9 @@ pub(super) async fn invoke_routine<const BACKGROUND: bool>(
     Path(id): Path<i64>,
     Json(d): Json<Invoke>,
 ) -> ApiResult<Json<Value>> {
-    let actor = authorize(&s, &h, id, true, &[Perm::DataWrite])?;
+    let ctx = resolve_auth_context(&s, &h, true)?;
+    ctx.require_permissions(&s.services.store,id,&[Perm::DataWrite])?;
+    let actor=ctx.actor.clone();
     let profile = s.services.store.get_connection(id)?;
     let prod = extract_production_confirmation(&h);
     ExecutionGuard::check_execution(&profile, StatementKind::Unknown, prod.as_deref(), &[], true)?;
@@ -679,7 +681,7 @@ pub(super) async fn invoke_routine<const BACKGROUND: bool>(
         execution_id: if BACKGROUND {
             Some(exec_id.clone())
         } else {
-            d.execution_id
+            d.execution_id.map(|v|ctx.execution_key(&v))
         },
         timeout_secs: None,
         production_confirmation: prod,

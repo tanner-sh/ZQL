@@ -14,6 +14,7 @@ pub struct CronSchedule {
     days_of_week: Vec<u32>, // 0 = Sunday .. 6 = Saturday
     dom_wildcard: bool,
     dow_wildcard: bool,
+    spring: bool,
 }
 
 impl CronSchedule {
@@ -35,7 +36,16 @@ impl CronSchedule {
         let dom_wildcard = dom_f == "*" || dom_f == "?";
         let dow_wildcard = dow_f == "*" || dow_f == "?";
         let days_of_month = parse_field(dom_f, 1, 31, false)?;
-        let months = parse_field(mon_f, 1, 12, false)?;
+        let mut month = mon_f.to_ascii_uppercase();
+        for (index, name) in [
+            "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+        ]
+        .iter()
+        .enumerate()
+        {
+            month = month.replace(name, &(index + 1).to_string());
+        }
+        let months = parse_field(&month, 1, 12, false)?;
         let days_of_week = parse_field(dow_f, 0, 7, true)?;
 
         Ok(Self {
@@ -47,18 +57,21 @@ impl CronSchedule {
             days_of_week,
             dom_wildcard,
             dow_wildcard,
+            spring: parts.len() == 6,
         })
     }
 
     /// Compute the next firing instant strictly after `from` in the given IANA timezone.
     pub fn next_after(&self, from: DateTime<Utc>, tz: Tz) -> Option<DateTime<Utc>> {
-        let start_local = from.with_timezone(&tz) + Duration::seconds(1);
-        let mut cursor = start_local
-            .with_nanosecond(0)
-            .unwrap_or(start_local);
+        let mut cursor = (from.with_nanosecond(0)? + Duration::seconds(1)).with_timezone(&tz);
 
-        // Search up to 4 years forward (handles leap years like Feb 29)
-        let limit_year = cursor.year() + 4;
+        // 带星期限制的闰日可能需要跨越多个闰年。
+        let limit_year = cursor.year()
+            + if self.spring && !self.dow_wildcard {
+                40
+            } else {
+                8
+            };
         while cursor.year() <= limit_year {
             // 1. Month match
             if !self.months.contains(&cursor.month()) {
@@ -78,57 +91,35 @@ impl CronSchedule {
                 (true, true) => true,
                 (false, true) => dom_ok,
                 (true, false) => dow_ok,
+                (false, false) if self.spring => dom_ok && dow_ok,
                 (false, false) => dom_ok || dow_ok,
             };
             if !day_matches {
-                let next_day = (cursor + Duration::days(1)).date_naive();
-                cursor = earliest_in_tz(tz, next_day.year(), next_day.month(), next_day.day(), 0, 0, 0)?;
+                let next_day = cursor.date_naive().succ_opt()?;
+                cursor = earliest_in_tz(
+                    tz,
+                    next_day.year(),
+                    next_day.month(),
+                    next_day.day(),
+                    0,
+                    0,
+                    0,
+                )?;
                 continue;
             }
-            // 3. Hour match
-            if !self.hours.contains(&cursor.hour()) {
-                if let Some(nh) = self.hours.iter().copied().find(|&h| h > cursor.hour()) {
-                    cursor = earliest_in_tz(
-                        tz,
-                        cursor.year(),
-                        cursor.month(),
-                        cursor.day(),
-                        nh,
-                        self.minutes[0],
-                        self.seconds[0],
-                    )?;
-                } else {
-                    let next_day = (cursor + Duration::days(1)).date_naive();
-                    cursor = earliest_in_tz(tz, next_day.year(), next_day.month(), next_day.day(), 0, 0, 0)?;
-                }
+            // 按实际经过的时间推进，夏令时回拨时重复出现的分钟也必须单独处理。
+            if !self.hours.contains(&cursor.hour()) || !self.minutes.contains(&cursor.minute()) {
+                cursor += Duration::seconds(i64::from(60 - cursor.second()));
                 continue;
             }
-            // 4. Minute match
-            if !self.minutes.contains(&cursor.minute()) {
-                if let Some(nm) = self.minutes.iter().copied().find(|&m| m > cursor.minute()) {
-                    cursor = earliest_in_tz(
-                        tz,
-                        cursor.year(),
-                        cursor.month(),
-                        cursor.day(),
-                        cursor.hour(),
-                        nm,
-                        self.seconds[0],
-                    )?;
-                } else {
-                    cursor += Duration::hours(1);
-                    cursor = cursor.with_minute(0).and_then(|d| d.with_second(0)).unwrap_or(cursor);
-                }
-                continue;
-            }
-            // 5. Second match
             if !self.seconds.contains(&cursor.second()) {
-                if let Some(ns) = self.seconds.iter().copied().find(|&s| s > cursor.second()) {
-                    cursor = cursor.with_second(ns).unwrap_or(cursor);
-                } else {
-                    cursor += Duration::minutes(1);
-                    cursor = cursor.with_second(0).unwrap_or(cursor);
-                }
+                let next = self
+                    .seconds
+                    .iter()
+                    .copied()
+                    .find(|&n| n > cursor.second())
+                    .unwrap_or(60);
+                cursor += Duration::seconds(i64::from(next - cursor.second()));
                 continue;
             }
             return Some(cursor.with_timezone(&Utc));
@@ -137,12 +128,7 @@ impl CronSchedule {
     }
 
     /// Preview the next `count` scheduled runs formatted in ISO-8601 within `tz`.
-    pub fn preview_runs(
-        &self,
-        from: DateTime<Utc>,
-        tz: Tz,
-        count: usize,
-    ) -> Vec<String> {
+    pub fn preview_runs(&self, from: DateTime<Utc>, tz: Tz, count: usize) -> Vec<String> {
         let mut out = Vec::with_capacity(count);
         let mut cursor = from;
         for _ in 0..count {
@@ -172,7 +158,10 @@ impl CronSchedule {
 /// Strictly validate an IANA timezone ID (e.g. `"Asia/Shanghai"`, `"UTC"`).
 pub fn parse_timezone(zone: Option<&str>) -> ZqlResult<Tz> {
     match zone.map(str::trim).filter(|s| !s.is_empty()) {
-        None => Ok(Tz::UTC),
+        None => Ok(iana_time_zone::get_timezone()
+            .ok()
+            .and_then(|z| z.parse().ok())
+            .unwrap_or(Tz::UTC)),
         Some(s) => s
             .parse::<Tz>()
             .map_err(|_| ZqlError::bad_request(format!("无法识别的时区：{s}"))),
@@ -243,7 +232,10 @@ fn parse_field(field: &str, min: u32, max: u32, is_dow: bool) -> ZqlResult<Vec<u
         while v <= end {
             let normalized = if is_dow && v == 7 { 0 } else { v };
             values.push(normalized);
-            v += step;
+            let Some(next) = v.checked_add(step) else {
+                break;
+            };
+            v = next;
         }
     }
     values.sort_unstable();
@@ -276,6 +268,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn spring_day_fields_and_dst_transitions() {
+        let june = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+        let first_monday = CronSchedule::parse("0 0 0 1 JUN MON").unwrap();
+        let next = first_monday.next_after(june, Tz::UTC).unwrap();
+        assert_eq!(
+            (next.month(), next.day(), next.weekday()),
+            (6, 1, chrono::Weekday::Mon)
+        );
+        let zone = chrono_tz::America::New_York;
+        let repeat = CronSchedule::parse("0 30 1 * * ?").unwrap();
+        let first = Utc.with_ymd_and_hms(2026, 11, 1, 5, 30, 0).unwrap();
+        assert_eq!(
+            repeat.next_after(first, zone),
+            Some(first + Duration::hours(1))
+        );
+        let skip = CronSchedule::parse("0 30 2 * * ?").unwrap();
+        let spring = Utc.with_ymd_and_hms(2026, 3, 8, 5, 0, 0).unwrap();
+        assert_eq!(
+            skip.next_after(spring, zone),
+            Some(Utc.with_ymd_and_hms(2026, 3, 9, 6, 30, 0).unwrap())
+        );
+    }
+
+    #[test]
     fn parses_5_and_6_field_cron_with_iana_timezone() {
         let tz = parse_timezone(Some("Asia/Shanghai")).unwrap();
         let sched = CronSchedule::parse("0 2 * * *").unwrap();
@@ -284,10 +300,7 @@ mod tests {
         let runs = sched.preview_runs(from, tz, 2);
         assert_eq!(
             runs,
-            vec![
-                "2026-01-01T02:00:00+08:00",
-                "2026-01-02T02:00:00+08:00"
-            ]
+            vec!["2026-01-01T02:00:00+08:00", "2026-01-02T02:00:00+08:00"]
         );
 
         let sched6 = CronSchedule::parse("30 */15 * * * ?").unwrap();

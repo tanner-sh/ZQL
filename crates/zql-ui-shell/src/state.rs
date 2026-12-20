@@ -302,6 +302,8 @@ pub struct AppState {
     pub pending_confirmation: Option<PendingConfirmation>,
 
     prefs_store: Option<PreferencesStore>,
+    session_save_pending: std::cell::Cell<bool>,
+    session_save_task: Option<gpui_kit::Task<()>>,
 }
 
 impl EventEmitter<WorkbenchEvent> for AppState {}
@@ -350,7 +352,7 @@ impl AppState {
             tabs,
             active_tab_id,
             closed_tabs: Vec::new(),
-            next_sql_tab_seq: 1,
+            next_sql_tab_seq: prefs.sql_session_tabs.len() + 1,
             header_dock: HeaderDockState::default(),
             active_operations: ActiveOperations::default(),
             status: WorkspaceStatus {
@@ -367,6 +369,8 @@ impl AppState {
             error_center_open: false,
             pending_confirmation: None,
             prefs_store,
+            session_save_pending: std::cell::Cell::new(false),
+            session_save_task: None,
         }
     }
 
@@ -597,13 +601,36 @@ impl AppState {
         sql: String,
         cx: &mut Context<Self>,
     ) {
-        if let Some(tab) = self.tabs.iter_mut().find(|t| &t.id == id)
-            && tab.initial_sql.as_deref() != Some(sql.as_str())
-        {
-            tab.initial_sql = Some(sql);
-            tab.dirty = true;
-            self.persist_preferences();
+        if self.record_sql_buffer(id, sql) {
+            // 替换任务会取消上一个计时器，所有编辑器共享同一次会话写入。
+            if self.prefs_store.is_some() {
+                self.session_save_task = Some(cx.spawn(async move |state, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(350))
+                        .await;
+                    let _ = state.update(cx, |state, _| state.flush_sql_session());
+                }));
+            }
             cx.notify();
+        }
+    }
+
+    fn record_sql_buffer(&mut self, id: &DocumentTabId, sql: String) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| &t.id == id) else {
+            return false;
+        };
+        if !matches!(tab.id, DocumentTabId::Sql(_)) || tab.initial_sql.as_deref() == Some(&sql) {
+            return false;
+        }
+        tab.initial_sql = Some(sql);
+        tab.dirty = true;
+        self.session_save_pending.set(true);
+        true
+    }
+
+    pub fn flush_sql_session(&self) {
+        if self.session_save_pending.get() {
+            self.persist_preferences();
         }
     }
 
@@ -761,7 +788,8 @@ impl AppState {
         let Some(ref store) = self.prefs_store else {
             return;
         };
-        let mut prefs = store.load().unwrap_or_default();
+        // 读取失败时保留上次偏好文件，避免用全局默认值覆盖其他设置。
+        let Ok(mut prefs) = store.load() else { return };
         prefs.theme = self.theme_mode.as_str().to_string();
         prefs.explorer_collapsed = self.explorer_collapsed;
         prefs.explorer_width = self.explorer_width;
@@ -770,6 +798,8 @@ impl AppState {
         prefs.favorite_objects = self.favorite_objects.clone();
         prefs.recent_objects = self.recent_objects.clone();
         prefs.recent_commands = self.recent_commands.clone();
+        let pinned: HashSet<_> = prefs.sql_session_tabs.iter()
+            .filter(|t| t.pinned).map(|t| t.id.clone()).collect();
         prefs.sql_session_tabs = self
             .tabs
             .iter()
@@ -780,7 +810,7 @@ impl AppState {
                     connection_id: Some(t.connection_id),
                     schema_name: t.execution_schema.clone(),
                     sql: t.initial_sql.clone().unwrap_or_default(),
-                    pinned: false,
+                    pinned: pinned.contains(id),
                 }),
                 _ => None,
             })
@@ -789,6 +819,55 @@ impl AppState {
             Some(DocumentTabId::Sql(id)) => Some(id.clone()),
             _ => None,
         };
-        let _ = store.save(&prefs);
+        if store.save(&prefs).is_ok() {
+            self.session_save_pending.set(false);
+        }
+    }
+}
+
+impl Drop for AppState {
+    fn drop(&mut self) {
+        self.flush_sql_session();
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn edits_are_coalesced_and_latest_text_survives_immediate_exit() {
+        let dir = std::env::temp_dir().join(format!("zql-buffer-{}", uuid::Uuid::new_v4()));
+        let store = PreferencesStore::new(dir.join("preferences.json"));
+        let id = DocumentTabId::Sql("tab-1".into());
+        let mut prefs = store.load().unwrap();
+        prefs.sql_session_tabs.push(SqlSessionTab {
+            id: "tab-1".into(),
+            title: "查询 1".into(),
+            connection_id: Some(1),
+            schema_name: Some("main".into()),
+            sql: "SELECT 1".into(),
+            pinned: true,
+        });
+        store.save(&prefs).unwrap();
+        {
+            let mut state = AppState::new(Some(store.clone()));
+            assert!(!state.record_sql_buffer(&id, "SELECT 1".into()));
+            assert!(!state.tabs[0].dirty);
+            for n in 2..=100 {
+                assert!(state.record_sql_buffer(&id, format!("SELECT {n}")));
+            }
+            assert_eq!(store.load().unwrap().sql_session_tabs[0].sql, "SELECT 1");
+            state.flush_sql_session();
+            assert_eq!(store.load().unwrap().sql_session_tabs[0].sql, "SELECT 100");
+            assert!(!state.session_save_pending.get());
+            assert!(state.record_sql_buffer(&id, "SELECT '你好';\n-- 未保存".into()));
+            assert!(state.tabs[0].dirty);
+        }
+        let reloaded = AppState::new(Some(store.clone()));
+        assert_eq!(reloaded.active_tab_id, Some(id));
+        assert_eq!(reloaded.tabs[0].initial_sql.as_deref(), Some("SELECT '你好';\n-- 未保存"));
+        assert!(store.load().unwrap().sql_session_tabs[0].pinned);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
