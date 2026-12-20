@@ -149,6 +149,10 @@ async fn backup_verify_and_restore_lifecycle() {
         .await
         .expect("run logical backup");
     assert_eq!(hist.status, "SUCCESS");
+    let latest = env.services.store.get_backup_task(task.id).unwrap();
+    assert_eq!(latest.last_status.as_deref(), Some("SUCCESS"));
+    assert_eq!(latest.last_file_path, hist.file_path);
+    assert_eq!(env.services.store.get_backup_history(hist.id).unwrap(), hist);
     assert!(hist.checksum_sha256.as_deref().is_some_and(|c| c.len() == 64));
     let backup_path = hist.file_path.clone().expect("backup file path");
     assert!(std::path::Path::new(&backup_path).exists());
@@ -413,6 +417,10 @@ async fn scheduled_query_guards_export_and_pruning() {
     assert_eq!(run.status, "SUCCESS");
     assert!(run.file_path.as_deref().is_some_and(|p| std::path::Path::new(p).exists()));
 
+    let latest = env.services.store.get_scheduled_query(task.id).unwrap();
+    assert_eq!(latest.last_status.as_deref(), Some("SUCCESS"));
+    assert_eq!(latest.last_file, run.file_name);
+    assert_eq!(latest.last_run_at.as_deref(), Some(run.started_at.as_str()));
     let remaining = std::fs::read_dir(&export_dir)
         .expect("read export dir")
         .count();
@@ -420,6 +428,14 @@ async fn scheduled_query_guards_export_and_pruning() {
         remaining <= 30,
         "auto-pruning should keep at most 30 export files, found {remaining}"
     );
+    std::fs::remove_dir_all(&export_dir).unwrap();
+    std::fs::write(&export_dir, "blocked").unwrap();
+    let failed = env.services.ops.scheduled_query.run_now(&task, "tester").await.unwrap();
+    assert_eq!(failed.status, "FAILED");
+    let latest = env.services.store.get_scheduled_query(task.id).unwrap();
+    assert_eq!(latest.last_status.as_deref(), Some("FAILED"));
+    assert_eq!(latest.last_file, run.file_name);
+
 }
 
 #[tokio::test]

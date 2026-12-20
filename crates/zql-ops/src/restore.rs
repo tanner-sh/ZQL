@@ -140,6 +140,12 @@ impl RestoreService {
     /// Stream-execute a SQL restore job with safety gates, namespace mapping, transaction wrapping
     /// (for transactional-DDL dialects), RAII coordinator guard, cancellation, and audit.
     pub async fn execute_restore(&self, req: &RestoreStartRequest) -> ZqlResult<RestoreJobRecord> {
+        self.execute_confirmed_restore(req, false).await
+    }
+
+    pub async fn execute_confirmed_restore(
+        &self, req: &RestoreStartRequest, unscoped_confirmed: bool,
+    ) -> ZqlResult<RestoreJobRecord> {
         let profile = self.store.get_connection(req.target_connection_id)?;
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         ExecutionGuard::check_execution(
@@ -156,6 +162,16 @@ impl RestoreService {
             .len();
         let (checksum, _) = compute_file_checksum_and_charset(path)?;
         let ns_map = parse_namespace_mapping(req.namespace_mapping.as_deref());
+
+        if !unscoped_confirmed {
+            let (mut reader, _) = StreamingSqlFileReader::open(path, profile.db_type, None)?;
+            while let Some(stmt) = reader.next_statement()? {
+                let sql = apply_namespace_mapping(&stmt.sql, &ns_map);
+                if zql_dialects::SqlClassifier::classify(&sql, profile.db_type).is_unscoped_mutation {
+                    ExecutionGuard::check_unscoped_mutations(&[sql], false)?;
+                }
+            }
+        }
 
         let op_id = format!("restore:{}:{}", req.target_connection_id, Utc::now().timestamp_millis());
         let op_guard = self

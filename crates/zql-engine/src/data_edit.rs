@@ -153,42 +153,61 @@ impl DataEditService {
         let page_size = req.page_size.unwrap_or(100).clamp(1, 2000);
         let hmac_key = self.store.crypto().key_bytes();
 
-        // Decode cursor if supplied
-        let mut effective_offset = req.offset.unwrap_or(0);
-        if let Some(ref cur_tok) = req.cursor {
-            let cur = TableCursorCodec::decode(cur_tok, hmac_key)?;
-            if cur.connection_id != profile.id
-                || !cur.table_name.eq_ignore_ascii_case(&req.table_name)
-                || !same_schema(cur.schema_name.as_deref(), req.schema_name.as_deref())
-            {
-                return Err(ZqlError::bad_request("分页游标与当前表不匹配。"));
-            }
-            if let Some(off) = cur.offset {
-                effective_offset = off;
-            }
+        use sha2::{Digest, Sha256};
+        let query_hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&req.query)
+            .map_err(|_| ZqlError::bad_request("无法序列化分页条件。"))?));
+        let cursor = req.cursor.as_deref().map(|token| TableCursorCodec::decode(token, hmac_key)).transpose()?;
+        if let Some(cur) = &cursor
+            && (cur.connection_id != profile.id || cur.table_name != req.table_name
+                || cur.schema_name != req.schema_name
+                || cur.query_hash.as_ref().is_some_and(|hash| hash != &query_hash))
+        {
+            return Err(ZqlError::bad_request("分页游标与当前表或查询条件不匹配。"));
         }
-
-        // Ensure stable ordering by primary key when no explicit sort is given
         let mut effective_query = req.query.clone();
-        if effective_query.sorts.is_empty() && !detail.primary_keys.is_empty() {
-            for pk in &detail.primary_keys {
-                effective_query.sorts.push(TableSortRule {
-                    column: pk.clone(),
-                    direction: SortDirection::Asc,
-                });
-            }
+        let by_pk = effective_query.sorts.is_empty() && !detail.primary_keys.is_empty();
+        let seek = cursor.as_ref().filter(|cur| !cur.boundary_values.is_empty());
+        let backwards = seek.is_some_and(|c| c.direction == CursorDirection::Prev);
+        let effective_offset = cursor.as_ref().and_then(|c| c.offset).or(req.offset).unwrap_or(0);
+        if seek.is_none() && effective_offset > 1_000_000 {
+            return Err(ZqlError::bad_request("分页偏移量不能超过 1000000。"));
         }
-
+        if by_pk {
+            effective_query.sorts.extend(detail.primary_keys.iter().map(|pk| TableSortRule {
+                column: pk.clone(),
+                direction: if backwards { SortDirection::Desc } else { SortDirection::Asc },
+            }));
+        }
         let qualified = dialect.qualified_name(req.schema_name.as_deref(), &req.table_name);
-        let base_sql = format!("SELECT * FROM {qualified}");
+        let mut base_sql = format!("SELECT * FROM {qualified}");
         let numbered = profile.db_type == DbType::PostgreSql;
-        let pushed = SqlResultPushdown::wrap(dialect.as_ref(), &base_sql, &effective_query, numbered)?;
-        let bind_vals: Vec<CellValue> = pushed
-            .bind_values
-            .into_iter()
-            .map(CellValue::String)
-            .collect();
-        let paged_sql = dialect.page_query(&pushed.sql, page_size + 1, effective_offset);
+        let mut bind_vals = Vec::new();
+        if let Some(cur) = seek {
+            if !by_pk || cur.boundary_values.iter().map(|(name, _)| name).ne(detail.primary_keys.iter())
+                || cur.boundary_values.iter().any(|(_,v)| v.is_null())
+            {
+                return Err(ZqlError::bad_request("分页主键已变化，请重新查询。"));
+            }
+            // 展开复合主键的字典序比较，兼容不支持元组比较的方言。
+            let mut alternatives = Vec::new();
+            for end in 0..cur.boundary_values.len() {
+                let mut terms = Vec::new();
+                for (i,(key,val)) in cur.boundary_values[..=end].iter().enumerate() {
+                    let op = if i < end { "=" } else if backwards { "<" } else { ">" };
+                    bind_vals.push(val.clone());
+                    let placeholder = if numbered { format!("${}", bind_vals.len()) } else { "?".into() };
+                    terms.push(format!("{} {op} {placeholder}", dialect.quote_identifier(key)));
+                }
+                alternatives.push(format!("({})", terms.join(" AND ")));
+            }
+            base_sql.push_str(&format!(" WHERE {}", alternatives.join(" OR ")));
+        }
+        let pushed = SqlResultPushdown::wrap_with_offset(
+            dialect.as_ref(), &base_sql, &effective_query, numbered, bind_vals.len(),
+        )?;
+        bind_vals.extend(pushed.bind_values.into_iter().map(CellValue::String));
+        let sql_offset = if seek.is_some() { 0 } else { effective_offset };
+        let paged_sql = dialect.page_query(&pushed.sql, page_size + 1, sql_offset);
 
         let started = Instant::now();
         let pooled = self.pools.borrow(profile.id).await?;
@@ -211,8 +230,13 @@ impl DataEditService {
                 }
             }
 
-        let has_more = raw.rows.len() > page_size;
+        let extra = raw.rows.len() > page_size;
         raw.rows.truncate(page_size);
+        if backwards {
+            raw.rows.reverse();
+        }
+        let has_more = if backwards { !raw.rows.is_empty() } else { extra };
+        let has_prev = if backwards { extra } else { effective_offset > 0 || seek.is_some() };
 
         let (editable, edit_disabled_reason) = if profile.readonly {
             (false, Some("只读连接不允许编辑表数据。".into()))
@@ -222,7 +246,7 @@ impl DataEditService {
             (true, None)
         };
 
-        let pk_indices: Vec<(String, usize)> = if editable {
+        let pk_indices: Vec<(String, usize)> = if editable || by_pk {
             detail
                 .primary_keys
                 .iter()
@@ -261,39 +285,26 @@ impl DataEditService {
             vec![None; raw.rows.len()]
         };
 
-        let next_cursor = if has_more {
-            TableCursorCodec::encode(
-                &TableCursorPayload {
-                    connection_id: profile.id,
-                    schema_name: req.schema_name.clone(),
-                    table_name: req.table_name.clone(),
-                    direction: CursorDirection::Next,
-                    boundary_values: vec![],
-                    offset: Some(effective_offset + page_size),
-                },
-                hmac_key,
-            )
-            .ok()
-        } else {
-            None
+        let keyset = by_pk && pk_indices.len() == detail.primary_keys.len()
+            && raw.rows.iter().all(|row| pk_indices.iter().all(|(_,i)| row.get(*i).is_some_and(|v| !v.is_null())));
+        let make_cursor = |direction, row: Option<&Vec<CellValue>>, offset| {
+            let boundary_values = row.filter(|_| keyset).map(|row| {
+                pk_indices.iter().map(|(name,i)| (name.clone(), row[*i].clone())).collect()
+            }).unwrap_or_default();
+            TableCursorCodec::encode(&TableCursorPayload {
+                connection_id: profile.id,
+                schema_name: req.schema_name.clone(),
+                table_name: req.table_name.clone(),
+                direction,
+                query_hash: Some(query_hash.clone()),
+                boundary_values,
+                offset: Some(offset),
+            }, hmac_key)
         };
-
-        let prev_cursor = if effective_offset > 0 {
-            TableCursorCodec::encode(
-                &TableCursorPayload {
-                    connection_id: profile.id,
-                    schema_name: req.schema_name.clone(),
-                    table_name: req.table_name.clone(),
-                    direction: CursorDirection::Prev,
-                    boundary_values: vec![],
-                    offset: Some(effective_offset.saturating_sub(page_size)),
-                },
-                hmac_key,
-            )
-            .ok()
-        } else {
-            None
-        };
+        let next_cursor = has_more.then(|| make_cursor(CursorDirection::Next, raw.rows.last(),
+            effective_offset.saturating_add(page_size))).transpose()?;
+        let prev_cursor = has_prev.then(|| make_cursor(CursorDirection::Prev, raw.rows.first(),
+            effective_offset.saturating_sub(page_size))).transpose()?;
 
         let actor = req.actor.as_deref().unwrap_or("desktop");
         let _ = self.store.append_audit_log(&NewAuditEvent {
@@ -665,6 +676,12 @@ impl DataEditService {
 
     /// Export a single read-only SQL query in any of the 6 formats.
     pub async fn export_query(&self, req: &QueryExportRequest) -> ZqlResult<ExportArtifact> {
+        self.export_query_cancellable(req, CancellationToken::new()).await
+    }
+
+    pub async fn export_query_cancellable(
+        &self, req: &QueryExportRequest, cancel: CancellationToken,
+    ) -> ZqlResult<ExportArtifact> {
         let profile = self.store.get_connection(req.connection_id)?;
         let sql_trimmed = req.sql.trim().trim_end_matches(';');
         if !SqlClassifier::is_readonly_query(sql_trimmed, profile.db_type) {
@@ -683,7 +700,7 @@ impl DataEditService {
         }
         let raw_res = pooled
             .session()
-            .execute_query(sql_trimmed, &[], max_rows, 120, CancellationToken::new())
+            .execute_query(sql_trimmed, &[], max_rows, 120, cancel)
             .await;
         if let Some(ns) = orig_ns.as_deref() {
             let _ = pooled.session().activate_namespace(ns).await;

@@ -73,6 +73,8 @@ pub struct TableCursorPayload {
     pub schema_name: Option<String>,
     pub table_name: String,
     pub direction: CursorDirection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_hash: Option<String>,
     pub boundary_values: Vec<(String, CellValue)>,
     pub offset: Option<usize>,
 }
@@ -136,6 +138,7 @@ mod tests {
             schema_name: None,
             table_name: "users".into(),
             direction: CursorDirection::Next,
+            query_hash: None,
             boundary_values: vec![("id".into(), CellValue::Int(500))],
             offset: None,
         };

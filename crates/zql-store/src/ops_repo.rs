@@ -625,7 +625,8 @@ impl Store {
         } else {
             rec.started_at.clone()
         };
-        let conn = self.lock_conn()?;
+        let mut guard = self.lock_conn()?;
+        let conn = guard.transaction().map_err(sqlite_err)?;
         conn.execute(
             "INSERT INTO backup_history (
                 task_id, connection_id, status, message, file_path, remote_path,
@@ -653,6 +654,14 @@ impl Store {
         let id = conn.last_insert_rowid();
         let mut out = rec.clone();
         out.id = id;
+        conn.execute(
+            "UPDATE backup_task SET last_run_at = ?1, last_status = ?2, last_message = ?3,
+                    last_file_path = CASE WHEN ?2 = 'SUCCESS' THEN ?4 ELSE last_file_path END,
+                    last_file_size = CASE WHEN ?2 = 'SUCCESS' THEN ?5 ELSE last_file_size END
+             WHERE id = ?6 AND connection_id = ?7",
+            params![started_at, rec.status, rec.message, rec.file_path, rec.file_size, rec.task_id, rec.connection_id],
+        ).map_err(sqlite_err)?;
+        conn.commit().map_err(sqlite_err)?;
         out.started_at = started_at;
         Ok(out)
     }
@@ -662,6 +671,17 @@ impl Store {
         task_id: Option<i64>,
         limit: usize,
     ) -> ZqlResult<Vec<BackupHistoryRecord>> {
+        self.backup_history_rows(task_id, None, limit)
+    }
+
+    pub fn get_backup_history(&self, id: i64) -> ZqlResult<BackupHistoryRecord> {
+        self.backup_history_rows(None, Some(id), 1)?.pop()
+            .ok_or_else(|| ZqlError::bad_request("找不到该备份历史。"))
+    }
+
+    fn backup_history_rows(
+        &self, task_id: Option<i64>, id: Option<i64>, limit: usize,
+    ) -> ZqlResult<Vec<BackupHistoryRecord>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
@@ -669,12 +689,12 @@ impl Store {
                         storage_profile_id, staging_file_path, upload_status, file_size,
                         checksum_sha256, cancel_requested, started_at, finished_at
                  FROM backup_history
-                 WHERE (?1 IS NULL OR task_id = ?1)
+                 WHERE (?1 IS NULL OR task_id = ?1) AND (?3 IS NULL OR id = ?3)
                  ORDER BY id DESC LIMIT ?2",
             )
             .map_err(sqlite_err)?;
         let rows = stmt
-            .query_map(params![task_id, limit as i64], |r| {
+            .query_map(params![task_id, limit as i64, id], |r| {
                 Ok(BackupHistoryRecord {
                     id: r.get(0)?,
                     task_id: r.get(1)?,
@@ -1036,6 +1056,35 @@ impl Store {
         })
     }
 
+    pub fn update_scheduled_query(&self, task: &ScheduledQueryRecord) -> ZqlResult<ScheduledQueryRecord> {
+        let changed = self.lock_conn()?.execute(
+            "UPDATE scheduled_query SET name=?1, sql_text=?2, export_format=?3, cron=?4,
+             schedule_zone=?5, enabled=?6, production_confirmed=?7, updated_at=?8
+             WHERE id=?9 AND connection_id=?10",
+            params![task.name.trim(), task.sql_text, task.export_format, task.cron, task.schedule_zone,
+                task.enabled, task.production_confirmed, Utc::now().to_rfc3339(), task.id, task.connection_id],
+        ).map_err(sqlite_err)?;
+        if changed == 0 {
+            return Err(ZqlError::bad_request("定时任务不存在或连接已改变。"));
+        }
+        self.get_scheduled_query(task.id)
+    }
+
+    pub fn set_scheduled_query_enabled(&self, id: i64, enabled: bool) -> ZqlResult<ScheduledQueryRecord> {
+        self.lock_conn()?.execute("UPDATE scheduled_query SET enabled=?1, updated_at=?2 WHERE id=?3",
+            params![enabled, Utc::now().to_rfc3339(), id]).map_err(sqlite_err)?;
+        self.get_scheduled_query(id)
+    }
+
+    pub fn scheduled_query_download(&self, task_id: i64, run_id: i64, connection_id: i64) -> ZqlResult<String> {
+        self.lock_conn()?.query_row(
+            "SELECT file_name FROM scheduled_query_run WHERE task_id=?1 AND id=?2 AND connection_id=?3
+             AND status='SUCCESS' AND file_name IS NOT NULL",
+            params![task_id,run_id,connection_id], |r| r.get(0),
+        ).optional().map_err(sqlite_err)?
+            .ok_or_else(|| ZqlError::not_found(ErrorCode::ExportRunNotFound, "找不到该任务的成功导出记录。"))
+    }
+
     pub fn insert_scheduled_query_run(
         &self,
         rec: &ScheduledQueryRunRecord,
@@ -1045,7 +1094,8 @@ impl Store {
         } else {
             rec.started_at.clone()
         };
-        let conn = self.lock_conn()?;
+        let mut guard = self.lock_conn()?;
+        let conn = guard.transaction().map_err(sqlite_err)?;
         conn.execute(
             "INSERT INTO scheduled_query_run (
                 task_id, connection_id, task_name, status, message, started_at, finished_at, file_name, file_path, file_size
@@ -1066,6 +1116,14 @@ impl Store {
         .map_err(sqlite_err)?;
         let mut out = rec.clone();
         out.id = conn.last_insert_rowid();
+        conn.execute(
+            "UPDATE scheduled_query SET last_run_at = ?1, last_status = ?2, last_message = ?3,
+                    last_file = CASE WHEN ?2 = 'SUCCESS' THEN ?4 ELSE last_file END,
+                    updated_at = ?5
+             WHERE id = ?6 AND connection_id = ?7",
+            params![started_at, rec.status, rec.message, rec.file_name, Utc::now().to_rfc3339(), rec.task_id, rec.connection_id],
+        ).map_err(sqlite_err)?;
+        conn.commit().map_err(sqlite_err)?;
         out.started_at = started_at;
         Ok(out)
     }

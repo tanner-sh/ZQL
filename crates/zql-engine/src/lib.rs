@@ -757,6 +757,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn keyset_composite_keys_survive_insert_delete_and_reverse() {
+        let hub = make_hub();
+        let (url, path) = temp_sqlite_url("keyset");
+        let conn = create_sqlite_conn(&hub, "seek", &url, Environment::Dev, false);
+        let execute = |sql: &str| SqlScriptRequest {
+            connection_id: conn.id, script: sql.into(), ..Default::default()
+        };
+        hub.sql.execute_script(&execute("CREATE TABLE t (a INTEGER, b INTEGER, PRIMARY KEY(a,b));
+            INSERT INTO t VALUES (1,1),(1,2),(1,3),(2,1),(3,1);")).await.unwrap();
+        let mut req = TableDataRequest {
+            connection_id: conn.id, table_name: "t".into(), page_size: Some(2), ..Default::default()
+        };
+        let first = hub.data_edit.browse_table(&req).await.unwrap();
+        req.cursor = first.next_cursor;
+        hub.sql.execute_script(&execute("DELETE FROM t WHERE a=1 AND b=1;")).await.unwrap();
+        let second = hub.data_edit.browse_table(&req).await.unwrap();
+        assert_eq!(second.rows, vec![vec![CellValue::Int(1), CellValue::Int(3)],
+                                    vec![CellValue::Int(2), CellValue::Int(1)]]);
+        hub.sql.execute_script(&execute("INSERT INTO t VALUES (0,1),(0,2);")).await.unwrap();
+        req.cursor = second.prev_cursor;
+        let previous = hub.data_edit.browse_table(&req).await.unwrap();
+        assert_eq!(previous.rows, vec![vec![CellValue::Int(0), CellValue::Int(2)],
+                                      vec![CellValue::Int(1), CellValue::Int(2)]]);
+        assert!(previous.prev_cursor.is_some());
+        req.cursor = previous.next_cursor;
+        assert_eq!(hub.data_edit.browse_table(&req).await.unwrap().rows, second.rows);
+        req.query.filter_logic = zql_core::FilterLogic::Or;
+        assert!(hub.data_edit.browse_table(&req).await.is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
     async fn table_browse_optimistic_edit_conflict_export_all_6_formats_and_import() {
         let hub = make_hub();
         let (url, path) = temp_sqlite_url("data");

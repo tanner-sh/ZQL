@@ -605,6 +605,9 @@ impl SqlService {
 
     /// Server-side paged + filtered + sorted query execution via `SqlResultPushdown`.
     pub async fn query_page(&self, req: &SqlPageRequest) -> ZqlResult<SqlResult> {
+        if req.offset > 1_000_000 {
+            return Err(ZqlError::bad_request("分页偏移量不能超过 1000000。"));
+        }
         let profile = self.store.get_connection(req.connection_id)?;
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let base_sql = req.sql.trim().trim_end_matches(';');

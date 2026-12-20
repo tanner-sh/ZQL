@@ -168,6 +168,7 @@ pub struct ServerState {
     /// Maps active manual transaction UUID -> `connection_id` for PAT scope checks.
     pub tx_connections: Arc<RwLock<HashMap<String, i64>>>,
     /// Maps background script record ID -> coordinator operation ID for cancellation.
+    pub(crate) restore_plans: Arc<Mutex<HashMap<String, (i64, String)>>>,
     pub script_op_ids: Arc<RwLock<HashMap<i64, String>>>,
 }
 
@@ -181,6 +182,7 @@ impl ServerState {
             mcp_sessions: Arc::new(McpSessionStore::default()),
             mcp_inflight: Arc::new(Mutex::new(HashMap::new())),
             tx_connections: Arc::new(RwLock::new(HashMap::new())),
+            restore_plans: Default::default(),
             script_op_ids: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -266,11 +268,26 @@ impl AuthContext {
         Ok(())
     }
 
-    pub fn allows_connection(&self, connection_id: i64) -> bool {
-        match &self.pat {
-            Some(token) => Store::token_allows_connection(token, connection_id),
-            None => self.authenticated,
+    pub fn require_permissions(
+        &self,
+        store: &Store,
+        connection_id: i64,
+        required: &[zql_core::ConnectionPermission],
+    ) -> ZqlResult<()> {
+        self.check_connection_scope(connection_id)?;
+        if self.auth_type == "DISABLED" {
+            return Ok(());
         }
+        if let Some(user) = &self.user {
+            let granted = store.evaluate_connection_permissions(user.id, connection_id)?;
+            if required.iter().all(|p| granted.contains(p)) {
+                return Ok(());
+            }
+        }
+        Err(ZqlError::forbidden(
+            ErrorCode::ConnectionAccessDenied,
+            format!("当前账号无权对连接 #{connection_id} 执行此操作。"),
+        ))
     }
 }
 

@@ -478,12 +478,9 @@ impl MetadataCacheService {
         if !profile.db_type.is_oracle_family() {
             return Err(ZqlError::bad_request("存储与分区面板仅支持 Oracle / 达梦 / OceanBase(Oracle) 连接。"));
         }
-        Ok(OracleTableStorage {
-            tablespace_name: None,
-            partitioned: false,
-            num_rows: None,
-            blocks: None,
-        })
+        let _session = self.pools.borrow(connection_id).await?;
+        Err(ZqlError::new(501, zql_core::ErrorCode::SchemaObjectOperationUnsupported,
+            "当前驱动尚未实现表存储与分区检查。"))
     }
 }
 

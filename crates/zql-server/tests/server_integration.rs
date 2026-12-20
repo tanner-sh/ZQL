@@ -1568,6 +1568,18 @@ async fn security_audit_regressions_all_8_fixes() {
             .starts_with("[ACCESS_DENIED]")
     );
 
+    for path in ["audit", "audit/export", "audit/chain"] {
+        let response = client.get(format!("{base}/api/{path}"))
+            .header("Cookie", &op_cookie).send().await.unwrap();
+        assert_eq!(response.status(), 403, "{path}");
+    }
+    store.set_connection_access_policy(conn1.id, "RESTRICTED", Some(admin.id)).unwrap();
+    let path = format!("{base}/api/metadata/{}", conn1.id);
+    assert_eq!(client.get(&path).header("Cookie", &op_cookie).send().await.unwrap().status(), 403);
+    assert_eq!(client.get(&path).header("Authorization", &pat_hdr).send().await.unwrap().status(), 403);
+    let restricted = client.get(format!("{base}/api/connections")).header("Cookie", &op_cookie)
+        .send().await.unwrap().json::<Value>().await.unwrap();
+    assert!(!restricted.as_array().unwrap().iter().any(|c| c["id"] == conn1.id));
     // Operator can revoke their own PAT (200)
     let revoke_own = client
         .delete(format!("{base}/api/tokens/{}", op_pat_conn1_only.token.id))
@@ -1700,6 +1712,94 @@ async fn metadata_overview_and_script_task_have_no_duplicate_aliased_json_fields
     assert!(!parsed_task.status.is_empty());
     assert!(parsed_task.statement_current >= 0);
 
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn legacy_restore_table_edit_and_scope_contracts() {
+    init_tls();
+    let (home, dir) = temp_home("legacy-contract");
+    let store = Arc::new(Store::open_with_crypto(home, Arc::new(
+        zql_store::CryptoService::new("test-legacy-contract"),
+    )).unwrap());
+    let services = AppServices::from_store(store.clone());
+    let conn = services.engine.create_connection(&ConnectionRequest {
+        name: "contract-db".into(), db_type: DbType::Sqlite,
+        jdbc_url: temp_sqlite_url(&dir, "contract"), username: String::new(),
+        password: None, environment: Environment::Dev, readonly: false,
+        group_name: None, tags: None, default_schema: None, init_sql: None,
+        description: None, ssh: None,
+    }, "setup").unwrap();
+    let handle = ZqlServer::start(services, ephemeral_loopback()).await.unwrap();
+    let base = handle.base_url();
+    let client = Client::new();
+    let post = |path: &str, body: &Value| client.post(format!("{base}/api/{path}")).json(body);
+    let upload: Value = client.post(format!(
+        "{base}/api/restores/uploads?filename=orders.sql&fileFormat=SQL&sourceDbType=SQLITE"
+    )).header("Content-Type","application/octet-stream")
+        .body("CREATE TABLE orders (id INTEGER PRIMARY KEY, note TEXT); INSERT INTO orders VALUES (1,NULL),(2,'two'),(3,'three');")
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert!(upload.get("filePath").is_none());
+    let mut plan = json!({"source":{"kind":"UPLOAD","id":upload["id"]},
+        "targetConnectionId":conn.id,"sourceDbType":"SQLITE","fileFormat":"SQL",
+        "conflictMode":"SAFE","namespaceMapping":{}});
+    assert_eq!(post("restores",&plan).send().await.unwrap().status(),409);
+    let pre: Value = post("restores/preflight",&plan).send().await.unwrap()
+        .error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(pre["valid"],true);
+    plan["planToken"]=pre["planToken"].clone();
+    let mut changed=plan.clone();
+    changed["namespaceMapping"]=json!({"main":"other"});
+    assert_eq!(post("restores",&changed).send().await.unwrap().status(),409);
+    let job:Value=post("restores",&plan).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(job["status"],"SUCCESS","{job}");
+    assert_eq!(post("restores",&plan).send().await.unwrap().status(),409);
+    assert!(job.get("sourceFilePath").is_none());
+    let mut query=json!({"connectionId":conn.id,"tableName":"orders","pageSize":1,
+        "filters":[{"column":"id","operator":"GT","value":"1"}],"sorts":[],"filterLogic":"AND"});
+    let page:Value=post("data/table/query",&query).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(page["rows"][0]["id"],2,"{page}");
+    assert_eq!(page["navigationMode"],"KEYSET");
+    query["cursor"]=page["nextCursor"].clone();
+    let next:Value=post("data/table/query",&query).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(next["rows"][0]["id"],3);
+    let mut change=json!({"connectionId":conn.id,"tableName":"orders","changes":[{"type":"UPDATE",
+        "keyToken":page["rowKeyTokens"][0],"values":{"note":null},"originalValues":{"note":"two"}}]});
+    let preview:Value=post("data/preview",&change).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(preview["sql"].as_array().unwrap().len(),1);
+    let result:Value=post("data/commit",&change).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(result["affectedRows"],1);
+    assert_eq!(post("data/commit",&change).send().await.unwrap().status(),409);
+    let row:Value=post("data/conflict-row",&change).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(row["found"],true);
+    assert_eq!(row["values"].get("note"),Some(&Value::Null));
+    change["changes"][0]["keyToken"]=json!("bad-token");
+    assert!(post("data/commit",&change).send().await.unwrap().status().is_client_error());
+
+    let mut task=json!({"connectionId":conn.id,"name":"orders","sql":"SELECT id FROM orders ORDER BY id",
+        "exportFormat":"CSV","cron":"0 * * * *","scheduleZone":"UTC","enabled":true});
+    let created: Value=post("scheduled-queries",&task).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let id=created["task"]["id"].as_i64().unwrap();
+    assert!(created["nextRunAt"].is_string());
+    let url=format!("{base}/api/scheduled-queries/{id}");
+    task["name"]=json!("orders-edited");
+    let updated:Value=client.put(&url).json(&task).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(updated["task"]["name"],task["name"]);
+    let paused:Value=client.patch(format!("{url}/enabled?enabled=false")).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(paused["nextRunAt"],Value::Null);
+    let run:Value=client.post(format!("{url}/run")).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(run["task"]["lastStatus"],"SUCCESS","{run}");
+    let run_id=run["run"]["id"].as_i64().unwrap();
+    let file=client.get(format!("{url}/runs/{run_id}/download")).send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
+    assert!(file.contains("id") && file.contains('3'));
+    let audit:Value=client.get(format!("{base}/api/audit?page=0&pageSize=1")).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(audit["items"].as_array().unwrap().len(),1);
+    assert_eq!(audit["hasMore"],true);
+    let log_id=audit["items"][0]["id"].as_i64().unwrap();
+    for suffix in ["facets".to_string(),format!("{log_id}/detail"),"chain".into()] {
+        client.get(format!("{base}/api/audit/{suffix}")).send().await.unwrap().error_for_status().unwrap();
+    }
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -225,6 +225,7 @@ pub struct DirectMigrationRequest {
     pub conflict_mode: MigrationConflictMode,
     #[serde(default)]
     pub options: MigrationOptions,
+    #[serde(default)]
     pub actor: String,
 }
 
@@ -240,6 +241,7 @@ pub struct ExportArtifactRequest {
     pub remote_path: Option<String>,
     #[serde(default)]
     pub options: MigrationOptions,
+    #[serde(default)]
     pub actor: String,
 }
 
@@ -254,6 +256,7 @@ pub struct ImportArtifactRequest {
     pub conflict_mode: MigrationConflictMode,
     #[serde(default)]
     pub options: MigrationOptions,
+    #[serde(default)]
     pub actor: String,
 }
 
@@ -691,6 +694,7 @@ impl MigrationEngine {
         req: ExportArtifactRequest,
     ) -> ZqlResult<MigrationRunSummary> {
         let source_conn = self.store.get_connection(req.source_connection_id)?;
+        ExecutionGuard::check_production(&source_conn, req.options.production_confirmation.as_deref())?;
         let (source_db_type, source_schema, source_details, _) = self
             .load_source_from_connection(
                 req.source_connection_id,
@@ -1253,21 +1257,34 @@ impl MigrationEngine {
             .map(|t| (t.source_name.clone(), t))
             .collect();
 
+        let conflict_mode: MigrationConflictMode = serde_json::from_value(serde_json::Value::String(job.conflict_mode.clone()))
+            .map_err(|_| ZqlError::bad_request("无法识别原迁移任务的冲突策略。"))?;
         let cancel = CancellationToken::new();
         for item in &failed_items {
             let Some(tbl) = tbl_map.get(&item.source_name) else {
                 continue;
             };
-            let _ = self
+            match self
                 .prepare_target_table(
                     target_conn_id,
                     target_conn.db_type,
                     job.target_schema.as_deref(),
                     tbl,
-                    MigrationConflictMode::Truncate,
+                    conflict_mode,
                     &options,
                 )
-                .await;
+                .await
+            {
+                Ok(TablePrepOutcome::Proceed) => {}
+                Ok(TablePrepOutcome::Skipped) => {
+                    self.update_item_status(item.id, "SKIPPED", 0, 0, None)?;
+                    continue;
+                }
+                Err(err) => {
+                    self.update_item_failed(item.id, &err.message)?;
+                    continue;
+                }
+            }
 
             update_item_running_in_store(&self.store, item.id)?;
             let res = if job.source_kind == "ARTIFACT" {

@@ -941,7 +941,7 @@ impl SqlFileExecutionService {
     }
 }
 
-pub(crate) fn compute_file_checksum_and_charset(path: &Path) -> ZqlResult<(String, String)> {
+pub fn compute_file_checksum_and_charset(path: &Path) -> ZqlResult<(String, String)> {
     let mut file = std::fs::File::open(path)
         .map_err(|e| ZqlError::bad_request(format!("读取 SQL 文件失败：{e}")))?;
     let mut hasher = Sha256::new();

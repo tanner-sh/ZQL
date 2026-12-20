@@ -1,0 +1,348 @@
+use super::*;
+use crate::auth::AuthContext;
+use axum::body::Bytes;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use std::collections::BTreeMap;
+use zql_ops::RestoreStartRequest;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct UploadQuery {
+    filename: Option<String>,
+    source_db_type: Option<String>,
+    file_format: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonUpload {
+    original_name: String,
+    content_base64: String,
+    source_db_type: Option<String>,
+}
+
+fn check_format(format: Option<&str>) -> ApiResult<()> {
+    if format.is_some_and(|f| !f.eq_ignore_ascii_case("SQL")) {
+        return Err(ZqlError::bad_request("当前恢复接口仅支持 SQL 文件。").into());
+    }
+    Ok(())
+}
+
+pub(super) async fn post_restore_upload(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(q): Query<UploadQuery>,
+    body: Bytes,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_authenticated()?;
+    check_format(q.file_format.as_deref())?;
+    let (name, bytes, db) = if let Some(name) = q.filename {
+        (name, body, q.source_db_type)
+    } else {
+        let req: JsonUpload = serde_json::from_slice(&body)
+            .map_err(|_| ZqlError::bad_request("上传恢复文件需要 filename 或 JSON 文件数据。"))?;
+        let raw = BASE64
+            .decode(req.content_base64.trim())
+            .map_err(|_| ZqlError::bad_request("恢复文件 Base64 无效。"))?;
+        (req.original_name, Bytes::from(raw), req.source_db_type)
+    };
+    if name.trim().is_empty() || bytes.is_empty() {
+        return Err(ZqlError::bad_request("恢复文件及文件名不能为空。").into());
+    }
+    let upload = state.services.ops.restore.register_upload(
+        name.trim(),
+        &bytes,
+        db.as_deref(),
+        ctx.user.as_ref().map(|u| u.id),
+    )?;
+    let mut value = json!(upload);
+    value.as_object_mut().unwrap().remove("filePath");
+    Ok((StatusCode::CREATED, Json(value)))
+}
+
+#[derive(Deserialize)]
+struct SourceRef {
+    kind: String,
+    id: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RestoreRequest {
+    source: Option<SourceRef>,
+    upload_id: Option<i64>,
+    source_kind: Option<String>,
+    source_id: Option<i64>,
+    target_connection_id: i64,
+    source_db_type: Option<String>,
+    file_format: Option<String>,
+    conflict_mode: Option<String>,
+    namespace_mapping: Option<BTreeMap<String, String>>,
+    production_confirmation: Option<String>,
+    plan_token: Option<String>,
+    tool_path: Option<String>,
+    extra_args: Option<String>,
+    #[serde(default)]
+    unscoped_mutation_confirmed: bool,
+}
+
+impl RestoreRequest {
+    fn resolve(
+        &self,
+        state: &ServerState,
+        ctx: &AuthContext,
+    ) -> ApiResult<(RestoreStartRequest, String)> {
+        let store = &state.services.store;
+        ctx.require_permissions(
+            store,
+            self.target_connection_id,
+            &[Perm::BackupRestore, Perm::Ddl, Perm::DataWrite],
+        )?;
+        check_format(self.file_format.as_deref())?;
+        if self.tool_path.is_some() || self.extra_args.is_some() {
+            return Err(ZqlError::bad_request("远程恢复禁止指定本机程序路径和参数。").into());
+        }
+        let mode = self
+            .conflict_mode
+            .as_deref()
+            .unwrap_or("SAFE")
+            .to_ascii_uppercase();
+        if !matches!(mode.as_str(), "SAFE" | "FAIL") {
+            return Err(ZqlError::bad_request("当前 SQL 恢复仅支持 SAFE 冲突策略。").into());
+        }
+        let (kind, id) = match (
+            &self.source,
+            self.upload_id,
+            &self.source_kind,
+            self.source_id,
+        ) {
+            (Some(src), None, None, None) => (src.kind.as_str(), src.id),
+            (None, Some(id), None, None) => ("UPLOAD", id),
+            (None, None, Some(kind), Some(id)) => (kind.as_str(), id),
+            _ => return Err(ZqlError::bad_request("请指定唯一的恢复来源。").into()),
+        };
+        let owner = ctx.user.as_ref().map(|u| u.id);
+        let (kind, name, path, expected) = match kind.to_ascii_uppercase().as_str() {
+            "UPLOAD" => {
+                let file = store.get_restore_upload(id)?;
+                if file.owner_user_id != owner {
+                    return Err(ZqlError::forbidden(
+                        ErrorCode::RestoreUploadNotOwned,
+                        "该文件属于其他用户。",
+                    )
+                    .into());
+                }
+                if chrono::DateTime::parse_from_rfc3339(&file.expires_at)
+                    .map_or(true, |d| d <= Utc::now())
+                {
+                    return Err(ZqlError::bad_request("上传文件已过期。").into());
+                }
+                (
+                    "UPLOAD",
+                    file.original_name,
+                    file.file_path,
+                    Some(file.checksum_sha256),
+                )
+            }
+            "HISTORY" | "BACKUP_HISTORY" => {
+                let file = store.get_backup_history(id)?;
+                ctx.require_permissions(store, file.connection_id, &[Perm::BackupRestore])?;
+                let path = file
+                    .file_path
+                    .filter(|_| file.status == "SUCCESS")
+                    .ok_or_else(|| ZqlError::bad_request("此历史没有成功生成的本地备份。"))?;
+                let name = std::path::Path::new(&path)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                ("HISTORY", name, path, file.checksum_sha256)
+            }
+            _ => return Err(ZqlError::bad_request("恢复来源应为 UPLOAD 或 HISTORY。").into()),
+        };
+        let root = store
+            .home()
+            .backups_dir()
+            .canonicalize()
+            .map_err(|_| ZqlError::bad_request("备份目录不存在。"))?;
+        let path =
+            std::fs::canonicalize(path).map_err(|_| ZqlError::bad_request("找不到恢复文件。"))?;
+        if !path.starts_with(root) || !path.is_file() {
+            return Err(
+                ZqlError::forbidden(ErrorCode::AccessDenied, "恢复文件超出允许范围。").into(),
+            );
+        }
+        let (checksum, _) = zql_ops::sql_file::compute_file_checksum_and_charset(&path)?;
+        if expected.is_some_and(|e| !e.eq_ignore_ascii_case(&checksum)) {
+            return Err(ZqlError::bad_request("恢复文件校验失败，请重新上传或备份。").into());
+        }
+        let request = RestoreStartRequest {
+            source_kind: kind.into(),
+            source_id: id,
+            source_name: name,
+            source_file_path: path.display().to_string(),
+            target_connection_id: self.target_connection_id,
+            conflict_mode: mode,
+            namespace_mapping: self
+                .namespace_mapping
+                .as_ref()
+                .map(|m| json!(m).to_string()),
+            production_confirmation: None,
+            actor: Some(ctx.actor.clone()),
+        };
+        let target = store.get_connection(self.target_connection_id)?;
+        let binding = json!([
+            request,
+            owner,
+            checksum,
+            self.source_db_type,
+            target.updated_at,
+            target.jdbc_url
+        ]);
+        Ok((
+            request,
+            format!("{:x}", Sha256::digest(binding.to_string())),
+        ))
+    }
+}
+
+pub(super) async fn post_restore_preflight(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<RestoreRequest>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    let (request, binding) = req.resolve(&state, &ctx)?;
+    let preflight = state.services.ops.restore.preflight(
+        std::path::Path::new(&request.source_file_path),
+        request.target_connection_id,
+        req.source_db_type.as_deref(),
+    )?;
+    if preflight.valid {
+        let now = Utc::now().timestamp();
+        let mut plans = state.restore_plans.lock().await;
+        plans.retain(|_, (expiry, _)| *expiry > now);
+        if plans.len() >= 1024 {
+            return Err(ZqlError::conflict(
+                ErrorCode::RestoreQueueFull,
+                "待执行的恢复计划过多，请稍后再试。",
+            )
+            .into());
+        }
+        plans.insert(preflight.plan_token.clone(), (now + 600, binding));
+    }
+    Ok(Json(json!(preflight)))
+}
+
+fn public_job(job: &zql_store::RestoreJobRecord) -> Value {
+    let mut value = json!(job);
+    value.as_object_mut().unwrap().remove("sourceFilePath");
+    value
+}
+
+pub(super) async fn post_restore_start(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<RestoreRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    let (mut request, binding) = req.resolve(&state, &ctx)?;
+    request.production_confirmation = req
+        .production_confirmation
+        .or_else(|| extract_production_confirmation(&headers));
+    let token = req.plan_token.as_deref().unwrap_or_default();
+    {
+        let mut plans = state.restore_plans.lock().await;
+        if !plans
+            .get(token)
+            .is_some_and(|(expiry, key)| *expiry > Utc::now().timestamp() && *key == binding)
+        {
+            return Err(ZqlError::conflict(
+                ErrorCode::RestoreConfirmationRequired,
+                "恢复预检已过期、已使用或与本次请求不一致。",
+            )
+            .into());
+        }
+        let target = state
+            .services
+            .store
+            .get_connection(request.target_connection_id)?;
+        ExecutionGuard::check_execution(
+            &target,
+            StatementKind::Ddl,
+            request.production_confirmation.as_deref(),
+            &[],
+            false,
+        )?;
+        plans.remove(token);
+    }
+    let job = state
+        .services
+        .ops
+        .restore
+        .execute_confirmed_restore(&request, req.unscoped_mutation_confirmed)
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(public_job(&job))))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RestoreList {
+    connection_id: Option<i64>,
+    page: Option<usize>,
+    page_size: Option<usize>,
+    limit: Option<usize>,
+}
+
+pub(super) async fn get_restore_jobs(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(q): Query<RestoreList>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    let page = q.page.unwrap_or(1).max(1);
+    let size = q.page_size.or(q.limit).unwrap_or(100).clamp(1, 1000);
+    let mut items: Vec<_> = state
+        .services
+        .store
+        .list_restore_jobs(1000)?
+        .iter()
+        .filter(|job| {
+            q.connection_id
+                .is_none_or(|id| id == job.target_connection_id)
+                && ctx
+                    .require_permissions(
+                        &state.services.store,
+                        job.target_connection_id,
+                        &[Perm::BackupRestore],
+                    )
+                    .is_ok()
+        })
+        .skip((page - 1).saturating_mul(size))
+        .take(size + 1)
+        .map(public_job)
+        .collect();
+    let more = items.len() > size;
+    items.truncate(size);
+    Ok(Json(
+        json!({"items":items,"page":page,"pageSize":size,"hasMore":more}),
+    ))
+}
+
+pub(super) async fn get_restore_job(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    let job = state.services.store.get_restore_job(id)?;
+    ctx.require_permissions(
+        &state.services.store,
+        job.target_connection_id,
+        &[Perm::BackupRestore],
+    )?;
+    Ok(Json(public_job(&job)))
+}

@@ -368,6 +368,24 @@ impl Store {
         })
     }
 
+    pub fn audit_facets(&self) -> ZqlResult<(Vec<String>, Vec<String>)> {
+        let conn = self.lock_conn()?;
+        let values = |sql: &str| -> ZqlResult<Vec<String>> {
+            let mut stmt = conn.prepare(sql).map_err(sqlite_err)?;
+            stmt.query_map([], |r| r.get(0)).map_err(sqlite_err)?
+                .collect::<Result<_, _>>().map_err(sqlite_err)
+        };
+        Ok((values("SELECT DISTINCT actor FROM audit_log ORDER BY actor")?,
+            values("SELECT DISTINCT action FROM audit_log ORDER BY action")?))
+    }
+
+    pub fn audit_detail(&self, id: i64) -> ZqlResult<String> {
+        let conn = self.lock_conn()?;
+        conn.query_row("SELECT COALESCE(detail, '') FROM audit_log WHERE id = ?1", [id], |r| r.get(0))
+            .optional().map_err(sqlite_err)?
+            .ok_or_else(|| zql_core::ZqlError::not_found(zql_core::ErrorCode::NotFound, "审计记录不存在。"))
+    }
+
     pub fn query_audit_logs(&self, query: &AuditLogQuery) -> ZqlResult<Vec<AuditLogEntry>> {
         self.query_audit_logs_capped(query, 100, 5000)
     }

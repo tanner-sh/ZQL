@@ -4,10 +4,15 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
+mod scheduled;
+use scheduled::*;
+mod table;
+use table::*;
+mod restore;
+use restore::*;
 use chrono::Utc;
 use futures::stream::Stream;
+use zql_core::ConnectionPermission as Perm;
 use zql_core::{
     CellValue, ConnectionRequest, DbType, ErrorCode, ExecutionGuard, ExportFormat, ZqlError,
     ScriptEofAction, ScriptTransactionMode, StatementKind, TableQuery,
@@ -18,7 +23,7 @@ use zql_engine::{
     TableDataRequest, TableExportRequest, TestConnectionRequest,
 };
 use zql_ops::{
-    BackendEvent, BackupStorageRegistry, OperationKind, RestoreStartRequest,
+    BackendEvent, BackupStorageRegistry, OperationKind,
     DirectMigrationRequest, ExportArtifactRequest, ImportArtifactRequest, MigrationAssessRequest,
     SchemaDiffRequest, ScheduledQueryCreateRequest, VerificationLevel,
 };
@@ -56,6 +61,9 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/admin/users", get(list_admin_users))
         .route("/api/admin/mcp/settings", get(get_admin_mcp_settings))
         .route("/api/audit", get(get_audit_logs))
+        .route("/api/audit/facets", get(get_audit_facets))
+        .route("/api/audit/{id}/detail", get(get_audit_detail))
+        .route("/api/audit/chain", get(get_audit_verification))
         .route("/api/audit/verify", get(get_audit_verification))
         .route("/api/audit/export", get(get_audit_export))
         .route(
@@ -69,7 +77,7 @@ pub fn api_router() -> Router<ServerState> {
                 .delete(delete_storage_profile),
         )
         .route("/api/storage-profiles/{id}/test", post(test_storage_profile))
-        .route("/api/restores/uploads", post(post_restore_upload))
+        .route("/api/restores/uploads", post(post_restore_upload).layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)))
         .route("/api/restores/preflight", post(post_restore_preflight))
         .route("/api/restores", get(get_restore_jobs).post(post_restore_start))
         .route("/api/restores/{id}", get(get_restore_job))
@@ -77,6 +85,13 @@ pub fn api_router() -> Router<ServerState> {
             "/api/migrations",
             get(get_migration_jobs).post(post_migration_direct),
         )
+        .route("/api/migrations/dialects", get(get_migration_dialects))
+        .route("/api/migrations/jobs", get(get_migration_jobs).post(post_migration_direct))
+        .route("/api/migrations/jobs/{id}", get(get_migration_job))
+        .route("/api/migrations/jobs/{id}/items", get(get_migration_items))
+        .route("/api/migrations/jobs/{id}/retry-failed", post(post_migration_retry))
+        .route("/api/migrations/jobs/{id}/verify", post(post_migration_verify))
+        .route("/api/migrations/jobs/{id}/verify/report.md", get(get_migration_report))
         .route("/api/migrations/supported-dialects", get(get_migration_dialects))
         .route("/api/migrations/assess", post(post_migration_assess))
         .route("/api/migrations/export", post(post_migration_export))
@@ -102,7 +117,12 @@ pub fn api_router() -> Router<ServerState> {
             "/api/scheduled-queries",
             get(get_scheduled_queries).post(post_scheduled_query),
         )
-        .route("/api/scheduled-queries/{id}", delete(delete_scheduled_query))
+        .route("/api/scheduled-queries/{id}", delete(delete_scheduled_query).put(update_scheduled_query))
+        .route("/api/scheduled-queries/{id}/enabled", axum::routing::patch(toggle_scheduled_query))
+        .route("/api/scheduled-queries/{id}/cancel", post(cancel_scheduled_query))
+        .route("/api/scheduled-queries/active", get(active_scheduled_queries))
+        .route("/api/scheduled-queries/stream", get(stream_active_operations))
+        .route("/api/scheduled-queries/{id}/runs/{run_id}/download", get(download_scheduled_query))
         .route("/api/scheduled-queries/{id}/run", post(post_scheduled_query_run))
         .route("/api/scheduled-queries/{id}/runs", get(get_scheduled_query_runs))
         .route("/api/schema-diff", post(post_schema_diff))
@@ -122,6 +142,7 @@ pub fn api_router() -> Router<ServerState> {
         )
         .route("/api/connections/{id}/test", post(test_saved_connection))
         .route("/api/connections/{id}/server-info", get(get_server_info))
+        .route("/api/connections/{id}/capability-report", get(get_capabilities))
         .route("/api/connections/{id}/capabilities", get(get_capabilities))
         .route("/api/connections/{id}/pool", delete(evict_pool))
         // SQL Execution, Explain, Format, Cancel
@@ -162,6 +183,11 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/metadata/{conn_id}/objects", get(get_metadata_objects))
         .route("/api/metadata/{conn_id}/objects/page", get(get_metadata_objects))
         .route("/api/metadata/{conn_id}/objects/detail", get(get_metadata_detail))
+        .route("/api/metadata/{conn_id}/objects/columns", get(get_metadata_detail))
+        .route("/api/metadata/{conn_id}/objects/structure", get(get_metadata_detail))
+        .route("/api/metadata/{conn_id}/objects/relations", get(get_metadata_detail))
+        .route("/api/metadata/{conn_id}/objects/row-count", get(get_metadata_row_count))
+        .route("/api/metadata/{conn_id}/diagram", get(get_metadata_schema_diagram))
         .route("/api/metadata/{conn_id}/describe", get(get_metadata_detail))
         .route("/api/metadata/{conn_id}/objects/ddl", get(get_metadata_ddl))
         .route("/api/metadata/{conn_id}/ddl", get(get_metadata_ddl))
@@ -193,6 +219,7 @@ pub fn api_router() -> Router<ServerState> {
             "/api/data/table",
             get(get_table_data).post(post_table_data),
         )
+        .route("/api/data/table/query", post(query_table_data))
         .route("/api/data/table/browse", post(post_table_data))
         .route("/api/data/count", get(get_table_row_count))
         .route("/api/data/preview", post(post_data_preview))
@@ -329,7 +356,7 @@ async fn post_logout(
     State(state): State<ServerState>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let ctx = resolve_auth_context(&state, &headers, false)?;
+    let ctx = resolve_auth_context(&state, &headers, true)?;
     if let Some(sid) = ctx.session_id {
         state.sessions.remove(&sid);
     }
@@ -448,31 +475,68 @@ async fn get_admin_mcp_settings(
     Ok(Json(serde_json::to_value(settings).unwrap_or_else(|_| json!({}))))
 }
 
-async fn get_audit_logs(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Query(query): Query<AuditLogQuery>,
-) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.require_authenticated()?;
-    if let Some(connection_id) = query.connection_id {
-        ctx.check_connection_scope(connection_id)?;
-    }
-    let entries = state.services.store.query_audit_logs(&query)?;
-    let entries: Vec<_> = entries
-        .into_iter()
-        .filter(|entry| {
-            entry
-                .connection_id
-                .map(|id| ctx.allows_connection(id))
-                .unwrap_or(true)
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuditParams {
+    actor: Option<String>,
+    action: Option<String>,
+    connection_id: Option<i64>,
+    keyword: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    page: Option<usize>,
+    page_size: Option<usize>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+impl AuditParams {
+    fn into_query(self) -> ApiResult<AuditLogQuery> {
+        let parse = |raw: Option<String>| raw.filter(|s| !s.is_empty()).map(|s| {
+            chrono::DateTime::parse_from_rfc3339(&s).map(|v| v.timestamp_millis())
+                .map_err(|_| ZqlError::bad_request("审计日期需要 ISO 8601 时间和时区。"))
+        }).transpose();
+        Ok(AuditLogQuery {
+            actor: self.actor.filter(|s| !s.is_empty()),
+            action: self.action.filter(|s| !s.is_empty()),
+            connection_id: self.connection_id, keyword: self.keyword,
+            from_ms: parse(self.from)?.or(self.from_ms), to_ms: parse(self.to)?.or(self.to_ms),
+            limit: self.limit, offset: self.offset,
         })
-        .collect();
-    Ok(Json(json!({
-        "items": entries.clone(),
-        "entries": entries,
-        "total": entries.len(),
-    })))
+    }
+}
+
+async fn get_audit_logs(
+    State(state): State<ServerState>, headers: HeaderMap, Query(params): Query<AuditParams>,
+) -> ApiResult<Json<Value>> {
+    resolve_auth_context(&state, &headers, false)?.require_admin()?;
+    let page = params.page.unwrap_or(0);
+    let size = params.page_size.or(params.limit).unwrap_or(100).clamp(1, 4999);
+    let mut query = params.into_query()?;
+    query.offset = Some(query.offset.unwrap_or_else(|| page.saturating_mul(size)).min(i64::MAX as usize));
+    query.limit = Some(size + 1);
+    let mut entries = state.services.store.query_audit_logs(&query)?;
+    let more = entries.len() > size;
+    entries.truncate(size);
+    Ok(Json(json!({"items": entries, "entries": entries, "total": entries.len(),
+        "page":page, "pageSize":size, "hasMore":more})))
+}
+
+async fn get_audit_facets(
+    State(state): State<ServerState>, headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    resolve_auth_context(&state, &headers, false)?.require_admin()?;
+    let (actors, actions) = state.services.store.audit_facets()?;
+    Ok(Json(json!({"actors":actors, "actions":actions})))
+}
+
+async fn get_audit_detail(
+    State(state): State<ServerState>, headers: HeaderMap, Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    resolve_auth_context(&state, &headers, false)?.require_admin()?;
+    Ok(Json(json!({"detail":state.services.store.audit_detail(id)?})))
 }
 
 async fn get_audit_verification(
@@ -490,14 +554,11 @@ async fn get_audit_verification(
 async fn get_audit_export(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    Query(query): Query<AuditLogQuery>,
+    Query(query): Query<AuditParams>,
 ) -> ApiResult<Response> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.require_authenticated()?;
-    if let Some(connection_id) = query.connection_id {
-        ctx.check_connection_scope(connection_id)?;
-    }
-    let csv = state.services.store.export_audit_logs_csv(&query)?;
+    ctx.require_admin()?;
+    let csv = state.services.store.export_audit_logs_csv(&query.into_query()?)?;
     let mut response = csv.into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -582,116 +643,6 @@ async fn test_storage_profile(
     Ok(Json(json!({ "ok": true, "message": message })))
 }
 
-async fn post_restore_upload(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Json(request): Json<RestoreUploadRequest>,
-) -> ApiResult<(StatusCode, Json<Value>)> {
-    let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.require_authenticated()?;
-    if request.original_name.trim().is_empty() {
-        return Err(ApiError::from(ZqlError::bad_request("恢复文件名不能为空。")));
-    }
-    let bytes = BASE64
-        .decode(request.content_base64.trim())
-        .map_err(|e| ZqlError::bad_request(format!("恢复文件 Base64 无效：{e}")))?;
-    if bytes.is_empty() {
-        return Err(ApiError::from(ZqlError::bad_request("恢复文件不能为空。")));
-    }
-    let upload = state.services.ops.restore.register_upload(
-        request.original_name.trim(),
-        &bytes,
-        request.source_db_type.as_deref(),
-        ctx.user.as_ref().map(|user| user.id),
-    )?;
-    Ok((
-        StatusCode::CREATED,
-        Json(serde_json::to_value(upload).unwrap_or_else(|_| json!({}))),
-    ))
-}
-
-async fn post_restore_preflight(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Json(request): Json<RestorePreflightRequest>,
-) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.require_authenticated()?;
-    ctx.check_connection_scope(request.target_connection_id)?;
-    let upload = state.services.store.get_restore_upload(request.upload_id)?;
-    let preflight = state.services.ops.restore.preflight(
-        std::path::Path::new(&upload.file_path),
-        request.target_connection_id,
-        request
-            .source_db_type
-            .as_deref()
-            .or(upload.source_db_type.as_deref()),
-    )?;
-    Ok(Json(serde_json::to_value(preflight).unwrap_or_else(|_| json!({}))))
-}
-
-async fn post_restore_start(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Json(mut request): Json<RestoreStartRequest>,
-) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.require_authenticated()?;
-    ctx.check_connection_scope(request.target_connection_id)?;
-    request.production_confirmation = request
-        .production_confirmation
-        .or_else(|| extract_production_confirmation(&headers));
-    request.actor = Some(ctx.actor);
-
-    if request.source_kind.eq_ignore_ascii_case("UPLOAD") {
-        let upload = state.services.store.get_restore_upload(request.source_id)?;
-        request.source_name = upload.original_name;
-        request.source_file_path = upload.file_path;
-    } else {
-        let allowed_root = state.services.store.home().backups_dir();
-        let source = std::fs::canonicalize(&request.source_file_path)
-            .map_err(|e| ZqlError::bad_request(format!("无法访问恢复文件：{e}")))?;
-        let root = std::fs::canonicalize(allowed_root)
-            .map_err(|e| ZqlError::bad_request(format!("无法解析备份目录：{e}")))?;
-        if !source.starts_with(root) {
-            return Err(ApiError::from(ZqlError::forbidden(
-                ErrorCode::AccessDenied,
-                "恢复文件必须位于 ZQL 备份目录内。",
-            )));
-        }
-        request.source_file_path = source.display().to_string();
-    }
-    let job = state.services.ops.restore.execute_restore(&request).await?;
-    Ok(Json(serde_json::to_value(job).unwrap_or_else(|_| json!({}))))
-}
-
-async fn get_restore_jobs(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Query(query): Query<LimitQuery>,
-) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.require_authenticated()?;
-    let jobs = state.services.store.list_restore_jobs(query.limit.unwrap_or(100))?;
-    let jobs: Vec<_> = jobs
-        .into_iter()
-        .filter(|job| ctx.allows_connection(job.target_connection_id))
-        .collect();
-    Ok(Json(serde_json::to_value(jobs).unwrap_or_else(|_| json!([]))))
-}
-
-async fn get_restore_job(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.require_authenticated()?;
-    let job = state.services.store.get_restore_job(id)?;
-    ctx.check_connection_scope(job.target_connection_id)?;
-    Ok(Json(serde_json::to_value(job).unwrap_or_else(|_| json!({}))))
-}
-
 async fn get_migration_dialects(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -708,13 +659,13 @@ async fn post_migration_assess(
     headers: HeaderMap,
     Json(mut request): Json<MigrationAssessRequest>,
 ) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, false)?;
+    let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_authenticated()?;
     if let Some(connection_id) = request.source_connection_id {
-        ctx.check_connection_scope(connection_id)?;
+        ctx.require_permissions(&state.services.store, connection_id, &[Perm::ViewMetadata])?;
     }
     if let Some(connection_id) = request.target_connection_id {
-        ctx.check_connection_scope(connection_id)?;
+        ctx.require_permissions(&state.services.store, connection_id, &[Perm::ViewMetadata])?;
     }
     if request.options.production_confirmation.is_none() {
         request.options.production_confirmation = extract_production_confirmation(&headers);
@@ -730,8 +681,8 @@ async fn post_migration_direct(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_authenticated()?;
-    ctx.check_connection_scope(request.source_connection_id)?;
-    ctx.check_connection_scope(request.target_connection_id)?;
+    ctx.require_permissions(&state.services.store, request.source_connection_id, &[Perm::Query, Perm::Export])?;
+    ctx.require_permissions(&state.services.store, request.target_connection_id, &[Perm::DataWrite, Perm::Ddl])?;
     request.actor = ctx.actor;
     if request.options.production_confirmation.is_none() {
         request.options.production_confirmation = extract_production_confirmation(&headers);
@@ -746,8 +697,11 @@ async fn post_migration_export(
     Json(mut request): Json<ExportArtifactRequest>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.require_authenticated()?;
-    ctx.check_connection_scope(request.source_connection_id)?;
+    ctx.require_admin()?;
+    ctx.require_permissions(&state.services.store, request.source_connection_id, &[Perm::Query, Perm::Export])?;
+    if request.options.production_confirmation.is_none() {
+        request.options.production_confirmation = extract_production_confirmation(&headers);
+    }
     request.actor = ctx.actor;
     let summary = state.services.ops.migration.export_to_artifact(request).await?;
     Ok(Json(serde_json::to_value(summary).unwrap_or_else(|_| json!({}))))
@@ -759,8 +713,11 @@ async fn post_migration_import(
     Json(mut request): Json<ImportArtifactRequest>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.require_authenticated()?;
-    ctx.check_connection_scope(request.target_connection_id)?;
+    ctx.require_admin()?;
+    ctx.require_permissions(&state.services.store, request.target_connection_id, &[Perm::DataWrite, Perm::Ddl])?;
+    if request.options.production_confirmation.is_none() {
+        request.options.production_confirmation = extract_production_confirmation(&headers);
+    }
     request.actor = ctx.actor;
     let summary = state.services.ops.migration.import_from_artifact(request).await?;
     Ok(Json(serde_json::to_value(summary).unwrap_or_else(|_| json!({}))))
@@ -772,7 +729,7 @@ async fn get_migration_artifacts(
     Query(query): Query<LimitQuery>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.require_authenticated()?;
+    ctx.require_admin()?;
     let artifacts = state
         .services
         .ops
@@ -787,9 +744,26 @@ async fn get_migration_artifact(
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.require_authenticated()?;
+    ctx.require_admin()?;
     let artifact = state.services.ops.migration.get_artifact(id)?;
     Ok(Json(serde_json::to_value(artifact).unwrap_or_else(|_| json!({}))))
+}
+
+fn check_migration_access(
+    state: &ServerState,
+    ctx: &crate::auth::AuthContext,
+    job: &zql_store::MigrationJobRecord,
+) -> zql_core::ZqlResult<()> {
+    if job.source_artifact_id.is_some() || job.output_artifact_id.is_some() {
+        ctx.require_admin()?;
+    }
+    if let Some(id) = job.source_connection_id {
+        ctx.require_permissions(&state.services.store, id, &[Perm::Query, Perm::Export])?;
+    }
+    if let Some(id) = job.target_connection_id {
+        ctx.require_permissions(&state.services.store, id, &[Perm::DataWrite, Perm::Ddl])?;
+    }
+    Ok(())
 }
 
 async fn get_migration_jobs(
@@ -802,12 +776,7 @@ async fn get_migration_jobs(
     let jobs = state.services.ops.migration.list_jobs(query.limit.unwrap_or(100))?;
     let jobs: Vec<_> = jobs
         .into_iter()
-        .filter(|job| {
-            job.source_connection_id
-                .or(job.target_connection_id)
-                .map(|id| ctx.allows_connection(id))
-                .unwrap_or(true)
-        })
+        .filter(|job| check_migration_access(&state, &ctx, job).is_ok())
         .collect();
     Ok(Json(serde_json::to_value(jobs).unwrap_or_else(|_| json!([]))))
 }
@@ -820,9 +789,7 @@ async fn get_migration_job(
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_authenticated()?;
     let job = state.services.ops.migration.get_job(id)?;
-    if let Some(connection_id) = job.source_connection_id.or(job.target_connection_id) {
-        ctx.check_connection_scope(connection_id)?;
-    }
+    check_migration_access(&state, &ctx, &job)?;
     Ok(Json(serde_json::to_value(job).unwrap_or_else(|_| json!({}))))
 }
 
@@ -834,9 +801,7 @@ async fn get_migration_items(
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_authenticated()?;
     let job = state.services.ops.migration.get_job(id)?;
-    if let Some(connection_id) = job.source_connection_id.or(job.target_connection_id) {
-        ctx.check_connection_scope(connection_id)?;
-    }
+    check_migration_access(&state, &ctx, &job)?;
     let items = state.services.ops.migration.list_job_items(id)?;
     Ok(Json(serde_json::to_value(items).unwrap_or_else(|_| json!([]))))
 }
@@ -849,8 +814,12 @@ async fn post_migration_retry(
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_authenticated()?;
     let job = state.services.ops.migration.get_job(id)?;
-    if let Some(connection_id) = job.target_connection_id {
-        ctx.check_connection_scope(connection_id)?;
+    check_migration_access(&state, &ctx, &job)?;
+    if let Some(id) = job.target_connection_id {
+        ExecutionGuard::check_production(
+            &state.services.store.get_connection(id)?,
+            extract_production_confirmation(&headers).as_deref(),
+        )?;
     }
     let summary = state.services.ops.migration.retry_failed(id, &ctx.actor).await?;
     Ok(Json(serde_json::to_value(summary).unwrap_or_else(|_| json!({}))))
@@ -862,12 +831,10 @@ async fn post_migration_verify(
     Path(id): Path<i64>,
     Json(request): Json<MigrationVerifyRequest>,
 ) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, false)?;
+    let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_authenticated()?;
     let job = state.services.ops.migration.get_job(id)?;
-    if let Some(connection_id) = job.target_connection_id {
-        ctx.check_connection_scope(connection_id)?;
-    }
+    check_migration_access(&state, &ctx, &job)?;
     let level = match request.level.trim().to_ascii_uppercase().as_str() {
         "NONE" => VerificationLevel::None,
         "L1" | "L1_COUNT" => VerificationLevel::L1Count,
@@ -887,9 +854,7 @@ async fn get_migration_report(
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_authenticated()?;
     let job = state.services.ops.migration.get_job(id)?;
-    if let Some(connection_id) = job.source_connection_id.or(job.target_connection_id) {
-        ctx.check_connection_scope(connection_id)?;
-    }
+    check_migration_access(&state, &ctx, &job)?;
     let report = state.services.ops.migration.generate_markdown_report(id)?;
     let mut response = report.into_response();
     response.headers_mut().insert(
@@ -947,22 +912,6 @@ struct ScheduledQueryQuery {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RestoreUploadRequest {
-    original_name: String,
-    content_base64: String,
-    source_db_type: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RestorePreflightRequest {
-    upload_id: i64,
-    target_connection_id: i64,
-    source_db_type: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct MigrationVerifyRequest {
     level: String,
 }
@@ -985,12 +934,12 @@ async fn get_backup_tasks(
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_authenticated()?;
     if let Some(connection_id) = query.connection_id {
-        ctx.check_connection_scope(connection_id)?;
+        ctx.require_permissions(&state.services.store, connection_id, &[Perm::BackupRestore])?;
     }
     let tasks = state.services.ops.backup.list_tasks(query.connection_id)?;
     let tasks: Vec<_> = tasks
         .into_iter()
-        .filter(|task| ctx.allows_connection(task.connection_id))
+        .filter(|task| ctx.require_permissions(&state.services.store, task.connection_id, &[Perm::BackupRestore]).is_ok())
         .collect();
     Ok(Json(serde_json::to_value(tasks).unwrap_or_else(|_| json!([]))))
 }
@@ -1002,7 +951,13 @@ async fn post_backup_task(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_authenticated()?;
-    ctx.check_connection_scope(request.connection_id)?;
+    if request.tool_path.is_some() || request.extra_args.is_some() {
+        return Err(ZqlError::bad_request("远程备份禁止指定本机程序路径和额外参数。").into());
+    }
+    if !matches!(request.backup_method.to_ascii_uppercase().as_str(), "SQL" | "LOGICAL" | "") || request.storage_profile_id.is_some() {
+        ctx.require_admin()?;
+    }
+    ctx.require_permissions(&state.services.store, request.connection_id, &[Perm::BackupRestore])?;
     request.name = request.name.trim().to_string();
     if request.name.is_empty() {
         return Err(ApiError::from(ZqlError::bad_request("备份任务名称不能为空。")));
@@ -1019,7 +974,7 @@ async fn post_backup_cron_preview(
     headers: HeaderMap,
     Json(request): Json<BackupCronPreviewRequest>,
 ) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, false)?;
+    let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_authenticated()?;
     let response = state.services.ops.backup.preview_cron(
         &request.cron,
@@ -1037,7 +992,7 @@ async fn delete_backup_task(
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_authenticated()?;
     let task = state.services.store.get_backup_task(id)?;
-    ctx.check_connection_scope(task.connection_id)?;
+    ctx.require_permissions(&state.services.store, task.connection_id, &[Perm::BackupRestore])?;
     state.services.ops.backup.delete_task(id, &ctx.actor)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1050,7 +1005,12 @@ async fn post_backup_run(
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_authenticated()?;
     let task = state.services.store.get_backup_task(id)?;
-    ctx.check_connection_scope(task.connection_id)?;
+    ctx.require_permissions(&state.services.store, task.connection_id, &[Perm::BackupRestore])?;
+    if task.tool_path.is_some() || task.extra_args.is_some()
+        || !matches!(task.backup_method.to_ascii_uppercase().as_str(), "SQL" | "LOGICAL" | "") || task.storage_profile_id.is_some()
+    {
+        ctx.require_admin()?;
+    }
     let history = state.services.ops.backup.run_task(id, &ctx.actor).await?;
     Ok(Json(serde_json::to_value(history).unwrap_or_else(|_| json!({}))))
 }
@@ -1064,7 +1024,7 @@ async fn get_backup_history(
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_authenticated()?;
     let task = state.services.store.get_backup_task(id)?;
-    ctx.check_connection_scope(task.connection_id)?;
+    ctx.require_permissions(&state.services.store, task.connection_id, &[Perm::BackupRestore])?;
     let history = state
         .services
         .ops
@@ -1073,103 +1033,15 @@ async fn get_backup_history(
     Ok(Json(serde_json::to_value(history).unwrap_or_else(|_| json!([]))))
 }
 
-async fn get_scheduled_queries(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Query(query): Query<ScheduledQueryQuery>,
-) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.require_authenticated()?;
-    if let Some(connection_id) = query.connection_id {
-        ctx.check_connection_scope(connection_id)?;
-    }
-    let records = state
-        .services
-        .store
-        .list_scheduled_queries(query.connection_id)?;
-    let records: Vec<_> = records
-        .into_iter()
-        .filter(|record| ctx.allows_connection(record.connection_id))
-        .collect();
-    Ok(Json(serde_json::to_value(records).unwrap_or_else(|_| json!([]))))
-}
-
-async fn post_scheduled_query(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Json(mut request): Json<ScheduledQueryCreateRequest>,
-) -> ApiResult<(StatusCode, Json<Value>)> {
-    let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.require_authenticated()?;
-    ctx.check_connection_scope(request.connection_id)?;
-    request.production_confirmation = request
-        .production_confirmation
-        .or_else(|| extract_production_confirmation(&headers));
-    request.actor = Some(ctx.actor);
-    let record = state.services.ops.scheduled_query.create(&request)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(serde_json::to_value(record).unwrap_or_else(|_| json!({}))),
-    ))
-}
-
-async fn delete_scheduled_query(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> ApiResult<StatusCode> {
-    let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.require_authenticated()?;
-    let record = state.services.store.get_scheduled_query(id)?;
-    ctx.check_connection_scope(record.connection_id)?;
-    state.services.store.delete_scheduled_query(id)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn post_scheduled_query_run(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.require_authenticated()?;
-    let record = state.services.store.get_scheduled_query(id)?;
-    ctx.check_connection_scope(record.connection_id)?;
-    let run = state
-        .services
-        .ops
-        .scheduled_query
-        .run_now(&record, &ctx.actor)
-        .await?;
-    Ok(Json(serde_json::to_value(run).unwrap_or_else(|_| json!({}))))
-}
-
-async fn get_scheduled_query_runs(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-    Query(query): Query<LimitQuery>,
-) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.require_authenticated()?;
-    let record = state.services.store.get_scheduled_query(id)?;
-    ctx.check_connection_scope(record.connection_id)?;
-    let runs = state
-        .services
-        .store
-        .list_scheduled_query_runs(id, query.limit.unwrap_or(100))?;
-    Ok(Json(serde_json::to_value(runs).unwrap_or_else(|_| json!([]))))
-}
-
 async fn post_schema_diff(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Json(mut request): Json<SchemaDiffRequest>,
 ) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, false)?;
+    let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_authenticated()?;
-    ctx.check_connection_scope(request.source_connection_id)?;
-    ctx.check_connection_scope(request.target_connection_id)?;
+    ctx.require_permissions(&state.services.store, request.source_connection_id, &[Perm::ViewMetadata])?;
+    ctx.require_permissions(&state.services.store, request.target_connection_id, &[Perm::ViewMetadata])?;
     request.actor = Some(ctx.actor);
     let response = state.services.ops.schema_diff.compare(&request).await?;
     Ok(Json(serde_json::to_value(response).unwrap_or_else(|_| json!({}))))
@@ -1182,7 +1054,7 @@ async fn get_schema_snapshots(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_authenticated()?;
-    ctx.check_connection_scope(query.connection_id)?;
+    ctx.require_permissions(&state.services.store, query.connection_id, &[Perm::ViewMetadata])?;
     let snapshots = state.services.ops.snapshots.timeline(
         query.connection_id,
         query.schema_name.as_deref(),
@@ -1196,9 +1068,9 @@ async fn post_schema_snapshot(
     headers: HeaderMap,
     Json(request): Json<SchemaSnapshotCaptureRequest>,
 ) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, false)?;
+    let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_authenticated()?;
-    ctx.check_connection_scope(request.connection_id)?;
+    ctx.require_permissions(&state.services.store, request.connection_id, &[Perm::ViewMetadata])?;
     let (snapshot, warnings) = state
         .services
         .ops
@@ -1229,7 +1101,7 @@ async fn list_connections(
     let all = state.services.engine.list_connections()?;
     let filtered: Vec<_> = all
         .into_iter()
-        .filter(|c| ctx.allows_connection(c.id))
+        .filter(|c| ctx.require_permissions(&state.services.store, c.id, &[Perm::ViewMetadata]).is_ok())
         .collect();
     Ok(Json(serde_json::to_value(filtered).unwrap_or_else(|_| json!([]))))
 }
@@ -1240,7 +1112,7 @@ async fn get_connection(
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.check_connection_scope(id)?;
+    ctx.require_permissions(&state.services.store, id, &[Perm::ViewMetadata])?;
     let conn = state.services.engine.get_connection(id)?;
     Ok(Json(serde_json::to_value(conn).unwrap_or_else(|_| json!({}))))
 }
@@ -1300,7 +1172,7 @@ async fn test_saved_connection(
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.check_connection_scope(id)?;
+    ctx.require_permissions(&state.services.store, id, &[Perm::ViewMetadata])?;
     let res = state.services.engine.test_saved_connection(id).await?;
     Ok(Json(json!({
         "ok": res.ok,
@@ -1335,7 +1207,7 @@ async fn get_server_info(
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.check_connection_scope(id)?;
+    ctx.require_permissions(&state.services.store, id, &[Perm::ViewMetadata])?;
     let info = state.services.engine.server_info(id).await?;
     Ok(Json(json!({
         "dbType": info.db_type,
@@ -1355,7 +1227,7 @@ async fn get_capabilities(
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.check_connection_scope(id)?;
+    ctx.require_permissions(&state.services.store, id, &[Perm::ViewMetadata])?;
     let report = state.services.engine.capability_report(id).await?;
     Ok(Json(serde_json::to_value(report).unwrap_or_else(|_| json!({}))))
 }
@@ -1365,7 +1237,7 @@ async fn get_pool_overview(
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.require_authenticated()?;
+    ctx.require_admin()?;
     let overview = state.services.engine.pool_overview().await;
     Ok(Json(serde_json::to_value(overview).unwrap_or_else(|_| json!({}))))
 }
@@ -1420,7 +1292,7 @@ async fn post_sql_query(
     Json(req): Json<HttpSqlRequest>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.check_connection_scope(req.connection_id)?;
+    ctx.require_permissions(&state.services.store, req.connection_id, &[Perm::Query])?;
     let prod_confirm = req
         .production_confirmation
         .or_else(|| extract_production_confirmation(&headers));
@@ -1473,13 +1345,37 @@ async fn post_sql_query(
     Ok(Json(serialize_sql_result(&result)))
 }
 
+fn authorize_sql(
+    state: &ServerState,
+    ctx: &crate::auth::AuthContext,
+    id: i64,
+    sql: &str,
+    delimiter: Option<&str>,
+) -> zql_core::ZqlResult<()> {
+    let store = &state.services.store;
+    ctx.check_connection_scope(id)?;
+    let db = store.get_connection(id)?.db_type;
+    let mut required = std::collections::HashSet::new();
+    for span in SqlSplitter::split(sql, db, delimiter) {
+        match SqlClassifier::classify(&span.sql, db).detailed_kind {
+            DetailedStatementKind::Query | DetailedStatementKind::TransactionControl => {
+                required.insert(Perm::Query);
+            }
+            DetailedStatementKind::Dml => { required.insert(Perm::DataWrite); }
+            DetailedStatementKind::Ddl => { required.insert(Perm::Ddl); }
+            _ => required.extend([Perm::DataWrite, Perm::Ddl]),
+        }
+    }
+    ctx.require_permissions(store, id, &required.into_iter().collect::<Vec<_>>())
+}
+
 async fn post_sql_execute(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Json(req): Json<HttpSqlRequest>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.check_connection_scope(req.connection_id)?;
+    authorize_sql(&state, &ctx, req.connection_id, &req.sql, None)?;
     let prod_confirm = req
         .production_confirmation
         .or_else(|| extract_production_confirmation(&headers));
@@ -1532,7 +1428,7 @@ async fn post_sql_execute_script(
     Json(req): Json<HttpSqlScriptRequest>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.check_connection_scope(req.connection_id)?;
+    authorize_sql(&state, &ctx, req.connection_id, &req.sql, req.delimiter.as_deref())?;
     let prod_confirm = req
         .production_confirmation
         .or_else(|| extract_production_confirmation(&headers));
@@ -1607,7 +1503,7 @@ async fn post_sql_explain(
     Json(req): Json<HttpSqlRequest>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.check_connection_scope(req.connection_id)?;
+    ctx.require_permissions(&state.services.store, req.connection_id, &[Perm::Query])?;
     let prod_confirm = req
         .production_confirmation
         .or_else(|| extract_production_confirmation(&headers));
@@ -1704,7 +1600,7 @@ async fn post_tx_begin(
     Json(req): Json<TxBeginRequest>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.check_connection_scope(req.connection_id)?;
+    ctx.require_permissions(&state.services.store, req.connection_id, &[Perm::Query])?;
     let prod_confirm = req
         .production_confirmation
         .or_else(|| extract_production_confirmation(&headers));
@@ -1729,11 +1625,8 @@ async fn enforce_tx_connection_scope(
     state: &ServerState,
     ctx: &crate::auth::AuthContext,
     tx_id: &str,
-) -> Result<(), ZqlError> {
+) -> Result<i64, ZqlError> {
     ctx.require_authenticated()?;
-    if !ctx.is_pat() {
-        return Ok(());
-    }
     let mapped = state
         .tx_connections
         .read()
@@ -1761,10 +1654,9 @@ async fn enforce_tx_connection_scope(
         }
         found
     };
-    if let Some(cid) = conn_id {
-        ctx.check_connection_scope(cid)?;
-    }
-    Ok(())
+    let cid = conn_id.ok_or_else(|| ZqlError::bad_request("事务不存在或已结束。"))?;
+    ctx.require_permissions(&state.services.store, cid, &[Perm::Query])?;
+    Ok(cid)
 }
 
 #[derive(Deserialize)]
@@ -1779,7 +1671,7 @@ async fn get_tx_active(
     Query(q): Query<TxActiveQuery>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.check_connection_scope(q.connection_id)?;
+    ctx.require_permissions(&state.services.store, q.connection_id, &[Perm::Query])?;
     let tx = state
         .services
         .engine
@@ -1805,7 +1697,8 @@ async fn post_tx_execute(
     Json(req): Json<TxExecRequest>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    enforce_tx_connection_scope(&state, &ctx, &id).await?;
+    let cid = enforce_tx_connection_scope(&state, &ctx, &id).await?;
+    authorize_sql(&state, &ctx, cid, &req.sql, None)?;
     let mut resp = state
         .services
         .engine
@@ -2164,7 +2057,7 @@ async fn post_script_submit(
     Json(req): Json<ScriptSubmitBody>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.check_connection_scope(req.connection_id)?;
+    authorize_sql(&state, &ctx, req.connection_id, &req.sql, req.delimiter.as_deref())?;
     let prod_confirm = req
         .production_confirmation
         .or_else(|| extract_production_confirmation(&headers));
@@ -2218,7 +2111,7 @@ async fn get_script_status(
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_authenticated()?;
     let rec = state.services.store.get_sql_file_execution(id)?;
-    ctx.check_connection_scope(rec.connection_id)?;
+    ctx.require_permissions(&state.services.store, rec.connection_id, &[Perm::Query])?;
     let resp = ScriptTaskResponse::from(&rec);
     Ok(Json(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))))
 }
@@ -2231,7 +2124,7 @@ async fn post_script_cancel(
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_authenticated()?;
     let mut rec = state.services.store.get_sql_file_execution(id)?;
-    ctx.check_connection_scope(rec.connection_id)?;
+    ctx.require_permissions(&state.services.store, rec.connection_id, &[Perm::Query])?;
     let mapped_op = state
         .script_op_ids
         .read()
@@ -2276,6 +2169,7 @@ async fn post_script_cancel(
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct MetadataListQuery {
+    #[serde(alias="schemaName")]
     schema: Option<String>,
     keyword: Option<String>,
     page: Option<usize>,
@@ -2289,7 +2183,7 @@ async fn get_metadata_overview(
     Query(q): Query<MetadataListQuery>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.check_connection_scope(conn_id)?;
+    ctx.require_permissions(&state.services.store, conn_id, &[Perm::ViewMetadata])?;
     let profile = state.services.engine.get_connection(conn_id)?;
     let namespaces = state.services.engine.metadata.list_namespaces(conn_id).await?;
     let page = q.page.unwrap_or(0);
@@ -2340,7 +2234,7 @@ async fn get_metadata_namespaces(
     Path(conn_id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.check_connection_scope(conn_id)?;
+    ctx.require_permissions(&state.services.store, conn_id, &[Perm::ViewMetadata])?;
     let profile = state.services.engine.get_connection(conn_id)?;
     let namespaces = state.services.engine.metadata.list_namespaces(conn_id).await?;
     Ok(Json(json!({
@@ -2356,7 +2250,7 @@ async fn get_metadata_objects(
     Query(q): Query<MetadataListQuery>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.check_connection_scope(conn_id)?;
+    ctx.require_permissions(&state.services.store, conn_id, &[Perm::ViewMetadata])?;
     let obj_page = state
         .services
         .engine
@@ -2387,14 +2281,18 @@ async fn get_metadata_detail(
     Query(q): Query<ObjectTargetQuery>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.check_connection_scope(conn_id)?;
+    ctx.require_permissions(&state.services.store, conn_id, &[Perm::ViewMetadata])?;
     let detail = state
         .services
         .engine
         .metadata
         .object_detail(conn_id, q.schema_name.as_deref(), &q.object_name)
         .await?;
-    Ok(Json(serde_json::to_value(detail).unwrap_or_else(|_| json!({}))))
+    let mut value = json!(detail);
+    value["type"] = json!(detail.object_type);
+    value["importedKeys"] = json!(detail.foreign_keys);
+    value["exportedKeys"] = json!(detail.incoming_foreign_keys);
+    Ok(Json(value))
 }
 
 async fn get_metadata_ddl(
@@ -2404,7 +2302,7 @@ async fn get_metadata_ddl(
     Query(q): Query<ObjectTargetQuery>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.check_connection_scope(conn_id)?;
+    ctx.require_permissions(&state.services.store, conn_id, &[Perm::ViewMetadata])?;
     let ddl = state
         .services
         .engine
@@ -2428,7 +2326,7 @@ async fn get_metadata_search(
     Query(q): Query<SearchQuery>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.check_connection_scope(conn_id)?;
+    ctx.require_permissions(&state.services.store, conn_id, &[Perm::ViewMetadata])?;
     let hits = state
         .services
         .engine
@@ -2457,7 +2355,7 @@ async fn get_metadata_completion_catalog(
     Query(q): Query<MetadataSchemaQuery>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.check_connection_scope(conn_id)?;
+    ctx.require_permissions(&state.services.store, conn_id, &[Perm::ViewMetadata])?;
     let catalog = state
         .services
         .engine
@@ -2474,7 +2372,7 @@ async fn get_metadata_schema_diagram(
     Query(q): Query<MetadataSchemaQuery>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.check_connection_scope(conn_id)?;
+    ctx.require_permissions(&state.services.store, conn_id, &[Perm::ViewMetadata])?;
     let diagram = state
         .services
         .engine
@@ -2488,6 +2386,7 @@ async fn get_metadata_schema_diagram(
 #[serde(rename_all = "camelCase")]
 struct MetadataRowCountQuery {
     schema_name: Option<String>,
+    #[serde(alias="objectName")]
     table_name: String,
     timeout_secs: Option<u64>,
 }
@@ -2499,7 +2398,8 @@ async fn get_metadata_row_count(
     Query(q): Query<MetadataRowCountQuery>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.check_connection_scope(conn_id)?;
+    ctx.require_permissions(&state.services.store, conn_id, &[Perm::ViewMetadata])?;
+    let started = std::time::Instant::now();
     let count = state
         .services
         .engine
@@ -2511,7 +2411,7 @@ async fn get_metadata_row_count(
             q.timeout_secs.unwrap_or(30).min(300),
         )
         .await?;
-    Ok(Json(json!({ "rowCount": count, "tableName": q.table_name })))
+    Ok(Json(json!({ "rowCount": count, "tableName": q.table_name, "value":count, "exact":true, "elapsedMs":started.elapsed().as_millis() })))
 }
 
 async fn get_metadata_table_properties(
@@ -2521,7 +2421,7 @@ async fn get_metadata_table_properties(
     Query(q): Query<ObjectTargetQuery>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.check_connection_scope(conn_id)?;
+    ctx.require_permissions(&state.services.store, conn_id, &[Perm::ViewMetadata])?;
     let properties = state
         .services
         .engine
@@ -2538,7 +2438,7 @@ async fn get_metadata_oracle_storage(
     Query(q): Query<ObjectTargetQuery>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.check_connection_scope(conn_id)?;
+    ctx.require_permissions(&state.services.store, conn_id, &[Perm::ViewMetadata])?;
     let storage = state
         .services
         .engine
@@ -2573,7 +2473,7 @@ async fn post_sql_export(
     Json(req): Json<HttpSqlExportRequest>,
 ) -> ApiResult<Response> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.check_connection_scope(req.connection_id)?;
+    ctx.require_permissions(&state.services.store, req.connection_id, &[Perm::Query, Perm::Export])?;
     let format = parse_export_format(&req.format)?;
     let target_table = req.target_table.or_else(|| {
         req.target_table_parts
@@ -2604,25 +2504,13 @@ async fn post_sql_export(
     Ok(build_export_response(artifact))
 }
 
-async fn get_table_data(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Query(mut request): Query<TableDataRequest>,
-) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.check_connection_scope(request.connection_id)?;
-    request.actor = Some(ctx.actor);
-    let page = state.services.engine.data_edit.browse_table(&request).await?;
-    Ok(Json(serde_json::to_value(page).unwrap_or_else(|_| json!({}))))
-}
-
 async fn post_table_data(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Json(mut request): Json<TableDataRequest>,
 ) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.check_connection_scope(request.connection_id)?;
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_permissions(&state.services.store, request.connection_id, &[Perm::Query])?;
     request.actor = Some(ctx.actor);
     let page = state.services.engine.data_edit.browse_table(&request).await?;
     Ok(Json(serde_json::to_value(page).unwrap_or_else(|_| json!({}))))
@@ -2643,7 +2531,7 @@ async fn get_table_row_count(
     Query(query): Query<TableCountQuery>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.check_connection_scope(query.connection_id)?;
+    ctx.require_permissions(&state.services.store, query.connection_id, &[Perm::Query])?;
     let count = state
         .services
         .engine
@@ -2656,73 +2544,6 @@ async fn get_table_row_count(
         )
         .await?;
     Ok(Json(json!({ "rowCount": count, "tableName": query.table_name })))
-}
-
-async fn post_data_preview(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Json(batch): Json<DataChangeBatch>,
-) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.check_connection_scope(batch.connection_id)?;
-    let preview = state
-        .services
-        .engine
-        .data_edit
-        .preview_changes(&batch)
-        .await?;
-    Ok(Json(serde_json::to_value(preview).unwrap_or_else(|_| json!({}))))
-}
-
-async fn post_data_commit(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Json(mut batch): Json<DataChangeBatch>,
-) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.check_connection_scope(batch.connection_id)?;
-    batch.production_confirmation = batch
-        .production_confirmation
-        .or_else(|| extract_production_confirmation(&headers));
-    batch.actor = Some(ctx.actor);
-    let response = state
-        .services
-        .engine
-        .data_edit
-        .commit_changes(&batch)
-        .await?;
-    Ok(Json(serde_json::to_value(response).unwrap_or_else(|_| json!({}))))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ConflictRowRequest {
-    connection_id: i64,
-    schema_name: Option<String>,
-    table_name: String,
-    row_locator: String,
-}
-
-async fn post_data_conflict_row(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Json(request): Json<ConflictRowRequest>,
-) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.check_connection_scope(request.connection_id)?;
-    let row = state
-        .services
-        .engine
-        .data_edit
-        .fetch_conflict_row(
-            request.connection_id,
-            request.schema_name.as_deref(),
-            &request.table_name,
-            &request.row_locator,
-            &ctx.actor,
-        )
-        .await?;
-    Ok(Json(json!({ "row": row })))
 }
 
 #[derive(Deserialize)]
@@ -2756,7 +2577,7 @@ async fn post_table_export(
     Json(req): Json<HttpTableExportRequest>,
 ) -> ApiResult<Response> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.check_connection_scope(req.query.connection_id)?;
+    ctx.require_permissions(&state.services.store, req.query.connection_id, &[Perm::Query, Perm::Export])?;
     let format = parse_export_format(&req.format)?;
     let prod_confirm = req
         .production_confirmation
@@ -2826,6 +2647,20 @@ struct ActiveOpsQuery {
     connection_id: Option<i64>,
 }
 
+fn visible_operations(
+    state: &ServerState,
+    ctx: &crate::auth::AuthContext,
+    mut snap: zql_ops::ActiveOperationsSnapshot,
+    filter: Option<i64>,
+) -> zql_ops::ActiveOperationsSnapshot {
+    snap.items.retain(|item| match item.connection_id {
+        Some(id) => filter.is_none_or(|f| id == f)
+            && ctx.require_permissions(&state.services.store, id, &[Perm::ViewMetadata]).is_ok(),
+        None => filter.is_none() && ctx.require_admin().is_ok(),
+    });
+    zql_ops::ActiveOperationsSnapshot::from_items(snap.items)
+}
+
 async fn get_active_operations(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -2834,9 +2669,10 @@ async fn get_active_operations(
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_authenticated()?;
     if let Some(cid) = q.connection_id {
-        ctx.check_connection_scope(cid)?;
+        ctx.require_permissions(&state.services.store, cid, &[Perm::ViewMetadata])?;
     }
     let snap = state.services.ops.coordinator.snapshot(q.connection_id).await;
+    let snap = visible_operations(&state, &ctx, snap, q.connection_id);
     Ok(Json(serde_json::to_value(snap).unwrap_or_else(|_| json!({}))))
 }
 
@@ -2844,33 +2680,34 @@ async fn stream_active_operations(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Query(q): Query<ActiveOpsQuery>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
 ) -> ApiResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_authenticated()?;
+    let exports = uri.path() == "/api/scheduled-queries/stream";
     if let Some(cid) = q.connection_id {
-        ctx.check_connection_scope(cid)?;
+        let required: &[Perm] = if exports { &[Perm::Query, Perm::Export] } else { &[Perm::ViewMetadata] };
+        ctx.require_permissions(&state.services.store, cid, required)?;
     }
 
-    let initial = state.services.ops.coordinator.snapshot(q.connection_id).await;
     let rx = state.services.subscribe_events();
+    let initial = state.services.ops.coordinator.snapshot(q.connection_id).await;
     let filter_conn = q.connection_id;
 
+    let initial = stream_payload(&state, &ctx, initial, filter_conn, exports);
     let initial_data = serde_json::to_string(&initial).unwrap_or_else(|_| "{}".into());
     let first = futures::stream::once(async move {
         Ok::<Event, Infallible>(Event::default().event("operations").data(initial_data))
     });
 
-    let rest = futures::stream::unfold(rx, move |mut rx| async move {
+    let rest = futures::stream::unfold((rx, state, ctx), move |(mut rx, state, ctx)| async move {
         loop {
             match rx.recv().await {
-                Ok(BackendEvent::OperationsChanged(mut snap)) => {
-                    if let Some(cid) = filter_conn {
-                        snap.items.retain(|i| i.connection_id == Some(cid));
-                        snap.total = snap.items.len();
-                    }
+                Ok(BackendEvent::OperationsChanged(snap)) => {
+                    let snap = stream_payload(&state, &ctx, snap, filter_conn, exports);
                     let data = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into());
                     let ev = Event::default().event("operations").data(data);
-                    return Some((Ok::<Event, Infallible>(ev), rx));
+                    return Some((Ok::<Event, Infallible>(ev), (rx, state, ctx)));
                 }
                 Ok(_) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,

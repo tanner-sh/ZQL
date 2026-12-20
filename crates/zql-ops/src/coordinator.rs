@@ -210,6 +210,12 @@ impl BackgroundTaskCoordinator {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
+        if guard.contains_key(&id) {
+            return Err(ZqlError::conflict(
+                ErrorCode::ExportAlreadyRunning,
+                "该任务已经在运行。",
+            ));
+        }
         if let Some(cid) = connection_id {
             let same_conn_count = guard
                 .values()
@@ -350,21 +356,27 @@ fn build_snapshot(
         .map(|op| op.item.clone())
         .collect();
     items.sort_by(|a, b| a.started_at.cmp(&b.started_at));
-    let mut snap = ActiveOperationsSnapshot {
-        total: items.len(),
-        ..Default::default()
-    };
-    for it in &items {
-        match it.kind {
-            OperationKind::Backup => snap.backups += 1,
-            OperationKind::Restore => snap.restores += 1,
-            OperationKind::SqlFile | OperationKind::CommandWindow | OperationKind::DataTransfer => {
-                snap.sql_files += 1
+    ActiveOperationsSnapshot::from_items(items)
+}
+
+impl ActiveOperationsSnapshot {
+    pub fn from_items(items: Vec<ActiveOperationItem>) -> Self {
+        let mut snap = ActiveOperationsSnapshot {
+            total: items.len(),
+            ..Default::default()
+        };
+        for it in &items {
+            match it.kind {
+                OperationKind::Backup => snap.backups += 1,
+                OperationKind::Restore => snap.restores += 1,
+                OperationKind::SqlFile | OperationKind::CommandWindow | OperationKind::DataTransfer => {
+                    snap.sql_files += 1
+                }
+                OperationKind::ScheduledQuery => snap.scheduled_queries += 1,
+                OperationKind::Migration => snap.migrations += 1,
             }
-            OperationKind::ScheduledQuery => snap.scheduled_queries += 1,
-            OperationKind::Migration => snap.migrations += 1,
         }
+        snap.items = items;
+        snap
     }
-    snap.items = items;
-    snap
 }

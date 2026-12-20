@@ -124,18 +124,17 @@ impl BackupService {
 
         let started_at = Utc::now().to_rfc3339();
         let backup_dir = self.store.home().backups_dir();
-        std::fs::create_dir_all(&backup_dir)
-            .map_err(|e| ZqlError::internal(format!("创建备份目录失败：{e}")))?;
-
         let file_name = format!(
             "backup_{}_{}_{}.sql",
             task.id,
             sanitize_filename(&task.name),
-            Utc::now().format("%Y%m%d_%H%M%S")
+            Utc::now().format("%Y%m%d_%H%M%S_%9f")
         );
         let local_path = backup_dir.join(&file_name);
 
         let run_res: ZqlResult<(u64, String)> = async {
+            std::fs::create_dir_all(&backup_dir)
+                .map_err(|e| ZqlError::internal(format!("创建备份目录失败：{e}")))?;
             if task.backup_method.eq_ignore_ascii_case("SQL")
                 || task.backup_method.eq_ignore_ascii_case("LOGICAL")
                 || task.backup_method.is_empty()
@@ -177,10 +176,13 @@ impl BackupService {
                 // Optional remote storage upload (local-first atomic rename; retain staging on failure)
                 if let Some(sp_id) = task.storage_profile_id {
                     self.coordinator.update_progress(&op_id, Some("UPLOADING"), 90, Some(100)).await;
-                    let sp = self.store.get_storage_profile(sp_id)?;
-                    let secrets = self.store.get_storage_profile_secrets(sp_id)?;
-                    let storage = BackupStorageRegistry::for_profile(sp, secrets)?;
-                    match storage.upload_atomic(&local_path, &file_name).await {
+                    let upload = async {
+                        let sp = self.store.get_storage_profile(sp_id)?;
+                        let secrets = self.store.get_storage_profile_secrets(sp_id)?;
+                        let storage = BackupStorageRegistry::for_profile(sp, secrets)?;
+                        storage.upload_atomic(&local_path, &file_name).await
+                    }.await;
+                    match upload {
                         Ok(remote_path) => {
                             history.remote_path = Some(remote_path);
                             history.upload_status = Some("UPLOADED".into());
@@ -214,6 +216,7 @@ impl BackupService {
             }
         }
 
+        history.finished_at = Some(Utc::now().to_rfc3339());
         let saved = self.store.insert_backup_history(&history)?;
         op_guard.finish();
 
