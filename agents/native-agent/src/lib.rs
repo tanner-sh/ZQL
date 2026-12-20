@@ -1,0 +1,11 @@
+//! ZQL Tier 2 standalone native database driver agent library.
+//!
+//! Completely isolated from the root ZQL workspace (`Cargo.toml` defines its own `[workspace]`).
+
+pub mod dm_backend;
+pub mod h2_backend;
+pub mod oracle_backend;
+pub mod protocol;
+pub mod server;
+pub mod tns;
+pub mod url;
