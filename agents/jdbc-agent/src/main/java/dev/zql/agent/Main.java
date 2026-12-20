@@ -11,9 +11,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Entry point for ZQL Generic JDBC Driver Agent.
+ * Entry point for ZQL Generic JDBC Driver Agent (Java 17+).
  * Reads newline-delimited JSON-RPC 2.0 requests from stdin and writes responses to stdout.
  */
 public final class Main {
@@ -39,10 +41,16 @@ public final class Main {
 
         DriverLoader loader = new DriverLoader(driversDir, extraJars);
         JdbcSessionManager manager = new JdbcSessionManager(loader);
-        Runtime.getRuntime().addShutdownHook(new Thread(manager::closeAll));
+        Runtime.getRuntime().addShutdownHook(new Thread(manager::closeAll, "zql-jdbc-shutdown"));
 
-        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
-             BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
+        AtomicInteger workerSeq = new AtomicInteger(1);
+        ExecutorService executor = Executors.newCachedThreadPool(runnable -> {
+            Thread thread = new Thread(runnable, "zql-jdbc-worker-" + workerSeq.getAndIncrement());
+            thread.setDaemon(true);
+            return thread;
+        });
+
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
                 String trimmed = line.trim();
@@ -53,12 +61,21 @@ public final class Main {
                 executor.submit(() -> handleFrame(frame, manager, rpcOut));
             }
         } finally {
+            executor.shutdown();
+            try {
+                if (!executor.awaitTermination(3, TimeUnit.SECONDS)) {
+                    executor.shutdownNow();
+                }
+            } catch (InterruptedException ignored) {
+                executor.shutdownNow();
+                Thread.currentThread().interrupt();
+            }
             manager.closeAll();
         }
     }
 
     @SuppressWarnings("unchecked")
-    private static void handleFrame(String frame, JdbcSessionManager manager, PrintStream rpcOut) {
+    static void handleFrame(String frame, JdbcSessionManager manager, PrintStream rpcOut) {
         Object id = null;
         try {
             Object parsed = JsonCodec.parse(frame);

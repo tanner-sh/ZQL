@@ -151,6 +151,19 @@ public final class DriverLoader {
         if (password != null && !password.isEmpty()) {
             props.setProperty("password", password);
         }
+        // Request column/table remarks reporting from vendor JDBC drivers (Oracle / OceanBase / MySQL / DM)
+        if (dbType != null) {
+            switch (dbType.toLowerCase()) {
+                case "oracle", "oceanbase-oracle" -> props.setProperty("remarksReporting", "true");
+                case "mysql", "mariadb", "oceanbase-mysql" -> {
+                    props.setProperty("remarks", "true");
+                    props.setProperty("useInformationSchema", "true");
+                }
+                case "dm" -> props.setProperty("remarksReporting", "true");
+                default -> {
+                }
+            }
+        }
         DriverManager.setLoginTimeout(Math.max(1, connectTimeoutSecs));
 
         Connection conn = driver.connect(jdbcUrl, props);
