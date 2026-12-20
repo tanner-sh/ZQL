@@ -125,89 +125,117 @@ fn configure_connection(conn: &mut Connection, wal: bool) -> ZqlResult<()> {
 
 /// Startup invariant: verify every existing encrypted secret can be decrypted with the active master key.
 fn verify_stored_secrets(conn: &Connection, crypto: &CryptoService) -> ZqlResult<()> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, encrypted_password, ssh_encrypted_password, ssh_encrypted_private_key, ssh_encrypted_passphrase
-             FROM db_connection",
+    verify_stored_secrets_count(conn, crypto).map(|_| ())
+}
+
+fn table_exists(conn: &Connection, table_name: &str) -> ZqlResult<bool> {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table_name],
+            |row| row.get(0),
         )
         .map_err(sqlite_err)?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-            ))
-        })
-        .map_err(sqlite_err)?;
+    Ok(exists > 0)
+}
 
-    for row in rows {
-        let (id, pw, ssh_pw, ssh_key, ssh_pass) = row.map_err(sqlite_err)?;
-        for (field, val) in [
-            ("password", pw),
-            ("ssh_password", ssh_pw),
-            ("ssh_private_key", ssh_key),
-            ("ssh_passphrase", ssh_pass),
-        ] {
-            if let Some(ct) = val.as_deref()
-                && !ct.is_empty()
-            {
-                crypto.decrypt(ct).map_err(|_| {
-                    ZqlError::new(
-                        500,
-                        ErrorCode::InternalError,
-                        format!(
-                            "Startup secret check failed: cannot decrypt db_connection#{id}.{field} with current master key"
-                        ),
-                    )
-                })?;
+/// Verify every existing encrypted secret in `db_connection` and `storage_profile`,
+/// returning the total number of decrypted secret fields.
+pub(crate) fn verify_stored_secrets_count(
+    conn: &Connection,
+    crypto: &CryptoService,
+) -> ZqlResult<usize> {
+    let mut verified_count = 0usize;
+
+    if table_exists(conn, "db_connection")? {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, encrypted_password, ssh_encrypted_password, ssh_encrypted_private_key, ssh_encrypted_passphrase
+                 FROM db_connection",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })
+            .map_err(sqlite_err)?;
+
+        for row in rows {
+            let (id, pw, ssh_pw, ssh_key, ssh_pass) = row.map_err(sqlite_err)?;
+            for (field, val) in [
+                ("password", pw),
+                ("ssh_password", ssh_pw),
+                ("ssh_private_key", ssh_key),
+                ("ssh_passphrase", ssh_pass),
+            ] {
+                if let Some(ct) = val.as_deref()
+                    && !ct.is_empty()
+                {
+                    crypto.decrypt(ct).map_err(|_| {
+                        ZqlError::new(
+                            500,
+                            ErrorCode::InternalError,
+                            format!(
+                                "Startup secret check failed: cannot decrypt db_connection#{id}.{field} with current master key"
+                            ),
+                        )
+                    })?;
+                    verified_count += 1;
+                }
             }
         }
     }
 
-    let mut sp_stmt = conn
-        .prepare(
-            "SELECT id, encrypted_password, encrypted_private_key, encrypted_private_key_passphrase
-             FROM storage_profile",
-        )
-        .map_err(sqlite_err)?;
-    let sp_rows = sp_stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-            ))
-        })
-        .map_err(sqlite_err)?;
+    if table_exists(conn, "storage_profile")? {
+        let mut sp_stmt = conn
+            .prepare(
+                "SELECT id, encrypted_password, encrypted_private_key, encrypted_private_key_passphrase
+                 FROM storage_profile",
+            )
+            .map_err(sqlite_err)?;
+        let sp_rows = sp_stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .map_err(sqlite_err)?;
 
-    for row in sp_rows {
-        let (id, pw, pk, pp) = row.map_err(sqlite_err)?;
-        for (field, val) in [
-            ("password", pw),
-            ("private_key", pk),
-            ("private_key_passphrase", pp),
-        ] {
-            if let Some(ct) = val.as_deref()
-                && !ct.is_empty()
-            {
-                crypto.decrypt(ct).map_err(|_| {
-                    ZqlError::new(
-                        500,
-                        ErrorCode::InternalError,
-                        format!(
-                            "Startup secret check failed: cannot decrypt storage_profile#{id}.{field} with current master key"
-                        ),
-                    )
-                })?;
+        for row in sp_rows {
+            let (id, pw, pk, pp) = row.map_err(sqlite_err)?;
+            for (field, val) in [
+                ("password", pw),
+                ("private_key", pk),
+                ("private_key_passphrase", pp),
+            ] {
+                if let Some(ct) = val.as_deref()
+                    && !ct.is_empty()
+                {
+                    crypto.decrypt(ct).map_err(|_| {
+                        ZqlError::new(
+                            500,
+                            ErrorCode::InternalError,
+                            format!(
+                                "Startup secret check failed: cannot decrypt storage_profile#{id}.{field} with current master key"
+                            ),
+                        )
+                    })?;
+                    verified_count += 1;
+                }
             }
         }
     }
 
-    Ok(())
+    Ok(verified_count)
 }
 
 pub(crate) fn sqlite_err(err: rusqlite::Error) -> ZqlError {

@@ -5,12 +5,16 @@ use aes_gcm::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use hmac::{Hmac, Mac};
-use zql_core::{ErrorCode, ZqlError, ZqlResult};
 use pbkdf2::pbkdf2_hmac;
 use rand::RngCore;
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
+use zql_core::{ErrorCode, ZqlError, ZqlResult};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -18,6 +22,21 @@ const GCM_NONCE_LEN: usize = 12;
 pub const KEYRING_SERVICE: &str = "ZQL";
 pub const KEYRING_ACCOUNT: &str = "master-key";
 pub const MASTER_KEY_ENV_VAR: &str = "ZQL_MASTER_KEY";
+pub const DISABLE_KEYCHAIN_ENV_VAR: &str = "ZQL_DISABLE_KEYCHAIN";
+
+/// 主密钥离线接管与迁移结果报告（不包含任何原始密钥材料）。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MasterKeyAdoptReport {
+    pub target_path: PathBuf,
+    pub key_fingerprint: String,
+    pub db_exists: bool,
+    pub db_verified: bool,
+    pub verified_secrets_count: usize,
+    pub keychain_synced: bool,
+    pub keychain_warning: Option<String>,
+    pub replaced_existing_file: bool,
+}
 
 /// AES-256-GCM + HMAC-SHA256 service backed by a 32-byte key derived via `SHA-256(master_key_material)`.
 #[derive(Clone)]
@@ -186,6 +205,136 @@ impl CryptoService {
         hasher.update(data);
         hex_encode(&hasher.finalize())
     }
+
+    /// 离线接管或迁移主密钥（校验合法性、可选验证已有 SQLite 密文、0600 原子落盘并尽力同步 OS Keychain）。
+    pub fn adopt_master_key(
+        home: &AppHome,
+        key_material: &str,
+        target_file: Option<&Path>,
+        verify_db: bool,
+    ) -> ZqlResult<MasterKeyAdoptReport> {
+        adopt_master_key(home, key_material, target_file, verify_db)
+    }
+
+    /// 与 [`adopt_master_key`] 相同，允许调用方显式控制是否同步写入 OS Keychain（便于隔离测试）。
+    pub fn adopt_master_key_with_options(
+        home: &AppHome,
+        key_material: &str,
+        target_file: Option<&Path>,
+        verify_db: bool,
+        sync_keychain: bool,
+    ) -> ZqlResult<MasterKeyAdoptReport> {
+        adopt_master_key_with_options(home, key_material, target_file, verify_db, sync_keychain)
+    }
+}
+
+/// 离线接管或迁移主密钥：
+/// 1. 校验密钥材料非空且不含换行/空字符；
+/// 2. 若 `verify_db == true` 且 `<home>/data/zql.db` 存在，以只读方式实测解密已有凭据密文，失败时中止写入；
+/// 3. 以 `0600` 权限原子写入 `<home>/secrets/zql-master.key`（或指定 `target_file`）；
+/// 4. 尽力同步至 OS Keychain（当未通过 `ZQL_DISABLE_KEYCHAIN` 禁用时）。
+pub fn adopt_master_key(
+    home: &AppHome,
+    key_material: &str,
+    target_file: Option<&Path>,
+    verify_db: bool,
+) -> ZqlResult<MasterKeyAdoptReport> {
+    adopt_master_key_with_options(
+        home,
+        key_material,
+        target_file,
+        verify_db,
+        !keychain_disabled_in_env(),
+    )
+}
+
+/// 与 [`adopt_master_key`] 相同，显式指定是否尝试同步 OS Keychain。
+pub fn adopt_master_key_with_options(
+    home: &AppHome,
+    key_material: &str,
+    target_file: Option<&Path>,
+    verify_db: bool,
+    sync_keychain: bool,
+) -> ZqlResult<MasterKeyAdoptReport> {
+    let trimmed = key_material.trim();
+    if trimmed.is_empty() {
+        return Err(ZqlError::bad_request("主密钥材料不能为空。"));
+    }
+    if trimmed.contains(['\0', '\r', '\n']) {
+        return Err(ZqlError::bad_request(
+            "主密钥材料不能包含换行符或空字符。",
+        ));
+    }
+
+    let crypto = CryptoService::new(trimmed);
+    let key_fingerprint = CryptoService::sha256_hex(crypto.key_bytes())[..16].to_string();
+
+    let db_path = home.db_path();
+    let db_exists = db_path.is_file();
+    let mut db_verified = false;
+    let mut verified_secrets_count = 0usize;
+
+    if verify_db && db_exists {
+        let conn = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| {
+            ZqlError::new(
+                500,
+                ErrorCode::InternalError,
+                format!("无法只读打开本地数据库 {} 进行主密钥校验：{e}", db_path.display()),
+            )
+        })?;
+        verified_secrets_count = crate::db::verify_stored_secrets_count(&conn, &crypto).map_err(|e| {
+            ZqlError::bad_request(format!(
+                "提供的主密钥无法解密本地数据库中的已有密文，已中止接管以防凭据不可读：{}",
+                e.message
+            ))
+        })?;
+        db_verified = true;
+    }
+
+    let target_path = target_file
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.master_key_path());
+    let replaced_existing_file = target_path.exists();
+    write_secret_file(&target_path, trimmed)?;
+
+    let (keychain_synced, keychain_warning) = if sync_keychain {
+        match keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT) {
+            Ok(entry) => match entry.set_password(trimmed) {
+                Ok(()) => (true, None),
+                Err(e) => (
+                    false,
+                    Some(format!("OS Keychain 同步失败（密钥文件已写入）：{e}")),
+                ),
+            },
+            Err(e) => (
+                false,
+                Some(format!("OS Keychain 不可用（密钥文件已写入）：{e}")),
+            ),
+        }
+    } else {
+        (false, None)
+    };
+
+    Ok(MasterKeyAdoptReport {
+        target_path,
+        key_fingerprint,
+        db_exists,
+        db_verified,
+        verified_secrets_count,
+        keychain_synced,
+        keychain_warning,
+        replaced_existing_file,
+    })
+}
+
+fn keychain_disabled_in_env() -> bool {
+    std::env::var(DISABLE_KEYCHAIN_ENV_VAR)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
 /// Encrypted configuration archive (`zql-config-archive` v1) using PBKDF2-HMAC-SHA256 + AES-256-GCM with header AAD.
@@ -387,26 +536,49 @@ fn read_trimmed_file(path: &Path) -> ZqlResult<Option<String>> {
 }
 
 fn write_secret_file(path: &Path, content: &str) -> ZqlResult<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            ZqlError::new(
-                500,
-                ErrorCode::InternalError,
-                format!("Failed to create {}: {e}", parent.display()),
-            )
-        })?;
-    }
-    std::fs::write(path, content).map_err(|e| {
+    let parent = path.parent().ok_or_else(|| {
+        ZqlError::bad_request(format!("密钥文件路径缺少父目录：{}", path.display()))
+    })?;
+    std::fs::create_dir_all(parent).map_err(|e| {
         ZqlError::new(
             500,
             ErrorCode::InternalError,
-            format!("Failed to write {}: {e}", path.display()),
+            format!("Failed to create {}: {e}", parent.display()),
         )
     })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("zql-master.key");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", uuid::Uuid::new_v4()));
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ZqlError::new(
+            500,
+            ErrorCode::InternalError,
+            format!("Failed to atomically write {}: {e}", path.display()),
+        ));
     }
     Ok(())
 }

@@ -113,6 +113,14 @@ pub struct AuditChainVerification {
     pub message: String,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditCsvExport {
+    pub csv_bytes: Vec<u8>,
+    pub row_count: usize,
+    pub capped: bool,
+}
+
 pub(crate) fn append_audit_log_in_tx(
     tx: &Transaction<'_>,
     event: &NewAuditEvent,
@@ -199,6 +207,15 @@ pub(crate) fn append_audit_log_in_tx(
 }
 
 impl Store {
+    pub(crate) fn dispatch_audit_alert(&self, entry: &AuditLogEntry) {
+        if let Some(settings) = self.alerts.get()
+            && let Some(service) = settings.service.as_ref()
+            && settings.status.actions.contains(&entry.action)
+        {
+            service.try_enqueue(entry.clone());
+        }
+    }
+
     /// Atomically append an audit event, linking `prev_hash` to `audit_chain_state.anchor_hash`.
     pub fn append_audit_log(&self, event: &NewAuditEvent) -> ZqlResult<AuditLogEntry> {
         let mut conn = self.lock_conn()?;
@@ -206,17 +223,22 @@ impl Store {
         let entry = append_audit_log_in_tx(&tx, event)?;
         tx.commit().map_err(sqlite_err)?;
         drop(conn);
-        if let Some(settings) = self.alerts.get()
-            && let Some(service) = settings.service.as_ref()
-            && settings.status.actions.contains(&entry.action)
-        {
-            service.try_enqueue(entry.clone());
-        }
+        self.dispatch_audit_alert(&entry);
         Ok(entry)
     }
 
     /// Verify the entire audit log SHA-256 hash chain from oldest to newest and against `audit_chain_state`.
     pub fn verify_audit_chain(&self) -> ZqlResult<AuditChainVerification> {
+        self.verify_audit_chain_from(None)
+    }
+
+    /// Verify the audit log SHA-256 hash chain starting from `from_id` (inclusive).
+    /// When `from_id` is `Some(id)`, the immediately preceding row (`id < from_id`) seeds the
+    /// expected `prev_hash` so incremental verification validates linkage and tail anchor integrity.
+    pub fn verify_audit_chain_from(
+        &self,
+        from_id: Option<i64>,
+    ) -> ZqlResult<AuditChainVerification> {
         let conn = self.lock_conn()?;
         let anchor_hash: Option<String> = conn
             .query_row(
@@ -227,17 +249,61 @@ impl Store {
             .optional()
             .map_err(sqlite_err)?;
 
+        let mut expected_prev: Option<String> = None;
+        let mut checked_count = 0usize;
+        let mut unchained_count = 0usize;
+        let mut seen_chained = false;
+
+        if let Some(start_id) = from_id {
+            let predecessor: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT event_hash FROM audit_log WHERE id < ?1 ORDER BY id DESC LIMIT 1",
+                    params![start_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            if let Some(prev_event_hash) = predecessor {
+                if let Some(h) = prev_event_hash {
+                    seen_chained = true;
+                    expected_prev = Some(h);
+                } else {
+                    let prior_chained: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(1) FROM audit_log WHERE id < ?1 AND event_hash IS NOT NULL",
+                            params![start_id],
+                            |r| r.get(0),
+                        )
+                        .map_err(sqlite_err)?;
+                    if prior_chained > 0 {
+                        return Ok(AuditChainVerification {
+                            status: AuditChainStatus::Invalid,
+                            checked_count: 0,
+                            unchained_count: 1,
+                            first_invalid_id: Some(start_id),
+                            anchor_hash,
+                            message: format!(
+                                "Audit row preceding #{start_id} is missing event_hash after chained rows"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
         let mut stmt = conn
             .prepare(
                 "SELECT id, actor, action, connection_id, target, detail,
                         remote_address, forwarded_for, user_agent, request_id,
                         prev_hash, event_hash, created_at_ms
-                 FROM audit_log ORDER BY id ASC",
+                 FROM audit_log
+                 WHERE (?1 IS NULL OR id >= ?1)
+                 ORDER BY id ASC",
             )
             .map_err(sqlite_err)?;
 
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(params![from_id], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
@@ -255,11 +321,6 @@ impl Store {
                 ))
             })
             .map_err(sqlite_err)?;
-
-        let mut expected_prev: Option<String> = None;
-        let mut checked_count = 0usize;
-        let mut unchained_count = 0usize;
-        let mut seen_chained = false;
 
         for row in rows {
             let (
@@ -418,7 +479,7 @@ impl Store {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| format!("%{s}%"));
+            .map(crate::sql_dev::escape_like_pattern);
 
         let mut stmt = conn
             .prepare(
@@ -431,7 +492,7 @@ impl Store {
                    AND (?3 IS NULL OR connection_id = ?3)
                    AND (?4 IS NULL OR created_at_ms >= ?4)
                    AND (?5 IS NULL OR created_at_ms <= ?5)
-                   AND (?6 IS NULL OR COALESCE(target, '') LIKE ?6 OR COALESCE(detail, '') LIKE ?6 OR action LIKE ?6)
+                   AND (?6 IS NULL OR COALESCE(target, '') LIKE ?6 ESCAPE '\\' OR COALESCE(detail, '') LIKE ?6 ESCAPE '\\' OR action LIKE ?6 ESCAPE '\\')
                  ORDER BY id DESC
                  LIMIT ?7 OFFSET ?8",
             )
@@ -472,40 +533,74 @@ impl Store {
 
     pub fn export_audit_logs_csv(&self, query: &AuditLogQuery) -> ZqlResult<String> {
         let entries = self.query_audit_logs_capped(query, 10_000, 10_000)?;
-        let mut out = String::from(
-            "id,createdAt,actor,action,connectionId,target,detail,remoteAddress,requestId,eventHash\n",
-        );
-        for e in entries {
-            let conn_id = e.connection_id.map(|v| v.to_string()).unwrap_or_default();
-            let fields = [
-                e.id.to_string(),
-                e.created_at,
-                e.actor,
-                e.action,
-                conn_id,
-                e.target.unwrap_or_default(),
-                e.detail.unwrap_or_default(),
-                e.remote_address.unwrap_or_default(),
-                e.request_id.unwrap_or_default(),
-                e.event_hash.unwrap_or_default(),
-            ];
-            for (idx, field) in fields.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                out.push_str(&csv_escape(field));
-            }
-            out.push('\n');
+        Ok(render_audit_csv(&entries, false))
+    }
+
+    /// 导出带 UTF-8 BOM (`\u{FEFF}`) 与防 Excel 公式注入转义的审计 CSV 字节流，并返回行数与截断标记。
+    pub fn export_audit_csv(&self, query: &AuditLogQuery) -> ZqlResult<AuditCsvExport> {
+        const MAX_EXPORT_ROWS: usize = 10_000;
+        let effective_limit = query.limit.unwrap_or(MAX_EXPORT_ROWS).min(MAX_EXPORT_ROWS);
+        let mut probe_query = query.clone();
+        probe_query.limit = Some(effective_limit + 1);
+        let mut entries =
+            self.query_audit_logs_capped(&probe_query, MAX_EXPORT_ROWS + 1, MAX_EXPORT_ROWS + 1)?;
+        let capped = entries.len() > effective_limit;
+        if capped {
+            entries.truncate(effective_limit);
         }
-        Ok(out)
+        let row_count = entries.len();
+        let csv = render_audit_csv(&entries, true);
+        Ok(AuditCsvExport {
+            csv_bytes: csv.into_bytes(),
+            row_count,
+            capped,
+        })
     }
 }
 
+fn render_audit_csv(entries: &[AuditLogEntry], with_utf8_bom: bool) -> String {
+    let mut out = String::new();
+    if with_utf8_bom {
+        out.push('\u{FEFF}');
+    }
+    out.push_str(
+        "id,createdAt,actor,action,connectionId,target,detail,remoteAddress,requestId,eventHash\n",
+    );
+    for e in entries {
+        let conn_id = e.connection_id.map(|v| v.to_string()).unwrap_or_default();
+        let fields = [
+            e.id.to_string(),
+            e.created_at.clone(),
+            e.actor.clone(),
+            e.action.clone(),
+            conn_id,
+            e.target.clone().unwrap_or_default(),
+            e.detail.clone().unwrap_or_default(),
+            e.remote_address.clone().unwrap_or_default(),
+            e.request_id.clone().unwrap_or_default(),
+            e.event_hash.clone().unwrap_or_default(),
+        ];
+        for (idx, field) in fields.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str(&csv_escape(field));
+        }
+        out.push('\n');
+    }
+    out
+}
+
 fn csv_escape(s: &str) -> String {
-    if s.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
+    let guarded = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        std::borrow::Cow::Owned(format!("'{s}"))
     } else {
-        s.to_string()
+        std::borrow::Cow::Borrowed(s)
+    };
+    if guarded.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", guarded.replace('"', "\"\""))
+    } else {
+        guarded.into_owned()
     }
 }
 
@@ -807,15 +902,32 @@ impl AuditWebhookService {
         self.try_enqueue_at(entry, Instant::now())
     }
 
+    /// Compute the per-event cooldown bucket key:
+    /// - `AUTH_LOGIN_FAILED`: bucket by `remote_address` (fallback `actor`)
+    /// - Events with `connection_id`: bucket by `connection_id`
+    /// - Other events without `connection_id`: bucket by `target`
+    pub fn cooldown_key(entry: &AuditLogEntry) -> String {
+        if entry.action == "AUTH_LOGIN_FAILED" {
+            let bucket = entry
+                .remote_address
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| entry.actor.trim());
+            return format!("{}:auth:{bucket}", entry.action);
+        }
+        if let Some(conn_id) = entry.connection_id {
+            return format!("{}:conn:{conn_id}", entry.action);
+        }
+        let target = entry.target.as_deref().map(str::trim).unwrap_or("");
+        format!("{}:target:{target}", entry.action)
+    }
+
     pub fn try_enqueue_at(&self, entry: AuditLogEntry, now: Instant) -> bool {
         if !self.enabled {
             return false;
         }
-        let key = format!(
-            "{}:{}",
-            entry.action,
-            entry.connection_id.map(|c| c.to_string()).unwrap_or_default()
-        );
+        let key = Self::cooldown_key(&entry);
         let Ok(mut state) = self.limiter.lock() else {
             return false;
         };
@@ -1000,15 +1112,31 @@ pub(crate) struct AlertSettings {
     status: AlertStatus,
     service: Option<AuditWebhookService>,
 }
+pub fn parse_alert_actions(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 impl Store {
     pub fn configure_alerts_from_env(&self) {
-        let var = |key: &str| {
+        self.configure_alerts_from_lookup(|key| {
             std::env::var(format!("ZQL_AUDIT_ALERT_{key}"))
                 .or_else(|_| std::env::var(format!("APP_AUDIT_ALERT_{key}")))
                 .unwrap_or_default()
-        };
+        });
+    }
+
+    pub(crate) fn configure_alerts_from_lookup(&self, var: impl Fn(&str) -> String) {
         let enabled = matches!(var("ENABLED").to_ascii_lowercase().as_str(), "true" | "1");
         let secret = var("SIGNING_SECRET");
+        let parsed_actions = parse_alert_actions(&var("ACTIONS"));
+        let actions = (!parsed_actions.is_empty()).then_some(parsed_actions);
         let config = AuditWebhookConfig {
             url: var("WEBHOOK_URL").trim().into(),
             hmac_secret: (!secret.trim().is_empty()).then_some(secret),
@@ -1022,30 +1150,56 @@ impl Store {
                 .unwrap_or(60)
                 .clamp(1, 2000),
         };
-        self.configure_alerts(enabled, config);
+        self.configure_alerts_with_private_policy(
+            enabled,
+            config,
+            actions,
+            allow_private_webhook_from_env(),
+        );
     }
 
     pub fn configure_alerts(&self, enabled: bool, config: AuditWebhookConfig) {
         self.configure_alerts_with_private_policy(
             enabled,
             config,
+            None,
+            allow_private_webhook_from_env(),
+        );
+    }
+
+    pub fn configure_alerts_with_actions(
+        &self,
+        enabled: bool,
+        config: AuditWebhookConfig,
+        actions: Option<Vec<String>>,
+    ) {
+        self.configure_alerts_with_private_policy(
+            enabled,
+            config,
+            actions,
             allow_private_webhook_from_env(),
         );
     }
 
     /// Configure audit alerts allowing private/loopback webhook endpoints (for controlled local tests).
     pub fn configure_alerts_allow_private(&self, enabled: bool, config: AuditWebhookConfig) {
-        self.configure_alerts_with_private_policy(enabled, config, true);
+        self.configure_alerts_with_private_policy(enabled, config, None, true);
     }
 
     fn configure_alerts_with_private_policy(
         &self,
         enabled: bool,
         config: AuditWebhookConfig,
+        actions: Option<Vec<String>>,
         allow_private: bool,
     ) {
         self.alerts.get_or_init(|| {
             let mut status = Self::default_alert_status();
+            if let Some(custom_actions) = actions
+                && !custom_actions.is_empty()
+            {
+                status.actions = custom_actions;
+            }
             status.webhook_configured = !config.url.trim().is_empty();
             status.signed = config
                 .hmac_secret
