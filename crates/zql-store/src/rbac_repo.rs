@@ -1,3 +1,4 @@
+pub mod admin;
 use crate::{
     crypto::{CryptoService, hex_encode},
     db::{Store, int_to_bool, sqlite_err},
@@ -653,8 +654,7 @@ impl Store {
             return Ok(None);
         }
         if let Some(exp) = token.expires_at.as_deref()
-            && let Ok(exp_dt) = DateTime::parse_from_rfc3339(exp)
-            && exp_dt.with_timezone(&Utc) <= Utc::now()
+            && DateTime::parse_from_rfc3339(exp).map_or(true, |d| d <= Utc::now())
         {
             return Ok(None);
         }

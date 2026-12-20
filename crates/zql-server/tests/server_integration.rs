@@ -2484,3 +2484,218 @@ async fn backup_history_remote_materialization_and_restore() {
     server.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn admin_policy_group_token_and_disabled_user() {
+    init_tls();
+    let (home, dir) = temp_home("policy");
+    let store = Arc::new(
+        Store::open_with_crypto(home, Arc::new(zql_store::CryptoService::new("auth-test")))
+            .unwrap(),
+    );
+    let admin = store
+        .create_local_user("rootadmin", "Admin", "AdminPass#2026", "ADMIN")
+        .unwrap();
+    let conn = store
+        .create_connection(&ConnectionRequest {
+            name: "policy".into(),
+            db_type: DbType::Sqlite,
+            jdbc_url: temp_sqlite_url(&dir, "data"),
+            username: String::new(),
+            password: None,
+            environment: Environment::Dev,
+            readonly: false,
+            group_name: None,
+            tags: None,
+            default_schema: None,
+            init_sql: None,
+            description: None,
+            ssh: None,
+        })
+        .unwrap();
+    let other = store.clone_connection(conn.id, Some("other")).unwrap();
+    let handle = ZqlServer::start_with_config(
+        AppServices::from_store(store.clone()),
+        ephemeral_loopback(),
+        ZqlServerConfig {
+            mode: ServerMode::Web,
+            auth_mode: AuthMode::Local,
+            write_cli_endpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    let base = handle.base_url();
+    async fn login(base: &str, name: &str, pass: &str) -> Client {
+        let response = Client::new()
+            .post(format!("{base}/api/auth/login"))
+            .json(&json!({"username":name,"password":pass}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "cookie",
+            response.headers()["set-cookie"]
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap(),
+        );
+        let payload = response.json::<Value>().await.unwrap();
+        headers.insert(
+            "x-csrf-token",
+            payload["csrfToken"].as_str().unwrap().parse().unwrap(),
+        );
+        Client::builder().default_headers(headers).build().unwrap()
+    }
+    let root = login(base, "rootadmin", "AdminPass#2026").await;
+    let users = format!("{base}/api/admin/users");
+    assert_eq!(
+        root.delete(format!("{users}/{}", admin.id))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let mut spec = json!({"username":"employee","displayName":"Employee","role":"OPERATOR","enabled":true,"password":"ExamplePass#123"});
+    let user = root
+        .post(&users)
+        .json(&spec)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let uid = user["id"].as_i64().unwrap();
+    let op = login(base, "employee", "ExamplePass#123").await;
+    let group_url = format!("{base}/api/admin/access/groups");
+    let group: Value = root
+        .post(&group_url)
+        .json(&json!({"name":"Analysts","memberUserIds":[uid]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let policy_url = format!("{base}/api/admin/access/connections/{}", conn.id);
+    let mut policy = json!({"accessMode":"RESTRICTED","grants":[{"granteeType":"GROUP","granteeId":group["id"],"permissions":["QUERY","VIEW_METADATA"]}]});
+    root.put(&policy_url)
+        .json(&policy)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    policy["grants"][0]["granteeId"] = json!(-1);
+    assert_eq!(
+        root.put(&policy_url)
+            .json(&policy)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let rights: Value = op
+        .get(format!(
+            "{base}/api/access/me?connectionIds={},{}",
+            conn.id, other.id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        rights[conn.id.to_string()],
+        json!(["VIEW_METADATA", "QUERY"])
+    );
+    let sql = format!("{base}/api/sql/execute");
+    assert_eq!(
+        op.post(&sql)
+            .json(&json!({"connectionId":conn.id,"sql":"CREATE TABLE secret(id INT)"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let tokens = format!("{base}/api/auth/tokens");
+    let mut token = json!({"name":"selected","connectionScope":"SELECTED","connectionIds":[],"expiresInDays":1});
+    assert_eq!(
+        op.post(&tokens).json(&token).send().await.unwrap().status(),
+        400
+    );
+    token["connectionIds"] = json!([conn.id, other.id]);
+    let created: Value = op
+        .post(&tokens)
+        .json(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["tokenInfo"]["id"].as_str().unwrap();
+    let key = created["token"].as_str().unwrap();
+    let request = |cid| {
+        Client::new()
+            .get(format!("{base}/api/metadata/{cid}"))
+            .bearer_auth(key)
+    };
+    assert_eq!(request(other.id).send().await.unwrap().status(), 200);
+    op.put(format!("{tokens}/{id}/connections"))
+        .json(&json!({"connectionScope":"SELECTED","connectionIds":[conn.id]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(request(other.id).send().await.unwrap().status(), 403);
+    assert_eq!(request(conn.id).send().await.unwrap().status(), 200);
+    root.delete(format!("{group_url}/{}", group["id"]))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(request(conn.id).send().await.unwrap().status(), 403);
+    spec["enabled"] = json!(false);
+    spec["password"] = Value::Null;
+    root.put(format!("{users}/{uid}"))
+        .json(&spec)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(request(conn.id).send().await.unwrap().status(), 401);
+    assert_eq!(
+        op.get(format!("{base}/api/connections"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}

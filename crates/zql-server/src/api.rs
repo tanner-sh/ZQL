@@ -4,6 +4,8 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+mod access;
+use access::*;
 mod backups;
 use backups::*;
 mod mcp_admin;
@@ -66,7 +68,17 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/auth/tokens", get(list_my_tokens).post(create_my_token))
         .route("/api/tokens/{id}", delete(revoke_my_token))
         .route("/api/auth/tokens/{id}", delete(revoke_my_token))
-        .route("/api/admin/users", get(list_admin_users))
+        .route("/api/admin/users", get(list_admin_users).post(create_user))
+        .route("/api/admin/users/{id}", delete(delete_user).put(update_user))
+        .route("/api/admin/access/groups", get(groups).post(create_group))
+        .route("/api/admin/access/groups/{id}", delete(delete_group).put(update_group))
+        .route("/api/admin/access/templates", get(templates))
+        .route("/api/admin/access/connections/{id}", get(policy).put(save_policy))
+        .route("/api/access/me", get(my_permissions))
+        .route("/api/admin/tokens", get(admin_tokens))
+        .route("/api/admin/tokens/{id}", delete(admin_revoke_token))
+        .route("/api/auth/tokens/connections", get(token_connections))
+        .route("/api/auth/tokens/{id}/connections", axum::routing::put(change_token_scope))
         .route("/api/mcp/config", get(mcp_config).put(update_mcp_config))
         .route("/api/mcp/status", axum::routing::put(mcp_status))
         .route("/api/mcp/agents", post(create_agent))
@@ -428,7 +440,7 @@ async fn list_my_tokens(
         return Ok(Json(json!([])));
     };
     let tokens = state.services.store.list_user_access_tokens(user.id)?;
-    Ok(Json(serde_json::to_value(tokens).unwrap_or_else(|_| json!([]))))
+    Ok(Json(json!(tokens.iter().map(|t| token_view(&user,t)).collect::<Vec<_>>())))
 }
 
 #[derive(Deserialize)]
@@ -438,11 +450,14 @@ struct CreateTokenBody {
     #[serde(default)]
     connection_ids: Vec<i64>,
     expires_at: Option<String>,
+    expires_in_days: Option<i64>,
+    connection_scope: Option<String>,
 }
 
 async fn create_my_token(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     Json(body): Json<CreateTokenBody>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
@@ -454,19 +469,24 @@ async fn create_my_token(
             "Desktop 免认证模式下无需创建个人访问令牌。",
         )
     })?;
-    let scope = if body.connection_ids.is_empty() {
-        "ALL"
-    } else {
-        "SELECTED"
+    let scope = body.connection_scope.unwrap_or_else(|| if body.connection_ids.is_empty() { "ALL" } else { "SELECTED" }.into()).to_ascii_uppercase();
+    validate_scope(&state,&user,&scope,&body.connection_ids)?;
+    let expires = match (body.expires_in_days,body.expires_at) {
+        (Some(days @ 1..=365),None) => Some((Utc::now()+chrono::Duration::days(days)).to_rfc3339()),
+        (None,Some(s)) if chrono::DateTime::parse_from_rfc3339(&s).is_ok_and(|v|v>Utc::now())=>Some(s),
+        (None,None)=>None,
+        _=>return Err(ZqlError::bad_request("令牌有效期应为未来时间或 1 至 365 天。").into()),
     };
+    if body.name.trim().is_empty() || body.name.chars().count()>120 {
+        return Err(ZqlError::bad_request("令牌名称无效。").into());
+    }
     let created = state.services.store.create_access_token(
-        user.id,
-        &body.name,
-        scope,
-        &body.connection_ids,
-        body.expires_at.as_deref(),
+        user.id, &body.name, &scope, &body.connection_ids, expires.as_deref(),
     )?;
-    Ok(Json(serde_json::to_value(created).unwrap_or_else(|_| json!({}))))
+    if uri.path()=="/api/auth/tokens" {
+        return Ok(Json(json!({"tokenInfo":token_view(&user,&created.token),"token":created.plaintext})));
+    }
+    Ok(Json(json!(created)))
 }
 
 async fn revoke_my_token(
