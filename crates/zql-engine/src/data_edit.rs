@@ -1,12 +1,13 @@
 use crate::drivers::uses_postgres_wire_protocol;
 use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
-use crate::sql::classify_sql_batch;
+use crate::sql::{classify_sql_batch, sanitize_error_for_history};
 use zql_core::codec::{CursorDirection, RowLocatorCodec, RowLocatorPayload, TableCursorCodec, TableCursorPayload};
-use zql_core::sql_export::{export_result, ExportOptions};
+use zql_core::sql_export::{export_result_with_dialect, ExportOptions};
 use zql_core::{
-    CellValue, DbType, ErrorCode, ExecutionGuard, ExportFormat, ZqlError, ZqlResult,
-    ResultColumn, SortDirection, StatementKind, TablePage, TableQuery, TableSortRule,
+    CellValue, ColumnInfo, DataEditConflictDetail, DbType, ErrorCode, ExecutionGuard, ExportFormat,
+    FilterLogic, FilterOperator, ResultColumn, SortDirection, StatementKind, TablePage, TableQuery,
+    TableSortRule, ZqlError, ZqlResult,
 };
 use zql_dialects::{DialectRegistry, SqlResultPushdown};
 use zql_store::{NewAuditEvent, Store};
@@ -15,6 +16,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
+
+pub const MAX_DATA_COMMIT_CHANGES: usize = 1000;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
@@ -206,12 +209,17 @@ impl DataEditService {
             }
             base_sql.push_str(&format!(" WHERE {}", alternatives.join(" OR ")));
         }
-        let pushed = SqlResultPushdown::wrap_with_offset(
-            dialect.as_ref(), &base_sql, &effective_query, numbered, bind_vals.len(),
+        let (pushed_sql, typed_binds) = build_typed_table_pushdown(
+            dialect.as_ref(),
+            &base_sql,
+            &effective_query,
+            &detail.columns,
+            numbered,
+            bind_vals.len(),
         )?;
-        bind_vals.extend(pushed.bind_values.into_iter().map(CellValue::String));
+        bind_vals.extend(typed_binds);
         let sql_offset = if seek.is_some() { 0 } else { effective_offset };
-        let paged_sql = dialect.page_query(&pushed.sql, page_size + 1, sql_offset);
+        let paged_sql = dialect.page_query(&pushed_sql, page_size + 1, sql_offset);
 
         let started = Instant::now();
         let pooled = self.pools.borrow(profile.id).await?;
@@ -353,6 +361,12 @@ impl DataEditService {
     /// Generate human-readable preview SQL for staged inserts, updates, and deletes.
     pub async fn preview_changes(&self, batch: &DataChangeBatch) -> ZqlResult<DataPreviewResponse> {
         let profile = self.store.get_connection(batch.connection_id)?;
+        let detail = self
+            .metadata
+            .object_detail(profile.id, batch.schema_name.as_deref(), &batch.table_name)
+            .await?;
+        validate_change_batch(batch, &detail.columns)?;
+
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let qualified = dialect.qualified_name(batch.schema_name.as_deref(), &batch.table_name);
         let hmac_key = self.store.crypto().key_bytes();
@@ -477,6 +491,12 @@ impl DataEditService {
             true,
         )?;
 
+        let detail = self
+            .metadata
+            .object_detail(profile.id, batch.schema_name.as_deref(), &batch.table_name)
+            .await?;
+        validate_change_batch(batch, &detail.columns)?;
+
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let qualified = dialect.qualified_name(batch.schema_name.as_deref(), &batch.table_name);
         let hmac_key = self.store.crypto().key_bytes();
@@ -516,7 +536,7 @@ impl DataEditService {
                 inserted += 1;
             }
 
-            for upd in &batch.updates {
+            for (upd_idx, upd) in batch.updates.iter().enumerate() {
                 if upd.updates.is_empty() {
                     continue;
                 }
@@ -558,17 +578,26 @@ impl DataEditService {
                     .execute_update(&sql, &binds, 30, CancellationToken::new())
                     .await?;
                 if affected != 1 {
+                    let change_index = batch.inserts.len() + upd_idx;
+                    let detail = DataEditConflictDetail {
+                        change_index: Some(change_index),
+                        key_token: Some(upd.row_locator.clone()),
+                        operation: Some("UPDATE".into()),
+                        affected_rows: Some(affected.max(0) as u64),
+                    };
                     return Err(ZqlError::conflict(
                         ErrorCode::DataEditConflict,
                         format!(
                             "更新冲突：目标行已被其他会话修改或删除（影响行数 {affected}），请刷新后重试。"
                         ),
-                    ));
+                    )
+                    .with_conflict_target(Some(change_index), Some(upd.row_locator.clone()))
+                    .with_data_edit_conflict(&detail));
                 }
                 updated += 1;
             }
 
-            for del in &batch.deletes {
+            for (del_idx, del) in batch.deletes.iter().enumerate() {
                 let loc = self.verify_locator(batch, &del.row_locator, hmac_key)?;
                 let mut binds = Vec::new();
                 let mut where_parts = Vec::new();
@@ -592,10 +621,19 @@ impl DataEditService {
                     .execute_update(&sql, &binds, 30, CancellationToken::new())
                     .await?;
                 if affected != 1 {
+                    let change_index = batch.inserts.len() + batch.updates.len() + del_idx;
+                    let detail = DataEditConflictDetail {
+                        change_index: Some(change_index),
+                        key_token: Some(del.row_locator.clone()),
+                        operation: Some("DELETE".into()),
+                        affected_rows: Some(affected.max(0) as u64),
+                    };
                     return Err(ZqlError::conflict(
                         ErrorCode::DataEditConflict,
                         "删除冲突：目标行已不存在或已被修改。",
-                    ));
+                    )
+                    .with_conflict_target(Some(change_index), Some(del.row_locator.clone()))
+                    .with_data_edit_conflict(&detail));
                 }
                 deleted += 1;
             }
@@ -634,24 +672,41 @@ impl DataEditService {
         let profile = self.store.get_connection(req.connection_id)?;
         ExecutionGuard::check_production(&profile, req.production_confirmation.as_deref())?;
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let detail = self
+            .metadata
+            .object_detail(profile.id, req.schema_name.as_deref(), &req.table_name)
+            .await?;
+
+        let mut effective_query = req.query.clone();
+        if effective_query.sorts.is_empty() && !detail.primary_keys.is_empty() {
+            effective_query
+                .sorts
+                .extend(detail.primary_keys.iter().map(|pk| TableSortRule {
+                    column: pk.clone(),
+                    direction: SortDirection::Asc,
+                }));
+        }
+
         let qualified = dialect.qualified_name(req.schema_name.as_deref(), &req.table_name);
         let base_sql = format!("SELECT * FROM {qualified}");
         let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
-        let pushed = SqlResultPushdown::wrap(dialect.as_ref(), &base_sql, &req.query, numbered)?;
-        let binds: Vec<CellValue> = pushed
-            .bind_values
-            .into_iter()
-            .map(CellValue::String)
-            .collect();
+        let (pushed_sql, binds) = build_typed_table_pushdown(
+            dialect.as_ref(),
+            &base_sql,
+            &effective_query,
+            &detail.columns,
+            numbered,
+            0,
+        )?;
         let max_rows = req.max_rows.unwrap_or(10_000).clamp(1, 100_000);
 
         let pooled = self.pools.borrow(profile.id).await?;
         let raw = pooled
             .session()
-            .execute_query(&pushed.sql, &binds, max_rows, 120, CancellationToken::new())
+            .execute_query(&pushed_sql, &binds, max_rows, 120, CancellationToken::new())
             .await?;
 
-        let bytes = export_result(
+        let bytes = export_result_with_dialect(
             req.format,
             &raw.columns,
             &raw.rows,
@@ -660,6 +715,7 @@ impl DataEditService {
                 target_table: Some(qualified),
                 sheet_name: Some(req.table_name.clone()),
             },
+            Some(profile.db_type),
         )?;
 
         let actor = req.actor.as_deref().unwrap_or("desktop");
@@ -708,11 +764,15 @@ impl DataEditService {
         }
         ExecutionGuard::check_production(&profile, req.production_confirmation.as_deref())?;
 
-        let bound = params.map(|p| zql_dialects::SqlParameters::bind(
-            sql_trimmed, p, profile.db_type == DbType::PostgreSql,
-        )).transpose()?;
+        let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
+        let bound = params
+            .map(|p| zql_dialects::SqlParameters::bind(sql_trimmed, p, numbered))
+            .transpose()?;
         let (sql, values) = bound.as_ref().map_or((sql_trimmed, &[][..]), |b| (b.sql.as_str(), b.values.as_slice()));
         let max_rows = req.max_rows.unwrap_or(10_000).clamp(1, 100_000);
+        let actor = req.actor.as_deref().unwrap_or("desktop");
+        let started = Instant::now();
+
         let pooled = self.pools.borrow(profile.id).await?;
         let orig_ns = pooled.session().current_namespace().await.ok().flatten();
         if let Some(ns) = req.schema_name.as_deref().filter(|s| !s.is_empty()) {
@@ -725,10 +785,25 @@ impl DataEditService {
         if let Some(ns) = orig_ns.as_deref() {
             let _ = pooled.session().activate_namespace(ns).await;
         }
-        let raw = raw_res?;
+        let raw = match raw_res {
+            Ok(r) => r,
+            Err(err) => {
+                let sanitized = sanitize_error_for_history(&err.message, params);
+                let _ = self.store.insert_sql_history(
+                    profile.id,
+                    sql_trimmed,
+                    "Query",
+                    "FAILED",
+                    started.elapsed().as_millis() as i64,
+                    Some(&sanitized),
+                    actor,
+                );
+                return Err(err);
+            }
+        };
 
         let cols: Vec<ResultColumn> = raw.columns;
-        let bytes = export_result(
+        let bytes = export_result_with_dialect(
             req.format,
             &cols,
             &raw.rows,
@@ -737,9 +812,9 @@ impl DataEditService {
                 target_table: req.target_table.clone(),
                 sheet_name: Some("QueryResult".into()),
             },
+            Some(profile.db_type),
         )?;
 
-        let actor = req.actor.as_deref().unwrap_or("desktop");
         let _ = self.store.append_audit_log(&NewAuditEvent {
             actor: actor.into(),
             action: "SQL_EXPORT".into(),
@@ -777,6 +852,442 @@ impl DataEditService {
         }
         Ok(loc)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColumnFilterKind {
+    Integer,
+    Float,
+    Decimal,
+    Boolean,
+    Date,
+    DateTime,
+    Text,
+    Unknown,
+}
+
+pub(crate) fn classify_column_filter_kind(type_name: &str) -> ColumnFilterKind {
+    let lower = type_name.trim().to_ascii_lowercase();
+    let base = lower
+        .split(['(', ' '])
+        .next()
+        .unwrap_or("")
+        .trim();
+    match base {
+        "int" | "integer" | "bigint" | "smallint" | "tinyint" | "mediumint" | "int2" | "int4"
+        | "int8" | "serial" | "bigserial" | "smallserial" | "uint8" | "uint16" | "uint32"
+        | "uint64" | "int16" | "int32" | "int64" | "year" => ColumnFilterKind::Integer,
+        "float" | "double" | "real" | "float4" | "float8" | "float32" | "float64"
+        | "binary_float" | "binary_double" => ColumnFilterKind::Float,
+        "decimal" | "numeric" | "dec" | "money" | "smallmoney" => ColumnFilterKind::Decimal,
+        "number" => {
+            // Oracle NUMBER(p,0) is integer; NUMBER(p,s) or bare NUMBER is decimal
+            if let Some(inner) = lower.split_once('(').and_then(|(_, r)| r.split_once(')')).map(|(i, _)| i)
+                && let Some((_, scale)) = inner.split_once(',')
+                && scale.trim() == "0"
+            {
+                return ColumnFilterKind::Integer;
+            }
+            ColumnFilterKind::Decimal
+        }
+        "bool" | "boolean" => ColumnFilterKind::Boolean,
+        "bit" => {
+            if lower.contains("(1)") || lower == "bit" {
+                ColumnFilterKind::Boolean
+            } else {
+                ColumnFilterKind::Unknown
+            }
+        }
+        "date" => ColumnFilterKind::Date,
+        "timestamp" | "timestamptz" | "datetime" | "datetime2" | "smalldatetime"
+        | "datetimeoffset" | "time" | "timetz" => ColumnFilterKind::DateTime,
+        "char" | "varchar" | "varchar2" | "nvarchar" | "nvarchar2" | "nchar" | "text" | "clob"
+        | "nclob" | "tinytext" | "mediumtext" | "longtext" | "string" | "character" | "bpchar"
+        | "uuid" | "uniqueidentifier" | "enum" | "set" => ColumnFilterKind::Text,
+        _ => ColumnFilterKind::Unknown,
+    }
+}
+
+pub(crate) fn is_non_editable_binary_type(type_name: &str) -> bool {
+    let lower = type_name.trim().to_ascii_lowercase();
+    let base = lower.split(['(', ' ']).next().unwrap_or("").trim();
+    matches!(
+        base,
+        "blob"
+            | "tinyblob"
+            | "mediumblob"
+            | "longblob"
+            | "binary"
+            | "varbinary"
+            | "bytea"
+            | "raw"
+            | "image"
+            | "bfile"
+            | "rowversion"
+    ) || lower.starts_with("long raw")
+}
+
+fn validate_change_batch(batch: &DataChangeBatch, columns: &[ColumnInfo]) -> ZqlResult<()> {
+    let total_changes = batch.inserts.len() + batch.updates.len() + batch.deletes.len();
+    if total_changes > MAX_DATA_COMMIT_CHANGES {
+        return Err(ZqlError::bad_request(format!(
+            "单次提交变更总数（{total_changes}）超过上限 {MAX_DATA_COMMIT_CHANGES} 条，请分批提交。"
+        )));
+    }
+    if columns.is_empty() {
+        return Ok(());
+    }
+    let col_map: HashMap<String, &ColumnInfo> = columns
+        .iter()
+        .map(|c| (c.name.to_ascii_lowercase(), c))
+        .collect();
+
+    let check_col = |col_name: &str, val: &CellValue, op: &str| -> ZqlResult<()> {
+        let Some(meta) = col_map.get(&col_name.to_ascii_lowercase()) else {
+            return Err(ZqlError::bad_request(format!(
+                "{op}包含目标表不存在的列名「{col_name}」。"
+            )));
+        };
+        if is_non_editable_binary_type(&meta.type_name) && !val.is_null() {
+            return Err(ZqlError::bad_request(format!(
+                "列「{}」类型为 {}（二进制/BLOB 列），不支持行内直接编辑。",
+                meta.name, meta.type_name
+            )));
+        }
+        Ok(())
+    };
+
+    for ins in &batch.inserts {
+        for (col, val) in ins {
+            check_col(col, val, "新增行")?;
+        }
+    }
+    for upd in &batch.updates {
+        for (col, val) in &upd.updates {
+            check_col(col, val, "更新行")?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_typed_filter_value(
+    col_name: &str,
+    kind: ColumnFilterKind,
+    raw: &str,
+    numbered_pg: bool,
+) -> ZqlResult<Option<CellValue>> {
+    let trimmed = raw.trim();
+    match kind {
+        ColumnFilterKind::Integer => {
+            let n = trimmed.parse::<i64>().map_err(|_| {
+                ZqlError::bad_request(format!(
+                    "列「{col_name}」为整数类型，无法将筛选值「{raw}」解析为整数。"
+                ))
+            })?;
+            Ok(Some(CellValue::Int(n)))
+        }
+        ColumnFilterKind::Float => {
+            let f = trimmed.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| {
+                ZqlError::bad_request(format!(
+                    "列「{col_name}」为浮点类型，无法将筛选值「{raw}」解析为数值。"
+                ))
+            })?;
+            Ok(Some(CellValue::Float(f)))
+        }
+        ColumnFilterKind::Decimal => {
+            // Validate decimal syntax first
+            let parsed_f64 = trimmed.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| {
+                ZqlError::bad_request(format!(
+                    "列「{col_name}」为精确数值类型，无法将筛选值「{raw}」解析为有效数值。"
+                ))
+            })?;
+            if numbered_pg {
+                // PostgreSQL driver's `adapt_pg_param` encodes `CellValue::String` directly as exact `PgNumeric`
+                Ok(Some(CellValue::String(trimmed.to_string())))
+            } else if let Ok(n) = trimmed.parse::<i64>() {
+                Ok(Some(CellValue::Int(n)))
+            } else {
+                Ok(Some(CellValue::Float(parsed_f64)))
+            }
+        }
+        ColumnFilterKind::Boolean => match trimmed.to_ascii_lowercase().as_str() {
+            "true" | "t" | "1" | "yes" | "on" => Ok(Some(CellValue::Bool(true))),
+            "false" | "f" | "0" | "no" | "off" => Ok(Some(CellValue::Bool(false))),
+            _ => Err(ZqlError::bad_request(format!(
+                "列「{col_name}」为布尔类型，无法将筛选值「{raw}」解析为布尔值（支持 true/false/1/0）。"
+            ))),
+        },
+        ColumnFilterKind::Date | ColumnFilterKind::DateTime => {
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(CellValue::String(trimmed.to_string())))
+        }
+        ColumnFilterKind::Text => Ok(Some(CellValue::String(raw.to_string()))),
+        ColumnFilterKind::Unknown => Ok(None),
+    }
+}
+
+/// Build typed table browse/export SQL with `WHERE` and `ORDER BY` using real column metadata,
+/// avoiding `CAST AS TEXT` on numeric/date/boolean columns so comparisons (`9 < 100`) and B-tree indexes work properly.
+pub(crate) fn build_typed_table_pushdown(
+    dialect: &dyn zql_dialects::DatabaseDialect,
+    base_sql: &str,
+    query: &TableQuery,
+    columns: &[ColumnInfo],
+    numbered_placeholders: bool,
+    param_offset: usize,
+) -> ZqlResult<(String, Vec<CellValue>)> {
+    if query.filters.is_empty() {
+        let pushed = SqlResultPushdown::wrap_with_offset(
+            dialect,
+            base_sql,
+            query,
+            numbered_placeholders,
+            param_offset,
+        )?;
+        let binds = pushed.bind_values.into_iter().map(CellValue::String).collect();
+        return Ok((pushed.sql, binds));
+    }
+
+    let clean_base = base_sql.trim().trim_end_matches(';').trim_end();
+    let source = dialect.result_pushdown_source(clean_base);
+    let mut sql = format!("SELECT * FROM ({source}) zql_view");
+    let mut binds: Vec<CellValue> = Vec::new();
+    let empty_is_null = dialect.db_type().is_oracle_family();
+    let db_type = dialect.db_type();
+    let (_, like_escape_clause) = SqlResultPushdown::like_escape_clause(db_type);
+
+    let col_kinds: HashMap<String, ColumnFilterKind> = columns
+        .iter()
+        .map(|c| {
+            (
+                c.name.to_ascii_lowercase(),
+                classify_column_filter_kind(&c.type_name),
+            )
+        })
+        .collect();
+
+    let next_placeholder = |binds: &mut Vec<CellValue>, val: CellValue| -> String {
+        binds.push(val);
+        if numbered_placeholders {
+            format!("${}", param_offset + binds.len())
+        } else {
+            "?".into()
+        }
+    };
+
+    let mut clauses = Vec::with_capacity(query.filters.len());
+    for rule in &query.filters {
+        let col_q = dialect.quote_identifier(&rule.column);
+        let text_expr = SqlResultPushdown::text_expression(dialect, &col_q);
+        let lower_expr = format!("LOWER({text_expr})");
+        let val = rule.value.as_deref().unwrap_or("");
+        let kind = col_kinds
+            .get(&rule.column.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(ColumnFilterKind::Unknown);
+        let is_strict_non_text = matches!(
+            kind,
+            ColumnFilterKind::Integer
+                | ColumnFilterKind::Float
+                | ColumnFilterKind::Decimal
+                | ColumnFilterKind::Boolean
+                | ColumnFilterKind::Date
+                | ColumnFilterKind::DateTime
+        );
+
+        let clause = match rule.operator {
+            FilterOperator::IsNull => {
+                if empty_is_null || is_strict_non_text {
+                    format!("{col_q} IS NULL")
+                } else {
+                    format!("({col_q} IS NULL OR {text_expr} = '')")
+                }
+            }
+            FilterOperator::IsNotNull => {
+                if empty_is_null || is_strict_non_text {
+                    format!("{col_q} IS NOT NULL")
+                } else {
+                    format!("({col_q} IS NOT NULL AND {text_expr} <> '')")
+                }
+            }
+            FilterOperator::Contains => {
+                let pat = format!(
+                    "%{}%",
+                    SqlResultPushdown::escape_like_value_for(db_type, &val.to_lowercase())
+                );
+                let p = next_placeholder(&mut binds, CellValue::String(pat));
+                format!("{lower_expr} LIKE {p}{like_escape_clause}")
+            }
+            FilterOperator::NotContains => {
+                let pat = format!(
+                    "%{}%",
+                    SqlResultPushdown::escape_like_value_for(db_type, &val.to_lowercase())
+                );
+                let p = next_placeholder(&mut binds, CellValue::String(pat));
+                format!("({col_q} IS NULL OR {lower_expr} NOT LIKE {p}{like_escape_clause})")
+            }
+            FilterOperator::StartsWith => {
+                let pat = format!(
+                    "{}%",
+                    SqlResultPushdown::escape_like_value_for(db_type, &val.to_lowercase())
+                );
+                let p = next_placeholder(&mut binds, CellValue::String(pat));
+                format!("{lower_expr} LIKE {p}{like_escape_clause}")
+            }
+            FilterOperator::EndsWith => {
+                let pat = format!(
+                    "%{}",
+                    SqlResultPushdown::escape_like_value_for(db_type, &val.to_lowercase())
+                );
+                let p = next_placeholder(&mut binds, CellValue::String(pat));
+                format!("{lower_expr} LIKE {p}{like_escape_clause}")
+            }
+            FilterOperator::Eq => {
+                if let Some(typed) = parse_typed_filter_value(&rule.column, kind, val, numbered_placeholders)? {
+                    let p = next_placeholder(&mut binds, typed);
+                    format!("{col_q} = {p}")
+                } else {
+                    let p = next_placeholder(&mut binds, CellValue::String(val.to_string()));
+                    format!("{text_expr} = {p}")
+                }
+            }
+            FilterOperator::Ne => {
+                if let Some(typed) = parse_typed_filter_value(&rule.column, kind, val, numbered_placeholders)? {
+                    let p = next_placeholder(&mut binds, typed);
+                    format!("({col_q} IS NULL OR {col_q} <> {p})")
+                } else {
+                    let p = next_placeholder(&mut binds, CellValue::String(val.to_string()));
+                    format!("({col_q} IS NULL OR {text_expr} <> {p})")
+                }
+            }
+            FilterOperator::Gt => {
+                if let Some(typed) = parse_typed_filter_value(&rule.column, kind, val, numbered_placeholders)? {
+                    let p = next_placeholder(&mut binds, typed);
+                    format!("{col_q} > {p}")
+                } else {
+                    let p = next_placeholder(&mut binds, CellValue::String(val.to_string()));
+                    format!("{text_expr} > {p}")
+                }
+            }
+            FilterOperator::Gte => {
+                if let Some(typed) = parse_typed_filter_value(&rule.column, kind, val, numbered_placeholders)? {
+                    let p = next_placeholder(&mut binds, typed);
+                    format!("{col_q} >= {p}")
+                } else {
+                    let p = next_placeholder(&mut binds, CellValue::String(val.to_string()));
+                    format!("{text_expr} >= {p}")
+                }
+            }
+            FilterOperator::Lt => {
+                if let Some(typed) = parse_typed_filter_value(&rule.column, kind, val, numbered_placeholders)? {
+                    let p = next_placeholder(&mut binds, typed);
+                    format!("{col_q} < {p}")
+                } else {
+                    let p = next_placeholder(&mut binds, CellValue::String(val.to_string()));
+                    format!("{text_expr} < {p}")
+                }
+            }
+            FilterOperator::Lte => {
+                if let Some(typed) = parse_typed_filter_value(&rule.column, kind, val, numbered_placeholders)? {
+                    let p = next_placeholder(&mut binds, typed);
+                    format!("{col_q} <= {p}")
+                } else {
+                    let p = next_placeholder(&mut binds, CellValue::String(val.to_string()));
+                    format!("{text_expr} <= {p}")
+                }
+            }
+            FilterOperator::Between => {
+                let v2 = rule.second_value.as_deref().ok_or_else(|| {
+                    ZqlError::bad_request(format!(
+                        "列「{}」的 BETWEEN 筛选需要两个边界值。",
+                        rule.column
+                    ))
+                })?;
+                let t1 = parse_typed_filter_value(&rule.column, kind, val, numbered_placeholders)?;
+                let t2 = parse_typed_filter_value(&rule.column, kind, v2, numbered_placeholders)?;
+                match (t1, t2) {
+                    (Some(b1), Some(b2)) => {
+                        let p1 = next_placeholder(&mut binds, b1);
+                        let p2 = next_placeholder(&mut binds, b2);
+                        format!("{col_q} BETWEEN {p1} AND {p2}")
+                    }
+                    _ => {
+                        let p1 = next_placeholder(&mut binds, CellValue::String(val.to_string()));
+                        let p2 = next_placeholder(&mut binds, CellValue::String(v2.to_string()));
+                        format!("{text_expr} BETWEEN {p1} AND {p2}")
+                    }
+                }
+            }
+            FilterOperator::In => {
+                let items: Vec<&str> = if !rule.values.is_empty() {
+                    rule.values.iter().map(String::as_str).collect()
+                } else {
+                    val.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                };
+                if items.is_empty() {
+                    return Err(ZqlError::bad_request(format!(
+                        "列「{}」的 IN 筛选至少需要一个值。",
+                        rule.column
+                    )));
+                }
+                let mut typed_items = Vec::with_capacity(items.len());
+                let mut all_typed = true;
+                for item in &items {
+                    match parse_typed_filter_value(&rule.column, kind, item, numbered_placeholders)? {
+                        Some(tv) => typed_items.push(tv),
+                        None => {
+                            all_typed = false;
+                            break;
+                        }
+                    }
+                }
+                if all_typed {
+                    let mut ps = Vec::with_capacity(typed_items.len());
+                    for tv in typed_items {
+                        ps.push(next_placeholder(&mut binds, tv));
+                    }
+                    format!("{col_q} IN ({})", ps.join(", "))
+                } else {
+                    let mut ps = Vec::with_capacity(items.len());
+                    for item in items {
+                        ps.push(next_placeholder(&mut binds, CellValue::String(item.to_string())));
+                    }
+                    format!("{text_expr} IN ({})", ps.join(", "))
+                }
+            }
+        };
+        clauses.push(clause);
+    }
+
+    let joiner = match query.filter_logic {
+        FilterLogic::And => " AND ",
+        FilterLogic::Or => " OR ",
+    };
+    sql.push_str(" WHERE ");
+    sql.push_str(&clauses.join(joiner));
+
+    if !query.sorts.is_empty() {
+        let parts: Vec<String> = query
+            .sorts
+            .iter()
+            .map(|s| {
+                let dir = match s.direction {
+                    SortDirection::Asc => "ASC",
+                    SortDirection::Desc => "DESC",
+                };
+                format!("{} {dir}", dialect.quote_identifier(&s.column))
+            })
+            .collect();
+        sql.push_str(" ORDER BY ");
+        sql.push_str(&parts.join(", "));
+    }
+
+    Ok((sql, binds))
 }
 
 fn same_schema(left: Option<&str>, right: Option<&str>) -> bool {
@@ -853,5 +1364,129 @@ mod tests {
         assert!(same_schema(Some("public"), Some("PUBLIC")));
         assert!(!same_schema(Some("schema_a"), Some("schema_b")));
         assert!(!same_schema(Some("schema_a"), None));
+    }
+
+    #[test]
+    fn typed_table_pushdown_binds_numeric_bool_date_without_cast_and_rejects_binary_edits() {
+        let reg = DialectRegistry::new();
+        let pg = reg.dialect_for(DbType::PostgreSql, "");
+        let cols = vec![
+            ColumnInfo {
+                name: "price".into(),
+                type_name: "integer".into(),
+                column_size: None,
+                decimal_digits: None,
+                nullable: false,
+                default_value: None,
+                primary_key: false,
+                auto_increment: false,
+                remarks: None,
+                extra: None,
+            },
+            ColumnInfo {
+                name: "active".into(),
+                type_name: "boolean".into(),
+                column_size: None,
+                decimal_digits: None,
+                nullable: false,
+                default_value: None,
+                primary_key: false,
+                auto_increment: false,
+                remarks: None,
+                extra: None,
+            },
+            ColumnInfo {
+                name: "created_at".into(),
+                type_name: "timestamp".into(),
+                column_size: None,
+                decimal_digits: None,
+                nullable: true,
+                default_value: None,
+                primary_key: false,
+                auto_increment: false,
+                remarks: None,
+                extra: None,
+            },
+            ColumnInfo {
+                name: "note".into(),
+                type_name: "varchar(64)".into(),
+                column_size: None,
+                decimal_digits: None,
+                nullable: true,
+                default_value: None,
+                primary_key: false,
+                auto_increment: false,
+                remarks: None,
+                extra: None,
+            },
+            ColumnInfo {
+                name: "payload".into(),
+                type_name: "bytea".into(),
+                column_size: None,
+                decimal_digits: None,
+                nullable: true,
+                default_value: None,
+                primary_key: false,
+                auto_increment: false,
+                remarks: None,
+                extra: None,
+            },
+        ];
+        let query = TableQuery {
+            filter_logic: FilterLogic::And,
+            filters: vec![
+                zql_core::TableFilterRule {
+                    column: "price".into(),
+                    operator: FilterOperator::Gt,
+                    value: Some("9".into()),
+                    second_value: None,
+                    values: vec![],
+                },
+                zql_core::TableFilterRule {
+                    column: "active".into(),
+                    operator: FilterOperator::Eq,
+                    value: Some("true".into()),
+                    second_value: None,
+                    values: vec![],
+                },
+                zql_core::TableFilterRule {
+                    column: "created_at".into(),
+                    operator: FilterOperator::Gte,
+                    value: Some("2025-01-01 00:00:00".into()),
+                    second_value: None,
+                    values: vec![],
+                },
+                zql_core::TableFilterRule {
+                    column: "note".into(),
+                    operator: FilterOperator::Contains,
+                    value: Some("ok".into()),
+                    second_value: None,
+                    values: vec![],
+                },
+            ],
+            sorts: vec![],
+        };
+        let (sql, binds) =
+            build_typed_table_pushdown(pg.as_ref(), "SELECT * FROM items", &query, &cols, true, 0)
+                .unwrap();
+        assert!(sql.contains("\"price\" > $1"), "sql={sql}");
+        assert!(!sql.contains("CAST(\"price\""), "numeric filter must not CAST to text: {sql}");
+        assert!(sql.contains("\"active\" = $2"), "sql={sql}");
+        assert!(sql.contains("\"created_at\" >= $3"), "sql={sql}");
+        assert!(sql.contains("LOWER(CAST(\"note\" AS TEXT)) LIKE $4"), "sql={sql}");
+        assert_eq!(
+            binds,
+            vec![
+                CellValue::Int(9),
+                CellValue::Bool(true),
+                CellValue::String("2025-01-01 00:00:00".into()),
+                CellValue::String("%ok%".into()),
+            ]
+        );
+
+        assert!(is_non_editable_binary_type("BLOB"));
+        assert!(is_non_editable_binary_type("varbinary(max)"));
+        assert!(is_non_editable_binary_type("bytea"));
+        assert!(!is_non_editable_binary_type("varchar(255)"));
     }
 }

@@ -5,8 +5,8 @@ use crate::ssh::SshTunnelGuard;
 use chrono::{DateTime, Utc};
 use zql_core::codec::{RowLocatorCodec, RowLocatorPayload};
 use zql_core::{
-    CellValue, CompilationError, DbType, ErrorCode, ExecutionGuard, ZqlError, ZqlResult,
-    ScriptEofAction, ScriptTransactionMode, SqlResult, StatementKind, TableQuery,
+    CellValue, CompilationError, DbType, ErrorCode, ExecutionGuard, MultiSqlResult, ScriptEofAction,
+    ScriptTransactionMode, SqlResult, StatementKind, TableQuery, ZqlError, ZqlResult,
 };
 use zql_dialects::{
     ClassifiedStatement, DetailedStatementKind, DialectRegistry, SqlClassifier, SqlParameters,
@@ -15,8 +15,9 @@ use zql_dialects::{
 use zql_store::{NewAuditEvent, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -26,6 +27,7 @@ pub const HARD_SQL_MAX_ROWS: usize = 10_000;
 pub const DEFAULT_SQL_TIMEOUT_SECS: u64 = 60;
 pub const MAX_SCRIPT_STATEMENTS: usize = 500;
 pub const MANUAL_TX_IDLE_TIMEOUT_SECS: i64 = 300; // 5 minutes
+pub const MANUAL_TX_REAP_INTERVAL_SECS: u64 = 60; // background periodic reaper interval
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
@@ -405,6 +407,51 @@ pub struct SqlService {
     executions: Arc<SqlExecutionRegistry>,
     transactions: Arc<RwLock<HashMap<String, Arc<Mutex<ActiveTransaction>>>>>,
     tx_owners: Arc<StdMutex<HashMap<(String, i64), TxOwnerEntry>>>,
+    reaper_shutdown: CancellationToken,
+    reaper_started: AtomicBool,
+}
+
+impl Drop for SqlService {
+    fn drop(&mut self) {
+        self.reaper_shutdown.cancel();
+    }
+}
+
+async fn reap_idle_transactions_inner(
+    transactions: &RwLock<HashMap<String, Arc<Mutex<ActiveTransaction>>>>,
+    tx_owners: &StdMutex<HashMap<(String, i64), TxOwnerEntry>>,
+    store: &Store,
+) {
+    let now = Utc::now();
+    let expired_ids: Vec<String> = {
+        let guard = transactions.read().await;
+        let mut ids = Vec::new();
+        for (id, tx_arc) in guard.iter() {
+            if let Ok(tx) = tx_arc.try_lock()
+                && (now - tx.last_used_at).num_seconds() >= MANUAL_TX_IDLE_TIMEOUT_SECS
+            {
+                ids.push(id.clone());
+            }
+        }
+        ids
+    };
+    for id in expired_ids {
+        if let Some(tx_arc) = transactions.write().await.remove(&id) {
+            let tx = tx_arc.lock().await;
+            if let Ok(mut owners) = tx_owners.lock() {
+                owners.remove(&(tx.actor.clone(), tx.connection_id));
+            }
+            let _ = tx.session.rollback_transaction().await;
+            let _ = store.append_audit_log(&NewAuditEvent {
+                actor: tx.actor.clone(),
+                action: "SQL_TRANSACTION_TIMEOUT".into(),
+                connection_id: Some(tx.connection_id),
+                target: Some(format!("connection:{}", tx.connection_id)),
+                detail: Some(format!("tx={id}")),
+                ..Default::default()
+            });
+        }
+    }
 }
 
 impl SqlService {
@@ -415,7 +462,7 @@ impl SqlService {
         metadata: Arc<MetadataCacheService>,
         executions: Arc<SqlExecutionRegistry>,
     ) -> Self {
-        Self {
+        let svc = Self {
             store,
             pools,
             dialects,
@@ -423,7 +470,55 @@ impl SqlService {
             executions,
             transactions: Arc::new(RwLock::new(HashMap::new())),
             tx_owners: Arc::new(StdMutex::new(HashMap::new())),
+            reaper_shutdown: CancellationToken::new(),
+            reaper_started: AtomicBool::new(false),
+        };
+        svc.ensure_reaper_started();
+        svc
+    }
+
+    /// Spawn the background periodic idle-transaction reaper once inside any active Tokio runtime.
+    /// Uses `Weak` references and `reaper_shutdown` so dropping `SqlService` terminates the task without leaks.
+    pub fn ensure_reaper_started(&self) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self
+            .reaper_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
         }
+        let weak_txs: Weak<RwLock<HashMap<String, Arc<Mutex<ActiveTransaction>>>>> =
+            Arc::downgrade(&self.transactions);
+        let weak_owners: Weak<StdMutex<HashMap<(String, i64), TxOwnerEntry>>> =
+            Arc::downgrade(&self.tx_owners);
+        let weak_store: Weak<Store> = Arc::downgrade(&self.store);
+        let shutdown = self.reaper_shutdown.clone();
+
+        handle.spawn(async move {
+            let mut interval =
+                tokio::time::interval(Duration::from_secs(MANUAL_TX_REAP_INTERVAL_SECS));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip immediate first tick
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = interval.tick() => {
+                        let (Some(txs), Some(owners), Some(store)) = (
+                            weak_txs.upgrade(),
+                            weak_owners.upgrade(),
+                            weak_store.upgrade(),
+                        ) else {
+                            break;
+                        };
+                        reap_idle_transactions_inner(&txs, &owners, &store).await;
+                    }
+                }
+            }
+        });
     }
 
     pub fn execution_registry(&self) -> &Arc<SqlExecutionRegistry> {
@@ -436,6 +531,15 @@ impl SqlService {
 
     /// Execute a single statement (read or write), enforcing `ExecutionGuard`, logging history & audit.
     pub async fn execute(&self, req: &SqlExecuteRequest, readonly_only: bool) -> ZqlResult<SqlResult> {
+        Ok(self.execute_multi(req, readonly_only).await?.primary)
+    }
+
+    /// Execute a single statement and preserve any additional result sets (`extra_result_sets`).
+    pub async fn execute_multi(
+        &self,
+        req: &SqlExecuteRequest,
+        readonly_only: bool,
+    ) -> ZqlResult<MultiSqlResult> {
         let profile = self.store.get_connection(req.connection_id)?;
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let sql_trimmed = req.sql.trim().trim_end_matches(';');
@@ -502,24 +606,32 @@ impl SqlService {
         if let Some(ns) = req.schema_name.as_deref().filter(|s| !s.is_empty()) {
             let _ = pooled.session().activate_namespace(ns).await;
         }
+        pooled.session().clear_session_warnings().await;
 
         let res = if classified.detailed_kind == DetailedStatementKind::Query {
             pooled
                 .session()
-                .execute_query(&exec_sql, &bind_vals, max_rows, timeout_secs, cancel)
+                .execute_multi_query(&exec_sql, &bind_vals, max_rows, timeout_secs, cancel)
                 .await
         } else {
-            pooled
+            let upd = pooled
                 .session()
                 .execute_update(&exec_sql, &bind_vals, timeout_secs, cancel)
-                .await
-                .map(|affected| crate::drivers::RawQueryResult {
-                    columns: vec![],
-                    rows: vec![],
-                    affected_rows: affected,
-                    has_more: false,
-                    warnings: vec![],
-                })
+                .await;
+            match upd {
+                Ok(affected) => {
+                    let warnings = pooled.session().drain_session_warnings().await;
+                    Ok(crate::drivers::RawQueryResult {
+                        columns: vec![],
+                        rows: vec![],
+                        affected_rows: affected,
+                        has_more: false,
+                        warnings,
+                        extra_result_sets: vec![],
+                    })
+                }
+                Err(e) => Err(e),
+            }
         };
 
         let is_session_desynced = matches!(
@@ -592,7 +704,7 @@ impl SqlService {
                         (false, None, None, vec![None; raw.rows.len()])
                     };
 
-                Ok(SqlResult {
+                let primary = SqlResult {
                     columns: raw.columns,
                     rows: raw.rows,
                     row_locators,
@@ -607,16 +719,18 @@ impl SqlService {
                     edit_table,
                     warnings: raw.warnings,
                     compilation_errors,
-                })
+                };
+                Ok(MultiSqlResult::new(primary).with_extra_result_sets(raw.extra_result_sets))
             }
             Err(err) => {
+                let sanitized_err = sanitize_error_for_history(&err.message, req.params.as_ref());
                 let _ = self.store.insert_sql_history(
                     profile.id,
                     sql_trimmed,
                     &sql_type_label,
                     "FAILED",
                     elapsed_ms as i64,
-                    Some(&err.message),
+                    Some(&sanitized_err),
                     actor,
                 );
                 Err(err)
@@ -700,6 +814,7 @@ impl SqlService {
                         affected_rows: affected,
                         has_more: false,
                         warnings: vec![],
+                        extra_result_sets: vec![],
                     })
             };
 
@@ -920,20 +1035,35 @@ impl SqlService {
 
         let setup_sql = dialect.explain_setup_sql();
         let teardown_sql = dialect.explain_teardown_sql();
-        let target_sql = if setup_sql.is_some() {
-            sql_trimmed.to_string()
+        let statement_id = format!("ZQL_{}", &Uuid::new_v4().simple().to_string()[..16]);
+
+        let (bound_source_sql, bind_vals) = if let Some(ref param_map) = req.params {
+            let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
+            let bound = SqlParameters::bind(sql_trimmed, param_map, numbered)?;
+            (bound.sql, bound.values)
         } else {
-            dialect.explain_sql(sql_trimmed).ok_or_else(|| {
+            (sql_trimmed.to_string(), vec![])
+        };
+
+        let two_step_plan = dialect
+            .explain_plan_prepare_sql(&statement_id, &bound_source_sql)
+            .zip(dialect.explain_plan_fetch_sql(&statement_id));
+        let cleanup_plan_sql = dialect.explain_plan_cleanup_sql(&statement_id);
+
+        let exec_sql = if two_step_plan.is_some() || setup_sql.is_some() {
+            bound_source_sql
+        } else {
+            dialect.explain_sql(&bound_source_sql).ok_or_else(|| {
                 ZqlError::bad_request(format!("{} 暂不支持执行计划。", profile.db_type.label()))
             })?
         };
-        let (exec_sql, bind_vals) = if let Some(ref param_map) = req.params {
-            let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
-            let bound = SqlParameters::bind(&target_sql, param_map, numbered)?;
-            (bound.sql, bound.values)
-        } else {
-            (target_sql, vec![])
-        };
+
+        let exec_id = req
+            .execution_id
+            .clone()
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let lease = self.executions.acquire(&exec_id)?;
+        let cancel = lease.token.clone();
 
         let started = Instant::now();
         let mut pooled = self.pools.borrow(profile.id).await?;
@@ -942,7 +1072,54 @@ impl SqlService {
             let _ = pooled.session().activate_namespace(ns).await;
         }
 
-        let raw_res = if let Some(setup) = setup_sql {
+        let raw_res = if let Some((prepare_sql, fetch_sql)) = two_step_plan {
+            // Two-step EXPLAIN (Oracle / OceanBase-Oracle):
+            // 1. EXPLAIN PLAN SET STATEMENT_ID = '...' FOR <sql>
+            // 2. SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY(...))
+            // 3. Always clean up PLAN_TABLE rows for statement_id
+            let prep_res = pooled
+                .session()
+                .execute_update(&prepare_sql, &bind_vals, DEFAULT_SQL_TIMEOUT_SECS, cancel.clone())
+                .await;
+            match prep_res {
+                Ok(_) => {
+                    let fetch_res = pooled
+                        .session()
+                        .execute_query(
+                            &fetch_sql,
+                            &[],
+                            500,
+                            DEFAULT_SQL_TIMEOUT_SECS,
+                            cancel,
+                        )
+                        .await;
+                    if let Some(ref cleanup_sql) = cleanup_plan_sql {
+                        let _ = pooled
+                            .session()
+                            .execute_update(cleanup_sql, &[], 10, CancellationToken::new())
+                            .await;
+                    }
+                    if matches!(
+                        &fetch_res,
+                        Err(e) if matches!(e.code, ErrorCode::SqlCancelled | ErrorCode::SqlTimeout)
+                    ) {
+                        pooled.mark_broken();
+                    }
+                    fetch_res
+                }
+                Err(err) => {
+                    if matches!(err.code, ErrorCode::SqlCancelled | ErrorCode::SqlTimeout) {
+                        pooled.mark_broken();
+                    } else if let Some(ref cleanup_sql) = cleanup_plan_sql {
+                        let _ = pooled
+                            .session()
+                            .execute_update(cleanup_sql, &[], 10, CancellationToken::new())
+                            .await;
+                    }
+                    Err(err)
+                }
+            }
+        } else if let Some(setup) = setup_sql {
             if let Err(err) = pooled.session().execute_session_batch(setup).await {
                 pooled.mark_broken();
                 Err(err)
@@ -954,7 +1131,7 @@ impl SqlService {
                         &bind_vals,
                         500,
                         DEFAULT_SQL_TIMEOUT_SECS,
-                        CancellationToken::new(),
+                        cancel,
                     )
                     .await;
                 // Always reset session explain mode (e.g. SET SHOWPLAN_XML OFF).
@@ -985,7 +1162,7 @@ impl SqlService {
                     &bind_vals,
                     500,
                     DEFAULT_SQL_TIMEOUT_SECS,
-                    CancellationToken::new(),
+                    cancel,
                 )
                 .await;
             if matches!(
@@ -996,6 +1173,7 @@ impl SqlService {
             }
             query_res
         };
+        drop(lease);
 
         if !pooled.is_broken()
             && let Some(ns) = orig_ns.as_deref()
@@ -1042,35 +1220,7 @@ impl SqlService {
     // ------------------------------------------------------------------------
 
     pub async fn reap_idle_transactions(&self) {
-        let now = Utc::now();
-        let expired_ids: Vec<String> = {
-            let guard = self.transactions.read().await;
-            let mut ids = Vec::new();
-            for (id, tx_arc) in guard.iter() {
-                if let Ok(tx) = tx_arc.try_lock()
-                    && (now - tx.last_used_at).num_seconds() >= MANUAL_TX_IDLE_TIMEOUT_SECS {
-                        ids.push(id.clone());
-                    }
-            }
-            ids
-        };
-        for id in expired_ids {
-            if let Some(tx_arc) = self.transactions.write().await.remove(&id) {
-                let tx = tx_arc.lock().await;
-                if let Ok(mut owners) = self.tx_owners.lock() {
-                    owners.remove(&(tx.actor.clone(), tx.connection_id));
-                }
-                let _ = tx.session.rollback_transaction().await;
-                let _ = self.store.append_audit_log(&NewAuditEvent {
-                    actor: tx.actor.clone(),
-                    action: "SQL_TRANSACTION_TIMEOUT".into(),
-                    connection_id: Some(tx.connection_id),
-                    target: Some(format!("connection:{}", tx.connection_id)),
-                    detail: Some(format!("tx={id}")),
-                    ..Default::default()
-                });
-            }
-        }
+        reap_idle_transactions_inner(&self.transactions, &self.tx_owners, &self.store).await;
     }
 
     pub async fn begin_transaction(
@@ -1080,6 +1230,7 @@ impl SqlService {
         actor: &str,
         production_confirmation: Option<&str>,
     ) -> ZqlResult<SqlTransactionInfo> {
+        self.ensure_reaper_started();
         self.reap_idle_transactions().await;
         let profile = self.store.get_connection(connection_id)?;
         ExecutionGuard::check_readonly(&profile, StatementKind::Mutation)?;
@@ -1169,6 +1320,24 @@ impl SqlService {
         actor: &str,
         unscoped_mutation_confirmed: bool,
     ) -> ZqlResult<SqlTransactionScriptResponse> {
+        self.execute_in_transaction_cancellable(
+            tx_id,
+            sql,
+            actor,
+            unscoped_mutation_confirmed,
+            None,
+        )
+        .await
+    }
+
+    pub async fn execute_in_transaction_cancellable(
+        &self,
+        tx_id: &str,
+        sql: &str,
+        actor: &str,
+        unscoped_mutation_confirmed: bool,
+        execution_id: Option<&str>,
+    ) -> ZqlResult<SqlTransactionScriptResponse> {
         self.reap_idle_transactions().await;
         let tx_arc = self
             .transactions
@@ -1214,19 +1383,30 @@ impl SqlService {
         }
         ExecutionGuard::check_unscoped_mutations(&unscoped, unscoped_mutation_confirmed)?;
 
+        let exec_key = execution_id.unwrap_or(tx_id).to_string();
+        let lease = self.executions.acquire(&exec_key)?;
+        let cancel = lease.token.clone();
+
         let started = Instant::now();
         let mut results = Vec::new();
         let mut failed = false;
         for span in &spans {
             let c = SqlClassifier::classify(&span.sql, profile.db_type);
+            let sql_type_label = format!("{:?}", c.detailed_kind);
             let s_start = Instant::now();
             let r = if c.detailed_kind == DetailedStatementKind::Query {
                 tx.session
-                    .execute_query(&span.sql, &[], DEFAULT_SQL_MAX_ROWS, DEFAULT_SQL_TIMEOUT_SECS, CancellationToken::new())
+                    .execute_query(
+                        &span.sql,
+                        &[],
+                        DEFAULT_SQL_MAX_ROWS,
+                        DEFAULT_SQL_TIMEOUT_SECS,
+                        cancel.clone(),
+                    )
                     .await
             } else {
                 tx.session
-                    .execute_update(&span.sql, &[], DEFAULT_SQL_TIMEOUT_SECS, CancellationToken::new())
+                    .execute_update(&span.sql, &[], DEFAULT_SQL_TIMEOUT_SECS, cancel.clone())
                     .await
                     .map(|aff| crate::drivers::RawQueryResult {
                         columns: vec![],
@@ -1234,6 +1414,7 @@ impl SqlService {
                         affected_rows: aff,
                         has_more: false,
                         warnings: vec![],
+                        extra_result_sets: vec![],
                     })
             };
             let s_ms = s_start.elapsed().as_millis() as u64;
@@ -1241,6 +1422,15 @@ impl SqlService {
                 Ok(raw) => {
                     tx.statement_count += 1;
                     tx.last_used_at = Utc::now();
+                    let _ = self.store.insert_sql_history(
+                        profile.id,
+                        &span.sql,
+                        &sql_type_label,
+                        "SUCCESS",
+                        s_ms as i64,
+                        None,
+                        actor,
+                    );
                     let row_len = raw.rows.len();
                     results.push(SqlStatementResult {
                         index: span.index,
@@ -1269,6 +1459,15 @@ impl SqlService {
                 }
                 Err(e) => {
                     failed = true;
+                    let _ = self.store.insert_sql_history(
+                        profile.id,
+                        &span.sql,
+                        &sql_type_label,
+                        "FAILED",
+                        s_ms as i64,
+                        Some(&e.message),
+                        actor,
+                    );
                     results.push(SqlStatementResult {
                         index: span.index,
                         sql: span.sql.clone(),
@@ -1282,6 +1481,7 @@ impl SqlService {
                 }
             }
         }
+        drop(lease);
 
         let info = tx.info();
         if let Ok(mut owners) = self.tx_owners.lock() {
@@ -1352,6 +1552,9 @@ impl SqlService {
         if let Ok(mut owners) = self.tx_owners.lock() {
             owners.remove(&owner_key);
         }
+        if statement_count > 0 {
+            self.metadata.invalidate_connection(connection_id).await;
+        }
         let _ = self.store.append_audit_log(&NewAuditEvent {
             actor: actor.into(),
             action: if commit { "SQL_TRANSACTION_COMMIT" } else { "SQL_TRANSACTION_ROLLBACK" }.into(),
@@ -1410,6 +1613,27 @@ impl SqlService {
             .collect();
         (true, eff_schema.map(Into::into), Some(src_table), locators)
     }
+}
+
+/// Redact bound parameter values from error messages before persisting to `sql_history`.
+pub(crate) fn sanitize_error_for_history(
+    error_message: &str,
+    params: Option<&HashMap<String, CellValue>>,
+) -> String {
+    let Some(map) = params else {
+        return error_message.to_string();
+    };
+    let mut sanitized = error_message.to_string();
+    for val in map.values() {
+        if let CellValue::String(s) = val {
+            let trimmed = s.trim();
+            // Redact non-trivial parameter strings (>= 3 chars) so secrets / PII never leak into history errors
+            if trimmed.len() >= 3 {
+                sanitized = sanitized.replace(trimmed, "***");
+            }
+        }
+    }
+    sanitized
 }
 
 /// Detect simple single-table `SELECT ... FROM [schema.]table [WHERE ...] [ORDER BY ...] [LIMIT ...]` (no JOIN/GROUP/UNION).

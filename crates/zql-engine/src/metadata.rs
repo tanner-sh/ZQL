@@ -1,8 +1,8 @@
 use crate::drivers::RawObjectSummary;
 use crate::pool::PoolRegistry;
 use zql_core::{
-    DiagramKeyColumn, DiagramRelation, DiagramTable, ForeignKeyInfo, ZqlError, ZqlResult,
-    ObjectDetail, SchemaDiagram,
+    CellValue, DiagramKeyColumn, DiagramRelation, DiagramTable, ErrorCode, ForeignKeyInfo,
+    ObjectDetail, OracleTableStorageInfo, SchemaDiagram, ZqlError, ZqlResult,
 };
 use zql_dialects::DialectRegistry;
 use zql_store::Store;
@@ -54,13 +54,72 @@ pub struct MySqlTableProperties {
     pub table_comment: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OracleTablePartition {
+    pub partition_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_position: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tablespace_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_rows: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct OracleTableStorage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub table_name: String,
     pub tablespace_name: Option<String>,
     pub partitioned: bool,
+    #[serde(default)]
+    pub temporary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pct_free: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_extent: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_extent: Option<i64>,
     pub num_rows: Option<i64>,
     pub blocks: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partitioning_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subpartitioning_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_count: Option<i64>,
+    #[serde(default)]
+    pub partitions: Vec<OracleTablePartition>,
+}
+
+impl From<OracleTableStorage> for OracleTableStorageInfo {
+    fn from(s: OracleTableStorage) -> Self {
+        Self {
+            owner: s.owner,
+            table_name: s.table_name,
+            tablespace_name: s.tablespace_name,
+            partitioned: s.partitioned,
+            temporary: s.temporary,
+            compression: s.compression,
+            pct_free: s.pct_free,
+            initial_extent: s.initial_extent,
+            next_extent: s.next_extent,
+            num_rows: s.num_rows,
+            blocks: s.blocks,
+            partitioning_type: s.partitioning_type,
+            subpartitioning_type: s.subpartitioning_type,
+            partition_count: s.partition_count,
+        }
+    }
 }
 
 /// Bounded multi-level metadata cache backed by `moka`.
@@ -471,17 +530,140 @@ impl MetadataCacheService {
     pub async fn inspect_oracle_table_storage(
         &self,
         connection_id: i64,
-        _schema: Option<&str>,
-        _table: &str,
+        schema: Option<&str>,
+        table: &str,
     ) -> ZqlResult<OracleTableStorage> {
         let profile = self.store.get_connection(connection_id)?;
         if !profile.db_type.is_oracle_family() {
-            return Err(ZqlError::bad_request("存储与分区面板仅支持 Oracle / 达梦 / OceanBase(Oracle) 连接。"));
+            return Err(ZqlError::bad_request(
+                "存储与分区面板仅支持 Oracle / 达梦 / OceanBase(Oracle) 连接。",
+            ));
         }
-        let _session = self.pools.borrow(connection_id).await?;
-        Err(ZqlError::new(501, zql_core::ErrorCode::SchemaObjectOperationUnsupported,
-            "当前驱动尚未实现表存储与分区检查。"))
+        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let storage_sql = dialect.oracle_table_storage_sql().ok_or_else(|| {
+            ZqlError::new(
+                501,
+                ErrorCode::SchemaObjectOperationUnsupported,
+                "当前方言暂不支持表存储与分区检查。",
+            )
+        })?;
+
+        let schema_param = schema
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| CellValue::String(s.to_string()))
+            .unwrap_or(CellValue::Null);
+        let table_param = CellValue::String(table.trim().to_string());
+        let bind_params = [schema_param, table_param];
+
+        let pooled = self.pools.borrow(connection_id).await?;
+        let raw = pooled
+            .session()
+            .execute_query(storage_sql, &bind_params, 5, 20, CancellationToken::new())
+            .await?;
+
+        let row = raw.rows.first().ok_or_else(|| {
+            ZqlError::not_found(
+                ErrorCode::SchemaObjectNotFound,
+                format!("未找到表「{table}」的存储元数据，请确认表名与当前账号的 ALL_TABLES 权限。"),
+            )
+        })?;
+
+        let mut storage = parse_oracle_storage_row(row, table);
+
+        if let Some(part_sql) = dialect.oracle_table_partitions_sql()
+            && let Ok(part_raw) = pooled
+                .session()
+                .execute_query(part_sql, &bind_params, 1000, 20, CancellationToken::new())
+                .await
+        {
+            storage.partitions = part_raw
+                .rows
+                .iter()
+                .filter_map(|r| parse_oracle_partition_row(r))
+                .collect();
+            if !storage.partitions.is_empty() {
+                storage.partitioned = true;
+                if storage.partition_count.is_none() {
+                    storage.partition_count = Some(storage.partitions.len() as i64);
+                }
+            }
+        }
+
+        Ok(storage)
     }
+
+    /// Return `zql_core::OracleTableStorageInfo` summary directly for Oracle / OceanBase-Oracle / Dameng tables.
+    pub async fn inspect_oracle_table_storage_info(
+        &self,
+        connection_id: i64,
+        schema: Option<&str>,
+        table: &str,
+    ) -> ZqlResult<OracleTableStorageInfo> {
+        Ok(self
+            .inspect_oracle_table_storage(connection_id, schema, table)
+            .await?
+            .into())
+    }
+}
+
+fn cell_str_opt(cell: Option<&CellValue>) -> Option<String> {
+    cell.filter(|v| !v.is_null())
+        .map(|v| v.as_display_string().trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn cell_i64_opt(cell: Option<&CellValue>) -> Option<i64> {
+    match cell? {
+        CellValue::Int(n) => Some(*n),
+        CellValue::Float(f) if f.is_finite() => Some(*f as i64),
+        CellValue::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn cell_yes_bool(cell: Option<&CellValue>) -> bool {
+    match cell {
+        Some(CellValue::Bool(b)) => *b,
+        Some(CellValue::Int(n)) => *n != 0,
+        Some(CellValue::String(s)) => matches!(
+            s.trim().to_ascii_uppercase().as_str(),
+            "YES" | "Y" | "TRUE" | "1"
+        ),
+        _ => false,
+    }
+}
+
+pub(crate) fn parse_oracle_storage_row(row: &[CellValue], fallback_table: &str) -> OracleTableStorage {
+    OracleTableStorage {
+        owner: cell_str_opt(row.first()),
+        table_name: cell_str_opt(row.get(1)).unwrap_or_else(|| fallback_table.to_string()),
+        tablespace_name: cell_str_opt(row.get(2)),
+        partitioned: cell_yes_bool(row.get(3)),
+        temporary: cell_yes_bool(row.get(4)),
+        compression: cell_str_opt(row.get(5)),
+        pct_free: cell_i64_opt(row.get(6)),
+        initial_extent: cell_i64_opt(row.get(7)),
+        next_extent: cell_i64_opt(row.get(8)),
+        num_rows: cell_i64_opt(row.get(9)),
+        blocks: cell_i64_opt(row.get(10)),
+        partitioning_type: cell_str_opt(row.get(11)),
+        subpartitioning_type: cell_str_opt(row.get(12)),
+        partition_count: cell_i64_opt(row.get(13)),
+        partitions: Vec::new(),
+    }
+}
+
+pub(crate) fn parse_oracle_partition_row(row: &[CellValue]) -> Option<OracleTablePartition> {
+    let partition_name = cell_str_opt(row.first())?;
+    Some(OracleTablePartition {
+        partition_name,
+        partition_position: cell_i64_opt(row.get(1)),
+        tablespace_name: cell_str_opt(row.get(2)),
+        high_value: cell_str_opt(row.get(3)),
+        num_rows: cell_i64_opt(row.get(4)),
+        compression: cell_str_opt(row.get(5)),
+    })
 }
 
 pub fn collect_incoming_fks(table: &str, all_fks: &[(String, ForeignKeyInfo)]) -> Vec<ForeignKeyInfo> {
@@ -490,4 +672,57 @@ pub fn collect_incoming_fks(table: &str, all_fks: &[(String, ForeignKeyInfo)]) -
         .filter(|(_, fk)| fk.referenced_table.eq_ignore_ascii_case(table))
         .map(|(_, fk)| fk.clone())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_oracle_table_storage_and_partition_rows() {
+        let row = vec![
+            CellValue::String("HR".into()),
+            CellValue::String("ORDERS".into()),
+            CellValue::String("USERS".into()),
+            CellValue::String("YES".into()),
+            CellValue::String("N".into()),
+            CellValue::String("ENABLED".into()),
+            CellValue::Int(10),
+            CellValue::Int(65536),
+            CellValue::Int(1048576),
+            CellValue::Int(125000),
+            CellValue::Int(4096),
+            CellValue::String("RANGE".into()),
+            CellValue::String("NONE".into()),
+            CellValue::Int(4),
+        ];
+        let mut storage = parse_oracle_storage_row(&row, "ORDERS");
+        assert_eq!(storage.owner.as_deref(), Some("HR"));
+        assert_eq!(storage.tablespace_name.as_deref(), Some("USERS"));
+        assert!(storage.partitioned);
+        assert!(!storage.temporary);
+        assert_eq!(storage.num_rows, Some(125000));
+        assert_eq!(storage.blocks, Some(4096));
+        assert_eq!(storage.partitioning_type.as_deref(), Some("RANGE"));
+        assert_eq!(storage.partition_count, Some(4));
+
+        let p_row = vec![
+            CellValue::String("P_2025".into()),
+            CellValue::Int(1),
+            CellValue::String("USERS".into()),
+            CellValue::String("TO_DATE('2026-01-01','YYYY-MM-DD')".into()),
+            CellValue::Int(50000),
+            CellValue::String("DISABLED".into()),
+        ];
+        let part = parse_oracle_partition_row(&p_row).unwrap();
+        assert_eq!(part.partition_name, "P_2025");
+        assert_eq!(part.partition_position, Some(1));
+        assert_eq!(part.num_rows, Some(50000));
+        storage.partitions.push(part);
+
+        let info: OracleTableStorageInfo = storage.into();
+        assert_eq!(info.table_name, "ORDERS");
+        assert!(info.partitioned);
+        assert_eq!(info.partition_count, Some(4));
+    }
 }

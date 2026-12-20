@@ -387,6 +387,7 @@ fn run_query(
             affected_rows: affected as i64,
             has_more: false,
             warnings: vec![],
+            extra_result_sets: vec![],
         });
     }
 
@@ -414,6 +415,7 @@ fn run_query(
         affected_rows: 0,
         has_more,
         warnings: vec![],
+        extra_result_sets: vec![],
     })
 }
 

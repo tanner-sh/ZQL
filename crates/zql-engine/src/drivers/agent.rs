@@ -5,7 +5,8 @@
 //! 100% pure Rust while isolating vendor C/JVM runtimes in managed child processes.
 
 use super::{
-    ConnectParams, DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult,
+    AgentProbeInfo, AgentRoutineInvokeParams, AgentRoutineInvokeResult, ConnectParams,
+    DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -14,14 +15,15 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, oneshot};
 use tokio_util::sync::CancellationToken;
 use zql_core::{
-    CellValue, ColumnInfo, DbType, ErrorCode, ForeignKeyInfo, IndexInfo, ResultColumn, ZqlError,
+    CellValue, ColumnInfo, DbType, ErrorCode, ExtraResultSet, ForeignKeyInfo, IndexInfo,
+    ResultColumn, RoutineParameterMeta, RoutineParameterMode, SchemaObjectKind, ZqlError,
     ZqlResult,
 };
 
@@ -385,6 +387,7 @@ pub struct AgentSession {
     session_id: String,
     db_type: DbType,
     broken: AtomicBool,
+    last_warnings: StdMutex<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -395,8 +398,12 @@ struct OpenResponse {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct QueryResponsePayload {
+struct ResultSetPayload {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
     columns: Vec<ResultColumn>,
+    #[serde(default)]
     rows: Vec<Vec<CellValue>>,
     #[serde(default)]
     affected_rows: i64,
@@ -408,8 +415,132 @@ struct QueryResponsePayload {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct QueryResponsePayload {
+    #[serde(default)]
+    columns: Vec<ResultColumn>,
+    #[serde(default)]
+    rows: Vec<Vec<CellValue>>,
+    #[serde(default)]
+    affected_rows: i64,
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default)]
+    warnings: Vec<String>,
+    #[serde(default)]
+    extra_result_sets: Vec<ResultSetPayload>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct UpdateResponsePayload {
     affected_rows: i64,
+    #[serde(default)]
+    warnings: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RoutineOutParamPayload {
+    name: String,
+    value: CellValue,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RoutineInvokeResponsePayload {
+    #[serde(default)]
+    elapsed_ms: u64,
+    #[serde(default)]
+    return_value: Option<CellValue>,
+    #[serde(default)]
+    out_params: Vec<RoutineOutParamPayload>,
+    #[serde(default)]
+    result_sets: Vec<ResultSetPayload>,
+    #[serde(default)]
+    output_lines: Vec<String>,
+    #[serde(default)]
+    warnings: Vec<String>,
+    #[serde(default)]
+    affected_rows: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RoutineParameterPayload {
+    name: String,
+    #[serde(default)]
+    mode: String,
+    #[serde(default, alias = "dataType")]
+    type_name: String,
+    #[serde(default)]
+    ordinal_position: i32,
+    #[serde(default = "default_true_bool")]
+    nullable: bool,
+    #[serde(default)]
+    default_value: Option<String>,
+    #[serde(default)]
+    specific_name: Option<String>,
+    #[serde(default)]
+    remarks: Option<String>,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RoutineParametersResponse {
+    #[serde(default)]
+    parameters: Vec<RoutineParameterPayload>,
+}
+
+fn parse_routine_param_mode(raw: &str) -> RoutineParameterMode {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "IN" => RoutineParameterMode::In,
+        "OUT" | "RESULT" => RoutineParameterMode::Out,
+        "INOUT" | "IN/OUT" | "IN_OUT" => RoutineParameterMode::InOut,
+        "RETURN" | "RETURN_VALUE" => RoutineParameterMode::Return,
+        _ => RoutineParameterMode::In,
+    }
+}
+
+fn routine_param_mode_str(mode: RoutineParameterMode) -> &'static str {
+    mode.as_str()
+}
+
+fn routine_kind_str(kind: SchemaObjectKind) -> &'static str {
+    match kind {
+        SchemaObjectKind::Function => "FUNCTION",
+        _ => "PROCEDURE",
+    }
+}
+
+fn convert_query_payload(resp: QueryResponsePayload) -> RawQueryResult {
+    let mut warnings = resp.warnings;
+    let mut extra_result_sets = Vec::with_capacity(resp.extra_result_sets.len());
+    for rs in resp.extra_result_sets {
+        for w in rs.warnings {
+            if !w.trim().is_empty() && !warnings.contains(&w) {
+                warnings.push(w);
+            }
+        }
+        extra_result_sets.push(ExtraResultSet {
+            name: rs.name,
+            columns: rs.columns,
+            rows: rs.rows,
+            affected_rows: rs.affected_rows,
+            has_more: rs.has_more,
+        });
+    }
+    RawQueryResult {
+        columns: resp.columns,
+        rows: resp.rows,
+        affected_rows: resp.affected_rows,
+        has_more: resp.has_more,
+        warnings,
+        extra_result_sets,
+    }
 }
 
 #[derive(Deserialize)]
@@ -466,30 +597,26 @@ struct OpenRequestPayload<'a> {
 }
 
 impl AgentSession {
-    /// Connect via a standalone native binary agent (Tier 2 extension slot).
-    pub async fn connect_binary(binary_path: &Path, params: &ConnectParams) -> ZqlResult<Self> {
+    fn binary_spec(binary_path: &Path) -> AgentLaunchSpec {
         let label = binary_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("zql-agent")
             .to_string();
-        let spec = AgentLaunchSpec {
+        AgentLaunchSpec {
             program: binary_path.to_path_buf(),
             args: vec![],
             envs: vec![],
             driver_label: label,
-        };
-        Self::connect_with_spec(&spec, params).await
+        }
     }
 
-    /// Connect via the generic JVM JDBC Agent (Tier 3 / compatibility fallback).
-    pub async fn connect_jdbc(
+    fn jdbc_spec(
         java_bin: &Path,
         agent_jar: &Path,
         jdbc_dir: &Path,
         extra_jars: &[PathBuf],
-        params: &ConnectParams,
-    ) -> ZqlResult<Self> {
+    ) -> AgentLaunchSpec {
         let mut args = vec![
             "-Xms32m".to_string(),
             "-Xmx256m".to_string(),
@@ -508,12 +635,67 @@ impl AgentSession {
                 args.push(joined);
             }
         }
-        let spec = AgentLaunchSpec {
+        AgentLaunchSpec {
             program: java_bin.to_path_buf(),
             args,
             envs: vec![],
             driver_label: "zql-jdbc-agent".to_string(),
+        }
+    }
+
+    /// Sessionless capability probe via `session.ping` (no `sessionId`) against a Tier 2 binary agent.
+    pub async fn probe_binary(binary_path: &Path) -> ZqlResult<AgentProbeInfo> {
+        let spec = Self::binary_spec(binary_path);
+        Self::probe_with_spec(&spec).await
+    }
+
+    /// Sessionless capability probe via `session.ping` (no `sessionId`) against the Tier 3 JDBC agent.
+    pub async fn probe_jdbc(
+        java_bin: &Path,
+        agent_jar: &Path,
+        jdbc_dir: &Path,
+        extra_jars: &[PathBuf],
+    ) -> ZqlResult<AgentProbeInfo> {
+        let spec = Self::jdbc_spec(java_bin, agent_jar, jdbc_dir, extra_jars);
+        Self::probe_with_spec(&spec).await
+    }
+
+    async fn probe_with_spec(spec: &AgentLaunchSpec) -> ZqlResult<AgentProbeInfo> {
+        let process = get_or_spawn_process(spec).await?;
+        let res = match process
+            .request_raw("session.ping", json!({}), 10, None)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                evict_dead_process(&process).await;
+                return Err(e);
+            }
         };
+        serde_json::from_value(res).map_err(|e| {
+            ZqlError::new(
+                502,
+                ErrorCode::ConnectionTestFailed,
+                format!("解析外部驱动代理 session.ping 能力探测响应失败：{e}"),
+            )
+        })
+    }
+
+    /// Connect via a standalone native binary agent (Tier 2 extension slot).
+    pub async fn connect_binary(binary_path: &Path, params: &ConnectParams) -> ZqlResult<Self> {
+        let spec = Self::binary_spec(binary_path);
+        Self::connect_with_spec(&spec, params).await
+    }
+
+    /// Connect via the generic JVM JDBC Agent (Tier 3 / compatibility fallback).
+    pub async fn connect_jdbc(
+        java_bin: &Path,
+        agent_jar: &Path,
+        jdbc_dir: &Path,
+        extra_jars: &[PathBuf],
+        params: &ConnectParams,
+    ) -> ZqlResult<Self> {
+        let spec = Self::jdbc_spec(java_bin, agent_jar, jdbc_dir, extra_jars);
         Self::connect_with_spec(&spec, params).await
     }
 
@@ -553,6 +735,7 @@ impl AgentSession {
             session_id: parsed.session_id,
             db_type: params.db_type,
             broken: AtomicBool::new(false),
+            last_warnings: StdMutex::new(Vec::new()),
         })
     }
 
@@ -654,13 +837,32 @@ impl DbSession for AgentSession {
                 Some(cancel),
             )
             .await?;
-        Ok(RawQueryResult {
-            columns: resp.columns,
-            rows: resp.rows,
-            affected_rows: resp.affected_rows,
-            has_more: resp.has_more,
-            warnings: resp.warnings,
-        })
+        Ok(convert_query_payload(resp))
+    }
+
+    async fn execute_multi_query(
+        &self,
+        sql: &str,
+        params: &[CellValue],
+        max_rows: usize,
+        timeout_secs: u64,
+        cancel: CancellationToken,
+    ) -> ZqlResult<RawQueryResult> {
+        let resp: QueryResponsePayload = self
+            .call(
+                "session.multi_query",
+                json!({
+                    "sessionId": self.session_id,
+                    "sql": sql,
+                    "params": params,
+                    "maxRows": max_rows,
+                    "timeoutSecs": timeout_secs.max(1),
+                }),
+                timeout_secs.max(1),
+                Some(cancel),
+            )
+            .await?;
+        Ok(convert_query_payload(resp))
     }
 
     async fn execute_update(
@@ -683,7 +885,25 @@ impl DbSession for AgentSession {
                 Some(cancel),
             )
             .await?;
+        if !resp.warnings.is_empty()
+            && let Ok(mut guard) = self.last_warnings.lock()
+        {
+            guard.extend(resp.warnings);
+        }
         Ok(resp.affected_rows)
+    }
+
+    async fn clear_session_warnings(&self) {
+        if let Ok(mut guard) = self.last_warnings.lock() {
+            guard.clear();
+        }
+    }
+
+    async fn drain_session_warnings(&self) -> Vec<String> {
+        self.last_warnings
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
     }
 
     async fn begin_transaction(&self) -> ZqlResult<()> {
@@ -835,15 +1055,138 @@ impl DbSession for AgentSession {
         namespace: Option<&str>,
         object_name: &str,
     ) -> ZqlResult<Option<String>> {
+        self.inspect_ddl_with_type(namespace, object_name, None).await
+    }
+
+    async fn inspect_ddl_with_type(
+        &self,
+        namespace: Option<&str>,
+        object_name: &str,
+        object_type: Option<&str>,
+    ) -> ZqlResult<Option<String>> {
+        let mut payload = json!({
+            "sessionId": self.session_id,
+            "namespace": namespace,
+            "objectName": object_name,
+        });
+        if let Some(ot) = object_type.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("objectType".into(), Value::String(ot.to_string()));
+        }
         let resp: DdlResponse = self
+            .call("session.inspect_ddl", payload, DEFAULT_RPC_TIMEOUT_SECS, None)
+            .await?;
+        Ok(resp.ddl)
+    }
+
+    async fn inspect_routine_parameters(
+        &self,
+        kind: SchemaObjectKind,
+        namespace: Option<&str>,
+        name: &str,
+        specific_name: Option<&str>,
+    ) -> ZqlResult<Option<Vec<RoutineParameterMeta>>> {
+        let resp: RoutineParametersResponse = self
             .call(
-                "session.inspect_ddl",
-                json!({ "sessionId": self.session_id, "namespace": namespace, "objectName": object_name }),
+                "session.inspect_routine_parameters",
+                json!({
+                    "sessionId": self.session_id,
+                    "kind": routine_kind_str(kind),
+                    "schemaName": namespace,
+                    "name": name,
+                    "specificName": specific_name,
+                }),
                 DEFAULT_RPC_TIMEOUT_SECS,
                 None,
             )
             .await?;
-        Ok(resp.ddl)
+        let params = resp
+            .parameters
+            .into_iter()
+            .map(|p| RoutineParameterMeta {
+                name: p.name,
+                mode: parse_routine_param_mode(&p.mode),
+                data_type: p.type_name,
+                nullable: p.nullable,
+                default_value: p.default_value,
+                ordinal_position: usize::try_from(p.ordinal_position).unwrap_or(0),
+                specific_name: p.specific_name,
+                remarks: p.remarks,
+            })
+            .collect();
+        Ok(Some(params))
+    }
+
+    async fn invoke_routine(
+        &self,
+        req: &AgentRoutineInvokeParams,
+        cancel: CancellationToken,
+    ) -> ZqlResult<Option<AgentRoutineInvokeResult>> {
+        let wire_params: Vec<Value> = req
+            .params
+            .iter()
+            .map(|p| {
+                let mut obj = json!({
+                    "name": p.name,
+                    "mode": routine_param_mode_str(p.mode),
+                    "value": p.value,
+                });
+                if let Some(ref st) = p.sql_type {
+                    obj["sqlType"] = Value::String(st.clone());
+                }
+                if let Some(jt) = p.jdbc_type {
+                    obj["jdbcType"] = Value::Number(jt.into());
+                }
+                obj
+            })
+            .collect();
+        let timeout_secs = req.timeout_secs.max(1);
+        let resp: RoutineInvokeResponsePayload = self
+            .call(
+                "session.invoke_routine",
+                json!({
+                    "sessionId": self.session_id,
+                    "kind": routine_kind_str(req.kind),
+                    "schemaName": req.schema_name,
+                    "name": req.name,
+                    "params": wire_params,
+                    "maxRows": req.max_rows.max(1),
+                    "timeoutSecs": timeout_secs,
+                }),
+                timeout_secs,
+                Some(cancel),
+            )
+            .await?;
+        let mut warnings = resp.warnings;
+        let mut result_sets = Vec::with_capacity(resp.result_sets.len());
+        for rs in resp.result_sets {
+            for w in rs.warnings {
+                if !w.trim().is_empty() && !warnings.contains(&w) {
+                    warnings.push(w);
+                }
+            }
+            result_sets.push(ExtraResultSet {
+                name: rs.name,
+                columns: rs.columns,
+                rows: rs.rows,
+                affected_rows: rs.affected_rows,
+                has_more: rs.has_more,
+            });
+        }
+        Ok(Some(AgentRoutineInvokeResult {
+            elapsed_ms: resp.elapsed_ms,
+            return_value: resp.return_value,
+            out_params: resp
+                .out_params
+                .into_iter()
+                .map(|o| (o.name, o.value))
+                .collect(),
+            result_sets,
+            output_lines: resp.output_lines,
+            warnings,
+            affected_rows: resp.affected_rows,
+        }))
     }
 
     fn is_broken(&self) -> bool {
@@ -878,7 +1221,16 @@ for raw in sys.stdin:
     if m == "session.open":
         res = {"sessionId": "mock-sess-1"}
     elif m == "session.ping":
-        res = {"ok": True}
+        if "sessionId" in p:
+            res = {"ok": True}
+        else:
+            res = {
+                "ok": True,
+                "agent": "zql-agent-oracle",
+                "protocolVersion": "2.0",
+                "supportedDbTypes": ["oracle", "oceanbase-oracle"],
+                "capabilities": {"multiResultSets": True, "invokeRoutine": True}
+            }
     elif m == "session.server_info":
         res = {
             "dbType": "oracle",
@@ -888,7 +1240,7 @@ for raw in sys.stdin:
             "currentNamespace": "HR",
             "currentUser": "SYSTEM"
         }
-    elif m == "session.query":
+    elif m in ("session.query", "session.multi_query"):
         if "SLEEP" in p.get("sql", ""):
             time.sleep(5)
         res = {
@@ -899,7 +1251,46 @@ for raw in sys.stdin:
             "rows": [[1], [2]],
             "affectedRows": 0,
             "hasMore": False,
-            "warnings": []
+            "warnings": ["ORA-00000: sample warning"],
+            "extraResultSets": [{
+                "name": "ResultSet #2",
+                "columns": [{
+                    "key": "NAME", "label": "NAME", "typeName": "VARCHAR2",
+                    "nullable": True, "sourceTable": None, "sourceColumn": None, "editable": False
+                }],
+                "rows": [["Alice"]],
+                "affectedRows": 0,
+                "hasMore": False,
+                "warnings": []
+            }] if m == "session.multi_query" else []
+        }
+    elif m == "session.inspect_ddl":
+        ot = p.get("objectType", "TABLE")
+        res = {"ddl": f"CREATE {ot} {p.get('objectName')} AS SELECT 1 FROM DUAL"}
+    elif m == "session.inspect_routine_parameters":
+        res = {
+            "parameters": [
+                {"name": "P_ID", "mode": "IN", "typeName": "NUMBER", "jdbcType": 2, "ordinalPosition": 1, "nullable": False, "specificName": None, "remarks": "user id"},
+                {"name": "P_OUT", "mode": "OUT", "typeName": "VARCHAR2", "jdbcType": 12, "ordinalPosition": 2, "nullable": True, "specificName": None, "remarks": None},
+                {"name": "P_CUR", "mode": "OUT", "typeName": "SYS_REFCURSOR", "jdbcType": -10, "ordinalPosition": 3, "nullable": True, "specificName": None, "remarks": None}
+            ]
+        }
+    elif m == "session.invoke_routine":
+        res = {
+            "elapsedMs": 7,
+            "returnValue": None,
+            "outParams": [{"name": "P_OUT", "value": "OK"}],
+            "resultSets": [{
+                "name": "P_CUR",
+                "columns": [{"key": "VAL", "label": "VAL", "typeName": "VARCHAR2", "nullable": True, "sourceTable": None, "sourceColumn": None, "editable": False}],
+                "rows": [["cursor_row"]],
+                "affectedRows": 0,
+                "hasMore": False,
+                "warnings": []
+            }],
+            "outputLines": ["DBMS_OUTPUT line 1"],
+            "warnings": ["SQLWarning 1"],
+            "affectedRows": 0
         }
     elif m == "session.update":
         res = {"affectedRows": 3}
@@ -931,6 +1322,13 @@ for raw in sys.stdin:
             drivers_dir: Some(dir.clone()),
         };
 
+        // Sessionless capability probe via session.ping
+        let probe = AgentSession::probe_binary(&script_path).await.unwrap();
+        assert!(probe.ok);
+        assert_eq!(probe.agent.as_deref(), Some("zql-agent-oracle"));
+        assert_eq!(probe.protocol_version.as_deref(), Some("2.0"));
+        assert!(probe.supported_db_types.contains(&"oracle".to_string()));
+
         let sess = AgentSession::connect_binary(&script_path, &params)
             .await
             .unwrap();
@@ -947,6 +1345,62 @@ for raw in sys.stdin:
             .unwrap();
         assert_eq!(q.rows.len(), 2);
         assert_eq!(q.rows[0][0], CellValue::Int(1));
+        assert_eq!(q.warnings, vec!["ORA-00000: sample warning"]);
+
+        // Multi-result set RPC
+        let mq = sess
+            .execute_multi_query("SELECT 1 FROM DUAL", &[], 10, 5, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(mq.extra_result_sets.len(), 1);
+        assert_eq!(mq.extra_result_sets[0].name.as_deref(), Some("ResultSet #2"));
+        assert_eq!(mq.extra_result_sets[0].rows[0][0], CellValue::String("Alice".into()));
+
+        // inspect_ddl with objectType
+        let ddl = sess
+            .inspect_ddl_with_type(Some("HR"), "V_EMP", Some("VIEW"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ddl.contains("CREATE VIEW V_EMP"));
+
+        // inspect_routine_parameters RPC
+        let rparams = sess
+            .inspect_routine_parameters(SchemaObjectKind::Procedure, Some("HR"), "SP_DEMO", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rparams.len(), 3);
+        assert_eq!(rparams[0].mode, RoutineParameterMode::In);
+        assert_eq!(rparams[1].mode, RoutineParameterMode::Out);
+        assert_eq!(rparams[2].data_type, "SYS_REFCURSOR");
+
+        // invoke_routine RPC
+        let invoked = sess
+            .invoke_routine(
+                &AgentRoutineInvokeParams {
+                    kind: SchemaObjectKind::Procedure,
+                    schema_name: Some("HR".into()),
+                    name: "SP_DEMO".into(),
+                    params: vec![super::super::AgentRoutineParam {
+                        name: "P_ID".into(),
+                        mode: RoutineParameterMode::In,
+                        value: CellValue::Int(42),
+                        sql_type: Some("NUMBER".into()),
+                        jdbc_type: None,
+                    }],
+                    max_rows: 100,
+                    timeout_secs: 5,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(invoked.out_params, vec![("P_OUT".into(), CellValue::String("OK".into()))]);
+        assert_eq!(invoked.result_sets.len(), 1);
+        assert_eq!(invoked.output_lines, vec!["DBMS_OUTPUT line 1"]);
+        assert_eq!(invoked.warnings, vec!["SQLWarning 1"]);
 
         let upd = sess
             .execute_update("UPDATE t SET a = ?", &[CellValue::Int(9)], 5, CancellationToken::new())

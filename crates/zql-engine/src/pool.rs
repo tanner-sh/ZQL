@@ -45,9 +45,9 @@ struct PoolEntry {
     connection_name: String,
     db_type: DbType,
     connect_params: ConnectParams,
-    _ssh_tunnel: Option<SshTunnelGuard>,
-    ssh_active: bool,
-    max_size: usize,
+    ssh_tunnel: Option<Arc<SshTunnelGuard>>,
+    max_size: Arc<AtomicUsize>,
+    pending_shrink: Arc<AtomicUsize>,
     semaphore: Arc<Semaphore>,
     idle: Arc<Mutex<VecDeque<Arc<dyn DbSession>>>>,
     active_count: Arc<AtomicUsize>,
@@ -55,12 +55,69 @@ struct PoolEntry {
     last_used_epoch_ms: Arc<AtomicU64>,
 }
 
+impl PoolEntry {
+    fn is_ssh_alive(&self) -> bool {
+        self.ssh_tunnel.as_ref().is_some_and(|t| t.is_alive())
+    }
+
+    fn has_dead_ssh_tunnel(&self) -> bool {
+        self.ssh_tunnel.as_ref().is_some_and(|t| !t.is_alive())
+    }
+
+    async fn resize(&self, new_max: usize) {
+        let clamped = new_max.clamp(1, 100);
+        let prev = self.max_size.swap(clamped, Ordering::AcqRel);
+        if clamped > prev {
+            let delta = clamped - prev;
+            // Cancel any pending shrinks before adding new permits to the semaphore.
+            // Keep the CAS closure pure (no captured mutation) so CAS retries never lose permits.
+            let prev_pending = self
+                .pending_shrink
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    if cur == 0 {
+                        None
+                    } else {
+                        Some(cur.saturating_sub(delta))
+                    }
+                })
+                .unwrap_or(0);
+            let cancelled = prev_pending.min(delta);
+            let to_add = delta - cancelled;
+            if to_add > 0 {
+                self.semaphore.add_permits(to_add);
+            }
+        } else if clamped < prev {
+            let mut need_shrink = prev - clamped;
+            while need_shrink > 0 {
+                match self.semaphore.clone().try_acquire_owned() {
+                    Ok(permit) => {
+                        permit.forget();
+                        need_shrink -= 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if need_shrink > 0 {
+                self.pending_shrink.fetch_add(need_shrink, Ordering::AcqRel);
+            }
+            // Trim excess idle connections down to the new upper bound
+            let mut idle_guard = self.idle.lock().await;
+            while idle_guard.len() > clamped {
+                idle_guard.pop_front();
+            }
+        }
+    }
+}
+
 /// Borrowed session that automatically returns to the pool's idle queue when dropped.
+/// Retains a shared `Arc<SshTunnelGuard>` so pool eviction never interrupts an in-flight query's SSH tunnel.
 pub struct PooledSession {
     session: Option<Arc<dyn DbSession>>,
+    _ssh_tunnel: Option<Arc<SshTunnelGuard>>,
     idle: Arc<Mutex<VecDeque<Arc<dyn DbSession>>>>,
     active_count: Arc<AtomicUsize>,
     last_used_epoch_ms: Arc<AtomicU64>,
+    pending_shrink: Arc<AtomicUsize>,
     permit: Option<OwnedSemaphorePermit>,
     discard: bool,
 }
@@ -76,7 +133,9 @@ impl PooledSession {
     }
 
     pub fn is_broken(&self) -> bool {
-        self.discard || self.session.as_ref().is_some_and(|s| s.is_broken())
+        self.discard
+            || self.session.as_ref().is_some_and(|s| s.is_broken())
+            || self._ssh_tunnel.as_ref().is_some_and(|t| !t.is_alive())
     }
 }
 
@@ -86,7 +145,26 @@ impl Drop for PooledSession {
         self.last_used_epoch_ms
             .store(Utc::now().timestamp_millis() as u64, Ordering::Relaxed);
         let permit = self.permit.take();
+
+        // If the pool was shrunk in-place while this session was active, consume one pending
+        // shrink slot by forgetting the permit and dropping this session cleanly.
+        let consumed_shrink = self
+            .pending_shrink
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.checked_sub(1)
+            })
+            .is_ok();
+        if consumed_shrink {
+            drop(self.session.take());
+            if let Some(p) = permit {
+                p.forget();
+            }
+            return;
+        }
+
+        let tunnel_dead = self._ssh_tunnel.as_ref().is_some_and(|t| !t.is_alive());
         if !self.discard
+            && !tunnel_dead
             && let Some(sess) = self.session.take()
             && !sess.is_broken()
         {
@@ -156,7 +234,8 @@ impl PoolRegistry {
                     ErrorCode::RemotePoolExhausted,
                     format!(
                         "连接「{}」的连接池已满（上限 {}），请稍后重试或调大连接池上限。",
-                        entry.connection_name, entry.max_size
+                        entry.connection_name,
+                        entry.max_size.load(Ordering::Acquire)
                     ),
                 ));
             }
@@ -185,9 +264,11 @@ impl PoolRegistry {
 
         Ok(PooledSession {
             session: Some(session),
+            _ssh_tunnel: entry.ssh_tunnel.clone(),
             idle: entry.idle.clone(),
             active_count: entry.active_count.clone(),
             last_used_epoch_ms: entry.last_used_epoch_ms.clone(),
+            pending_shrink: entry.pending_shrink.clone(),
             permit: Some(permit),
             discard: false,
         })
@@ -205,7 +286,16 @@ impl PoolRegistry {
 
     async fn get_or_create_entry(&self, connection_id: i64) -> ZqlResult<Arc<PoolEntry>> {
         if let Some(existing) = self.pools.read().await.get(&connection_id).cloned() {
-            return Ok(existing);
+            if !existing.has_dead_ssh_tunnel() {
+                return Ok(existing);
+            }
+            // SSH tunnel dropped: evict stale entry and transparently rebuild
+            let mut guard = self.pools.write().await;
+            if let Some(cur) = guard.get(&connection_id)
+                && Arc::ptr_eq(cur, &existing)
+            {
+                guard.remove(&connection_id);
+            }
         }
 
         // Build outside write lock so SSH/network handshakes never stall other connections
@@ -214,16 +304,15 @@ impl PoolRegistry {
         let (connect_params, tunnel) =
             build_connect_params(&profile, &secrets, Some(self.store.home().drivers_dir())).await?;
         let max_size = self.max_pool_size();
-        let ssh_active = tunnel.is_some();
 
         let new_entry = Arc::new(PoolEntry {
             connection_id: profile.id,
             connection_name: profile.name.clone(),
             db_type: profile.db_type,
             connect_params,
-            _ssh_tunnel: tunnel,
-            ssh_active,
-            max_size,
+            ssh_tunnel: tunnel.map(Arc::new),
+            max_size: Arc::new(AtomicUsize::new(max_size)),
+            pending_shrink: Arc::new(AtomicUsize::new(0)),
             semaphore: Arc::new(Semaphore::new(max_size)),
             idle: Arc::new(Mutex::new(VecDeque::new())),
             active_count: Arc::new(AtomicUsize::new(0)),
@@ -232,10 +321,12 @@ impl PoolRegistry {
         });
 
         let mut guard = self.pools.write().await;
-        if let Some(existing) = guard.get(&connection_id).cloned() {
+        if let Some(existing) = guard.get(&connection_id).cloned()
+            && !existing.has_dead_ssh_tunnel()
+        {
             return Ok(existing);
         }
-        if guard.len() >= self.max_pools {
+        if guard.len() >= self.max_pools && !guard.contains_key(&connection_id) {
             // Evict least-recently-used idle pool
             let lru_id = guard
                 .values()
@@ -264,6 +355,16 @@ impl PoolRegistry {
         self.pools.write().await.clear();
     }
 
+    /// Smoothly adjust the maximum connection limit of all active pools in place without
+    /// disrupting in-flight queries or active SSH tunnels.
+    pub async fn resize_all(&self, new_max_size: usize) {
+        let clamped = new_max_size.clamp(1, 100);
+        let entries: Vec<Arc<PoolEntry>> = self.pools.read().await.values().cloned().collect();
+        for entry in entries {
+            entry.resize(clamped).await;
+        }
+    }
+
     pub async fn overview(&self) -> ConnectionPoolOverview {
         let entries: Vec<Arc<PoolEntry>> = self.pools.read().await.values().cloned().collect();
         let mut pools = Vec::with_capacity(entries.len());
@@ -283,8 +384,8 @@ impl PoolRegistry {
                 idle,
                 total: active + idle,
                 waiting,
-                max_pool_size: entry.max_size,
-                ssh_active: entry.ssh_active,
+                max_pool_size: entry.max_size.load(Ordering::Acquire),
+                ssh_active: entry.is_ssh_alive(),
                 last_used_at,
             });
         }
@@ -341,4 +442,53 @@ pub async fn build_connect_params(
         },
         tunnel,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zql_core::{ConnectionRequest, DriverMode, Environment};
+
+    #[tokio::test]
+    async fn pool_resize_cancels_pending_shrink_and_preserves_exact_permits() {
+        let store = Arc::new(Store::open_in_memory("pool-resize-cas-key").unwrap());
+        store.update_remote_pool_settings(3).unwrap();
+        let conn = store
+            .create_connection(&ConnectionRequest {
+                name: "pool-sqlite".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: "jdbc:sqlite::memory:".into(),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: DriverMode::Auto,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+
+        let pools = PoolRegistry::new(store);
+        // Borrow all 3 permits so shrinking from 3 -> 1 records pending_shrink = 2
+        let s1 = pools.borrow(conn.id).await.unwrap();
+        let s2 = pools.borrow(conn.id).await.unwrap();
+        let s3 = pools.borrow(conn.id).await.unwrap();
+
+        pools.resize_all(1).await;
+        // Now grow from 1 -> 4 while all 3 sessions are still active:
+        // delta = 3 cancels pending_shrink = 2 and adds 1 new permit (total capacity = 4)
+        pools.resize_all(4).await;
+        let s4 = pools.borrow(conn.id).await.unwrap();
+        // 4 active out of max 4 -> semaphore has 0 available permits right now
+        let entry = pools.pools.read().await.get(&conn.id).cloned().unwrap();
+        assert_eq!(entry.pending_shrink.load(Ordering::Acquire), 0);
+        assert_eq!(entry.semaphore.available_permits(), 0);
+
+        drop((s1, s2, s3, s4));
+        assert_eq!(entry.semaphore.available_permits(), 4);
+    }
 }
