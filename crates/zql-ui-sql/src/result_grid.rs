@@ -15,8 +15,8 @@ use gpui_kit::{
     div, px,
 };
 use zql_core::{
-    CellValue, ErrorCode, FilterLogic, FilterOperator, ResultColumn, SortDirection, SqlResult,
-    StatusKind, TableFilterRule, TableQuery, TableSortRule, WorkspaceStatus,
+    CellValue, ErrorCode, FilterLogic, FilterOperator, MultiSqlResult, ResultColumn, SortDirection,
+    SqlResult, StatusKind, TableFilterRule, TableQuery, TableSortRule, WorkspaceStatus,
     sql_export::format_sql_inserts,
 };
 use zql_engine::{
@@ -117,6 +117,37 @@ pub enum ResultSubTab {
     Chart,
     Explain,
     ScriptLog,
+}
+
+/// Flatten a `MultiSqlResult` (primary result + any `extra_result_sets`) into independent
+/// `SqlResult` tabs along with optional display names (e.g., cursor/named result set labels).
+pub fn flatten_multi_sql_result(multi: MultiSqlResult) -> (Vec<SqlResult>, Vec<Option<String>>) {
+    let elapsed_ms = multi.primary.elapsed_ms;
+    let mut results = Vec::with_capacity(1 + multi.extra_result_sets.len());
+    let mut labels = Vec::with_capacity(1 + multi.extra_result_sets.len());
+    results.push(multi.primary);
+    labels.push(None);
+    for extra in multi.extra_result_sets {
+        let row_count = extra.rows.len();
+        labels.push(extra.name.filter(|n| !n.trim().is_empty()));
+        results.push(SqlResult {
+            columns: extra.columns,
+            rows: extra.rows,
+            row_locators: Vec::new(),
+            affected_rows: extra.affected_rows,
+            elapsed_ms,
+            has_more: extra.has_more,
+            offset: 0,
+            page_size: row_count.max(1),
+            pageable: false,
+            editable: false,
+            edit_schema: None,
+            edit_table: None,
+            warnings: Vec::new(),
+            compilation_errors: Vec::new(),
+        });
+    }
+    (results, labels)
 }
 
 /// Convert user-edited text back into a `CellValue`, preserving numeric/boolean types when the
@@ -706,6 +737,7 @@ pub struct ResultGridView {
     pub explain_view: Entity<ExplainInsightsView>,
     pub sub_tab: ResultSubTab,
     pub results: Vec<SqlResult>,
+    pub result_labels: Vec<Option<String>>,
     pub active_result_idx: usize,
     pub script_log: Vec<SqlStatementResult>,
     pub stale_error: Option<String>,
@@ -875,6 +907,7 @@ impl ResultGridView {
             explain_view,
             sub_tab: ResultSubTab::Grid,
             results: Vec::new(),
+            result_labels: Vec::new(),
             active_result_idx: 0,
             script_log: Vec::new(),
             stale_error: None,
@@ -1100,12 +1133,26 @@ impl ResultGridView {
         result: SqlResult,
         cx: &mut Context<Self>,
     ) {
+        self.set_multi_result(connection_id, schema_name, MultiSqlResult::new(result), cx);
+    }
+
+    /// Display a single statement's primary result plus all `extra_result_sets` as independent tabs.
+    pub fn set_multi_result(
+        &mut self,
+        connection_id: i64,
+        schema_name: Option<String>,
+        multi: MultiSqlResult,
+        cx: &mut Context<Self>,
+    ) {
         self.connection_id = connection_id;
         self.schema_name = schema_name;
         self.stale_error = None;
         self.loading = false;
         self.editing_cell = None;
-        self.results = vec![result];
+        self.script_log.clear();
+        let (results, labels) = flatten_multi_sql_result(multi);
+        self.results = results;
+        self.result_labels = labels;
         self.active_result_idx = 0;
         self.sub_tab = ResultSubTab::Grid;
         self.sync_active_result_to_views(false, cx);
@@ -1130,6 +1177,7 @@ impl ResultGridView {
             *slot = result;
         } else {
             self.results = vec![result];
+            self.result_labels = vec![None];
             self.active_result_idx = 0;
         }
         self.sub_tab = ResultSubTab::Grid;
@@ -1150,6 +1198,7 @@ impl ResultGridView {
         self.loading = false;
         self.editing_cell = None;
         self.results = stmts.iter().filter_map(|s| s.result.clone()).collect();
+        self.result_labels = vec![None; self.results.len()];
         self.script_log = stmts;
         self.active_result_idx = 0;
         self.sub_tab = if self.results.is_empty() {
@@ -1350,8 +1399,42 @@ impl ResultGridView {
                     let eng_probe = engine.clone();
                     let sc_probe = edit_schema.clone();
                     let tbl_probe = table_name.clone();
+                    let detail = e.data_edit_conflict_detail();
+                    let target_locator = detail.as_ref().and_then(|d| {
+                        d.key_token
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .or_else(|| {
+                                d.change_index
+                                    .and_then(|ci| conflict_candidates.get(ci))
+                                    .map(|c| c.locator.clone())
+                            })
+                    });
                     let probed = tokio::runtime::Handle::current()
                         .spawn(async move {
+                            if let Some(ref target_loc) = target_locator
+                                && let Some(pos) = conflict_candidates
+                                    .iter()
+                                    .position(|c| &c.locator == target_loc)
+                            {
+                                let mut cands = conflict_candidates;
+                                let cand = cands.swap_remove(pos);
+                                let latest = eng_probe
+                                    .data_edit
+                                    .fetch_conflict_row(
+                                        conn_id,
+                                        sc_probe.as_deref(),
+                                        &tbl_probe,
+                                        &cand.locator,
+                                        "desktop",
+                                    )
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                return Some((cand.original, cand.mine, latest));
+                            }
                             let mut fallback = None;
                             for cand in conflict_candidates {
                                 let latest = eng_probe
@@ -1628,10 +1711,15 @@ impl Render for ResultGridView {
         } else {
             for idx in 0..self.results.len() {
                 let active = self.sub_tab == ResultSubTab::Grid && self.active_result_idx == idx;
-                let lbl = if self.results.len() == 1 {
-                    format!("结果 ({})", self.results[idx].rows.len())
-                } else {
-                    format!("结果 {} ({})", idx + 1, self.results[idx].rows.len())
+                let custom_name = self
+                    .result_labels
+                    .get(idx)
+                    .and_then(|opt| opt.as_deref());
+                let row_cnt = self.results[idx].rows.len();
+                let lbl = match custom_name {
+                    Some(name) => format!("{name} ({row_cnt})"),
+                    None if self.results.len() == 1 => format!("结果 ({row_cnt})"),
+                    None => format!("结果 {} ({row_cnt})", idx + 1),
                 };
                 left_tabs = left_tabs.child(make_sub_tab(
                     SharedString::from(format!("res-tab-{idx}")),
@@ -2743,5 +2831,74 @@ impl Render for ResultGridView {
             .children(pagination_bar)
             .children(cell_viewer_overlay)
             .children(conflict_overlay)
+    }
+}
+
+#[cfg(test)]
+mod multi_result_tests {
+    use super::*;
+    use zql_core::ExtraResultSet;
+
+    #[test]
+    fn flattens_primary_and_extra_result_sets_into_independent_tabs() {
+        let primary = SqlResult {
+            columns: vec![ResultColumn {
+                key: "id".into(),
+                label: "id".into(),
+                type_name: Some("INT".into()),
+                nullable: false,
+                source_table: None,
+                source_column: None,
+                editable: false,
+            }],
+            rows: vec![vec![CellValue::Int(1)]],
+            row_locators: Vec::new(),
+            affected_rows: 0,
+            elapsed_ms: 42,
+            has_more: false,
+            offset: 0,
+            page_size: 500,
+            pageable: true,
+            editable: false,
+            edit_schema: None,
+            edit_table: None,
+            warnings: Vec::new(),
+            compilation_errors: Vec::new(),
+        };
+        let multi = MultiSqlResult::new(primary).with_extra_result_sets(vec![
+            ExtraResultSet {
+                name: Some("cursor_orders".into()),
+                columns: vec![ResultColumn {
+                    key: "total".into(),
+                    label: "total".into(),
+                    type_name: Some("DECIMAL".into()),
+                    nullable: true,
+                    source_table: None,
+                    source_column: None,
+                    editable: false,
+                }],
+                rows: vec![vec![CellValue::Float(99.5)], vec![CellValue::Float(12.0)]],
+                affected_rows: 0,
+                has_more: false,
+            },
+            ExtraResultSet {
+                name: None,
+                columns: Vec::new(),
+                rows: Vec::new(),
+                affected_rows: 3,
+                has_more: false,
+            },
+        ]);
+
+        let (results, labels) = flatten_multi_sql_result(multi);
+        assert_eq!(results.len(), 3);
+        assert_eq!(labels.len(), 3);
+        assert_eq!(labels[0], None);
+        assert_eq!(labels[1].as_deref(), Some("cursor_orders"));
+        assert_eq!(labels[2], None);
+        assert_eq!(results[1].rows.len(), 2);
+        assert_eq!(results[1].elapsed_ms, 42);
+        assert!(!results[1].pageable);
+        assert_eq!(results[2].affected_rows, 3);
     }
 }

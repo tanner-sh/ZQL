@@ -1,30 +1,34 @@
 use crate::runtime::{
-    delete_backup_history, ensure_production_confirmation, list_restore_jobs, run_on_tokio,
-    update_weak,
+    delete_backup_history, ensure_production_confirmation, list_restore_jobs, request_confirmation,
+    run_on_tokio, update_weak,
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, PathPromptOptions, Render, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        Sizable as _,
+        Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::{Input, InputState, Textarea, TextareaState},
+        input::{Input, InputEvent, InputState, Textarea, TextareaState},
         scroll::ScrollableElement as _,
         tab::{Tab, TabBar},
     },
     div, px,
 };
-use zql_core::{BackupTask, DbType};
+use zql_core::{BackupTask, DbType, ErrorCode, RestoreConflictMode};
 use zql_ops::{
     AppServices, BackupStorageRegistry, BackupVerificationResponse, NativeToolsResponse,
-    RestorePreflightResponse, RestoreStartRequest, preview_cron_schedule,
+    RestoreNativeOptions, RestorePreflightResponse, RestoreStartRequest,
+    detect_restore_file_format, preview_cron_schedule,
 };
 use zql_store::{
     BackupHistoryRecord, BackupTaskRequest, RestoreJobRecord, StorageProfileRecord,
     StorageProfileRequest, StorageProfileSecrets,
 };
-use zql_ui_shell::{AppState, FONT_MD, FONT_SM, FONT_XS, PanelEmpty, ThemeTokens, pill_badge};
+use zql_ui_shell::{
+    AppState, ConfirmationPrompt, FONT_MD, FONT_SM, FONT_XS, PanelEmpty, ThemeTokens, pill_badge,
+};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -36,6 +40,28 @@ pub fn native_backup_method_for_db(db_type: DbType) -> Option<&'static str> {
         DbType::Oracle | DbType::OceanBaseOracle | DbType::Dameng => Some("ORACLE_EXP"),
         _ => None,
     }
+}
+
+/// Parse optional positive integer `retention_days` from form text.
+pub fn parse_retention_days(raw: &str) -> Result<Option<u32>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<u32>()
+        .ok()
+        .filter(|&d| d > 0)
+        .map(Some)
+        .ok_or_else(|| "保留天数需为正整数。".into())
+}
+
+/// Detect effective restore file format (`.sql` -> `SQL`, `.dump` -> `PG_DUMP`, `.dmp` -> `ORACLE_DMP`).
+pub fn resolve_restore_file_format(path: &str, explicit_override: Option<&str>) -> String {
+    let explicit = explicit_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("AUTO"));
+    detect_restore_file_format(&PathBuf::from(path.trim()), explicit)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +100,7 @@ pub struct BackupPanelView {
     task_tz_input: Entity<InputState>,
     task_retention_input: Entity<InputState>,
     task_retention_days_input: Entity<InputState>,
+    task_retention_days_map: HashMap<i64, u32>,
     task_storage_id: Option<i64>,
     task_remote_path_input: Entity<InputState>,
     cron_preview: Vec<String>,
@@ -85,7 +112,9 @@ pub struct BackupPanelView {
     restore_file_input: Entity<InputState>,
     restore_source_kind: String,
     restore_source_id: i64,
-    restore_conflict_mode: String, // SKIP | OVERWRITE | FAIL
+    restore_conflict_mode: RestoreConflictMode,
+    restore_format_override: Option<String>, // None = 自动检测; Some("SQL" | "PG_DUMP" | "ORACLE_DMP")
+    restore_use_native_tool: bool,
     restore_ns_map_input: Entity<InputState>,
     restore_preflight: Option<RestorePreflightResponse>,
 
@@ -113,7 +142,7 @@ pub struct BackupPanelView {
 
     busy: bool,
     status_msg: Option<(bool, String)>,
-    _app_state_sub: Subscription,
+    _subs: Vec<Subscription>,
 }
 
 impl BackupPanelView {
@@ -123,7 +152,21 @@ impl BackupPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let restore_file_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("待恢复 .sql / .dump / .dmp 备份文件绝对路径...")
+        });
+        let restore_input_sub =
+            cx.subscribe_in(&restore_file_input, window, |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
+        let env_retention_days = std::env::var("ZQL_BACKUP_RETENTION_DAYS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&d| d > 0);
         let mut view = Self {
             services,
             app_state,
@@ -143,15 +186,24 @@ impl BackupPanelView {
             task_cron_input: cx.new(|cx| InputState::new(window, cx).placeholder("Cron，例如 0 2 * * *").default_value("0 2 * * *")),
             task_tz_input: cx.new(|cx| InputState::new(window, cx).placeholder("时区，如 Asia/Shanghai").default_value("Asia/Shanghai")),
             task_retention_input: cx.new(|cx| InputState::new(window, cx).placeholder("保留份数").default_value("10")),
-            task_retention_days_input: cx.new(|cx| InputState::new(window, cx).placeholder("保留天数（可选）")),
+            task_retention_days_input: cx.new(|cx| {
+                let mut st = InputState::new(window, cx).placeholder("保留天数（可选）");
+                if let Some(days) = env_retention_days {
+                    st = st.default_value(days.to_string());
+                }
+                st
+            }),
+            task_retention_days_map: HashMap::new(),
             task_storage_id: None,
             task_remote_path_input: cx.new(|cx| InputState::new(window, cx).placeholder("远端目录（可选）")),
             cron_preview: Vec::new(),
             last_verify: None,
-            restore_file_input: cx.new(|cx| InputState::new(window, cx).placeholder("待恢复 .sql / 备份文件绝对路径...")),
+            restore_file_input,
             restore_source_kind: "UPLOAD".into(),
             restore_source_id: 0,
-            restore_conflict_mode: "FAIL".into(),
+            restore_conflict_mode: RestoreConflictMode::Safe,
+            restore_format_override: None,
+            restore_use_native_tool: false,
             restore_ns_map_input: cx.new(|cx| InputState::new(window, cx).placeholder("命名空间映射（可选，如 src:dst）")),
             restore_preflight: None,
             editing_sp_id: None,
@@ -176,7 +228,7 @@ impl BackupPanelView {
             sp_groups: cx.new(|cx| InputState::new(window, cx).placeholder("附加组，如 20,30")),
             busy: false,
             status_msg: None,
-            _app_state_sub,
+            _subs: vec![app_state_sub, restore_input_sub],
         };
         view.reload_all(window, cx);
         view
@@ -259,6 +311,13 @@ impl BackupPanelView {
                 cx,
             );
         });
+        let saved_days = self
+            .task_retention_days_map
+            .get(&task.id)
+            .map(|d| d.to_string())
+            .unwrap_or_default();
+        self.task_retention_days_input
+            .update(cx, |i, cx| i.set_value(saved_days, window, cx));
         self.task_remote_path_input.update(cx, |i, cx| {
             i.set_value(task.remote_path.clone().unwrap_or_default(), window, cx);
         });
@@ -384,18 +443,15 @@ impl BackupPanelView {
             .trim()
             .parse::<i32>()
             .ok();
-        let retention_days_raw = self.task_retention_days_input.read(cx).value().trim().to_string();
-        if !retention_days_raw.is_empty()
-            && retention_days_raw
-                .parse::<i32>()
-                .ok()
-                .filter(|&d| d > 0)
-                .is_none()
-        {
-            self.status_msg = Some((false, "保留天数需为正整数。".into()));
-            cx.notify();
-            return;
-        }
+        let retention_days_raw = self.task_retention_days_input.read(cx).value().to_string();
+        let retention_days = match parse_retention_days(&retention_days_raw) {
+            Ok(d) => d,
+            Err(msg) => {
+                self.status_msg = Some((false, msg));
+                cx.notify();
+                return;
+            }
+        };
 
         let effective_method = if self.task_method == "NATIVE" {
             let db_type = self
@@ -439,6 +495,11 @@ impl BackupPanelView {
         let editing = self.editing_task_id;
         match self.services.ops.backup.save_task(editing, &req, "desktop") {
             Ok(task) => {
+                if let Some(days) = retention_days {
+                    self.task_retention_days_map.insert(task.id, days);
+                } else {
+                    self.task_retention_days_map.remove(&task.id);
+                }
                 let verb = if editing.is_some() { "已更新" } else { "已创建" };
                 self.status_msg = Some((true, format!("{verb}备份任务「{}」", task.name)));
                 self.reset_task_form(window, cx);
@@ -451,7 +512,68 @@ impl BackupPanelView {
         }
     }
 
+    fn effective_retention_days_for_task(&self, task_id: i64, cx: &Context<Self>) -> Option<u32> {
+        if let Some(&days) = self.task_retention_days_map.get(&task_id) {
+            return Some(days);
+        }
+        let form_raw = self.task_retention_days_input.read(cx).value().to_string();
+        if let Ok(Some(days)) = parse_retention_days(&form_raw) {
+            return Some(days);
+        }
+        std::env::var("ZQL_BACKUP_RETENTION_DAYS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&d| d > 0)
+    }
+
+    fn prune_task_retention(&mut self, task: &BackupTask, window: &mut Window, cx: &mut Context<Self>) {
+        let keep_count = task.retention_count.filter(|&k| k > 0).map(|k| k as usize);
+        let retention_days = self.effective_retention_days_for_task(task.id, cx);
+        if keep_count.is_none() && retention_days.is_none() {
+            self.status_msg = Some((false, "请先设置保留份数或保留天数后再执行清理。".into()));
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        self.status_msg = None;
+        cx.notify();
+        let tid = task.id;
+        let tname = task.name.clone();
+        let services = self.services.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let pruned = run_on_tokio(async move {
+                services
+                    .ops
+                    .backup
+                    .prune_retention(tid, keep_count, retention_days)
+                    .await
+            })
+            .await;
+            update_weak(&weak, cx, |this, window, cx| {
+                this.busy = false;
+                let days_hint = retention_days
+                    .map(|d| format!("，保留天数 {d} 天"))
+                    .unwrap_or_default();
+                this.status_msg = Some((
+                    true,
+                    format!("任务「{tname}」保留策略清理完成：共删除 {pruned} 份过期备份{days_hint}"),
+                ));
+                this.reload_all(window, cx);
+            });
+        })
+        .detach();
+    }
+
     fn run_backup_now(&mut self, task_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let keep_count = self
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .and_then(|t| t.retention_count)
+            .filter(|&k| k > 0)
+            .map(|k| k as usize);
+        let retention_days = self.effective_retention_days_for_task(task_id, cx);
         self.busy = true;
         self.status_msg = None;
         cx.notify();
@@ -459,17 +581,32 @@ impl BackupPanelView {
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
             let res = run_on_tokio(async move {
-                services.ops.backup.run_task(task_id, "desktop").await
+                let rec = services.ops.backup.run_task(task_id, "desktop").await?;
+                let pruned = if rec.status == "SUCCESS" && retention_days.is_some() {
+                    services
+                        .ops
+                        .backup
+                        .prune_retention(task_id, keep_count, retention_days)
+                        .await
+                } else {
+                    0
+                };
+                Ok::<_, zql_core::ZqlError>((rec, pruned))
             })
             .await;
             update_weak(&weak, cx, |this, window, cx| {
                 this.busy = false;
                 match res {
-                    Ok(rec) => {
+                    Ok((rec, pruned)) => {
+                        let prune_suffix = if pruned > 0 {
+                            format!("（按保留策略清理 {pruned} 份旧备份）")
+                        } else {
+                            String::new()
+                        };
                         this.status_msg = Some((
                             rec.status == "SUCCESS",
                             format!(
-                                "备份执行完成（{}）：{}",
+                                "备份执行完成（{}）：{}{prune_suffix}",
                                 rec.status,
                                 rec.file_path.as_deref().unwrap_or("-")
                             ),
@@ -529,6 +666,13 @@ impl BackupPanelView {
             cx.notify();
             return;
         }
+        let ns_map = {
+            let v = self.restore_ns_map_input.read(cx).value().trim().to_string();
+            if v.is_empty() { None } else { Some(v) }
+        };
+        let explicit_format = self.restore_format_override.clone();
+        let conflict_mode = self.restore_conflict_mode;
+
         self.busy = true;
         self.restore_preflight = None;
         self.status_msg = None;
@@ -541,20 +685,37 @@ impl BackupPanelView {
                 services
                     .ops
                     .restore
-                    .preflight(&PathBuf::from(&path), conn_id, None)
+                    .preflight_inspect(
+                        &PathBuf::from(&path),
+                        conn_id,
+                        None,
+                        explicit_format.as_deref(),
+                        ns_map.as_deref(),
+                        Some(conflict_mode),
+                    )
+                    .await
             })
             .await;
             update_weak(&weak, cx, |this, _, cx| {
                 this.busy = false;
                 match res {
                     Ok(pf) => {
-                        this.status_msg = Some((
-                            pf.valid,
+                        let summary = if pf.requires_native_tool {
                             format!(
-                                "预检完成：共约 {} 条语句，格式 {}",
-                                pf.statement_count, pf.file_format
-                            ),
-                        ));
+                                "预检完成：格式 {}，需要原生工具 {}",
+                                pf.file_format,
+                                pf.native_tool.as_deref().unwrap_or("原生 CLI")
+                            )
+                        } else {
+                            format!(
+                                "预检完成：格式 {} · 约 {} 条语句 · 目标表 {} 张 · 冲突表 {} 张",
+                                pf.file_format,
+                                pf.statement_count,
+                                pf.target_tables.len(),
+                                pf.conflicting_tables.len()
+                            )
+                        };
+                        this.status_msg = Some((pf.valid, summary));
                         this.restore_preflight = Some(pf);
                     }
                     Err(err) => {
@@ -568,7 +729,7 @@ impl BackupPanelView {
         .detach();
     }
 
-    fn start_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_restore(&mut self, submit_background: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(conn_id) = self.app_state.read(cx).active_connection_id else {
             return;
         };
@@ -588,9 +749,21 @@ impl BackupPanelView {
             if v.is_empty() { None } else { Some(v) }
         };
         let profile = self.app_state.read(cx).connection_by_id(conn_id).cloned();
+        let conn_name = profile
+            .as_ref()
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| format!("conn#{conn_id}"));
         let source_kind = self.restore_source_kind.clone();
         let source_id = self.restore_source_id;
-        let conflict_mode = self.restore_conflict_mode.clone();
+        let conflict_mode = self.restore_conflict_mode;
+        let detected_format =
+            resolve_restore_file_format(&path, self.restore_format_override.as_deref());
+        let is_binary_native = matches!(detected_format.as_str(), "PG_DUMP" | "ORACLE_DMP");
+        let native_opts = RestoreNativeOptions {
+            file_format: Some(detected_format.clone()),
+            use_native_tool: self.restore_use_native_tool || is_binary_native,
+            ..Default::default()
+        };
 
         self.busy = true;
         self.status_msg = None;
@@ -602,10 +775,13 @@ impl BackupPanelView {
 
         cx.spawn_in(window, async move |_, cx| {
             let prod_confirm = match ensure_production_confirmation(
-                app_state,
+                app_state.clone(),
                 profile,
                 format!("执行数据库恢复 ({source_name})"),
-                Some("恢复操作将在目标数据库执行备份脚本，请谨慎核对预检结果。".into()),
+                Some(format!(
+                    "恢复格式 {detected_format}，冲突策略 {}，请谨慎核对预检结果。",
+                    conflict_mode.code()
+                )),
                 cx,
             )
             .await
@@ -620,33 +796,82 @@ impl BackupPanelView {
                 }
             };
 
-            let res = run_on_tokio(async move {
-                services
-                    .ops
-                    .restore
-                    .execute_restore(&RestoreStartRequest {
-                        source_kind,
-                        source_id,
-                        source_name,
-                        source_file_path: path,
-                        target_connection_id: conn_id,
-                        conflict_mode,
-                        namespace_mapping: ns_map,
-                        production_confirmation: prod_confirm,
-                        actor: Some("desktop".into()),
-                    })
-                    .await
-            })
+            let req = RestoreStartRequest {
+                source_kind,
+                source_id,
+                source_name,
+                source_file_path: path,
+                target_connection_id: conn_id,
+                conflict_mode: conflict_mode.code().to_string(),
+                namespace_mapping: ns_map,
+                production_confirmation: prod_confirm,
+                actor: Some("desktop".into()),
+            };
+
+            let run_once = |svc: Arc<AppServices>,
+                            r: RestoreStartRequest,
+                            opts: RestoreNativeOptions,
+                            unscoped: bool| async move {
+                if submit_background {
+                    svc.ops
+                        .restore
+                        .submit_with_options(&r, unscoped, opts, None)
+                        .await
+                } else {
+                    svc.ops
+                        .restore
+                        .execute_restore_with_options(&r, unscoped, &opts)
+                        .await
+                }
+            };
+
+            let first_res = run_on_tokio(run_once(
+                services.clone(),
+                req.clone(),
+                native_opts.clone(),
+                false,
+            ))
             .await;
+
+            let res = match first_res {
+                Err(err) if err.code == ErrorCode::UnscopedMutationConfirmationRequired => {
+                    let confirmed = request_confirmation(
+                        app_state,
+                        ConfirmationPrompt::UnscopedMutation {
+                            connection_name: conn_name,
+                            statements: if err.statements.is_empty() {
+                                vec![err.message.clone()]
+                            } else {
+                                err.statements.clone()
+                            },
+                        },
+                        cx,
+                    )
+                    .await;
+                    if confirmed.is_some() {
+                        run_on_tokio(run_once(services, req, native_opts, true)).await
+                    } else {
+                        update_weak(&weak, cx, |this, _, cx| {
+                            this.busy = false;
+                            cx.notify();
+                        });
+                        return;
+                    }
+                }
+                other => other,
+            };
 
             update_weak(&weak, cx, |this, window, cx| {
                 this.busy = false;
                 match res {
                     Ok(job) => {
-                        this.status_msg = Some((
-                            job.status == "SUCCESS",
-                            format!("恢复任务 #{} 状态：{}", job.id, job.status),
-                        ));
+                        let ok = matches!(job.status.as_str(), "SUCCESS" | "RUNNING" | "QUEUED");
+                        let label = if submit_background {
+                            format!("已后台提交恢复任务 #{}（状态：{}）", job.id, job.status)
+                        } else {
+                            format!("恢复任务 #{} 状态：{}", job.id, job.status)
+                        };
+                        this.status_msg = Some((ok, label));
                         this.reload_all(window, cx);
                     }
                     Err(err) => this.status_msg = Some((false, err.message)),
@@ -1190,7 +1415,13 @@ impl BackupPanelView {
                                 let tid = t.id;
                                 let t_edit = t.clone();
                                 let t_toggle = t.clone();
+                                let t_prune = t.clone();
                                 let enabled = t.enabled;
+                                let days_text = self
+                                    .task_retention_days_map
+                                    .get(&tid)
+                                    .map(|d| format!(" · 保留 {d} 天"))
+                                    .unwrap_or_default();
                                 div()
                                     .p(px(10.0))
                                     .rounded(ThemeTokens::radius_md())
@@ -1231,7 +1462,7 @@ impl BackupPanelView {
                                                     .text_size(px(FONT_XS))
                                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                                     .child(format!(
-                                                        "Cron: {} · 保留 {} 份 · 上次状态: {}",
+                                                        "Cron: {} · 保留 {} 份{days_text} · 上次状态: {}",
                                                         t.cron.as_deref().unwrap_or("手动"),
                                                         t.retention_count.unwrap_or(10),
                                                         t.last_status.as_deref().unwrap_or("未运行")
@@ -1260,6 +1491,16 @@ impl BackupPanelView {
                                                     .label("编辑")
                                                     .on_click(cx.listener(move |this, _, window, cx| {
                                                         this.begin_edit_task(&t_edit, window, cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new(("bk-prune", tid as usize))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("清理过期")
+                                                    .disabled(self.busy)
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.prune_task_retention(&t_prune, window, cx);
                                                     })),
                                             )
                                             .child(
@@ -1447,6 +1688,8 @@ impl BackupPanelView {
                                                     .on_click(cx.listener(move |this, _, window, cx| {
                                                         this.restore_source_kind = "BACKUP_HISTORY".into();
                                                         this.restore_source_id = hid;
+                                                        this.restore_format_override = None;
+                                                        this.restore_preflight = None;
                                                         this.restore_file_input.update(cx, |i, cx| {
                                                             i.set_value(fp_restore.clone(), window, cx);
                                                         });
@@ -1489,6 +1732,10 @@ impl BackupPanelView {
     ) -> impl IntoElement + use<> {
         let jobs = self.restore_jobs.clone();
         let pf = self.restore_preflight.clone();
+        let current_path = self.restore_file_input.read(cx).value().to_string();
+        let detected_fmt =
+            resolve_restore_file_format(&current_path, self.restore_format_override.as_deref());
+        let is_binary_native = matches!(detected_fmt.as_str(), "PG_DUMP" | "ORACLE_DMP");
         div()
             .id("bk-restore-scroll")
             .size_full()
@@ -1511,10 +1758,26 @@ impl BackupPanelView {
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(px(FONT_SM))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(ThemeTokens::color(tokens.text))
-                                    .child("恢复中心 — 本地备份文件或历史备份恢复"),
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child("恢复中心 — 本地备份文件或历史备份恢复"),
+                                    )
+                                    .child(pill_badge(
+                                        format!("格式：{detected_fmt}"),
+                                        if is_binary_native {
+                                            tokens.warning
+                                        } else {
+                                            tokens.primary
+                                        },
+                                        tokens.surface,
+                                    )),
                             )
                             .child(
                                 div()
@@ -1533,9 +1796,10 @@ impl BackupPanelView {
                                                     files: true,
                                                     directories: false,
                                                     multiple: false,
-                                                    prompt: Some("选择待恢复的备份文件".into()),
+                                                    prompt: Some("选择待恢复的备份文件 (.sql/.dump/.dmp)".into()),
                                                 });
                                                 let inp = this.restore_file_input.clone();
+                                                let weak = cx.entity().downgrade();
                                                 cx.spawn_in(window, async move |_, cx| {
                                                     if let Ok(Ok(Some(paths))) = rx.await
                                                         && let Some(first) = paths.into_iter().next()
@@ -1543,6 +1807,13 @@ impl BackupPanelView {
                                                         let p = first.to_string_lossy().to_string();
                                                         let _ = inp.update_in(cx, |st, window, cx| {
                                                             st.set_value(p, window, cx);
+                                                        });
+                                                        update_weak(&weak, cx, |this, _, cx| {
+                                                            this.restore_source_kind = "UPLOAD".into();
+                                                            this.restore_source_id = 0;
+                                                            this.restore_format_override = None;
+                                                            this.restore_preflight = None;
+                                                            cx.notify();
                                                         });
                                                     }
                                                 })
@@ -1554,22 +1825,97 @@ impl BackupPanelView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
-                                    .child(div().flex_1().child(Input::new(&self.restore_ns_map_input).xsmall()))
-                                    .children(["FAIL", "SKIP", "OVERWRITE"].into_iter().enumerate().map(
-                                        |(i, cm)| {
-                                            let active = self.restore_conflict_mode == cm;
-                                            Button::new(("rst-cm", i))
+                                    .gap(px(6.0))
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_XS))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child("文件格式："),
+                                    )
+                                    .children(
+                                        [
+                                            (None, "自动检测 (.sql/.dump/.dmp)"),
+                                            (Some("SQL"), "SQL"),
+                                            (Some("PG_DUMP"), "PG_DUMP"),
+                                            (Some("ORACLE_DMP"), "ORACLE_DMP"),
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, (fmt, lbl))| {
+                                            let active = self.restore_format_override.as_deref() == fmt;
+                                            let fmt_owned = fmt.map(ToString::to_string);
+                                            Button::new(("rst-fmt", i))
                                                 .xsmall()
-                                                .label(cm)
+                                                .label(lbl)
                                                 .when(active, |b| b.secondary())
                                                 .when(!active, |b| b.ghost())
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.restore_conflict_mode = cm.into();
+                                                    this.restore_format_override = fmt_owned.clone();
                                                     cx.notify();
                                                 }))
-                                        },
-                                    )),
+                                        }),
+                                    )
+                                    .when(!is_binary_native, |d| {
+                                        d.child(
+                                            Button::new("rst-use-native")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(if self.restore_use_native_tool {
+                                                    IconName::CircleCheck
+                                                } else {
+                                                    IconName::Square
+                                                })
+                                                .label("优先使用原生 CLI 工具")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.restore_use_native_tool =
+                                                        !this.restore_use_native_tool;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .flex_wrap()
+                                    .child(div().flex_1().min_w(px(180.0)).child(Input::new(&self.restore_ns_map_input).xsmall()))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_XS))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child("冲突策略："),
+                                    )
+                                    .children(
+                                        [
+                                            (RestoreConflictMode::Safe, "SAFE 安全"),
+                                            (RestoreConflictMode::Append, "APPEND 追加"),
+                                            (RestoreConflictMode::Overwrite, "OVERWRITE 覆盖"),
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, (cm, lbl))| {
+                                            let active = self.restore_conflict_mode == cm;
+                                            Button::new(("rst-cm", i))
+                                                .xsmall()
+                                                .label(lbl)
+                                                .when(
+                                                    active && cm == RestoreConflictMode::Overwrite,
+                                                    |b| b.warning(),
+                                                )
+                                                .when(
+                                                    active && cm != RestoreConflictMode::Overwrite,
+                                                    |b| b.secondary(),
+                                                )
+                                                .when(!active, |b| b.ghost())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.restore_conflict_mode = cm;
+                                                    cx.notify();
+                                                }))
+                                        }),
+                                    ),
                             )
                             .child(
                                 div()
@@ -1589,6 +1935,17 @@ impl BackupPanelView {
                                             })),
                                     )
                                     .child(
+                                        Button::new("rst-submit-bg-btn")
+                                            .secondary()
+                                            .small()
+                                            .icon(IconName::Clock)
+                                            .label("后台提交恢复")
+                                            .loading(self.busy)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.start_restore(true, window, cx);
+                                            })),
+                                    )
+                                    .child(
                                         Button::new("rst-start-btn")
                                             .danger()
                                             .small()
@@ -1596,41 +1953,106 @@ impl BackupPanelView {
                                             .label("开始执行恢复")
                                             .loading(self.busy)
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.start_restore(window, cx);
+                                                this.start_restore(false, window, cx);
                                             })),
                                     ),
                             ),
                     )
                     .when_some(pf, |d, p| {
+                        let has_conflicts = !p.conflicting_tables.is_empty();
+                        let banner_color = if !p.valid || has_conflicts {
+                            tokens.danger
+                        } else if p.ddl_commits_implicitly || p.requires_native_tool {
+                            tokens.warning
+                        } else {
+                            tokens.primary
+                        };
+                        let target_tables_preview = if p.target_tables.len() > 20 {
+                            format!(
+                                "{} 等共 {} 张表",
+                                p.target_tables[..20].join("、"),
+                                p.target_tables.len()
+                            )
+                        } else {
+                            p.target_tables.join("、")
+                        };
+                        let conflict_tables_preview = if p.conflicting_tables.len() > 20 {
+                            format!(
+                                "{} 等共 {} 张表",
+                                p.conflicting_tables[..20].join("、"),
+                                p.conflicting_tables.len()
+                            )
+                        } else {
+                            p.conflicting_tables.join("、")
+                        };
                         d.child(
                             div()
                                 .p(px(10.0))
                                 .rounded(ThemeTokens::radius_md())
-                                .bg(ThemeTokens::color_alpha(
-                                    if p.ddl_commits_implicitly {
-                                        tokens.warning
-                                    } else {
-                                        tokens.primary
-                                    },
-                                    0.10,
-                                ))
+                                .bg(ThemeTokens::color_alpha(banner_color, 0.10))
                                 .border_1()
-                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .border_color(ThemeTokens::color_alpha(banner_color, 0.35))
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.0))
+                                .gap(px(6.0))
                                 .child(
                                     div()
-                                        .text_size(px(FONT_SM))
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(ThemeTokens::color(tokens.text))
-                                        .child(format!(
-                                            "预检摘要：目标 {} · {} 条语句 · 令牌 {}",
-                                            p.target_db_type,
-                                            p.statement_count,
-                                            &p.plan_token[..p.plan_token.len().min(12)]
-                                        )),
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .flex_wrap()
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_SM))
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(ThemeTokens::color(tokens.text))
+                                                .child(format!(
+                                                    "预检摘要：目标 {} · 格式 {} · {} 条语句 · 令牌 {}",
+                                                    p.target_db_type,
+                                                    p.file_format,
+                                                    p.statement_count,
+                                                    &p.plan_token[..p.plan_token.len().min(12)]
+                                                )),
+                                        )
+                                        .when(p.requires_native_tool, |d2| {
+                                            d2.child(pill_badge(
+                                                format!(
+                                                    "需原生工具: {}",
+                                                    p.native_tool.as_deref().unwrap_or("CLI")
+                                                ),
+                                                tokens.warning,
+                                                tokens.surface,
+                                            ))
+                                        }),
                                 )
+                                .when(!p.target_tables.is_empty(), |d2| {
+                                    d2.child(
+                                        div()
+                                            .text_size(px(FONT_XS))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child(format!(
+                                                "检测到的目标表 ({})：{}",
+                                                p.target_tables.len(),
+                                                target_tables_preview
+                                            )),
+                                    )
+                                })
+                                .when(has_conflicts, |d2| {
+                                    d2.child(
+                                        div()
+                                            .p(px(6.0))
+                                            .rounded(ThemeTokens::radius_sm())
+                                            .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
+                                            .text_size(px(FONT_XS))
+                                            .text_color(ThemeTokens::color(tokens.danger))
+                                            .child(format!(
+                                                "⚠ 冲突表清单 ({})：{}",
+                                                p.conflicting_tables.len(),
+                                                conflict_tables_preview
+                                            )),
+                                    )
+                                })
                                 .when(p.ddl_commits_implicitly, |d2| {
                                     d2.child(
                                         div()
@@ -2160,5 +2582,20 @@ mod tests {
         assert_eq!(native_backup_method_for_db(DbType::Oracle), Some("ORACLE_EXP"));
         assert_eq!(native_backup_method_for_db(DbType::Dameng), Some("ORACLE_EXP"));
         assert_eq!(native_backup_method_for_db(DbType::Sqlite), None);
+    }
+
+    #[test]
+    fn restore_format_detection_and_retention_days_parsing_work() {
+        assert_eq!(resolve_restore_file_format("/backups/daily.sql", None), "SQL");
+        assert_eq!(resolve_restore_file_format("/backups/pg.dump", None), "PG_DUMP");
+        assert_eq!(resolve_restore_file_format("/backups/ora.dmp", None), "ORACLE_DMP");
+        assert_eq!(
+            resolve_restore_file_format("/backups/daily.sql", Some("PG_DUMP")),
+            "PG_DUMP"
+        );
+        assert_eq!(parse_retention_days("").unwrap(), None);
+        assert_eq!(parse_retention_days("30").unwrap(), Some(30));
+        assert!(parse_retention_days("0").is_err());
+        assert!(parse_retention_days("-5").is_err());
     }
 }

@@ -932,14 +932,40 @@ impl ObjectDetailWorkspaceView {
             )
             .into_any_element();
         };
-        let kv = [
+        let mut kv: Vec<(&'static str, String)> = vec![
             (
-                "表空间 (Tablespace)",
+                "表空间 (TABLESPACE)",
                 st.tablespace_name.clone().unwrap_or_else(|| "-".into()),
             ),
             (
-                "是否分区表 (Partitioned)",
+                "是否分区表 (PARTITIONED)",
                 if st.partitioned { "是 (YES)" } else { "否 (NO)" }.into(),
+            ),
+            (
+                "是否临时表 (TEMPORARY)",
+                if st.temporary { "是 (YES)" } else { "否 (NO)" }.into(),
+            ),
+            (
+                "压缩模式 (COMPRESSION)",
+                st.compression.clone().unwrap_or_else(|| "-".into()),
+            ),
+            (
+                "空闲保留百分比 (PCT_FREE)",
+                st.pct_free
+                    .map(|n| format!("{n}%"))
+                    .unwrap_or_else(|| "-".into()),
+            ),
+            (
+                "初始区大小 (INITIAL_EXTENT)",
+                st.initial_extent
+                    .map(format_oracle_bytes)
+                    .unwrap_or_else(|| "-".into()),
+            ),
+            (
+                "下一区大小 (NEXT_EXTENT)",
+                st.next_extent
+                    .map(format_oracle_bytes)
+                    .unwrap_or_else(|| "-".into()),
             ),
             (
                 "统计估算行数 (NUM_ROWS)",
@@ -954,35 +980,223 @@ impl ObjectDetailWorkspaceView {
                     .unwrap_or_else(|| "-".into()),
             ),
         ];
+        if let Some(ref owner) = st.owner {
+            kv.insert(0, ("所有者 (OWNER)", owner.clone()));
+        }
+        if st.partitioned
+            || st.partitioning_type.is_some()
+            || st.subpartitioning_type.is_some()
+            || st.partition_count.is_some()
+        {
+            kv.push((
+                "分区类型 (PARTITIONING_TYPE)",
+                st.partitioning_type.clone().unwrap_or_else(|| "-".into()),
+            ));
+            if let Some(ref sub) = st.subpartitioning_type
+                && !sub.eq_ignore_ascii_case("NONE")
+            {
+                kv.push(("子分区类型 (SUBPARTITIONING_TYPE)", sub.clone()));
+            }
+            kv.push((
+                "分区数量 (PARTITION_COUNT)",
+                st.partition_count
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| st.partitions.len().to_string()),
+            ));
+        }
+
+        let partition_rows = st.partitions.iter().enumerate().map(|(i, p)| {
+            div()
+                .w_full()
+                .px(px(10.0))
+                .py(px(6.0))
+                .bg(ThemeTokens::color(if i % 2 == 1 {
+                    tokens.surface_subtle
+                } else {
+                    tokens.surface
+                }))
+                .border_b_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .text_size(px(FONT_XS))
+                .child(
+                    div()
+                        .w(px(36.0))
+                        .flex_shrink_0()
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(
+                            p.partition_position
+                                .map(|n| n.to_string())
+                                .unwrap_or_else(|| (i + 1).to_string()),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(160.0))
+                        .flex_shrink_0()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text))
+                        .truncate()
+                        .child(p.partition_name.clone()),
+                )
+                .child(
+                    div()
+                        .w(px(120.0))
+                        .flex_shrink_0()
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .truncate()
+                        .child(p.tablespace_name.clone().unwrap_or_else(|| "-".into())),
+                )
+                .child(
+                    div()
+                        .w(px(84.0))
+                        .flex_shrink_0()
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .truncate()
+                        .child(p.compression.clone().unwrap_or_else(|| "-".into())),
+                )
+                .child(
+                    div()
+                        .w(px(84.0))
+                        .flex_shrink_0()
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(
+                            p.num_rows
+                                .map(|n| n.to_string())
+                                .unwrap_or_else(|| "-".into()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(ThemeTokens::color(tokens.code_type))
+                        .truncate()
+                        .child(p.high_value.clone().unwrap_or_else(|| "-".into())),
+                )
+        });
+
         div()
+            .id("od-oracle-storage-scroll")
+            .size_full()
+            .min_h_0()
+            .overflow_y_scrollbar()
             .p(px(16.0))
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .children(kv.into_iter().map(|(k, v)| {
+            .child(
                 div()
-                    .p(px(12.0))
-                    .rounded(ThemeTokens::radius_md())
-                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                    .border_1()
-                    .border_color(ThemeTokens::color(tokens.border_subtle))
                     .flex()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
+                    .gap(px(14.0))
                     .child(
                         div()
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child(k),
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_MD))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(ThemeTokens::color(tokens.text))
+                                    .child("表空间与物理存储参数"),
+                            )
+                            .children(kv.into_iter().map(|(k, v)| {
+                                div()
+                                    .px(px(12.0))
+                                    .py(px(8.0))
+                                    .rounded(ThemeTokens::radius_md())
+                                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                                    .border_1()
+                                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child(k),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child(v),
+                                    )
+                            })),
                     )
-                    .child(
-                        div()
-                            .text_size(px(FONT_MD))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(ThemeTokens::color(tokens.text))
-                            .child(v),
-                    )
-            }))
+                    .when(st.partitioned || !st.partitions.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_MD))
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(ThemeTokens::color(tokens.text))
+                                                .child(format!("分区清单 ({})", st.partitions.len())),
+                                        )
+                                        .when_some(st.partitioning_type.clone(), |d2, ptype| {
+                                            d2.child(pill_badge(
+                                                ptype,
+                                                tokens.primary,
+                                                tokens.primary_soft,
+                                            ))
+                                        }),
+                                )
+                                .child(if st.partitions.is_empty() {
+                                    div()
+                                        .p(px(10.0))
+                                        .rounded(ThemeTokens::radius_sm())
+                                        .bg(ThemeTokens::color(tokens.surface_subtle))
+                                        .text_size(px(FONT_XS))
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .child("未查询到分区明细（请确认账号具备 ALL_TAB_PARTITIONS / USER_TAB_PARTITIONS 权限）。")
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .rounded(ThemeTokens::radius_md())
+                                        .border_1()
+                                        .border_color(ThemeTokens::color(tokens.border))
+                                        .overflow_hidden()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .px(px(10.0))
+                                                .py(px(6.0))
+                                                .bg(ThemeTokens::color(tokens.surface_subtle))
+                                                .border_b_1()
+                                                .border_color(ThemeTokens::color(tokens.border))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .text_size(px(FONT_XS))
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                .child(div().w(px(36.0)).flex_shrink_0().child("#"))
+                                                .child(div().w(px(160.0)).flex_shrink_0().child("分区名"))
+                                                .child(div().w(px(120.0)).flex_shrink_0().child("表空间"))
+                                                .child(div().w(px(84.0)).flex_shrink_0().child("压缩"))
+                                                .child(div().w(px(84.0)).flex_shrink_0().child("估算行数"))
+                                                .child(div().flex_1().min_w_0().child("分区上限 (HIGH_VALUE)")),
+                                        )
+                                        .children(partition_rows)
+                                        .into_any_element()
+                                }),
+                        )
+                    }),
+            )
             .into_any_element()
     }
 
@@ -1564,6 +1778,25 @@ impl Render for ObjectDetailWorkspaceView {
     }
 }
 
+/// Format Oracle extent byte sizes cleanly for display.
+pub fn format_oracle_bytes(bytes: i64) -> String {
+    if bytes < 0 {
+        return "-".into();
+    }
+    const KB: i64 = 1024;
+    const MB: i64 = 1024 * 1024;
+    const GB: i64 = 1024 * 1024 * 1024;
+    if bytes >= GB {
+        format!("{:.2} GB ({bytes} B)", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.2} MB ({bytes} B)", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.1} KB ({bytes} B)", bytes as f64 / KB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 trait DetailWhenExt: Sized {
     fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
         if cond { f(self) } else { self }
@@ -1598,5 +1831,13 @@ mod tests {
         assert!(pg_tabs.contains(&ObjectDetailTab::Designer));
         assert_eq!(ObjectDetailTab::Designer.label(true), "表设计器 *");
         assert_eq!(ObjectDetailTab::Designer.label(false), "表设计器");
+    }
+
+    #[test]
+    fn formats_oracle_extent_bytes_cleanly() {
+        assert_eq!(format_oracle_bytes(512), "512 B");
+        assert_eq!(format_oracle_bytes(65_536), "64.0 KB (65536 B)");
+        assert_eq!(format_oracle_bytes(1_048_576), "1.00 MB (1048576 B)");
+        assert_eq!(format_oracle_bytes(-1), "-");
     }
 }

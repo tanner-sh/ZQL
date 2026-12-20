@@ -18,8 +18,11 @@ use zql_core::{
     StatusKind, WorkspaceStatus,
 };
 use zql_engine::TestConnectionRequest;
-use zql_ops::AppServices;
-use zql_store::EncryptedConfigArchive;
+use zql_ops::{
+    AppServices, ConfigArchiveConflictStrategy, ConfigArchiveExportOptions,
+    ConfigArchiveImportOptions,
+};
+use zql_store::{ConfigArchiveImportSummary, EncryptedConfigArchive};
 use zql_ui_shell::{
     AppState, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, FONT_XS, PanelEmpty, ThemeTokens,
     db_type_badge, env_badge, pill_badge, readonly_badge,
@@ -178,7 +181,8 @@ pub struct ConnectionsPanelView {
     archive_selected_ids: HashSet<i64>,
     archive_passphrase_input: Entity<InputState>,
     archive_path_input: Entity<InputState>,
-    archive_overwrite: bool,
+    archive_include_mcp: bool,
+    archive_conflict_strategy: ConfigArchiveConflictStrategy,
 
     // Feedback
     busy: bool,
@@ -282,7 +286,8 @@ impl ConnectionsPanelView {
                     .placeholder("归档文件路径 (.json)")
                     .default_value(default_archive_path.display().to_string())
             }),
-            archive_overwrite: false,
+            archive_include_mcp: false,
+            archive_conflict_strategy: ConfigArchiveConflictStrategy::Skip,
             busy: false,
             status_msg: None,
             _subs: vec![sub1, sub2, sub_app_state],
@@ -710,6 +715,7 @@ impl ConnectionsPanelView {
         } else {
             Some(self.archive_selected_ids.iter().copied().collect())
         };
+        let include_mcp = self.archive_include_mcp;
         self.busy = true;
         self.status_msg = None;
         cx.notify();
@@ -718,7 +724,12 @@ impl ConnectionsPanelView {
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
             let res = run_on_tokio(async move {
-                let archive = services.export_config_archive(&pass, ids.as_deref())?;
+                let opts = ConfigArchiveExportOptions {
+                    connection_ids: ids,
+                    include_mcp,
+                    actor: Some("desktop".into()),
+                };
+                let archive = services.export_config_archive_with_options(&pass, &opts)?;
                 let json = serde_json::to_vec_pretty(&archive)
                     .map_err(|e| zql_core::ZqlError::internal(e.to_string()))?;
                 if let Some(parent) = PathBuf::from(&path).parent() {
@@ -727,16 +738,19 @@ impl ConnectionsPanelView {
                 tokio::fs::write(&path, json)
                     .await
                     .map_err(|e| zql_core::ZqlError::internal(format!("写入归档失败：{e}")))?;
-                Ok::<_, zql_core::ZqlError>(path)
+                Ok::<_, zql_core::ZqlError>((path, include_mcp))
             })
             .await;
 
             update_weak(&weak, cx, |this, _, cx| {
                 this.busy = false;
                 match res {
-                    Ok(p) => {
-                        this.status_msg =
-                            Some((true, format!("已导出加密配置归档（PBKDF2+AES-256-GCM）至 {p}")));
+                    Ok((p, with_mcp)) => {
+                        let suffix = if with_mcp { "（含 MCP 设置与 Agent 配置）" } else { "" };
+                        this.status_msg = Some((
+                            true,
+                            format!("已导出加密配置归档（PBKDF2+AES-256-GCM）{suffix}至 {p}"),
+                        ));
                     }
                     Err(err) => {
                         this.status_msg = Some((false, err.message));
@@ -756,7 +770,8 @@ impl ConnectionsPanelView {
             cx.notify();
             return;
         }
-        let overwrite = self.archive_overwrite;
+        let conflict_strategy = self.archive_conflict_strategy;
+        let include_mcp = self.archive_include_mcp;
         self.busy = true;
         self.status_msg = None;
         cx.notify();
@@ -770,7 +785,12 @@ impl ConnectionsPanelView {
                     .map_err(|e| zql_core::ZqlError::bad_request(format!("读取归档失败：{e}")))?;
                 let archive: EncryptedConfigArchive = serde_json::from_slice(&bytes)
                     .map_err(|e| zql_core::ZqlError::bad_request(format!("归档格式无效：{e}")))?;
-                services.import_config_archive(&archive, &pass, overwrite)
+                let opts = ConfigArchiveImportOptions {
+                    conflict_strategy,
+                    include_mcp,
+                    actor: Some("desktop".into()),
+                };
+                services.import_config_archive_with_options(&archive, &pass, &opts)
             })
             .await;
 
@@ -779,10 +799,7 @@ impl ConnectionsPanelView {
                 match res {
                     Ok(summary) => {
                         this.refresh_connections_in_state(cx);
-                        let msg = format!(
-                            "导入完成：新增 {}，更新 {}，跳过 {}",
-                            summary.imported, summary.updated, summary.skipped
-                        );
+                        let msg = format_archive_import_summary(&summary);
                         this.status_msg = Some((true, msg.clone()));
                         this.app_state.update(cx, |s, cx| {
                             s.set_status(
@@ -1604,51 +1621,114 @@ impl ConnectionsPanelView {
                     )
                     .child(
                         div()
+                            .p(px(10.0))
+                            .rounded(ThemeTokens::radius_md())
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
                             .flex()
-                            .items_center()
-                            .justify_between()
+                            .flex_col()
+                            .gap(px(8.0))
                             .child(
-                                Button::new("arch-overwrite")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(if self.archive_overwrite {
-                                        IconName::CircleCheck
-                                    } else {
-                                        IconName::Square
-                                    })
-                                    .label("导入时覆盖同名连接")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.archive_overwrite = !this.archive_overwrite;
-                                        cx.notify();
-                                    })),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .flex_wrap()
+                                    .child(
+                                        Button::new("arch-include-mcp")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(if self.archive_include_mcp {
+                                                IconName::CircleCheck
+                                            } else {
+                                                IconName::Square
+                                            })
+                                            .label("包含 MCP 设置与 Agent 配置 (include_mcp)")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.archive_include_mcp =
+                                                    !this.archive_include_mcp;
+                                                cx.notify();
+                                            })),
+                                    ),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(6.0))
+                                    .flex_wrap()
                                     .child(
-                                        Button::new("arch-export-btn")
-                                            .primary()
-                                            .small()
-                                            .icon(IconName::Download)
-                                            .label("导出加密归档")
-                                            .loading(self.busy)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.export_archive(window, cx);
-                                            })),
+                                        div()
+                                            .text_size(px(FONT_XS))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child("导入同名连接冲突策略："),
                                     )
-                                    .child(
-                                        Button::new("arch-import-btn")
-                                            .secondary()
-                                            .small()
-                                            .icon(IconName::Upload)
-                                            .label("导入加密归档")
-                                            .loading(self.busy)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.import_archive(window, cx);
-                                            })),
+                                    .children(
+                                        [
+                                            (ConfigArchiveConflictStrategy::Skip, "跳过 Skip"),
+                                            (ConfigArchiveConflictStrategy::Rename, "重命名 Rename"),
+                                            (
+                                                ConfigArchiveConflictStrategy::Overwrite,
+                                                "覆盖 Overwrite",
+                                            ),
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, (strategy, lbl))| {
+                                            let active = self.archive_conflict_strategy == strategy;
+                                            Button::new(("arch-conflict", i))
+                                                .xsmall()
+                                                .label(lbl)
+                                                .when(
+                                                    active
+                                                        && strategy
+                                                            == ConfigArchiveConflictStrategy::Overwrite,
+                                                    |b| b.warning(),
+                                                )
+                                                .when(
+                                                    active
+                                                        && strategy
+                                                            != ConfigArchiveConflictStrategy::Overwrite,
+                                                    |b| b.secondary(),
+                                                )
+                                                .when(!active, |b| b.ghost())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.archive_conflict_strategy = strategy;
+                                                    cx.notify();
+                                                }))
+                                        }),
                                     ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                Button::new("arch-export-btn")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Download)
+                                    .label("导出加密归档")
+                                    .loading(self.busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.export_archive(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("arch-import-btn")
+                                    .secondary()
+                                    .small()
+                                    .icon(IconName::Upload)
+                                    .label("导入加密归档")
+                                    .loading(self.busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.import_archive(window, cx);
+                                    })),
                             ),
                     ),
             )
@@ -2126,6 +2206,36 @@ pub fn format_connection_subtitle(jdbc_url: &str, username: &str) -> String {
     }
 }
 
+/// Format config archive import summary including rename and MCP/Agent import statistics.
+pub fn format_archive_import_summary(summary: &ConfigArchiveImportSummary) -> String {
+    let mut parts = vec![format!(
+        "导入完成：连接新增 {}，更新 {}，重命名 {}，跳过 {}",
+        summary.imported, summary.updated, summary.renamed, summary.skipped
+    )];
+    let has_mcp = summary.mcp_settings_imported
+        || summary.mcp_origins_imported > 0
+        || summary.mcp_agents_imported > 0
+        || summary.mcp_agents_updated > 0
+        || summary.mcp_agents_skipped > 0
+        || summary.mcp_agent_grants_remapped > 0;
+    if has_mcp {
+        parts.push(format!(
+            "MCP：设置{}，允许来源 {}，Agent 新增 {}/更新 {}/跳过 {}，连接授权重映射 {}",
+            if summary.mcp_settings_imported {
+                "已导入"
+            } else {
+                "未变更"
+            },
+            summary.mcp_origins_imported,
+            summary.mcp_agents_imported,
+            summary.mcp_agents_updated,
+            summary.mcp_agents_skipped,
+            summary.mcp_agent_grants_remapped
+        ));
+    }
+    parts.join("；")
+}
+
 impl ConnWhenExt for gpui_kit::Div {}
 impl ConnWhenExt for Button {}
 
@@ -2190,5 +2300,38 @@ mod tests {
             format_connection_subtitle("jdbc:postgresql://localhost:5432/app", "postgres"),
             "jdbc:postgresql://localhost:5432/app  ·  用户: postgres"
         );
+    }
+
+    #[test]
+    fn archive_import_summary_includes_rename_and_mcp_stats() {
+        let plain = ConfigArchiveImportSummary {
+            imported: 2,
+            updated: 1,
+            skipped: 3,
+            renamed: 4,
+            ..Default::default()
+        };
+        let plain_msg = format_archive_import_summary(&plain);
+        assert!(plain_msg.contains("重命名 4"));
+        assert!(!plain_msg.contains("MCP："));
+
+        let with_mcp = ConfigArchiveImportSummary {
+            imported: 1,
+            updated: 0,
+            skipped: 0,
+            renamed: 1,
+            mcp_settings_imported: true,
+            mcp_origins_imported: 2,
+            mcp_agents_imported: 3,
+            mcp_agents_updated: 1,
+            mcp_agents_skipped: 0,
+            mcp_agent_grants_remapped: 5,
+        };
+        let mcp_msg = format_archive_import_summary(&with_mcp);
+        assert!(mcp_msg.contains("重命名 1"));
+        assert!(mcp_msg.contains("设置已导入"));
+        assert!(mcp_msg.contains("允许来源 2"));
+        assert!(mcp_msg.contains("Agent 新增 3/更新 1/跳过 0"));
+        assert!(mcp_msg.contains("连接授权重映射 5"));
     }
 }

@@ -20,6 +20,7 @@ use tracing_subscriber::{EnvFilter, fmt};
 
 const DEFAULT_DESKTOP_PORT: u16 = 15173;
 const CRON_SWEEP_INTERVAL_SECS: u64 = 30;
+const STAGING_CLEANUP_INTERVAL_SECS: i64 = 3600;
 
 static LOGGING_INIT: OnceLock<()> = OnceLock::new();
 
@@ -226,6 +227,40 @@ impl DesktopRuntime {
 
         let services = AppServices::open(home.clone())?;
 
+        // 启动时回收异常重启残留的僵尸后台任务与暂存文件
+        match services.recover_interrupted_jobs() {
+            Ok(report) => {
+                if report.has_recovered() || !report.residual_file_paths.is_empty() {
+                    tracing::warn!(
+                        target: "zql_app",
+                        total_recovered = report.total_recovered,
+                        backup_tasks = report.backup_tasks,
+                        backup_histories = report.backup_histories,
+                        restore_jobs = report.restore_jobs,
+                        scheduled_query_runs = report.scheduled_query_runs,
+                        sql_file_executions = report.sql_file_executions,
+                        sql_command_jobs = report.sql_command_jobs,
+                        migration_jobs = report.migration_jobs,
+                        migration_items = report.migration_items,
+                        residual_files = report.residual_file_paths.len(),
+                        "桌面端启动恢复完成：已回收异常中断的后台任务与残留文件"
+                    );
+                } else {
+                    tracing::info!(
+                        target: "zql_app",
+                        "桌面端启动恢复检查完成：无残留中断任务"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "zql_app",
+                    error = %err,
+                    "桌面端启动回收异常中断任务失败，将继续启动"
+                );
+            }
+        }
+
         // Start embedded HTTP + MCP loopback server on ZQL_PORT (default 15173) with :0 fallback
         let preferred_port = std::env::var("ZQL_PORT")
             .ok()
@@ -406,6 +441,8 @@ pub fn is_cron_due(
 struct ScheduleSweep {
     active: HashMap<(&'static str, i64), tokio::task::JoinHandle<()>>,
     fired: HashMap<(&'static str, i64), DateTime<Utc>>,
+    last_staging_cleanup_at: Option<DateTime<Utc>>,
+    staging_cleanup_worker: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ScheduleSweep {
@@ -437,11 +474,29 @@ impl ScheduleSweep {
         self.fired.insert(key, now);
         self.active.insert(key, tokio::spawn(task));
     }
+
+    fn staging_cleanup_due(&self, now: DateTime<Utc>) -> bool {
+        if self
+            .staging_cleanup_worker
+            .as_ref()
+            .is_some_and(|w| !w.is_finished())
+        {
+            return false;
+        }
+        match self.last_staging_cleanup_at {
+            None => true,
+            Some(prev) => (now - prev).num_seconds() >= STAGING_CLEANUP_INTERVAL_SECS,
+        }
+    }
 }
 
 fn spawn_cron_scheduler(rt: &Runtime, services: Arc<AppServices>, cancel: CancellationToken) {
     rt.spawn(async move {
-        let mut sweep = ScheduleSweep::default();
+        let mut sweep = ScheduleSweep {
+            // Boot recovery already ran staging cleanup; schedule next periodic sweep after interval
+            last_staging_cleanup_at: Some(Utc::now()),
+            ..Default::default()
+        };
         let mut interval = tokio::time::interval(Duration::from_secs(CRON_SWEEP_INTERVAL_SECS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Consume immediate initial tick so startup doesn't fire jobs instantaneously
@@ -456,10 +511,55 @@ fn spawn_cron_scheduler(rt: &Runtime, services: Arc<AppServices>, cancel: Cancel
                 _ = interval.tick() => {
                     let now = Utc::now();
                     sweep_due_schedules(&services, &mut sweep, now).await;
+                    maybe_schedule_staging_cleanup(&services, &mut sweep, now);
                 }
             }
         }
     });
+}
+
+fn maybe_schedule_staging_cleanup(
+    services: &Arc<AppServices>,
+    sweep: &mut ScheduleSweep,
+    now: DateTime<Utc>,
+) -> bool {
+    if !sweep.staging_cleanup_due(now) {
+        return false;
+    }
+    sweep.last_staging_cleanup_at = Some(now);
+    let svc = services.clone();
+    sweep.staging_cleanup_worker = Some(tokio::spawn(async move {
+        match tokio::task::spawn_blocking(move || svc.cleanup_expired_staging_and_uploads()).await {
+            Ok(Ok(report)) => {
+                if report.total_removed > 0 {
+                    tracing::info!(
+                        target: "zql_app",
+                        total_removed = report.total_removed,
+                        removed_part_files = report.removed_part_files,
+                        removed_restore_uploads = report.removed_restore_uploads,
+                        removed_restore_cache = report.removed_restore_cache,
+                        removed_failed_staging = report.removed_failed_staging,
+                        "定时维护清理完成：已清理过期暂存与恢复缓存"
+                    );
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    target: "zql_app",
+                    error = %err,
+                    "定时维护清理过期暂存与恢复缓存失败"
+                );
+            }
+            Err(join_err) => {
+                tracing::warn!(
+                    target: "zql_app",
+                    error = %join_err,
+                    "定时维护清理任务异常中断"
+                );
+            }
+        }
+    }));
+    true
 }
 
 async fn sweep_due_schedules(
@@ -542,30 +642,29 @@ async fn sweep_due_schedules(
                         target_id = target.id,
                         connection_id = target.connection_id,
                         schema = %target.schema_name,
-                        "Running scheduled schema snapshot"
+                        keep_snapshots = target.keep_snapshots,
+                        "Running scheduled schema snapshot target"
                     );
-                    let res = svc
-                        .ops
-                        .snapshots
-                        .capture(
-                            target.connection_id,
-                            &target.schema_name,
-                            Some("定时快照"),
-                            "scheduler",
-                        )
-                        .await;
-                    let (status, msg) = match res {
-                        Ok((cap, _)) => (
-                            "SUCCESS".to_string(),
-                            if cap.deduplicated {
-                                "结构无变更（已去重）".to_string()
-                            } else {
-                                format!("快照 #{} 采集完成", cap.snapshot.id)
-                            },
-                        ),
-                        Err(e) => ("FAILED".to_string(), e.message),
-                    };
-                    let _ = update_snapshot_target_run(&svc.store, target.id, &status, &msg);
+                    match svc.ops.snapshots.run_target(&target, "scheduler").await {
+                        Ok((cap, _, pruned)) => {
+                            tracing::info!(
+                                target: "zql_app",
+                                target_id = target.id,
+                                snapshot_id = cap.snapshot.id,
+                                deduplicated = cap.deduplicated,
+                                pruned = pruned,
+                                "Scheduled schema snapshot completed"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "zql_app",
+                                target_id = target.id,
+                                error = %err,
+                                "Scheduled schema snapshot failed"
+                            );
+                        }
+                    }
                 });
             }
         }
@@ -648,25 +747,6 @@ fn list_enabled_snapshot_targets(
             out.push(row.map_err(|e| ZqlError::internal(e.to_string()))?);
         }
         Ok(out)
-    })
-}
-
-fn update_snapshot_target_run(
-    store: &zql_store::Store,
-    target_id: i64,
-    status: &str,
-    message: &str,
-) -> ZqlResult<()> {
-    let now = Utc::now().to_rfc3339();
-    store.with_conn(|conn| {
-        conn.execute(
-            "UPDATE schema_snapshot_target
-             SET last_run_at = ?1, last_status = ?2, last_message = ?3, updated_at = ?1
-             WHERE id = ?4",
-            rusqlite::params![now, status, message, target_id],
-        )
-        .map_err(|e| ZqlError::internal(e.to_string()))?;
-        Ok(())
     })
 }
 
@@ -767,6 +847,86 @@ mod schedule_tests {
                 .len(),
             2
         );
+        drop(services);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn scheduled_snapshot_target_runs_and_prunes_via_run_target() {
+        let dir = std::env::temp_dir().join(format!("zql-snap-sched-{}", uuid::Uuid::new_v4()));
+        let sqlite_path = dir.join("snap.sqlite");
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&sqlite_path).unwrap();
+            conn.execute_batch("CREATE TABLE t1 (id INTEGER PRIMARY KEY, name TEXT);")
+                .unwrap();
+        }
+        let services = AppServices::from_store(Arc::new(
+            Store::open_with_crypto(
+                AppHome::new(dir.clone()),
+                Arc::new(CryptoService::new("snap-sched-test-key")),
+            )
+            .unwrap(),
+        ));
+        let db = services
+            .store
+            .create_connection(&ConnectionRequest {
+                name: "snap-db".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: format!("jdbc:sqlite:{}", sqlite_path.display()),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
+                group_name: None,
+                tags: None,
+                default_schema: Some("main".into()),
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+
+        // Seed 2 distinct prior snapshots before saving a keep_snapshots=1 target
+        services
+            .store
+            .capture_schema_snapshot(db.id, "main", Some("old-1"), 1, "hash-old-1", "[]", "test")
+            .unwrap();
+        services
+            .store
+            .capture_schema_snapshot(db.id, "main", Some("old-2"), 1, "hash-old-2", "[]", "test")
+            .unwrap();
+
+        let target = services
+            .ops
+            .snapshots
+            .save_target(db.id, "main", "0 * * * * *", "UTC", true, 1, "test")
+            .unwrap();
+
+        let mut sweep = ScheduleSweep::default();
+        sweep_due_schedules(&services, &mut sweep, Utc::now()).await;
+        assert_eq!(sweep.active.len(), 1);
+        for (_, worker) in sweep.active.drain() {
+            worker.await.unwrap();
+        }
+
+        let remaining = services.ops.snapshots.timeline(db.id, Some("main"), 10).unwrap();
+        assert_eq!(remaining.len(), 1, "run_target 应按 keep_snapshots=1 自动裁剪旧快照");
+        let updated_target = services.store.get_schema_snapshot_target(target.id).unwrap();
+        assert_eq!(updated_target.last_status.as_deref(), Some("SUCCESS"));
+        assert!(updated_target.last_run_at.is_some());
+
+        // Also verify periodic staging cleanup scheduling cadence
+        let now = Utc::now();
+        sweep.last_staging_cleanup_at = Some(now);
+        assert!(!maybe_schedule_staging_cleanup(&services, &mut sweep, now));
+        let later = now + chrono::Duration::seconds(STAGING_CLEANUP_INTERVAL_SECS);
+        assert!(maybe_schedule_staging_cleanup(&services, &mut sweep, later));
+        if let Some(worker) = sweep.staging_cleanup_worker.take() {
+            worker.await.unwrap();
+        }
+
         drop(services);
         let _ = std::fs::remove_dir_all(dir);
     }

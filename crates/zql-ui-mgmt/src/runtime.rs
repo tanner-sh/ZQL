@@ -3,8 +3,8 @@ use gpui_kit::{AsyncWindowContext, Entity, WeakEntity, Window};
 use zql_core::{ConnectionPermission, ConnectionProfile, Environment, ZqlError, ZqlResult};
 use zql_store::{
     AppAccessTokenRecord, ConnectionAccessGrantRecord, ConnectionAccessPolicyRecord,
-    RestoreJobRecord, ScheduledQueryRecord, ScheduledQueryRunRecord, SchemaSnapshotTargetRecord,
-    Store, hash_password_argon2,
+    NewAuditEvent, RestoreJobRecord, ScheduledQueryRecord, ScheduledQueryRunRecord,
+    SchemaSnapshotTargetRecord, Store, hash_password_argon2,
 };
 use zql_ui_shell::{AppState, ConfirmationPrompt, ConfirmationResult};
 use rusqlite::{OptionalExtension, params};
@@ -194,14 +194,20 @@ pub fn delete_snapshot_target(store: &Store, target_id: i64) -> ZqlResult<()> {
 }
 
 pub fn delete_schema_snapshot(store: &Store, snapshot_id: i64) -> ZqlResult<()> {
-    store.with_conn(|conn| {
-        conn.execute(
-            "DELETE FROM schema_snapshot WHERE id = ?1",
-            params![snapshot_id],
-        )
-        .map_err(|e| ZqlError::internal(e.to_string()))?;
-        Ok(())
-    })
+    let conn_id = store
+        .get_schema_snapshot(snapshot_id)
+        .ok()
+        .map(|s| s.connection_id);
+    store.delete_schema_snapshot(snapshot_id)?;
+    let _ = store.append_audit_log(&NewAuditEvent {
+        actor: "desktop".into(),
+        action: "SCHEMA_SNAPSHOT_DELETE".into(),
+        connection_id: conn_id,
+        target: Some(format!("schema_snapshot:{snapshot_id}")),
+        detail: Some(format!("deleted snapshot #{snapshot_id}")),
+        ..Default::default()
+    });
+    Ok(())
 }
 
 pub fn list_scheduled_queries(

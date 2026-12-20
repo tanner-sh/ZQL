@@ -1,14 +1,14 @@
 use crate::runtime::{
     delete_scheduled_query, delete_schema_snapshot, delete_snapshot_target,
     ensure_production_confirmation, list_scheduled_queries, list_scheduled_query_runs,
-    list_snapshot_targets, run_on_tokio, update_weak,
+    list_snapshot_targets, request_confirmation, run_on_tokio, update_weak,
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        Icon, Sizable as _,
+        Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, Input, InputEvent, InputState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -17,19 +17,21 @@ use gpui_kit::{
     div, px,
 };
 use std::str::FromStr;
-use zql_core::{DbType, ExportFormat, ImportConflictMode, StatusKind, WorkspaceStatus};
+use zql_core::{DbType, ErrorCode, ExportFormat, ImportConflictMode, StatusKind, WorkspaceStatus};
 use zql_engine::TableRelationsView;
 use zql_ops::{
     AppServices, DataDiffRequest, DataDiffResponse, DataSearchRequest, DataSearchResponse,
-    DataTransferRequest, DataTransferResult, ScheduledQueryCreateRequest, SchemaDiffRequest,
-    SchemaDiffResponse, SchemaDriftResponse, SchemaExportResponse, preview_cron_schedule,
+    DataTransferPreparedTask, DataTransferRequest, DataTransferResult,
+    ScheduledQueryCreateRequest, SchemaDiffOptions, SchemaDiffRequest, SchemaDiffResponse,
+    SchemaDriftResponse, SchemaExportResponse, preview_cron_schedule,
 };
 use zql_store::{
     ScheduledQueryRecord, ScheduledQueryRunRecord, SchemaSnapshotRecord,
-    SchemaSnapshotTargetRecord,
+    SchemaSnapshotTargetRecord, SqlFileExecutionRecord,
 };
 use zql_ui_shell::{
-    AppState, FONT_MD, FONT_SM, FONT_XS, PanelEmpty, ThemeTokens, WorkbenchEvent, pill_badge,
+    AppState, ConfirmationPrompt, FONT_MD, FONT_SM, FONT_XS, PanelEmpty, ThemeTokens,
+    WorkbenchEvent, pill_badge,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -100,6 +102,7 @@ pub struct SchemaDiffPanelView {
     target_conn_id: Option<i64>,
     source_schema_input: Entity<InputState>,
     target_schema_input: Entity<InputState>,
+    include_drops: bool,
     result: Option<SchemaDiffResponse>,
     ddl_editor: Option<Entity<EditorState>>,
     busy: bool,
@@ -123,6 +126,7 @@ impl SchemaDiffPanelView {
             target_conn_id: active,
             source_schema_input: cx.new(|cx| InputState::new(window, cx).placeholder("源 Schema（可选）")),
             target_schema_input: cx.new(|cx| InputState::new(window, cx).placeholder("目标 Schema（可选）")),
+            include_drops: false,
             result: None,
             ddl_editor: None,
             busy: false,
@@ -148,6 +152,10 @@ impl SchemaDiffPanelView {
             target_schema: opt(&self.target_schema_input),
             actor: Some("desktop".into()),
         };
+        let options = SchemaDiffOptions {
+            include_drops: self.include_drops,
+            tables: None,
+        };
         self.busy = true;
         self.error = None;
         cx.notify();
@@ -155,7 +163,14 @@ impl SchemaDiffPanelView {
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move { services.ops.schema_diff.compare(&req).await }).await;
+            let res = run_on_tokio(async move {
+                services
+                    .ops
+                    .schema_diff
+                    .compare_with_options(&req, &options)
+                    .await
+            })
+            .await;
             update_weak(&weak, cx, |this, window, cx| {
                 this.busy = false;
                 match res {
@@ -237,7 +252,31 @@ impl Render for SchemaDiffPanelView {
                                     .items_center()
                                     .gap(px(8.0))
                                     .child(div().flex_1().child(Input::new(&self.source_schema_input).xsmall()))
-                                    .child(div().flex_1().child(Input::new(&self.target_schema_input).xsmall()))
+                                    .child(div().flex_1().child(Input::new(&self.target_schema_input).xsmall())),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .flex_wrap()
+                                    .child(
+                                        Button::new("sd-include-drops")
+                                            .xsmall()
+                                            .icon(if self.include_drops {
+                                                IconName::CircleCheck
+                                            } else {
+                                                IconName::Square
+                                            })
+                                            .label("包含删表/删列语句 (include_drops，默认关闭)")
+                                            .when(self.include_drops, |b| b.warning())
+                                            .when(!self.include_drops, |b| b.ghost())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.include_drops = !this.include_drops;
+                                                cx.notify();
+                                            })),
+                                    )
                                     .child(
                                         Button::new("sd-compare-btn")
                                             .primary()
@@ -304,6 +343,46 @@ impl Render for SchemaDiffPanelView {
                                     )
                                 }),
                         )
+                        .when(!res.warnings.is_empty(), |d2| {
+                            d2.child(
+                                div()
+                                    .p(px(8.0))
+                                    .rounded(ThemeTokens::radius_sm())
+                                    .bg(ThemeTokens::color_alpha(tokens.warning, 0.12))
+                                    .border_1()
+                                    .border_color(ThemeTokens::color_alpha(tokens.warning, 0.35))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                Icon::new(IconName::TriangleAlert)
+                                                    .size(px(14.0))
+                                                    .text_color(ThemeTokens::color(tokens.warning)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_XS))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(ThemeTokens::color(tokens.warning))
+                                                    .child(format!(
+                                                        "结构对比告警 ({})",
+                                                        res.warnings.len()
+                                                    )),
+                                            ),
+                                    )
+                                    .children(res.warnings.iter().map(|w| {
+                                        div()
+                                            .text_size(px(FONT_XS))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child(format!("• {w}"))
+                                    })),
+                            )
+                        })
                         .children(
                             res.items
                                 .into_iter()
@@ -1341,6 +1420,52 @@ impl Render for DataDiffPanelView {
                                     )
                                 }),
                         )
+                        .when(res.truncated, |d2| {
+                            d2.child(
+                                div()
+                                    .p(px(10.0))
+                                    .rounded(ThemeTokens::radius_sm())
+                                    .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
+                                    .border_1()
+                                    .border_color(ThemeTokens::color_alpha(tokens.warning, 0.45))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        Icon::new(IconName::TriangleAlert)
+                                            .size(px(15.0))
+                                            .text_color(ThemeTokens::color(tokens.warning)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .text_color(ThemeTokens::color(tokens.warning))
+                                            .child(format!(
+                                                "差异结果已截断 (truncated=true)：仅展示前 {} 条明细与同步语句，上方汇总计数仍为全量统计。",
+                                                res.changes.len()
+                                            )),
+                                    ),
+                            )
+                        })
+                        .when(!res.warnings.is_empty(), |d2| {
+                            d2.child(
+                                div()
+                                    .p(px(8.0))
+                                    .rounded(ThemeTokens::radius_sm())
+                                    .bg(ThemeTokens::color_alpha(tokens.warning, 0.10))
+                                    .border_1()
+                                    .border_color(ThemeTokens::color_alpha(tokens.warning, 0.30))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .children(res.warnings.iter().map(|w| {
+                                        div()
+                                            .text_size(px(FONT_XS))
+                                            .text_color(ThemeTokens::color(tokens.warning))
+                                            .child(format!("• {w}"))
+                                    })),
+                            )
+                        })
                         .when(!res.skipped_columns.is_empty(), |d2| {
                             d2.child(
                                 div()
@@ -2625,6 +2750,8 @@ pub struct DataTransferPanelView {
     dst_schemas: Vec<String>,
     dst_tables: Vec<String>,
     conflict_mode: ImportConflictMode,
+    prepared_task: Option<DataTransferPreparedTask>,
+    execution_result: Option<SqlFileExecutionRecord>,
     result: Option<DataTransferResult>,
     busy: bool,
     error: Option<String>,
@@ -2661,6 +2788,8 @@ impl DataTransferPanelView {
             dst_schemas: Vec::new(),
             dst_tables: Vec::new(),
             conflict_mode: ImportConflictMode::Insert,
+            prepared_task: None,
+            execution_result: None,
             result: None,
             busy: false,
             error: None,
@@ -2722,11 +2851,9 @@ impl DataTransferPanelView {
         .detach();
     }
 
-    fn execute(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn build_request(&self, cx: &Context<Self>) -> Result<DataTransferRequest, String> {
         let (Some(src), Some(dst)) = (self.source_conn_id, self.target_conn_id) else {
-            self.error = Some("请选择源连接和目标连接。".into());
-            cx.notify();
-            return;
+            return Err("请选择源连接和目标连接。".into());
         };
         let opt = |e: &Entity<InputState>| {
             let v = e.read(cx).value().trim().to_string();
@@ -2734,22 +2861,290 @@ impl DataTransferPanelView {
         };
         let dst_table = self.dst_table.read(cx).value().trim().to_string();
         if dst_table.is_empty() {
-            self.error = Some("目标表名不能为空。".into());
-            cx.notify();
-            return;
+            return Err("目标表名不能为空。".into());
         }
-        let source_table = if self.use_sql_source { None } else { opt(&self.src_table) };
+        let source_table = if self.use_sql_source {
+            None
+        } else {
+            opt(&self.src_table)
+        };
         let source_sql = if self.use_sql_source {
             let s = self.src_sql.read(cx).value().trim().to_string();
             if s.is_empty() { None } else { Some(s) }
         } else {
             None
         };
-        let src_profile = self.app_state.read(cx).connection_by_id(src).cloned();
-        let dst_profile = self.app_state.read(cx).connection_by_id(dst).cloned();
-        let src_schema = opt(&self.src_schema);
-        let dst_schema = opt(&self.dst_schema);
-        let conflict_mode = self.conflict_mode;
+        Ok(DataTransferRequest {
+            source_connection_id: src,
+            source_schema: opt(&self.src_schema),
+            source_table,
+            source_sql,
+            target_connection_id: dst,
+            target_schema: opt(&self.dst_schema),
+            target_table: dst_table,
+            conflict_mode: self.conflict_mode,
+            source_production_confirmation: None,
+            target_production_confirmation: None,
+            actor: Some("desktop".into()),
+        })
+    }
+
+    /// Stage 1 of two-stage streaming transfer: stream source rows into a staged target `.sql`
+    /// script on disk (`READY` `SqlFileExecution`) so user can inspect metadata before Stage 2.
+    fn prepare_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut req = match self.build_request(cx) {
+            Ok(r) => r,
+            Err(msg) => {
+                self.error = Some(msg);
+                cx.notify();
+                return;
+            }
+        };
+        let src_profile = self
+            .app_state
+            .read(cx)
+            .connection_by_id(req.source_connection_id)
+            .cloned();
+        let dst_profile = self
+            .app_state
+            .read(cx)
+            .connection_by_id(req.target_connection_id)
+            .cloned();
+
+        self.busy = true;
+        self.error = None;
+        self.prepared_task = None;
+        self.execution_result = None;
+        self.result = None;
+        cx.notify();
+
+        let services = self.services.clone();
+        let app_state = self.app_state.clone();
+        let weak = cx.entity().downgrade();
+        let dst_table = req.target_table.clone();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let src_prod_confirm = match ensure_production_confirmation(
+                app_state.clone(),
+                src_profile,
+                "跨连接数据传输（准备脚本 — 读取生产源库）".to_string(),
+                None,
+                cx,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(_) => {
+                    update_weak(&weak, cx, |this, _, cx| {
+                        this.busy = false;
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let dst_prod_confirm = match ensure_production_confirmation(
+                app_state,
+                dst_profile,
+                format!("跨连接数据传输（准备脚本 → {dst_table}）"),
+                None,
+                cx,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(_) => {
+                    update_weak(&weak, cx, |this, _, cx| {
+                        this.busy = false;
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            req.source_production_confirmation = src_prod_confirm;
+            req.target_production_confirmation = dst_prod_confirm;
+
+            let res = run_on_tokio(async move {
+                services.ops.data_transfer.prepare_transfer(&req).await
+            })
+            .await;
+
+            update_weak(&weak, cx, |this, _, cx| {
+                this.busy = false;
+                match res {
+                    Ok(prep) => {
+                        this.app_state.update(cx, |s, cx| {
+                            s.set_status(
+                                WorkspaceStatus {
+                                    kind: StatusKind::Info,
+                                    text: format!(
+                                        "传输脚本已准备就绪（任务 #{}，暂存 {} 行），可确认后启动后台执行",
+                                        prep.execution.id, prep.rows_staged
+                                    ),
+                                    detail: None,
+                                },
+                                cx,
+                            );
+                        });
+                        this.prepared_task = Some(prep);
+                    }
+                    Err(err) => this.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Stage 2 of two-stage streaming transfer: execute the staged `READY` SQL file task via
+    /// `SqlFileExecutionService::execute_existing`, reusing progress tracking and cancellation.
+    fn execute_prepared(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prep) = self.prepared_task.clone() else {
+            return;
+        };
+        let exec_id = prep.execution.id;
+        let dst_conn_id = prep.execution.connection_id;
+        let dst_profile = self
+            .app_state
+            .read(cx)
+            .connection_by_id(dst_conn_id)
+            .cloned();
+        let dst_name = dst_profile
+            .as_ref()
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| format!("conn#{dst_conn_id}"));
+
+        self.busy = true;
+        self.error = None;
+        self.execution_result = None;
+        cx.notify();
+
+        let services = self.services.clone();
+        let app_state = self.app_state.clone();
+        let weak = cx.entity().downgrade();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let prod_confirm = match ensure_production_confirmation(
+                app_state.clone(),
+                dst_profile,
+                format!("执行跨连接传输脚本（任务 #{exec_id}）"),
+                Some(format!("即将流式执行已落盘传输脚本 {}。", prep.execution.file_name)),
+                cx,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(_) => {
+                    update_weak(&weak, cx, |this, _, cx| {
+                        this.busy = false;
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            let svc_first = services.clone();
+            let prod_first = prod_confirm.clone();
+            let first_res = run_on_tokio(async move {
+                svc_first
+                    .ops
+                    .sql_file
+                    .execute_existing(exec_id, prod_first.as_deref(), false, Some("desktop"))
+                    .await
+            })
+            .await;
+
+            let res = match first_res {
+                Err(err) if err.code == ErrorCode::UnscopedMutationConfirmationRequired => {
+                    let confirmed = request_confirmation(
+                        app_state.clone(),
+                        ConfirmationPrompt::UnscopedMutation {
+                            connection_name: dst_name,
+                            statements: if err.statements.is_empty() {
+                                vec![err.message.clone()]
+                            } else {
+                                err.statements.clone()
+                            },
+                        },
+                        cx,
+                    )
+                    .await;
+                    if confirmed.is_some() {
+                        run_on_tokio(async move {
+                            services
+                                .ops
+                                .sql_file
+                                .execute_existing(
+                                    exec_id,
+                                    prod_confirm.as_deref(),
+                                    true,
+                                    Some("desktop"),
+                                )
+                                .await
+                        })
+                        .await
+                    } else {
+                        update_weak(&weak, cx, |this, _, cx| {
+                            this.busy = false;
+                            cx.notify();
+                        });
+                        return;
+                    }
+                }
+                other => other,
+            };
+
+            update_weak(&weak, cx, |this, _, cx| {
+                this.busy = false;
+                match res {
+                    Ok(rec) => {
+                        let ok = rec.status == "SUCCESS";
+                        this.app_state.update(cx, |s, cx| {
+                            s.set_status(
+                                WorkspaceStatus {
+                                    kind: if ok {
+                                        StatusKind::Success
+                                    } else {
+                                        StatusKind::Error
+                                    },
+                                    text: format!(
+                                        "两阶段传输任务 #{} 完成（{}）：已执行 {} 条语句",
+                                        rec.id, rec.status, rec.statement_done
+                                    ),
+                                    detail: None,
+                                },
+                                cx,
+                            );
+                        });
+                        this.execution_result = Some(rec);
+                    }
+                    Err(err) => this.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn execute(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut req = match self.build_request(cx) {
+            Ok(r) => r,
+            Err(msg) => {
+                self.error = Some(msg);
+                cx.notify();
+                return;
+            }
+        };
+        let src_profile = self
+            .app_state
+            .read(cx)
+            .connection_by_id(req.source_connection_id)
+            .cloned();
+        let dst_profile = self
+            .app_state
+            .read(cx)
+            .connection_by_id(req.target_connection_id)
+            .cloned();
+        let dst_table = req.target_table.clone();
 
         self.busy = true;
         self.error = None;
@@ -2797,25 +3192,11 @@ impl DataTransferPanelView {
                     return;
                 }
             };
+            req.source_production_confirmation = src_prod_confirm;
+            req.target_production_confirmation = dst_prod_confirm;
 
             let res = run_on_tokio(async move {
-                services
-                    .ops
-                    .data_transfer
-                    .transfer(&DataTransferRequest {
-                        source_connection_id: src,
-                        source_schema: src_schema,
-                        source_table,
-                        source_sql,
-                        target_connection_id: dst,
-                        target_schema: dst_schema,
-                        target_table: dst_table,
-                        conflict_mode,
-                        source_production_confirmation: src_prod_confirm,
-                        target_production_confirmation: dst_prod_confirm,
-                        actor: Some("desktop".into()),
-                    })
-                    .await
+                services.ops.data_transfer.transfer(&req).await
             })
             .await;
 
@@ -2834,13 +3215,22 @@ impl DataTransferPanelView {
 
 impl Render for DataTransferPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let prepared_op_id = self
+            .prepared_task
+            .as_ref()
+            .map(|p| format!("sqlfile:{}", p.execution.id));
         let (tokens, connections, active_transfer) = {
             let st = self.app_state.read(cx);
             let active_op = st
                 .active_operations
                 .tasks
                 .iter()
-                .find(|t| t.kind == "DATA_TRANSFER")
+                .find(|t| {
+                    t.kind == "DATA_TRANSFER"
+                        || prepared_op_id
+                            .as_deref()
+                            .is_some_and(|op| t.task_id == op)
+                })
                 .cloned();
             (st.tokens(), st.connections.clone(), active_op)
         };
@@ -3077,11 +3467,22 @@ impl Render for DataTransferPanelView {
                                         }),
                                     )
                                     .child(
-                                        Button::new("dt-go")
+                                        Button::new("dt-prepare")
                                             .primary()
                                             .small()
+                                            .icon(IconName::FileCode)
+                                            .label("准备流式脚本 (阶段 1)")
+                                            .loading(self.busy)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.prepare_transfer(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("dt-go")
+                                            .secondary()
+                                            .small()
                                             .icon(IconName::Play)
-                                            .label("开始传输")
+                                            .label("直接传输")
                                             .loading(self.busy)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.execute(window, cx);
@@ -3089,6 +3490,137 @@ impl Render for DataTransferPanelView {
                                     ),
                             ),
                     )
+                    .when_some(self.prepared_task.clone(), |d, prep| {
+                        let already_done = self
+                            .execution_result
+                            .as_ref()
+                            .is_some_and(|r| r.id == prep.execution.id);
+                        let path_copy = prep.file_path.clone();
+                        d.child(
+                            div()
+                                .p(px(10.0))
+                                .rounded(ThemeTokens::radius_md())
+                                .bg(ThemeTokens::color(tokens.surface_subtle))
+                                .border_1()
+                                .border_color(ThemeTokens::color_alpha(tokens.primary, 0.40))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .flex_wrap()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(pill_badge(
+                                                    format!("任务 #{}", prep.execution.id),
+                                                    tokens.primary,
+                                                    tokens.primary_soft,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(FONT_SM))
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(ThemeTokens::color(tokens.text))
+                                                        .child(format!(
+                                                            "流式传输脚本已落盘（{} 行 · {} B · 耗时 {} ms）",
+                                                            prep.rows_staged,
+                                                            prep.file_size,
+                                                            prep.elapsed_ms
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    Button::new("dt-copy-script-path")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::Copy)
+                                                        .label("复制脚本路径")
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    path_copy.clone(),
+                                                                ),
+                                                            );
+                                                        }),
+                                                )
+                                                .child(
+                                                    Button::new("dt-exec-prepared")
+                                                        .primary()
+                                                        .small()
+                                                        .icon(IconName::Play)
+                                                        .label(if already_done {
+                                                            "已执行"
+                                                        } else {
+                                                            "启动后台执行 (阶段 2)"
+                                                        })
+                                                        .disabled(self.busy || already_done)
+                                                        .loading(self.busy)
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.execute_prepared(window, cx);
+                                                            },
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_XS))
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .truncate()
+                                        .child(format!("脚本文件：{}", prep.file_path)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_XS))
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .child(format!(
+                                            "匹配列：{} · 跳过列：{}",
+                                            prep.matched_columns.join(", "),
+                                            if prep.skipped_source_columns.is_empty() {
+                                                "无".into()
+                                            } else {
+                                                prep.skipped_source_columns.join(", ")
+                                            }
+                                        )),
+                                ),
+                        )
+                    })
+                    .when_some(self.execution_result.clone(), |d, rec| {
+                        let ok = rec.status == "SUCCESS";
+                        let color = if ok { tokens.success } else { tokens.warning };
+                        d.child(
+                            div()
+                                .p(px(10.0))
+                                .rounded(ThemeTokens::radius_md())
+                                .bg(ThemeTokens::color_alpha(color, 0.12))
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(color))
+                                .child(format!(
+                                    "后台传输任务 #{} 结束（{}）：已执行 {} 条语句（{}）{}",
+                                    rec.id,
+                                    rec.status,
+                                    rec.statement_done,
+                                    rec.file_name,
+                                    rec.message
+                                        .as_deref()
+                                        .map(|e| format!(" · {e}"))
+                                        .unwrap_or_default()
+                                )),
+                        )
+                    })
                     .when_some(active_transfer, |d, op| {
                         let pct = op.progress_pct.unwrap_or(15) as f32;
                         let pct_lbl = op

@@ -16,7 +16,8 @@ use gpui_kit::{
     div, px,
 };
 use zql_core::{
-    CompilationError, SchemaObjectKind, SchemaObjectOperation, StatusKind, WorkspaceStatus,
+    CompilationError, RoutineParameterMeta, SchemaObjectKind, SchemaObjectOperation, StatusKind,
+    WorkspaceStatus,
 };
 use zql_engine::{
     CapabilityReport, EngineHub, SchemaObjectLifecycleRequest, SchemaObjectSummary,
@@ -132,6 +133,7 @@ pub struct SchemaObjectManagerView {
     selected_name: String,
     name_input: Entity<InputState>,
     source_editor: Entity<EditorState>,
+    introspected_params: Vec<RoutineParameterMeta>,
     dependencies: Vec<String>,
     compilation_errors: Vec<CompilationError>,
     sub_tab: InspectorSubTab,
@@ -263,6 +265,7 @@ impl SchemaObjectManagerView {
             selected_name: initial_name.clone(),
             name_input,
             source_editor,
+            introspected_params: Vec::new(),
             dependencies: Vec::new(),
             compilation_errors: Vec::new(),
             sub_tab: InspectorSubTab::Source,
@@ -484,6 +487,7 @@ impl SchemaObjectManagerView {
                 this.loading_detail = false;
                 match res {
                     Ok(detail) => {
+                        this.introspected_params = detail.parameters;
                         this.dependencies = detail.dependencies;
                         this.compilation_errors = detail.compilation_errors;
                         this.source_editor.update(cx, |ed, cx| {
@@ -491,6 +495,7 @@ impl SchemaObjectManagerView {
                         });
                     }
                     Err(err) => {
+                        this.introspected_params.clear();
                         this.error = Some(err.message);
                     }
                 }
@@ -517,6 +522,7 @@ impl SchemaObjectManagerView {
         ) {
             Ok(tpl) => {
                 self.error = None;
+                self.introspected_params.clear();
                 self.compilation_errors.clear();
                 self.name_input
                     .update(cx, |inp, cx| inp.set_value(name.clone(), window, cx));
@@ -725,8 +731,9 @@ impl SchemaObjectManagerView {
         let ddl = self.source_editor.read(cx).value().to_string();
         let schema = self.schema_name.clone();
         let kind = self.active_kind;
+        let introspected = self.introspected_params.clone();
         self.invoke_modal.update(cx, |m, cx| {
-            m.open_for(schema, kind, name, &ddl, window, cx);
+            m.open_for_with_metadata(schema, kind, name, &introspected, &ddl, window, cx);
         });
         cx.notify();
     }
@@ -911,6 +918,7 @@ impl Render for SchemaObjectManagerView {
                 if let Some(&k) = kinds_click.get(*ix) {
                     this.active_kind = k;
                     this.selected_name.clear();
+                    this.introspected_params.clear();
                     this.compilation_errors.clear();
                     this.dependencies.clear();
                     this.load_list(window, cx);
@@ -1054,7 +1062,17 @@ impl Render for SchemaObjectManagerView {
 
         // Right editor & inspector
         let source_text = self.source_editor.read(cx).value().to_string();
-        let parsed_params = extract_routine_params(&source_text);
+        let using_introspected = !self.introspected_params.is_empty();
+        let parsed_params = if using_introspected {
+            Vec::new()
+        } else {
+            extract_routine_params(&source_text)
+        };
+        let param_count = if using_introspected {
+            self.introspected_params.len()
+        } else {
+            parsed_params.len()
+        };
 
         let sub_tab_bar = TabBar::new("so-sub-tabs")
             .underline()
@@ -1072,7 +1090,7 @@ impl Render for SchemaObjectManagerView {
                 cx.notify();
             }))
             .child(Tab::new().label("SQL 源码"))
-            .child(Tab::new().label(format!("参数列表 ({})", parsed_params.len())))
+            .child(Tab::new().label(format!("参数列表 ({param_count})")))
             .child(Tab::new().label(format!("依赖关系 ({})", self.dependencies.len())));
 
         let inspector_body = match self.sub_tab {
@@ -1083,7 +1101,91 @@ impl Render for SchemaObjectManagerView {
                 .child(Editor::new(&self.source_editor).h_full().bordered(true))
                 .into_any_element(),
             InspectorSubTab::Parameters => {
-                if parsed_params.is_empty() {
+                if using_introspected {
+                    let mut sorted = self.introspected_params.clone();
+                    sorted.sort_by_key(|p| p.ordinal_position);
+                    div()
+                        .id("so-params-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .p(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(pill_badge(
+                                            "服务端元数据自省",
+                                            tokens.success,
+                                            tokens.surface_subtle,
+                                        )),
+                                )
+                                .children(sorted.into_iter().map(|p| {
+                                    div()
+                                        .p(px(8.0))
+                                        .rounded(ThemeTokens::radius_sm())
+                                        .bg(ThemeTokens::color(tokens.surface_subtle))
+                                        .border_1()
+                                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .flex_wrap()
+                                        .child(pill_badge(
+                                            p.mode.as_str(),
+                                            tokens.primary,
+                                            tokens.primary_soft,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_SM))
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(ThemeTokens::color(tokens.text))
+                                                .child(p.name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_XS))
+                                                .text_color(ThemeTokens::color(tokens.code_type))
+                                                .child(p.data_type),
+                                        )
+                                        .when(!p.nullable, |d| {
+                                            d.child(pill_badge(
+                                                "NOT NULL",
+                                                tokens.warning,
+                                                tokens.surface,
+                                            ))
+                                        })
+                                        .when_some(p.default_value, |d, dv| {
+                                            d.child(
+                                                div()
+                                                    .text_size(px(FONT_XS))
+                                                    .text_color(ThemeTokens::color(
+                                                        tokens.text_secondary,
+                                                    ))
+                                                    .child(format!("默认: {dv}")),
+                                            )
+                                        })
+                                        .when_some(p.remarks, |d, r| {
+                                            d.child(
+                                                div()
+                                                    .text_size(px(FONT_XS))
+                                                    .text_color(ThemeTokens::color(
+                                                        tokens.text_secondary,
+                                                    ))
+                                                    .child(r),
+                                            )
+                                        })
+                                })),
+                        )
+                        .into_any_element()
+                } else if parsed_params.is_empty() {
                     PanelEmpty::render(IconName::Braces, "未解析到参数签名", None, &tokens)
                         .into_any_element()
                 } else {
@@ -1093,37 +1195,52 @@ impl Render for SchemaObjectManagerView {
                         .min_h_0()
                         .overflow_y_scrollbar()
                         .p(px(12.0))
-                        .child(div().flex().flex_col().gap(px(6.0)).children(
-                            parsed_params.into_iter().map(|p| {
-                                div()
-                                    .p(px(8.0))
-                                    .rounded(ThemeTokens::radius_sm())
-                                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                                    .border_1()
-                                    .border_color(ThemeTokens::color(tokens.border_subtle))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(pill_badge(
-                                        format!("{:?}", p.mode).to_uppercase(),
-                                        tokens.primary,
-                                        tokens.primary_soft,
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_SM))
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child(p.name),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_XS))
-                                            .text_color(ThemeTokens::color(tokens.code_type))
-                                            .child(p.type_hint),
-                                    )
-                            }),
-                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(pill_badge(
+                                            "DDL 源码解析回退",
+                                            tokens.text_secondary,
+                                            tokens.surface_subtle,
+                                        )),
+                                )
+                                .children(parsed_params.into_iter().map(|p| {
+                                    div()
+                                        .p(px(8.0))
+                                        .rounded(ThemeTokens::radius_sm())
+                                        .bg(ThemeTokens::color(tokens.surface_subtle))
+                                        .border_1()
+                                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(pill_badge(
+                                            format!("{:?}", p.mode).to_uppercase(),
+                                            tokens.primary,
+                                            tokens.primary_soft,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_SM))
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(ThemeTokens::color(tokens.text))
+                                                .child(p.name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_XS))
+                                                .text_color(ThemeTokens::color(tokens.code_type))
+                                                .child(p.type_hint),
+                                        )
+                                })),
+                        )
                         .into_any_element()
                 }
             }

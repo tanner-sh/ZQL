@@ -13,7 +13,10 @@ use gpui_kit::{
     },
     div, px,
 };
-use zql_core::{CellValue, DbType, SchemaObjectKind, SqlResult, StatusKind, WorkspaceStatus};
+use zql_core::{
+    CellValue, DbType, RoutineParameterMeta, RoutineParameterMode, SchemaObjectKind, SqlResult,
+    StatusKind, WorkspaceStatus,
+};
 use zql_engine::{
     EngineHub, RoutineInvokeRequest, RoutineInvokeResponse, RoutineParamInput, RoutineParamMode,
 };
@@ -29,6 +32,39 @@ pub struct ParsedRoutineParam {
     pub name: String,
     pub mode: RoutineParamMode,
     pub type_hint: String,
+    pub default_value: Option<String>,
+}
+
+/// Prefer server-introspected `RoutineParameterMeta` (excluding `RETURN` slots from callable
+/// parameters) and fall back to best-effort DDL header parsing only when introspection returned
+/// no metadata. Returns `(params, from_introspection)`.
+pub fn resolve_routine_params(
+    introspected: &[RoutineParameterMeta],
+    source_ddl: &str,
+) -> (Vec<ParsedRoutineParam>, bool) {
+    if !introspected.is_empty() {
+        let mut sorted = introspected.to_vec();
+        sorted.sort_by_key(|p| p.ordinal_position);
+        let mapped = sorted
+            .into_iter()
+            .filter(|p| p.mode != RoutineParameterMode::Return)
+            .map(|p| {
+                let mode = match p.mode {
+                    RoutineParameterMode::Out => RoutineParamMode::Out,
+                    RoutineParameterMode::InOut => RoutineParamMode::InOut,
+                    RoutineParameterMode::In | RoutineParameterMode::Return => RoutineParamMode::In,
+                };
+                ParsedRoutineParam {
+                    name: p.name,
+                    mode,
+                    type_hint: p.data_type,
+                    default_value: p.default_value,
+                }
+            })
+            .collect();
+        return (mapped, true);
+    }
+    (extract_routine_params(source_ddl), false)
 }
 
 /// Best-effort extraction of `IN` / `OUT` / `INOUT` parameter declarations from a routine DDL header.
@@ -114,6 +150,7 @@ pub fn extract_routine_params(ddl: &str) -> Vec<ParsedRoutineParam> {
             name: name.trim_matches(|c| matches!(c, '`' | '"' | '[' | ']')).to_string(),
             mode,
             type_hint: type_tokens,
+            default_value: None,
         });
     }
     out
@@ -220,6 +257,7 @@ pub struct RoutineInvokeModal {
     open: bool,
 
     params: Vec<ParamRowState>,
+    params_from_introspection: bool,
     next_id: usize,
     active_execution_id: Option<String>,
     running: bool,
@@ -246,6 +284,7 @@ impl RoutineInvokeModal {
             routine_name: String::new(),
             open: false,
             params: Vec::new(),
+            params_from_introspection: false,
             next_id: 1,
             active_execution_id: None,
             running: false,
@@ -271,6 +310,20 @@ impl RoutineInvokeModal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_for_with_metadata(schema_name, kind, routine_name, &[], source_ddl, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_for_with_metadata(
+        &mut self,
+        schema_name: Option<String>,
+        kind: SchemaObjectKind,
+        routine_name: String,
+        introspected: &[RoutineParameterMeta],
+        source_ddl: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.ensure_app_state_observed(cx);
         self.schema_name = schema_name;
         self.kind = kind;
@@ -283,14 +336,23 @@ impl RoutineInvokeModal {
         self.active_result_tab = 0;
         self.params.clear();
 
-        for parsed in extract_routine_params(source_ddl) {
+        let (resolved, from_introspection) = resolve_routine_params(introspected, source_ddl);
+        self.params_from_introspection = from_introspection;
+        for parsed in resolved {
             let id = self.alloc_id();
             let name_input = cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("参数名")
                     .default_value(parsed.name)
             });
-            let value_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入参数值..."));
+            let default_val = parsed.default_value.clone();
+            let value_input = cx.new(|cx| {
+                let mut st = InputState::new(window, cx).placeholder("输入参数值...");
+                if let Some(dv) = default_val {
+                    st = st.default_value(dv);
+                }
+                st
+            });
             self.params.push(ParamRowState {
                 id,
                 name_input,
@@ -691,6 +753,43 @@ impl Render for RoutineInvokeModal {
                             ))
                         }),
                 )
+                .when(!resp.warnings.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .p(px(8.0))
+                            .rounded(ThemeTokens::radius_sm())
+                            .bg(ThemeTokens::color_alpha(tokens.warning, 0.12))
+                            .border_1()
+                            .border_color(ThemeTokens::color_alpha(tokens.warning, 0.35))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        Icon::new(IconName::TriangleAlert)
+                                            .size(px(14.0))
+                                            .text_color(ThemeTokens::color(tokens.warning)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_XS))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(ThemeTokens::color(tokens.warning))
+                                            .child(format!("执行警告 ({})", resp.warnings.len())),
+                                    ),
+                            )
+                            .children(resp.warnings.iter().map(|w| {
+                                div()
+                                    .text_size(px(FONT_XS))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(format!("• {w}"))
+                            })),
+                    )
+                })
                 .when(!resp.out_params.is_empty(), |d| {
                     d.child(
                         div()
@@ -886,12 +985,31 @@ impl Render for RoutineInvokeModal {
                                             .justify_between()
                                             .child(
                                                 div()
-                                                    .text_size(px(FONT_MD))
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .text_color(ThemeTokens::color(tokens.text))
-                                                    .child(format!(
-                                                        "参数列表 ({}) — 支持 IN / OUT / INOUT 与 NULL 开关",
-                                                        self.params.len()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(FONT_MD))
+                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                            .text_color(ThemeTokens::color(tokens.text))
+                                                            .child(format!(
+                                                                "参数列表 ({}) — 支持 IN / OUT / INOUT 与 NULL 开关",
+                                                                self.params.len()
+                                                            )),
+                                                    )
+                                                    .child(pill_badge(
+                                                        if self.params_from_introspection {
+                                                            "服务端自省"
+                                                        } else {
+                                                            "DDL 解析"
+                                                        },
+                                                        if self.params_from_introspection {
+                                                            tokens.success
+                                                        } else {
+                                                            tokens.text_secondary
+                                                        },
+                                                        tokens.surface_subtle,
                                                     )),
                                             )
                                             .child(
@@ -1078,5 +1196,61 @@ mod tests {
             ],
         );
         assert_eq!(pg_call, "CALL public.sp_summary(7, NULL);");
+    }
+
+    #[test]
+    fn prefers_server_introspected_params_over_ddl_fallback() {
+        let introspected = vec![
+            RoutineParameterMeta {
+                name: "RETURN_VALUE".into(),
+                mode: RoutineParameterMode::Return,
+                data_type: "INTEGER".into(),
+                nullable: false,
+                default_value: None,
+                ordinal_position: 0,
+                specific_name: None,
+                remarks: None,
+            },
+            RoutineParameterMeta {
+                name: "p_id".into(),
+                mode: RoutineParameterMode::In,
+                data_type: "BIGINT".into(),
+                nullable: false,
+                default_value: Some("42".into()),
+                ordinal_position: 1,
+                specific_name: None,
+                remarks: None,
+            },
+            RoutineParameterMeta {
+                name: "p_out".into(),
+                mode: RoutineParameterMode::Out,
+                data_type: "VARCHAR(128)".into(),
+                nullable: true,
+                default_value: None,
+                ordinal_position: 2,
+                specific_name: None,
+                remarks: None,
+            },
+        ];
+        let (params, from_introspection) =
+            resolve_routine_params(&introspected, "CREATE FUNCTION foo(x INT) RETURNS INT");
+        assert!(from_introspection);
+        assert_eq!(params.len(), 2);
+        assert_eq!(params[0].name, "p_id");
+        assert_eq!(params[0].mode, RoutineParamMode::In);
+        assert_eq!(params[0].type_hint, "BIGINT");
+        assert_eq!(params[0].default_value.as_deref(), Some("42"));
+        assert_eq!(params[1].name, "p_out");
+        assert_eq!(params[1].mode, RoutineParamMode::Out);
+
+        // Falls back to DDL parsing when introspection is empty
+        let (fallback, from_introspection) = resolve_routine_params(
+            &[],
+            "CREATE PROCEDURE p_fallback(IN a INT, OUT b TEXT) BEGIN END",
+        );
+        assert!(!from_introspection);
+        assert_eq!(fallback.len(), 2);
+        assert_eq!(fallback[0].name, "a");
+        assert_eq!(fallback[1].mode, RoutineParamMode::Out);
     }
 }

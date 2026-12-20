@@ -520,7 +520,7 @@ impl SqlWorkspaceView {
 
         cx.spawn(async move |this, cx| {
             enum ExecOutcome {
-                Single(zql_core::SqlResult),
+                Single(zql_core::MultiSqlResult),
                 Script(zql_engine::SqlScriptResponse),
                 Tx(zql_engine::SqlTransactionScriptResponse),
                 Err(zql_core::ZqlError),
@@ -573,7 +573,7 @@ impl SqlWorkspaceView {
                             unscoped_mutation_confirmed: unscoped_confirm,
                             actor: Some("desktop".to_string()),
                         };
-                        match engine.sql.execute(&req, false).await {
+                        match engine.sql.execute_multi(&req, false).await {
                             Ok(res) => ExecOutcome::Single(res),
                             Err(e) => ExecOutcome::Err(e),
                         }
@@ -582,20 +582,31 @@ impl SqlWorkspaceView {
                 .await;
 
             match outcome {
-                Ok(ExecOutcome::Single(res)) => {
+                Ok(ExecOutcome::Single(multi)) => {
                     let _ = this.update(cx, |this, cx| {
                         this.running = false;
                         this.active_exec_id = None;
-                        let rows = res.rows.len();
-                        let ms = res.elapsed_ms;
+                        let rows = multi.primary.rows.len();
+                        let ms = multi.primary.elapsed_ms;
+                        let extra_cnt = multi.extra_result_sets.len();
                         this.results.update(cx, |r, cx| {
-                            r.set_single_result(conn_id, schema.clone(), res, cx);
+                            r.set_multi_result(conn_id, schema.clone(), multi, cx);
                         });
+                        let status_text = if extra_cnt > 0 {
+                            format!(
+                                "查询完成 · {} 个结果集（主结果 {} 行）· {} ms",
+                                1 + extra_cnt,
+                                rows,
+                                ms
+                            )
+                        } else {
+                            format!("查询完成 · {rows} 行 · {ms} ms")
+                        };
                         app_state.update(cx, |s, cx| {
                             s.set_status(
                                 WorkspaceStatus {
                                     kind: StatusKind::Success,
-                                    text: format!("查询完成 · {rows} 行 · {ms} ms"),
+                                    text: status_text,
                                     detail: None,
                                 },
                                 cx,

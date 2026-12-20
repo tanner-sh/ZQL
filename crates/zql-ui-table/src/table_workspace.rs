@@ -22,8 +22,8 @@ use gpui_kit::{
     div, px,
 };
 use zql_core::{
-    CellValue, DbType, ErrorCode, ExportFormat, FilterOperator, ImportConflictMode, StatusKind,
-    TableFilterRule, TableQuery, WorkspaceStatus,
+    CellValue, DataEditConflictDetail, DbType, ErrorCode, ExportFormat, FilterOperator,
+    ImportConflictMode, StatusKind, TableFilterRule, TableQuery, WorkspaceStatus,
 };
 use zql_engine::{
     DataPreviewResponse, EngineHub, ImportFormat, ImportRequest, TableDataRequest,
@@ -118,6 +118,36 @@ pub fn is_row_conflicting(
         let latest_val = latest_map.get(col).unwrap_or(&CellValue::Null);
         orig_val != latest_val
     })
+}
+
+/// Resolve the exact conflicting row locator from a structured `409 DATA_EDIT_CONFLICT` detail:
+/// prefers `key_token` directly, falling back to mapping `change_index` across
+/// `inserts` -> `updates` -> `deletes`.
+pub fn resolve_conflict_locator(
+    inserts_len: usize,
+    update_locators: &[String],
+    delete_locators: &[String],
+    detail: Option<&DataEditConflictDetail>,
+) -> Option<String> {
+    let detail = detail?;
+    if let Some(tok) = detail
+        .key_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(tok.to_string());
+    }
+    let idx = detail.change_index?;
+    if idx < inserts_len {
+        return None;
+    }
+    let after_inserts = idx - inserts_len;
+    if after_inserts < update_locators.len() {
+        return Some(update_locators[after_inserts].clone());
+    }
+    let del_idx = after_inserts - update_locators.len();
+    delete_locators.get(del_idx).cloned()
 }
 
 struct CommitPreviewModalState {
@@ -918,6 +948,18 @@ impl TableWorkspaceView {
             };
             batch.production_confirmation = prod_confirm;
 
+            let inserts_len = batch.inserts.len();
+            let update_locators: Vec<String> = batch
+                .updates
+                .iter()
+                .map(|u| u.row_locator.clone())
+                .collect();
+            let delete_locators: Vec<String> = batch
+                .deletes
+                .iter()
+                .map(|d| d.row_locator.clone())
+                .collect();
+
             let engine_commit = engine.clone();
             let commit_res =
                 run_on_tokio(async move { engine_commit.data_edit.commit_changes(&batch).await })
@@ -942,9 +984,38 @@ impl TableWorkspaceView {
                     });
                 }
                 Err(err) if err.code == ErrorCode::DataEditConflict => {
-                    // Probe all mutated existing rows to find the actual conflicting row where
-                    // the live DB row was deleted or differs from our original snapshot.
+                    // Use structured `change_index` + `key_token` from `data_edit_conflict_detail()`
+                    // to pinpoint the exact conflicting row first, falling back to full scan only
+                    // when no structured conflict target was returned.
+                    let conflict_detail = err.data_edit_conflict_detail();
+                    let target_locator = resolve_conflict_locator(
+                        inserts_len,
+                        &update_locators,
+                        &delete_locators,
+                        conflict_detail.as_ref(),
+                    );
                     let probed = run_on_tokio(async move {
+                        if let Some(ref target_loc) = target_locator
+                            && let Some(pos) = conflict_candidates
+                                .iter()
+                                .position(|c| &c.row_locator == target_loc)
+                        {
+                            let mut cands = conflict_candidates;
+                            let cand = cands.swap_remove(pos);
+                            let latest = engine
+                                .data_edit
+                                .fetch_conflict_row(
+                                    conn_id,
+                                    schema.as_deref(),
+                                    &table,
+                                    &cand.row_locator,
+                                    "desktop",
+                                )
+                                .await
+                                .ok()
+                                .flatten();
+                            return Some((cand, latest));
+                        }
                         let mut fallback: Option<(ConflictCandidate, Option<HashMap<String, CellValue>>)> =
                             None;
                         for cand in conflict_candidates {
@@ -2610,5 +2681,45 @@ mod tests {
         let mut modified = orig.clone();
         modified.insert("name".into(), CellValue::String("Bob".into()));
         assert!(is_row_conflicting(&orig, Some(&modified)));
+    }
+
+    #[test]
+    fn resolves_conflict_locator_from_key_token_and_change_index() {
+        let updates = vec!["loc_u0".to_string(), "loc_u1".to_string()];
+        let deletes = vec!["loc_d0".to_string()];
+
+        // key_token takes direct precedence
+        let by_token = DataEditConflictDetail {
+            change_index: Some(0),
+            key_token: Some("loc_u1".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_conflict_locator(1, &updates, &deletes, Some(&by_token)).as_deref(),
+            Some("loc_u1")
+        );
+
+        // change_index maps across inserts -> updates -> deletes
+        let by_upd_idx = DataEditConflictDetail {
+            change_index: Some(2),
+            key_token: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_conflict_locator(1, &updates, &deletes, Some(&by_upd_idx)).as_deref(),
+            Some("loc_u1")
+        );
+
+        let by_del_idx = DataEditConflictDetail {
+            change_index: Some(3),
+            key_token: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_conflict_locator(1, &updates, &deletes, Some(&by_del_idx)).as_deref(),
+            Some("loc_d0")
+        );
+
+        assert_eq!(resolve_conflict_locator(1, &updates, &deletes, None), None);
     }
 }
