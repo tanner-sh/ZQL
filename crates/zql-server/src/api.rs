@@ -4,6 +4,8 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+mod backups;
+use backups::*;
 mod mcp_admin;
 use mcp_admin::*;
 mod analysis_tools;
@@ -87,6 +89,8 @@ pub fn api_router() -> Router<ServerState> {
                 .put(update_storage_profile)
                 .delete(delete_storage_profile),
         )
+        .route("/api/storage-profiles/test", post(test_storage_draft))
+        .route("/api/admin/connection-pool-settings", get(pool_settings).put(update_pool_settings))
         .route("/api/storage-profiles/{id}/test", post(test_storage_profile))
         .route("/api/restores/uploads", post(post_restore_upload).layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)))
         .route("/api/restores/preflight", post(post_restore_preflight))
@@ -121,7 +125,19 @@ pub fn api_router() -> Router<ServerState> {
             get(get_backup_tasks).post(post_backup_task),
         )
         .route("/api/backups/preview-cron", post(post_backup_cron_preview))
-        .route("/api/backups/{id}", delete(delete_backup_task))
+        .route("/api/backups/page", get(backup_task_page))
+        .route("/api/backups/history", get(connection_history))
+        .route("/api/backups/schedule/preview", post(post_backup_cron_preview))
+        .route("/api/backups/{id}", delete(delete_backup_task).put(update_backup_task))
+        .route("/api/backups/{id}/enabled", axum::routing::patch(toggle_backup_task))
+        .route("/api/backups/{id}/download", get(download_latest))
+        .route("/api/backups/{id}/history/{hid}", delete(delete_history))
+        .route("/api/backups/{id}/history/{hid}/download", get(download_history))
+        .route("/api/backups/{id}/history/{hid}/verify", post(verify_history))
+        .route("/api/backups/{id}/history/{hid}/cancel", post(cancel_history))
+        .route("/api/backups/{id}/history/{hid}/retry-upload", post(retry_history))
+        .route("/api/metadata/{conn_id}/backup-targets/namespaces", get(backup_targets))
+        .route("/api/metadata/{conn_id}/backup-targets/tables", get(backup_targets))
         .route("/api/backups/{id}/run", post(post_backup_run))
         .route("/api/backups/{id}/history", get(get_backup_history))
         .route(
@@ -607,7 +623,7 @@ async fn get_storage_profiles(
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_admin()?;
     let profiles = state.services.store.list_storage_profiles()?;
-    Ok(Json(serde_json::to_value(profiles).unwrap_or_else(|_| json!([]))))
+    Ok(Json(json!(profiles.iter().map(storage_response).collect::<Vec<_>>())))
 }
 
 async fn post_storage_profile(
@@ -620,7 +636,7 @@ async fn post_storage_profile(
     let profile = state.services.store.create_storage_profile(&request)?;
     Ok((
         StatusCode::CREATED,
-        Json(serde_json::to_value(profile).unwrap_or_else(|_| json!({}))),
+        Json(storage_response(&profile)),
     ))
 }
 
@@ -632,7 +648,7 @@ async fn get_storage_profile(
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_admin()?;
     let profile = state.services.store.get_storage_profile(id)?;
-    Ok(Json(serde_json::to_value(profile).unwrap_or_else(|_| json!({}))))
+    Ok(Json(storage_response(&profile)))
 }
 
 async fn update_storage_profile(
@@ -644,7 +660,7 @@ async fn update_storage_profile(
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_admin()?;
     let profile = state.services.store.update_storage_profile(id, &request)?;
-    Ok(Json(serde_json::to_value(profile).unwrap_or_else(|_| json!({}))))
+    Ok(Json(storage_response(&profile)))
 }
 
 async fn delete_storage_profile(
@@ -913,6 +929,7 @@ struct LimitQuery {
 #[serde(rename_all = "camelCase")]
 struct BackupCronPreviewRequest {
     cron: String,
+    #[serde(alias = "zoneId")]
     schedule_zone: Option<String>,
     count: Option<usize>,
 }
@@ -954,113 +971,6 @@ async fn get_native_tools(
     ctx.require_authenticated()?;
     let response = state.services.ops.native_tools.detect_all().await;
     Ok(Json(serde_json::to_value(response).unwrap_or_else(|_| json!({}))))
-}
-
-async fn get_backup_tasks(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Query(query): Query<BackupTaskQuery>,
-) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.require_authenticated()?;
-    if let Some(connection_id) = query.connection_id {
-        ctx.require_permissions(&state.services.store, connection_id, &[Perm::BackupRestore])?;
-    }
-    let tasks = state.services.ops.backup.list_tasks(query.connection_id)?;
-    let tasks: Vec<_> = tasks
-        .into_iter()
-        .filter(|task| ctx.require_permissions(&state.services.store, task.connection_id, &[Perm::BackupRestore]).is_ok())
-        .collect();
-    Ok(Json(serde_json::to_value(tasks).unwrap_or_else(|_| json!([]))))
-}
-
-async fn post_backup_task(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Json(mut request): Json<BackupTaskRequest>,
-) -> ApiResult<(StatusCode, Json<Value>)> {
-    let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.require_authenticated()?;
-    if request.tool_path.is_some() || request.extra_args.is_some() {
-        return Err(ZqlError::bad_request("远程备份禁止指定本机程序路径和额外参数。").into());
-    }
-    if !matches!(request.backup_method.to_ascii_uppercase().as_str(), "SQL" | "LOGICAL" | "") || request.storage_profile_id.is_some() {
-        ctx.require_admin()?;
-    }
-    ctx.require_permissions(&state.services.store, request.connection_id, &[Perm::BackupRestore])?;
-    request.name = request.name.trim().to_string();
-    if request.name.is_empty() {
-        return Err(ApiError::from(ZqlError::bad_request("备份任务名称不能为空。")));
-    }
-    let task = state.services.ops.backup.create_task(&request, &ctx.actor)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(serde_json::to_value(task).unwrap_or_else(|_| json!({}))),
-    ))
-}
-
-async fn post_backup_cron_preview(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Json(request): Json<BackupCronPreviewRequest>,
-) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.require_authenticated()?;
-    let response = state.services.ops.backup.preview_cron(
-        &request.cron,
-        request.schedule_zone.as_deref(),
-        request.count.unwrap_or(5),
-    )?;
-    Ok(Json(serde_json::to_value(response).unwrap_or_else(|_| json!({}))))
-}
-
-async fn delete_backup_task(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> ApiResult<StatusCode> {
-    let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.require_authenticated()?;
-    let task = state.services.store.get_backup_task(id)?;
-    ctx.require_permissions(&state.services.store, task.connection_id, &[Perm::BackupRestore])?;
-    state.services.ops.backup.delete_task(id, &ctx.actor)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn post_backup_run(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.require_authenticated()?;
-    let task = state.services.store.get_backup_task(id)?;
-    ctx.require_permissions(&state.services.store, task.connection_id, &[Perm::BackupRestore])?;
-    if task.tool_path.is_some() || task.extra_args.is_some()
-        || !matches!(task.backup_method.to_ascii_uppercase().as_str(), "SQL" | "LOGICAL" | "") || task.storage_profile_id.is_some()
-    {
-        ctx.require_admin()?;
-    }
-    let history = state.services.ops.backup.run_task(id, &ctx.actor).await?;
-    Ok(Json(serde_json::to_value(history).unwrap_or_else(|_| json!({}))))
-}
-
-async fn get_backup_history(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-    Query(query): Query<LimitQuery>,
-) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.require_authenticated()?;
-    let task = state.services.store.get_backup_task(id)?;
-    ctx.require_permissions(&state.services.store, task.connection_id, &[Perm::BackupRestore])?;
-    let history = state
-        .services
-        .ops
-        .backup
-        .list_history(Some(id), query.limit.unwrap_or(100).min(1_000))?;
-    Ok(Json(serde_json::to_value(history).unwrap_or_else(|_| json!([]))))
 }
 
 async fn post_schema_diff(

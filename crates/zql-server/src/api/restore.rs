@@ -88,11 +88,15 @@ pub(super) struct RestoreRequest {
 }
 
 impl RestoreRequest {
-    fn resolve(
+    async fn resolve(
         &self,
         state: &ServerState,
         ctx: &AuthContext,
-    ) -> ApiResult<(RestoreStartRequest, String)> {
+    ) -> ApiResult<(
+        RestoreStartRequest,
+        String,
+        Option<zql_ops::backup::BackupFile>,
+    )> {
         let store = &state.services.store;
         ctx.require_permissions(
             store,
@@ -123,6 +127,7 @@ impl RestoreRequest {
             _ => return Err(ZqlError::bad_request("请指定唯一的恢复来源。").into()),
         };
         let owner = ctx.user.as_ref().map(|u| u.id);
+        let mut materialized = None;
         let (kind, name, path, expected) = match kind.to_ascii_uppercase().as_str() {
             "UPLOAD" => {
                 let file = store.get_restore_upload(id)?;
@@ -148,15 +153,13 @@ impl RestoreRequest {
             "HISTORY" | "BACKUP_HISTORY" => {
                 let file = store.get_backup_history(id)?;
                 ctx.require_permissions(store, file.connection_id, &[Perm::BackupRestore])?;
-                let path = file
-                    .file_path
-                    .filter(|_| file.status == "SUCCESS")
-                    .ok_or_else(|| ZqlError::bad_request("此历史没有成功生成的本地备份。"))?;
-                let name = std::path::Path::new(&path)
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
+                if file.status != "SUCCESS" {
+                    return Err(ZqlError::bad_request("只能恢复成功的备份历史。").into());
+                }
+                let handle = state.services.ops.backup.materialize(&file).await?;
+                let name = format!("backup-{}.sql", file.id);
+                let path = handle.path.display().to_string();
+                materialized = Some(handle);
                 ("HISTORY", name, path, file.checksum_sha256)
             }
             _ => return Err(ZqlError::bad_request("恢复来源应为 UPLOAD 或 HISTORY。").into()),
@@ -193,7 +196,12 @@ impl RestoreRequest {
         };
         let target = store.get_connection(self.target_connection_id)?;
         let binding = json!([
-            request,
+            request.source_kind,
+            request.source_id,
+            request.target_connection_id,
+            request.actor,
+            request.namespace_mapping,
+            request.conflict_mode,
             owner,
             checksum,
             self.source_db_type,
@@ -203,6 +211,7 @@ impl RestoreRequest {
         Ok((
             request,
             format!("{:x}", Sha256::digest(binding.to_string())),
+            materialized,
         ))
     }
 }
@@ -213,7 +222,7 @@ pub(super) async fn post_restore_preflight(
     Json(req): Json<RestoreRequest>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    let (request, binding) = req.resolve(&state, &ctx)?;
+    let (request, binding, _file) = req.resolve(&state, &ctx).await?;
     let preflight = state.services.ops.restore.preflight(
         std::path::Path::new(&request.source_file_path),
         request.target_connection_id,
@@ -247,7 +256,7 @@ pub(super) async fn post_restore_start(
     Json(req): Json<RestoreRequest>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    let (mut request, binding) = req.resolve(&state, &ctx)?;
+    let (mut request, binding, _file) = req.resolve(&state, &ctx).await?;
     request.production_confirmation = req
         .production_confirmation
         .or_else(|| extract_production_confirmation(&headers));

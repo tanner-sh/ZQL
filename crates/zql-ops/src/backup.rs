@@ -35,6 +35,28 @@ pub struct CronPreviewResponse {
     pub next_runs: Vec<String>,
 }
 
+/// 远端文件只在读取期间保留暂存副本，本地文件始终归备份历史所有。
+pub struct BackupFile {
+    pub path: PathBuf,
+    temporary: bool,
+}
+
+impl Drop for BackupFile {
+    fn drop(&mut self) {
+        if self.temporary {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct BackupRun {
+    task: BackupTask,
+    profile: zql_core::ConnectionProfile,
+    op_id: String,
+    guard: crate::OperationGuard,
+    history: BackupHistoryRecord,
+}
+
 pub struct BackupService {
     store: Arc<Store>,
     engine: Arc<EngineHub>,
@@ -72,14 +94,26 @@ impl BackupService {
     }
 
     pub fn create_task(&self, req: &BackupTaskRequest, actor: &str) -> ZqlResult<BackupTask> {
+        self.save_task(None, req, actor)
+    }
+
+    pub fn save_task(&self, existing: Option<i64>, req: &BackupTaskRequest, actor: &str) -> ZqlResult<BackupTask> {
+        if req.name.trim().is_empty() {
+            return Err(ZqlError::bad_request("备份任务名称不能为空。"));
+        }
+        if matches!(req.scope.to_ascii_uppercase().as_str(), "TABLE" | "TABLES")
+            && req.table_names.is_empty() && req.table_name.as_deref().is_none_or(|n| n.trim().is_empty())
+        {
+            return Err(ZqlError::bad_request("按表备份必须选择数据表。"));
+        }
         if let Some(c) = req.cron.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             CronSchedule::parse(c)?;
             parse_timezone(req.schedule_zone.as_deref())?;
         }
-        let task = self.store.create_backup_task(req)?;
+        let task = self.store.save_backup_task(existing, req)?;
         let _ = self.store.append_audit_log(&NewAuditEvent {
             actor: actor.into(),
-            action: "BACKUP_TASK_CREATE".into(),
+            action: if existing.is_some() { "BACKUP_TASK_UPDATE" } else { "BACKUP_TASK_CREATE" }.into(),
             connection_id: Some(task.connection_id),
             target: Some(format!("connection:{} backup:{}", task.connection_id, task.name)),
             detail: Some(format!("method={}, scope={}", task.backup_method, task.scope)),
@@ -113,16 +147,60 @@ impl BackupService {
     /// Execute a backup task (logical SQL or native CLI tool), compute SHA-256, upload to remote storage if configured,
     /// and prune old local backups according to `retention_count`.
     pub async fn run_task(&self, task_id: i64, actor: &str) -> ZqlResult<BackupHistoryRecord> {
+        self.execute_run(self.prepare_run(task_id).await?, actor).await
+    }
+
+    pub async fn submit(self: &Arc<Self>, task_id: i64, actor: String) -> ZqlResult<BackupHistoryRecord> {
+        let run = self.prepare_run(task_id).await?;
+        let service = self.clone();
+        let history = run.history.clone();
+        tokio::spawn(async move {
+            if let Err(error) = service.execute_run(run, &actor).await {
+                tracing::error!(task_id, "写入备份结果失败：{}", error.message);
+            }
+        });
+        Ok(history)
+    }
+
+    pub async fn cancel_run(&self, rec: &BackupHistoryRecord) -> bool {
+        self.coordinator.cancel(&format!("backup:{}:{}", rec.task_id, rec.started_at)).await
+    }
+
+    async fn prepare_run(&self, task_id: i64) -> ZqlResult<BackupRun> {
         let task = self.store.get_backup_task(task_id)?;
         let profile = self.store.get_connection(task.connection_id)?;
-        let op_id = format!("backup:{task_id}:{}", Utc::now().timestamp_millis());
+        let started_at = Utc::now().to_rfc3339();
+        let op_id = format!("backup:{task_id}:{started_at}");
         let op_guard = self
             .coordinator
             .register_guarded(&op_id, OperationKind::Backup, Some(task.connection_id), &task.name, 100)
             .await?;
-        let cancel = op_guard.cancel_token();
 
-        let started_at = Utc::now().to_rfc3339();
+        let pending = BackupHistoryRecord {
+            id: 0,
+            task_id: task.id,
+            connection_id: task.connection_id,
+            status: "RUNNING".into(),
+            message: None,
+            file_path: None,
+            remote_path: None,
+            storage_profile_id: task.storage_profile_id,
+            staging_file_path: None,
+            upload_status: None,
+            file_size: None,
+            checksum_sha256: None,
+            cancel_requested: false,
+            started_at,
+            finished_at: None,
+        };
+
+        let history = self.store.insert_backup_history(&pending)?;
+        Ok(BackupRun {task, profile, op_id, guard:op_guard, history})
+    }
+
+    async fn execute_run(&self, run: BackupRun, actor: &str) -> ZqlResult<BackupHistoryRecord> {
+        let BackupRun {task, profile, op_id, guard:op_guard, mut history} = run;
+        let cancel = op_guard.cancel_token();
         let backup_dir = self.store.home().backups_dir();
         let file_name = format!(
             "backup_{}_{}_{}.sql",
@@ -132,6 +210,7 @@ impl BackupService {
         );
         let local_path = backup_dir.join(&file_name);
 
+        history.file_path = Some(local_path.display().to_string());
         let run_res: ZqlResult<(u64, String)> = async {
             std::fs::create_dir_all(&backup_dir)
                 .map_err(|e| ZqlError::internal(format!("创建备份目录失败：{e}")))?;
@@ -147,24 +226,6 @@ impl BackupService {
             }
         }
         .await;
-
-        let mut history = BackupHistoryRecord {
-            id: 0,
-            task_id: task.id,
-            connection_id: task.connection_id,
-            status: "RUNNING".into(),
-            message: None,
-            file_path: Some(local_path.display().to_string()),
-            remote_path: None,
-            storage_profile_id: task.storage_profile_id,
-            staging_file_path: None,
-            upload_status: None,
-            file_size: None,
-            checksum_sha256: None,
-            cancel_requested: cancel.is_cancelled(),
-            started_at,
-            finished_at: Some(Utc::now().to_rfc3339()),
-        };
 
         match run_res {
             Ok((size, sha256)) => {
@@ -216,6 +277,7 @@ impl BackupService {
             }
         }
 
+        history.cancel_requested = cancel.is_cancelled();
         history.finished_at = Some(Utc::now().to_rfc3339());
         let saved = self.store.insert_backup_history(&history)?;
         op_guard.finish();
@@ -278,7 +340,7 @@ impl BackupService {
 
         write_chunk(&format!(
             "-- ZQL Logical Backup\n-- Connection: {} ({:?})\n-- Generated: {}\n\n",
-            profile.name,
+            profile.name.replace(['\r','\n'], " "),
             profile.db_type,
             Utc::now().to_rfc3339()
         ))?;
@@ -297,7 +359,7 @@ impl BackupService {
 
             // DDL
             let ddl = self.engine.metadata.object_ddl(profile.id, schema, table).await?;
-            write_chunk(&format!("-- Table: {table}\n{}\n", ddl.trim_end_matches(';')))?;
+            write_chunk(&format!("-- Table: {}\n{}\n", table.replace(['\r','\n'], " "), ddl.trim_end_matches(';')))?;
             write_chunk(&format!("{sep}\n\n"))?;
 
             // Data
@@ -514,33 +576,53 @@ impl BackupService {
     }
 
     /// File-level backup integrity verification (streams full file in 64 KiB chunks, compares byte size & SHA-256, checks SQL tail hint).
+    pub async fn materialize(&self, history: &BackupHistoryRecord) -> ZqlResult<BackupFile> {
+        let root = self.store.home().backups_dir();
+        if let Some(lp) = history.file_path.as_deref().or(history.staging_file_path.as_deref()) {
+            let path = std::fs::canonicalize(lp).map_err(|_| ZqlError::not_found(
+                ErrorCode::ArtifactFileMissing, "备份文件已清理或不可访问。"))?;
+            if !path.is_file() || path.parent() != root.canonicalize().ok().as_deref() {
+                return Err(ZqlError::forbidden(ErrorCode::AccessDenied, "备份文件超出允许范围。"));
+            }
+            return Ok(BackupFile {path, temporary:false});
+        }
+        let (Some(sp_id), Some(rp)) = (history.storage_profile_id, history.remote_path.as_deref()) else {
+            return Err(ZqlError::bad_request("备份历史没有可用文件。"));
+        };
+        let storage = BackupStorageRegistry::for_profile(
+            self.store.get_storage_profile(sp_id)?, self.store.get_storage_profile_secrets(sp_id)?,
+        )?;
+        std::fs::create_dir_all(&root).map_err(|_| ZqlError::internal("创建备份暂存目录失败。"))?;
+        let file = BackupFile {path: root.join(format!(".download-{}.sql", uuid::Uuid::new_v4())), temporary:true};
+        storage.download(rp, &file.path).await?;
+        Ok(file)
+    }
+
+    pub async fn retry_upload(&self, history: &BackupHistoryRecord, actor: &str) -> ZqlResult<BackupHistoryRecord> {
+        let profile = history.storage_profile_id.filter(|_|history.upload_status.as_deref()==Some("FAILED"))
+            .ok_or_else(||ZqlError::bad_request("只能重试上传失败的备份。"))?;
+        let file = self.materialize(history).await?;
+        if !self.verify_history(history, actor).await?.valid {
+            return Err(ZqlError::bad_request("暂存文件完整性校验失败。"));
+        }
+        let storage = BackupStorageRegistry::for_profile(
+            self.store.get_storage_profile(profile)?, self.store.get_storage_profile_secrets(profile)?,
+        )?;
+        let name = file.path.file_name().and_then(|s|s.to_str()).ok_or_else(||ZqlError::bad_request("备份文件名无效。"))?;
+        let remote = storage.upload_atomic(&file.path,name).await?;
+        let result = self.store.backup_uploaded(history.id,&remote)?;
+        let _ = std::fs::remove_file(&file.path);
+        Ok(result)
+    }
+
     /// Explicitly NOT a restore drill — verifies file existence, readability, and tamper/truncation integrity.
     pub async fn verify_history(
         &self,
         history: &BackupHistoryRecord,
         actor: &str,
     ) -> ZqlResult<BackupVerificationResponse> {
-        let mut temp_download: Option<PathBuf> = None;
-        let path: PathBuf = if let Some(lp) = history.file_path.as_deref().or(history.staging_file_path.as_deref()) {
-            PathBuf::from(lp)
-        } else if let (Some(sp_id), Some(rp)) = (history.storage_profile_id, history.remote_path.as_deref()) {
-            let sp = self.store.get_storage_profile(sp_id)?;
-            let secrets = self.store.get_storage_profile_secrets(sp_id)?;
-            let storage = BackupStorageRegistry::for_profile(sp, secrets)?;
-            let tmp = std::env::temp_dir().join(format!("zql_verify_{}.tmp", history.id));
-            storage.download(rp, &tmp).await?;
-            temp_download = Some(tmp.clone());
-            tmp
-        } else {
-            return Err(ZqlError::bad_request("该备份历史记录未关联可读取的文件路径。"));
-        };
-
-        let verify_res = stream_file_sha256_and_tail(&path).await;
-        if let Some(tmp) = temp_download {
-            let _ = std::fs::remove_file(tmp);
-        }
-        let (actual_size, actual_checksum, tail_bytes) = verify_res?;
-
+        let file = self.materialize(history).await?;
+        let (actual_size, actual_checksum, tail_bytes) = stream_file_sha256_and_tail(&file.path).await?;
         let size_ok = history
             .file_size
             .map(|exp| exp as u64 == actual_size)

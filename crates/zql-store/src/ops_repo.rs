@@ -44,6 +44,7 @@ pub struct StorageProfileRecord {
 #[serde(rename_all = "camelCase")]
 pub struct StorageProfileRequest {
     pub name: String,
+    #[serde(alias = "type")]
     pub storage_type: String,
     pub host: String,
     pub port: Option<i32>,
@@ -55,14 +56,26 @@ pub struct StorageProfileRequest {
     pub nfs_export_path: Option<String>,
     pub nfs_uid: Option<i32>,
     pub nfs_gid: Option<i32>,
+    #[serde(default, deserialize_with = "parse_nfs_groups")]
     pub nfs_groups: Option<String>,
     pub ftp_tls_mode: Option<String>,
     pub sftp_auth_mode: Option<String>,
     pub private_key: Option<String>,
     pub private_key_passphrase: Option<String>,
     pub server_fingerprint: Option<String>,
+    #[serde(default)]
     pub skip_server_verification: bool,
     pub enabled: bool,
+}
+
+fn parse_nfs_groups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Groups { Text(String), Ids(Vec<u32>) }
+    Ok(Option::<Groups>::deserialize(d)?.map(|v| match v {
+        Groups::Text(text) => text,
+        Groups::Ids(ids) => ids.iter().map(u32::to_string).collect::<Vec<_>>().join(","),
+    }))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -84,6 +97,7 @@ pub struct BackupTaskRequest {
     pub table_name: Option<String>,
     #[serde(default)]
     pub table_names: Vec<String>,
+    #[serde(default)]
     pub backup_method: String,
     pub tool_path: Option<String>,
     pub extra_args: Option<String>,
@@ -523,16 +537,28 @@ impl Store {
     // ── Backup Tasks & History ───────────────────────────────────────────────
 
     pub fn create_backup_task(&self, req: &BackupTaskRequest) -> ZqlResult<BackupTask> {
+        self.save_backup_task(None, req)
+    }
+
+    pub fn save_backup_task(&self, existing: Option<i64>, req: &BackupTaskRequest) -> ZqlResult<BackupTask> {
         let now = Utc::now().to_rfc3339();
         let id = {
             let mut conn = self.lock_conn()?;
             let tx = conn.transaction().map_err(sqlite_err)?;
-            tx.execute(
+            let sql = if existing.is_some() {
+                "UPDATE backup_task SET name=?1, scope=?3, schema_name=?4, table_name=?5,
+                    backup_method=?6, tool_path=?7, extra_args=?8, native_connect_name=?9,
+                    cron=?10, schedule_zone=?11, retention_count=?12, storage_profile_id=?13,
+                    remote_path=?14, enabled=?15 WHERE id=?16 AND connection_id=?2"
+            } else {
                 "INSERT INTO backup_task (
                     name, connection_id, scope, schema_name, table_name, backup_method,
                     tool_path, extra_args, native_connect_name, cron, schedule_zone,
                     retention_count, storage_profile_id, remote_path, enabled, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
+            };
+            let final_arg = existing.map_or_else(|| rusqlite::types::Value::Text(now), rusqlite::types::Value::Integer);
+            let changed = tx.execute(sql,
                 params![
                     req.name.trim(),
                     req.connection_id,
@@ -549,11 +575,16 @@ impl Store {
                     req.storage_profile_id,
                     req.remote_path.as_deref(),
                     bool_to_int(req.enabled),
-                    &now,
+                    final_arg,
                 ],
-            )
-            .map_err(sqlite_err)?;
-            let task_id = tx.last_insert_rowid();
+            ).map_err(sqlite_err)?;
+            if changed != 1 {
+                return Err(ZqlError::bad_request("任务不存在或所属连接已改变。"));
+            }
+            let task_id = existing.unwrap_or_else(|| tx.last_insert_rowid());
+            if existing.is_some() {
+                tx.execute("DELETE FROM backup_task_table WHERE task_id=?1", [task_id]).map_err(sqlite_err)?;
+            }
             for (idx, tbl) in req.table_names.iter().enumerate() {
                 tx.execute(
                     "INSERT INTO backup_task_table (task_id, target_order, table_name) VALUES (?1, ?2, ?3)",
@@ -612,6 +643,27 @@ impl Store {
         Ok(tasks)
     }
 
+    pub fn set_backup_enabled(&self, id: i64, enabled: bool) -> ZqlResult<BackupTask> {
+        self.lock_conn()?.execute("UPDATE backup_task SET enabled=?1 WHERE id=?2", params![enabled,id])
+            .map_err(sqlite_err)?;
+        self.get_backup_task(id)
+    }
+
+    pub fn backup_uploaded(&self, id: i64, remote: &str) -> ZqlResult<BackupHistoryRecord> {
+        self.lock_conn()?.execute(
+            "UPDATE backup_history SET remote_path=?1, file_path=NULL, staging_file_path=NULL,
+             upload_status='UPLOADED', message='远端上传完成' WHERE id=?2 AND upload_status='FAILED'",
+            params![remote,id],
+        ).map_err(sqlite_err)?;
+        self.get_backup_history(id)
+    }
+
+    pub fn delete_backup_history(&self, task: i64, history: i64) -> ZqlResult<()> {
+        self.lock_conn()?.execute("DELETE FROM backup_history WHERE id=?1 AND task_id=?2 AND status<>'RUNNING'",
+            params![history, task]).map_err(sqlite_err)?;
+        Ok(())
+    }
+
     pub fn delete_backup_task(&self, id: i64) -> ZqlResult<()> {
         let conn = self.lock_conn()?;
         conn.execute("DELETE FROM backup_task WHERE id = ?1", params![id])
@@ -627,31 +679,47 @@ impl Store {
         };
         let mut guard = self.lock_conn()?;
         let conn = guard.transaction().map_err(sqlite_err)?;
-        conn.execute(
-            "INSERT INTO backup_history (
-                task_id, connection_id, status, message, file_path, remote_path,
-                storage_profile_id, staging_file_path, upload_status, file_size,
-                checksum_sha256, cancel_requested, started_at, finished_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![
-                rec.task_id,
-                rec.connection_id,
-                &rec.status,
-                rec.message.as_deref(),
-                rec.file_path.as_deref(),
-                rec.remote_path.as_deref(),
-                rec.storage_profile_id,
-                rec.staging_file_path.as_deref(),
-                rec.upload_status.as_deref(),
-                rec.file_size,
-                rec.checksum_sha256.as_deref(),
-                bool_to_int(rec.cancel_requested),
-                &started_at,
-                rec.finished_at.as_deref(),
-            ],
-        )
-        .map_err(sqlite_err)?;
-        let id = conn.last_insert_rowid();
+        let id = if rec.id > 0 {
+            let updated = conn.execute(
+                "UPDATE backup_history SET status=?1, message=?2, file_path=?3, remote_path=?4,
+                 staging_file_path=?5, upload_status=?6, file_size=?7, checksum_sha256=?8,
+                 cancel_requested=?9, finished_at=?10
+                 WHERE id=?11 AND task_id=?12 AND connection_id=?13 AND status='RUNNING'",
+                params![rec.status, rec.message, rec.file_path, rec.remote_path, rec.staging_file_path,
+                    rec.upload_status, rec.file_size, rec.checksum_sha256, rec.cancel_requested, rec.finished_at,
+                    rec.id, rec.task_id, rec.connection_id],
+            ).map_err(sqlite_err)?;
+            if updated != 1 {
+                return Err(ZqlError::bad_request("未找到正在执行的备份记录。"));
+            }
+            rec.id
+        } else {
+            conn.execute(
+                "INSERT INTO backup_history (
+                    task_id, connection_id, status, message, file_path, remote_path,
+                    storage_profile_id, staging_file_path, upload_status, file_size,
+                    checksum_sha256, cancel_requested, started_at, finished_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    rec.task_id,
+                    rec.connection_id,
+                    &rec.status,
+                    rec.message.as_deref(),
+                    rec.file_path.as_deref(),
+                    rec.remote_path.as_deref(),
+                    rec.storage_profile_id,
+                    rec.staging_file_path.as_deref(),
+                    rec.upload_status.as_deref(),
+                    rec.file_size,
+                    rec.checksum_sha256.as_deref(),
+                    bool_to_int(rec.cancel_requested),
+                    &started_at,
+                    rec.finished_at.as_deref(),
+                ],
+            )
+            .map_err(sqlite_err)?;
+            conn.last_insert_rowid()
+        };
         let mut out = rec.clone();
         out.id = id;
         conn.execute(
@@ -671,16 +739,16 @@ impl Store {
         task_id: Option<i64>,
         limit: usize,
     ) -> ZqlResult<Vec<BackupHistoryRecord>> {
-        self.backup_history_rows(task_id, None, limit)
+        self.backup_history_rows(task_id, None, None, limit, 0)
     }
 
     pub fn get_backup_history(&self, id: i64) -> ZqlResult<BackupHistoryRecord> {
-        self.backup_history_rows(None, Some(id), 1)?.pop()
+        self.backup_history_rows(None, Some(id), None, 1, 0)?.pop()
             .ok_or_else(|| ZqlError::bad_request("找不到该备份历史。"))
     }
 
-    fn backup_history_rows(
-        &self, task_id: Option<i64>, id: Option<i64>, limit: usize,
+    pub fn backup_history_rows(
+        &self, task_id: Option<i64>, id: Option<i64>, connection: Option<i64>, limit: usize, offset: usize,
     ) -> ZqlResult<Vec<BackupHistoryRecord>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
@@ -689,12 +757,12 @@ impl Store {
                         storage_profile_id, staging_file_path, upload_status, file_size,
                         checksum_sha256, cancel_requested, started_at, finished_at
                  FROM backup_history
-                 WHERE (?1 IS NULL OR task_id = ?1) AND (?3 IS NULL OR id = ?3)
-                 ORDER BY id DESC LIMIT ?2",
+                 WHERE (?1 IS NULL OR task_id = ?1) AND (?3 IS NULL OR id = ?3) AND (?4 IS NULL OR connection_id = ?4)
+                 ORDER BY id DESC LIMIT ?2 OFFSET ?5",
             )
             .map_err(sqlite_err)?;
         let rows = stmt
-            .query_map(params![task_id, limit as i64, id], |r| {
+            .query_map(params![task_id, limit as i64, id, connection, offset.min(i64::MAX as usize) as i64], |r| {
                 Ok(BackupHistoryRecord {
                     id: r.get(0)?,
                     task_id: r.get(1)?,

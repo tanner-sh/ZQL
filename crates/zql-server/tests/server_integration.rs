@@ -2216,24 +2216,271 @@ async fn legacy_restore_table_edit_and_scope_contracts() {
         .unwrap();
     assert_eq!(removed["decided"], json!([]));
 
-    let config_url=format!("{base}/api/mcp/config");
-    let config:Value=client.get(&config_url).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
-    let mut update=json!({"allowedOrigins":["https://example.test"],"limits":config["limits"]});
-    let saved:Value=client.put(&config_url).json(&update).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
-    assert_eq!(saved["allowedOrigins"],update["allowedOrigins"]);
-    update["limits"]["maxQueryRows"]=json!(-1);
-    assert_eq!(client.put(&config_url).json(&update).send().await.unwrap().status(),400);
-    let new_agent=json!({"agentId":"test-contract","grants":[{"connectionId":conn.id,"accessLevel":"READ_ONLY"}]});
-    let created:Value=post("mcp/agents",&new_agent).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
-    let agent=created["agent"]["id"].as_i64().unwrap();
-    let first=created["credential"].as_str().unwrap();
+    let config_url = format!("{base}/api/mcp/config");
+    let config: Value = client
+        .get(&config_url)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut update = json!({"allowedOrigins":["https://example.test"],"limits":config["limits"]});
+    let saved: Value = client
+        .put(&config_url)
+        .json(&update)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved["allowedOrigins"], update["allowedOrigins"]);
+    update["limits"]["maxQueryRows"] = json!(-1);
+    assert_eq!(
+        client
+            .put(&config_url)
+            .json(&update)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let new_agent = json!({"agentId":"test-contract","grants":[{"connectionId":conn.id,"accessLevel":"READ_ONLY"}]});
+    let created: Value = post("mcp/agents", &new_agent)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agent = created["agent"]["id"].as_i64().unwrap();
+    let first = created["credential"].as_str().unwrap();
     assert!(store.verify_mcp_agent_key(first).unwrap().is_some());
-    let rotated:Value=client.post(format!("{base}/api/mcp/agents/{agent}/rotate-key")).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let rotated: Value = client
+        .post(format!("{base}/api/mcp/agents/{agent}/rotate-key"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert!(store.verify_mcp_agent_key(first).unwrap().is_none());
-    let key=rotated["credential"].as_str().unwrap();
+    let key = rotated["credential"].as_str().unwrap();
     assert!(store.verify_mcp_agent_key(key).unwrap().is_some());
-    client.delete(format!("{base}/api/mcp/agents/{agent}")).send().await.unwrap().error_for_status().unwrap();
+    client
+        .delete(format!("{base}/api/mcp/agents/{agent}"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
     assert!(store.verify_mcp_agent_key(key).unwrap().is_none());
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn backup_history_remote_materialization_and_restore() {
+    init_tls();
+    let (home, dir) = temp_home("remote-backup-contract");
+    let store = Arc::new(
+        Store::open_with_crypto(
+            home,
+            Arc::new(zql_store::CryptoService::new("isolated-test")),
+        )
+        .unwrap(),
+    );
+    let services = AppServices::from_store(store.clone());
+    let connection = |name: &str| {
+        store
+            .create_connection(&ConnectionRequest {
+                name: name.into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: temp_sqlite_url(&dir, name),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap()
+            .id
+    };
+    let src = connection("source");
+    let dest = connection("target");
+    services.engine.sql.execute_script(&zql_engine::SqlScriptRequest{
+        connection_id:src,script:"CREATE TABLE samples (id INTEGER PRIMARY KEY, note TEXT); INSERT INTO samples VALUES (1, 'hello');".into(),..Default::default()
+    }).await.unwrap();
+    let server = ZqlServer::start(services.clone(), ephemeral_loopback())
+        .await
+        .unwrap();
+    let base = server.base_url();
+    let client = Client::new();
+    let post = |path: &str, v: &Value| client.post(format!("{base}/api/{path}")).json(v);
+    let profile = json!({"name":"local-store","type":"LOCAL","host":"local","enabled":true,"basePath":dir.join("simulated-storage"),"nfsGroups":[1,2]});
+    post("storage-profiles/test", &profile)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(store.list_storage_profiles().unwrap().is_empty());
+    let saved: Value = post("storage-profiles", &profile)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved["type"], "LOCAL");
+    let mut spec = json!({"connectionId":src,"name":"daily","scope":"TABLES","tableNames":["samples"],"enabled":false,"backupMethod":"SQL","storageProfileId":saved["id"]});
+    let task: Value = post("backups", &spec)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = task["id"].as_i64().unwrap();
+    let url = format!("{base}/api/backups/{id}");
+    spec["name"] = json!("new-backup");
+    client
+        .put(&url)
+        .json(&spec)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    spec["toolPath"] = json!("/invalid");
+    assert_eq!(
+        client.put(&url).json(&spec).send().await.unwrap().status(),
+        400
+    );
+    let run = client.post(format!("{url}/run")).send().await.unwrap();
+    assert_eq!(run.status(), 202);
+    let execution = run.json::<Value>().await.unwrap();
+    let hid = execution["execution"]["id"].as_i64().unwrap();
+    let history = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let row = store.get_backup_history(hid).unwrap();
+            if row.status != "RUNNING" {
+                break row;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(history.status, "SUCCESS", "{history:?}");
+    assert_eq!(history.upload_status.as_deref(), Some("UPLOADED"));
+    assert!(history.file_path.is_none());
+    let page: Value = client
+        .get(format!("{url}/history?pageSize=1"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page["items"][0]["id"], hid);
+    assert_eq!(page["hasMore"], false);
+    let verified: Value = client
+        .post(format!("{url}/history/{hid}/verify"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(verified["valid"], true);
+    let sql = client
+        .get(format!("{url}/download"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(sql.contains("hello"));
+    let mut plan = json!({"source":{"kind":"HISTORY","id":hid},"targetConnectionId":dest,
+        "sourceDbType":"SQLITE","fileFormat":"SQL","conflictMode":"SAFE"});
+    let pre: Value = post("restores/preflight", &plan)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    plan["planToken"] = pre["planToken"].clone();
+    let result: Value = post("restores", &plan)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(result["status"], "SUCCESS", "{result}");
+    let data: Value = post(
+        "data/table/query",
+        &json!({"connectionId":dest,"tableName":"samples"}),
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(data["rows"][0]["note"], "hello");
+    assert!(
+        !std::fs::read_dir(store.home().backups_dir())
+            .unwrap()
+            .any(|f| f
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".download-"))
+    );
+    std::fs::write(history.remote_path.unwrap(), "tampered").unwrap();
+    assert_eq!(
+        post("restores/preflight", &plan)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
 }

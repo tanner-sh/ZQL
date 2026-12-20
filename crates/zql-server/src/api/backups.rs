@@ -1,0 +1,608 @@
+use super::*;
+use crate::auth::AuthContext;
+use zql_store::BackupHistoryRecord;
+pub(super) async fn get_backup_tasks(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<BackupTaskQuery>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    if let Some(connection_id) = query.connection_id {
+        ctx.require_permissions(&state.services.store, connection_id, &[Perm::BackupRestore])?;
+    }
+    let tasks = state.services.ops.backup.list_tasks(query.connection_id)?;
+    let tasks: Vec<_> = tasks
+        .into_iter()
+        .filter(|task| {
+            ctx.require_permissions(
+                &state.services.store,
+                task.connection_id,
+                &[Perm::BackupRestore],
+            )
+            .is_ok()
+        })
+        .collect();
+    Ok(Json(
+        serde_json::to_value(tasks).unwrap_or_else(|_| json!([])),
+    ))
+}
+
+pub(super) async fn post_backup_cron_preview(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(request): Json<BackupCronPreviewRequest>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_authenticated()?;
+    let response = state.services.ops.backup.preview_cron(
+        &request.cron,
+        request.schedule_zone.as_deref(),
+        request.count.unwrap_or(5),
+    )?;
+    Ok(Json(
+        serde_json::to_value(response).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+pub(super) async fn delete_backup_task(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_authenticated()?;
+    let task = state.services.store.get_backup_task(id)?;
+    ctx.require_permissions(
+        &state.services.store,
+        task.connection_id,
+        &[Perm::BackupRestore],
+    )?;
+    ensure_idle(&state, id)?;
+    state.services.ops.backup.delete_task(id, &ctx.actor)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn ensure_idle(state: &ServerState, id: i64) -> ApiResult<()> {
+    if state
+        .services
+        .store
+        .get_backup_task(id)?
+        .last_status
+        .as_deref()
+        == Some("RUNNING")
+    {
+        return Err(
+            ZqlError::conflict(ErrorCode::BackupAlreadyRunning, "请等待备份任务结束。").into(),
+        );
+    }
+    Ok(())
+}
+
+fn check_task(
+    state: &ServerState,
+    ctx: &AuthContext,
+    id: i64,
+    execute: bool,
+) -> ApiResult<zql_core::BackupTask> {
+    ctx.require_authenticated()?;
+    let task = state.services.store.get_backup_task(id)?;
+    ctx.require_permissions(
+        &state.services.store,
+        task.connection_id,
+        &[Perm::BackupRestore],
+    )?;
+    if execute
+        && (task.tool_path.is_some()
+            || task.extra_args.is_some()
+            || task.storage_profile_id.is_some()
+            || !matches!(task.backup_method.as_str(), "SQL" | "LOGICAL" | ""))
+    {
+        ctx.require_admin()?;
+    }
+    Ok(task)
+}
+
+fn save(
+    state: &ServerState,
+    ctx: &AuthContext,
+    id: Option<i64>,
+    mut req: BackupTaskRequest,
+) -> ApiResult<Json<Value>> {
+    ctx.require_permissions(
+        &state.services.store,
+        req.connection_id,
+        &[Perm::BackupRestore],
+    )?;
+    if let Some(id) = id {
+        check_task(state, ctx, id, true)?;
+        ensure_idle(state, id)?;
+    }
+    if req
+        .tool_path
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || req
+            .extra_args
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Err(ZqlError::bad_request("远程备份禁止指定本机程序路径和额外参数。").into());
+    }
+    req.tool_path = None;
+    req.extra_args = None;
+    if req.backup_method.trim().is_empty() {
+        req.backup_method = "SQL".into()
+    }
+    if !matches!(
+        req.backup_method.trim().to_ascii_uppercase().as_str(),
+        "SQL" | "LOGICAL"
+    ) || req.storage_profile_id.is_some()
+    {
+        ctx.require_admin()?;
+    }
+    Ok(Json(json!(
+        state.services.ops.backup.save_task(id, &req, &ctx.actor)?
+    )))
+}
+
+pub(super) async fn post_backup_task(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<BackupTaskRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    Ok((StatusCode::CREATED, save(&state, &ctx, None, req)?))
+}
+
+pub(super) async fn update_backup_task(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(req): Json<BackupTaskRequest>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    save(&state, &ctx, Some(id), req)
+}
+
+#[derive(Deserialize)]
+pub(super) struct Toggle {
+    enabled: bool,
+}
+
+pub(super) async fn toggle_backup_task(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(q): Json<Toggle>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    check_task(&state, &ctx, id, true)?;
+    Ok(Json(json!(
+        state.services.store.set_backup_enabled(id, q.enabled)?
+    )))
+}
+
+fn history_view(row: &BackupHistoryRecord) -> Value {
+    let mut value = json!(row);
+    for field in ["filePath", "stagingFilePath", "remotePath"] {
+        value.as_object_mut().unwrap().remove(field);
+    }
+    value
+}
+
+pub(super) async fn post_backup_run(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    check_task(&state, &ctx, id, true)?;
+    let history = state.services.ops.backup.submit(id, ctx.actor).await?;
+    let task = state.services.store.get_backup_task(id)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({"task":task,"execution":history_view(&history)})),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Page {
+    connection_id: Option<i64>,
+    keyword: Option<String>,
+    status: Option<String>,
+    namespace_name: Option<String>,
+    page: Option<usize>,
+    page_size: Option<usize>,
+    limit: Option<usize>,
+}
+impl Page {
+    fn size(&self) -> usize {
+        self.page_size.or(self.limit).unwrap_or(50).clamp(1, 1000)
+    }
+    fn offset(&self) -> usize {
+        self.page.unwrap_or(0).saturating_mul(self.size())
+    }
+    fn response(&self, mut items: Vec<Value>) -> Value {
+        let more = items.len() > self.size();
+        items.truncate(self.size());
+        json!({"items":items,"hasMore":more,"page":self.page.unwrap_or(0),"pageSize":self.size()})
+    }
+    fn connection(&self, state: &ServerState, ctx: &AuthContext) -> ApiResult<i64> {
+        let id = self
+            .connection_id
+            .ok_or_else(|| ZqlError::bad_request("请指定连接。"))?;
+        ctx.require_permissions(&state.services.store, id, &[Perm::BackupRestore])?;
+        Ok(id)
+    }
+    fn matches(&self, name: &str) -> bool {
+        self.keyword
+            .as_deref()
+            .is_none_or(|s| name.to_lowercase().contains(&s.trim().to_lowercase()))
+    }
+}
+
+pub(super) async fn backup_task_page(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(q): Query<Page>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    let cid = q.connection(&state, &ctx)?;
+    let items = state
+        .services
+        .store
+        .list_backup_tasks(Some(cid))?
+        .into_iter()
+        .filter(|t| {
+            q.matches(&t.name)
+                && q.status
+                    .as_deref()
+                    .is_none_or(|s| match s.to_ascii_uppercase().as_str() {
+                        "" | "ALL" => true,
+                        "ENABLED" => t.enabled,
+                        "DISABLED" => !t.enabled,
+                        other => t.last_status.as_deref() == Some(other),
+                    })
+        })
+        .skip(q.offset())
+        .take(q.size() + 1)
+        .map(|t| json!(t))
+        .collect();
+    Ok(Json(q.response(items)))
+}
+
+fn history_page(
+    state: &ServerState,
+    cid: i64,
+    task: Option<i64>,
+    q: &Page,
+) -> ApiResult<Json<Value>> {
+    let rows = state.services.store.backup_history_rows(
+        task,
+        None,
+        Some(cid),
+        q.size() + 1,
+        q.offset(),
+    )?;
+    Ok(Json(q.response(rows.iter().map(history_view).collect())))
+}
+pub(super) async fn connection_history(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(q): Query<Page>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    history_page(&state, q.connection(&state, &ctx)?, None, &q)
+}
+
+pub(super) async fn get_backup_history(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Query(q): Query<Page>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    let task = check_task(&state, &ctx, id, false)?;
+    history_page(&state, task.connection_id, Some(id), &q)
+}
+
+fn checked_row(
+    state: &ServerState,
+    ctx: &AuthContext,
+    id: i64,
+    hid: i64,
+) -> ApiResult<BackupHistoryRecord> {
+    let task = check_task(state, ctx, id, false)?;
+    let row = state.services.store.get_backup_history(hid)?;
+    if row.task_id != id || row.connection_id != task.connection_id {
+        return Err(ZqlError::not_found(ErrorCode::NotFound, "该任务下没有此备份记录。").into());
+    }
+    Ok(row)
+}
+
+pub(super) async fn verify_history(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((id, hid)): Path<(i64, i64)>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    let row = checked_row(&state, &ctx, id, hid)?;
+    Ok(Json(json!(
+        state
+            .services
+            .ops
+            .backup
+            .verify_history(&row, &ctx.actor)
+            .await?
+    )))
+}
+pub(super) async fn cancel_history(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((id, hid)): Path<(i64, i64)>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    let mut row = checked_row(&state, &ctx, id, hid)?;
+    if row.status == "RUNNING" {
+        row.cancel_requested = state.services.ops.backup.cancel_run(&row).await;
+    }
+    Ok(Json(history_view(&row)))
+}
+pub(super) async fn retry_history(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((id, hid)): Path<(i64, i64)>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_admin()?;
+    let row = checked_row(&state, &ctx, id, hid)?;
+    Ok(Json(history_view(
+        &state
+            .services
+            .ops
+            .backup
+            .retry_upload(&row, &ctx.actor)
+            .await?,
+    )))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct DeleteFile {
+    #[serde(default)]
+    delete_file: bool,
+}
+
+pub(super) async fn delete_history(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((id, hid)): Path<(i64, i64)>,
+    Query(q): Query<DeleteFile>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    let row = checked_row(&state, &ctx, id, hid)?;
+    ensure_idle(&state, id)?;
+    if q.delete_file {
+        if row.remote_path.is_some() {
+            return Err(ZqlError::bad_request("远端文件请通过存储服务管理。").into());
+        }
+        let handle = state.services.ops.backup.materialize(&row).await?;
+        tokio::fs::remove_file(&handle.path)
+            .await
+            .map_err(|_| ZqlError::internal("删除备份文件失败。"))?;
+    }
+    state.services.store.delete_backup_history(id, hid)?;
+    Ok(Json(json!({"ok":true,"message":"已删除备份历史"})))
+}
+
+async fn download(state: &ServerState, row: &BackupHistoryRecord) -> ApiResult<Response> {
+    if row.status != "SUCCESS" {
+        return Err(ZqlError::bad_request("只能下载成功的备份。").into());
+    }
+    let handle = state.services.ops.backup.materialize(row).await?;
+    let file = tokio::fs::File::open(&handle.path)
+        .await
+        .map_err(|_| ZqlError::bad_request("备份文件不可读。"))?;
+    let chunks = tokio_util::io::ReaderStream::new(file);
+    let stream = futures::StreamExt::map(chunks, move |chunk| {
+        let _guard = &handle;
+        chunk
+    });
+    let mut response = axum::body::Body::from_stream(stream).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    response.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("attachment; filename=\"backup-{}.sql\"", row.id)).unwrap(),
+    );
+    Ok(response)
+}
+
+pub(super) async fn download_history(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((id, hid)): Path<(i64, i64)>,
+) -> ApiResult<Response> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    download(&state, &checked_row(&state, &ctx, id, hid)?).await
+}
+pub(super) async fn download_latest(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<Response> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    let task = check_task(&state, &ctx, id, false)?;
+    let row = state
+        .services
+        .store
+        .backup_history_rows(Some(id), None, Some(task.connection_id), 1000, 0)?
+        .into_iter()
+        .find(|r| r.status == "SUCCESS")
+        .ok_or_else(|| {
+            ZqlError::not_found(ErrorCode::ArtifactFileMissing, "该任务没有成功的备份。")
+        })?;
+    download(&state, &row).await
+}
+
+pub(super) async fn backup_targets(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    Query(q): Query<Page>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_permissions(&state.services.store, id, &[Perm::BackupRestore])?;
+    let engine = &state.services.engine;
+    let profile = engine.get_connection(id)?;
+    let dialect = engine
+        .dialects
+        .dialect_for(profile.db_type, &profile.jdbc_url);
+    let current = engine
+        .pools
+        .borrow(id)
+        .await?
+        .session()
+        .current_namespace()
+        .await?
+        .or(profile.default_schema);
+    let tables = uri.path().ends_with("/tables");
+    let names = if tables {
+        let ns = q
+            .namespace_name
+            .as_deref()
+            .ok_or_else(|| ZqlError::bad_request("请选择命名空间。"))?;
+        engine
+            .metadata
+            .list_all_objects(id, Some(ns))
+            .await?
+            .into_iter()
+            .filter(|o| o.object_type.eq_ignore_ascii_case("TABLE"))
+            .map(|o| o.name)
+            .collect::<Vec<_>>()
+    } else {
+        engine.metadata.list_namespaces(id).await?
+    };
+    let filtered: Vec<_> = names.into_iter().filter(|n| q.matches(n)).collect();
+    let mut page = q.response(
+        filtered
+            .iter()
+            .skip(q.offset())
+            .take(q.size() + 1)
+            .map(|n| json!({"name":n,"current":!tables && current.as_ref()==Some(n)}))
+            .collect(),
+    );
+    page["namespaceKind"] = json!(dialect.namespace_kind());
+    page["currentNamespace"] = json!(current);
+    page["namespaceName"] = json!(q.namespace_name);
+    page["total"] = json!(filtered.len());
+    page["totalExact"] = json!(true);
+    Ok(Json(page))
+}
+
+pub(super) fn storage_response(profile: &zql_store::StorageProfileRecord) -> Value {
+    let mut value = json!(profile);
+    value["type"] = json!(profile.storage_type);
+    value["nfsGroups"] = json!(
+        profile
+            .nfs_groups
+            .as_deref()
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|s| s.trim().parse::<u32>().ok())
+            .collect::<Vec<_>>()
+    );
+    value
+}
+
+pub(super) async fn test_storage_draft(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<StorageProfileRequest>,
+) -> ApiResult<Json<Value>> {
+    resolve_auth_context(&state, &headers, true)?.require_admin()?;
+    let profile = zql_store::StorageProfileRecord {
+        id: 0,
+        name: req.name,
+        storage_type: req.storage_type,
+        host: req.host,
+        port: req.port,
+        base_path: req.base_path,
+        username: req.username,
+        has_password: req.password.is_some(),
+        smb_share: req.smb_share,
+        smb_domain: req.smb_domain,
+        nfs_export_path: req.nfs_export_path,
+        nfs_uid: req.nfs_uid,
+        nfs_gid: req.nfs_gid,
+        nfs_groups: req.nfs_groups,
+        ftp_tls_mode: req.ftp_tls_mode,
+        sftp_auth_mode: req.sftp_auth_mode,
+        has_private_key: req.private_key.is_some(),
+        has_private_key_passphrase: req.private_key_passphrase.is_some(),
+        server_fingerprint: req.server_fingerprint,
+        skip_server_verification: req.skip_server_verification,
+        enabled: true,
+        last_test_status: None,
+        last_test_message: None,
+        last_tested_at: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    let secrets = zql_store::StorageProfileSecrets {
+        password: req.password,
+        private_key: req.private_key,
+        private_key_passphrase: req.private_key_passphrase,
+    };
+    let storage = BackupStorageRegistry::for_profile(profile, secrets)?;
+    Ok(Json(
+        json!({"ok":true,"message":storage.test_connection().await?}),
+    ))
+}
+
+pub(super) async fn pool_settings(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    resolve_auth_context(&state, &headers, false)?.require_admin()?;
+    Ok(Json(json!(
+        state.services.store.get_remote_pool_settings()?
+    )))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PoolSize {
+    maximum_pool_size: i32,
+}
+
+pub(super) async fn update_pool_settings(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(q): Json<PoolSize>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_admin()?;
+    if !(1..=100).contains(&q.maximum_pool_size) {
+        return Err(ZqlError::bad_request("连接池大小应在 1 到 100 之间。").into());
+    }
+    let result = state
+        .services
+        .store
+        .update_remote_pool_settings(q.maximum_pool_size)?;
+    state
+        .services
+        .store
+        .append_audit_log(&zql_store::NewAuditEvent {
+            actor: ctx.actor,
+            action: "POOL_SETTINGS_UPDATE".into(),
+            detail: Some(format!("maximumPoolSize={}", q.maximum_pool_size)),
+            ..Default::default()
+        })?;
+    Ok(Json(json!(result)))
+}
