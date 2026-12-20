@@ -445,7 +445,7 @@ impl EngineHub {
         relation_id: i64,
         actor: &str,
     ) -> ZqlResult<()> {
-        self.store.delete_table_relation(relation_id)?;
+        self.store.delete_table_relation(connection_id, relation_id)?;
         let _ = self.store.append_audit_log(&NewAuditEvent {
             actor: actor.into(),
             action: "TABLE_RELATION_REMOVE".into(),

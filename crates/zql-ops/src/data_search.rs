@@ -19,7 +19,9 @@ pub struct DataSearchRequest {
     pub schema_name: Option<String>,
     pub keyword: String,
     pub max_tables: Option<usize>,
+    #[serde(alias = "rowsPerTable")]
     pub max_rows_per_table: Option<usize>,
+    #[serde(alias = "budgetSeconds")]
     pub time_budget_secs: Option<u64>,
     pub production_confirmation: Option<String>,
     pub actor: Option<String>,
@@ -73,6 +75,10 @@ impl DataSearchService {
     }
 
     pub async fn search(&self, req: &DataSearchRequest) -> ZqlResult<DataSearchResponse> {
+        self.search_mode(req, false).await
+    }
+
+    pub async fn search_mode(&self, req: &DataSearchRequest, exact: bool) -> ZqlResult<DataSearchResponse> {
         let needle = req.keyword.trim();
         if needle.is_empty() {
             return Err(ZqlError::bad_request("检索关键字不能为空。"));
@@ -113,10 +119,8 @@ impl DataSearchService {
         let mut warnings = Vec::new();
         let mut hits = Vec::new();
 
-        let like_pat = format!(
-            "%{}%",
-            SqlResultPushdown::escape_like_value(&needle.to_lowercase())
-        );
+        let escaped = SqlResultPushdown::escape_like_value(&needle.to_lowercase());
+        let like_pat = if exact { escaped } else { format!("%{escaped}%") };
         let numbered = profile.db_type == DbType::PostgreSql;
         let pooled = self.engine.pools.borrow(profile.id).await?;
 
@@ -211,7 +215,10 @@ impl DataSearchService {
                         for (ci, col) in raw.columns.iter().enumerate() {
                             if raw.rows.iter().any(|r| {
                                 r.get(ci)
-                                    .map(|v| v.as_display_string().to_lowercase().contains(&needle_lower))
+                                    .map(|v| {
+                                        let value = v.as_display_string().to_lowercase();
+                                        if exact { value == needle_lower } else { value.contains(&needle_lower) }
+                                    })
                                     .unwrap_or(false)
                             }) {
                                 matched_cols.push(col.label.clone());

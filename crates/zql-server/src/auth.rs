@@ -109,6 +109,11 @@ pub struct McpSessionStore {
 }
 
 impl McpSessionStore {
+    pub fn invalidate(&self, agent: Option<&str>) {
+        let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        sessions.retain(|_, session| agent.is_some_and(|id| id != session.agent_id));
+    }
+
     pub fn create(&self, agent_id: &str) -> McpSession {
         let now = Utc::now();
         let sess = McpSession {

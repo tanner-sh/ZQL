@@ -838,9 +838,9 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
     }
 
-    pub fn delete_table_relation(&self, id: i64) -> ZqlResult<()> {
+    pub fn delete_table_relation(&self, connection_id: i64, id: i64) -> ZqlResult<()> {
         let conn = self.lock_conn()?;
-        conn.execute("DELETE FROM table_relation WHERE id = ?1", params![id])
+        conn.execute("DELETE FROM table_relation WHERE id = ?1 AND connection_id = ?2", params![id, connection_id])
             .map_err(sqlite_err)?;
         Ok(())
     }
@@ -955,4 +955,79 @@ fn map_relation_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TableRelationReco
         decided_by: r.get(9)?,
         decided_at: r.get(10)?,
     })
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistorySummary {
+    pub total: i64,
+    pub failed: i64,
+    pub average_ms: i64,
+    pub slowest_ms: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryGroup {
+    pub text: String,
+    pub hits: i64,
+    pub average_ms: i64,
+    pub last_seen_at: String,
+}
+
+pub struct HistoryWindow {
+    pub summary: HistorySummary,
+    pub slowest: Vec<SqlHistoryRecord>,
+    pub failures: Vec<HistoryGroup>,
+    pub busiest: Vec<HistoryGroup>,
+}
+
+impl Store {
+    /// 各项排行使用相同时间窗口和账号范围，避免泄露其他用户的 SQL。
+    pub fn history_window(
+        &self,
+        connection_id: i64,
+        actor: Option<&str>,
+        since: &str,
+    ) -> ZqlResult<HistoryWindow> {
+        let conn = self.lock_conn()?;
+        let scope = "FROM sql_history WHERE connection_id=?1 AND (?2 IS NULL OR actor=?2)
+                     AND julianday(created_at) >= julianday(?3)";
+        let args = params![connection_id, actor, since];
+        let summary = conn.query_row(
+            &format!("SELECT COUNT(*), COUNT(*) FILTER (WHERE status='FAILED'),
+                COALESCE(ROUND(AVG(elapsed_ms)),0), COALESCE(MAX(elapsed_ms),0) {scope}"),
+            args,
+            |r| Ok(HistorySummary {
+                total: r.get(0)?,
+                failed: r.get(1)?,
+                average_ms: r.get::<_, f64>(2)? as i64,
+                slowest_ms: r.get(3)?,
+            }),
+        ).map_err(sqlite_err)?;
+        let mut slow = conn.prepare(&format!(
+            "SELECT id, connection_id, sql_text, sql_type, status, elapsed_ms, error_message, actor, created_at
+             {scope} ORDER BY elapsed_ms DESC, id DESC LIMIT 10"
+        )).map_err(sqlite_err)?;
+        let slowest = slow.query_map(args, map_history_row).map_err(sqlite_err)?
+            .collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?;
+        let groups = |column: &str, filter: &str| -> ZqlResult<Vec<HistoryGroup>> {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {column}, COUNT(*), ROUND(AVG(elapsed_ms)), MAX(created_at)
+                 {scope} {filter} GROUP BY {column} ORDER BY 2 DESC, 4 DESC, 1 LIMIT 10"
+            )).map_err(sqlite_err)?;
+            stmt.query_map(args, |r| Ok(HistoryGroup {
+                text: r.get(0)?,
+                hits: r.get(1)?,
+                average_ms: r.get::<_, f64>(2)? as i64,
+                last_seen_at: r.get(3)?,
+            })).map_err(sqlite_err)?.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
+        };
+        Ok(HistoryWindow {
+            summary,
+            slowest,
+            failures: groups("sql_text", "AND status='FAILED'")?,
+            busiest: groups("actor", "")?,
+        })
+    }
 }

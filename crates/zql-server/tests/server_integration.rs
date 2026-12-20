@@ -1568,7 +1568,7 @@ async fn security_audit_regressions_all_8_fixes() {
             .starts_with("[ACCESS_DENIED]")
     );
 
-    for path in ["audit", "audit/export", "audit/chain"] {
+    for path in ["audit", "audit/export", "audit/chain", "mcp/config"] {
         let response = client.get(format!("{base}/api/{path}"))
             .header("Cookie", &op_cookie).send().await.unwrap();
         assert_eq!(response.status(), 403, "{path}");
@@ -1720,18 +1720,38 @@ async fn metadata_overview_and_script_task_have_no_duplicate_aliased_json_fields
 async fn legacy_restore_table_edit_and_scope_contracts() {
     init_tls();
     let (home, dir) = temp_home("legacy-contract");
-    let store = Arc::new(Store::open_with_crypto(home, Arc::new(
-        zql_store::CryptoService::new("test-legacy-contract"),
-    )).unwrap());
+    let store = Arc::new(
+        Store::open_with_crypto(
+            home,
+            Arc::new(zql_store::CryptoService::new("test-legacy-contract")),
+        )
+        .unwrap(),
+    );
     let services = AppServices::from_store(store.clone());
-    let conn = services.engine.create_connection(&ConnectionRequest {
-        name: "contract-db".into(), db_type: DbType::Sqlite,
-        jdbc_url: temp_sqlite_url(&dir, "contract"), username: String::new(),
-        password: None, environment: Environment::Dev, readonly: false,
-        group_name: None, tags: None, default_schema: None, init_sql: None,
-        description: None, ssh: None,
-    }, "setup").unwrap();
-    let handle = ZqlServer::start(services, ephemeral_loopback()).await.unwrap();
+    let conn = services
+        .engine
+        .create_connection(
+            &ConnectionRequest {
+                name: "contract-db".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: temp_sqlite_url(&dir, "contract"),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            },
+            "setup",
+        )
+        .unwrap();
+    let handle = ZqlServer::start(services, ephemeral_loopback())
+        .await
+        .unwrap();
     let base = handle.base_url();
     let client = Client::new();
     let post = |path: &str, body: &Value| client.post(format!("{base}/api/{path}")).json(body);
@@ -1744,62 +1764,476 @@ async fn legacy_restore_table_edit_and_scope_contracts() {
     let mut plan = json!({"source":{"kind":"UPLOAD","id":upload["id"]},
         "targetConnectionId":conn.id,"sourceDbType":"SQLITE","fileFormat":"SQL",
         "conflictMode":"SAFE","namespaceMapping":{}});
-    assert_eq!(post("restores",&plan).send().await.unwrap().status(),409);
-    let pre: Value = post("restores/preflight",&plan).send().await.unwrap()
-        .error_for_status().unwrap().json().await.unwrap();
-    assert_eq!(pre["valid"],true);
-    plan["planToken"]=pre["planToken"].clone();
-    let mut changed=plan.clone();
-    changed["namespaceMapping"]=json!({"main":"other"});
-    assert_eq!(post("restores",&changed).send().await.unwrap().status(),409);
-    let job:Value=post("restores",&plan).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
-    assert_eq!(job["status"],"SUCCESS","{job}");
-    assert_eq!(post("restores",&plan).send().await.unwrap().status(),409);
+    assert_eq!(post("restores", &plan).send().await.unwrap().status(), 409);
+    let pre: Value = post("restores/preflight", &plan)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pre["valid"], true);
+    plan["planToken"] = pre["planToken"].clone();
+    let mut changed = plan.clone();
+    changed["namespaceMapping"] = json!({"main":"other"});
+    assert_eq!(
+        post("restores", &changed).send().await.unwrap().status(),
+        409
+    );
+    let job: Value = post("restores", &plan)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(job["status"], "SUCCESS", "{job}");
+    assert_eq!(post("restores", &plan).send().await.unwrap().status(), 409);
     assert!(job.get("sourceFilePath").is_none());
-    let mut query=json!({"connectionId":conn.id,"tableName":"orders","pageSize":1,
+    let mut query = json!({"connectionId":conn.id,"tableName":"orders","pageSize":1,
         "filters":[{"column":"id","operator":"GT","value":"1"}],"sorts":[],"filterLogic":"AND"});
-    let page:Value=post("data/table/query",&query).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
-    assert_eq!(page["rows"][0]["id"],2,"{page}");
-    assert_eq!(page["navigationMode"],"KEYSET");
-    query["cursor"]=page["nextCursor"].clone();
-    let next:Value=post("data/table/query",&query).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
-    assert_eq!(next["rows"][0]["id"],3);
-    let mut change=json!({"connectionId":conn.id,"tableName":"orders","changes":[{"type":"UPDATE",
+    let page: Value = post("data/table/query", &query)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page["rows"][0]["id"], 2, "{page}");
+    assert_eq!(page["navigationMode"], "KEYSET");
+    query["cursor"] = page["nextCursor"].clone();
+    let next: Value = post("data/table/query", &query)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(next["rows"][0]["id"], 3);
+    let mut change = json!({"connectionId":conn.id,"tableName":"orders","changes":[{"type":"UPDATE",
         "keyToken":page["rowKeyTokens"][0],"values":{"note":null},"originalValues":{"note":"two"}}]});
-    let preview:Value=post("data/preview",&change).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
-    assert_eq!(preview["sql"].as_array().unwrap().len(),1);
-    let result:Value=post("data/commit",&change).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
-    assert_eq!(result["affectedRows"],1);
-    assert_eq!(post("data/commit",&change).send().await.unwrap().status(),409);
-    let row:Value=post("data/conflict-row",&change).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
-    assert_eq!(row["found"],true);
-    assert_eq!(row["values"].get("note"),Some(&Value::Null));
-    change["changes"][0]["keyToken"]=json!("bad-token");
-    assert!(post("data/commit",&change).send().await.unwrap().status().is_client_error());
+    let preview: Value = post("data/preview", &change)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(preview["sql"].as_array().unwrap().len(), 1);
+    let result: Value = post("data/commit", &change)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(result["affectedRows"], 1);
+    assert_eq!(
+        post("data/commit", &change).send().await.unwrap().status(),
+        409
+    );
+    let row: Value = post("data/conflict-row", &change)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(row["found"], true);
+    assert_eq!(row["values"].get("note"), Some(&Value::Null));
+    change["changes"][0]["keyToken"] = json!("bad-token");
+    assert!(
+        post("data/commit", &change)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_client_error()
+    );
 
-    let mut task=json!({"connectionId":conn.id,"name":"orders","sql":"SELECT id FROM orders ORDER BY id",
+    let mut task = json!({"connectionId":conn.id,"name":"orders","sql":"SELECT id FROM orders ORDER BY id",
         "exportFormat":"CSV","cron":"0 * * * *","scheduleZone":"UTC","enabled":true});
-    let created: Value=post("scheduled-queries",&task).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
-    let id=created["task"]["id"].as_i64().unwrap();
+    let created: Value = post("scheduled-queries", &task)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["task"]["id"].as_i64().unwrap();
     assert!(created["nextRunAt"].is_string());
-    let url=format!("{base}/api/scheduled-queries/{id}");
-    task["name"]=json!("orders-edited");
-    let updated:Value=client.put(&url).json(&task).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
-    assert_eq!(updated["task"]["name"],task["name"]);
-    let paused:Value=client.patch(format!("{url}/enabled?enabled=false")).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
-    assert_eq!(paused["nextRunAt"],Value::Null);
-    let run:Value=client.post(format!("{url}/run")).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
-    assert_eq!(run["task"]["lastStatus"],"SUCCESS","{run}");
-    let run_id=run["run"]["id"].as_i64().unwrap();
-    let file=client.get(format!("{url}/runs/{run_id}/download")).send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
+    let url = format!("{base}/api/scheduled-queries/{id}");
+    task["name"] = json!("orders-edited");
+    let updated: Value = client
+        .put(&url)
+        .json(&task)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated["task"]["name"], task["name"]);
+    let paused: Value = client
+        .patch(format!("{url}/enabled?enabled=false"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(paused["nextRunAt"], Value::Null);
+    let run: Value = client
+        .post(format!("{url}/run"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(run["task"]["lastStatus"], "SUCCESS", "{run}");
+    let run_id = run["run"]["id"].as_i64().unwrap();
+    let file = client
+        .get(format!("{url}/runs/{run_id}/download"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
     assert!(file.contains("id") && file.contains('3'));
-    let audit:Value=client.get(format!("{base}/api/audit?page=0&pageSize=1")).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
-    assert_eq!(audit["items"].as_array().unwrap().len(),1);
-    assert_eq!(audit["hasMore"],true);
-    let log_id=audit["items"][0]["id"].as_i64().unwrap();
-    for suffix in ["facets".to_string(),format!("{log_id}/detail"),"chain".into()] {
-        client.get(format!("{base}/api/audit/{suffix}")).send().await.unwrap().error_for_status().unwrap();
+    let audit: Value = client
+        .get(format!("{base}/api/audit?page=0&pageSize=1"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(audit["items"].as_array().unwrap().len(), 1);
+    assert_eq!(audit["hasMore"], true);
+    let log_id = audit["items"][0]["id"].as_i64().unwrap();
+    for suffix in [
+        "facets".to_string(),
+        format!("{log_id}/detail"),
+        "chain".into(),
+    ] {
+        client
+            .get(format!("{base}/api/audit/{suffix}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
     }
+
+    let sql = json!({"connectionId":conn.id,"sql":"SELECT id,note FROM orders WHERE id > :n",
+        "parameters":{"n":{"type":"INTEGER","value":"1"}},"sortColumn":"id","sortDirection":"desc","pageSize":1});
+    let names: Value = post("sql/parameters", &sql)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(names, json!(["n"]));
+    let page: Value = post("sql/query-page", &sql)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page["rows"][0][0], 3, "{page}");
+    assert_eq!(page["truncated"], true);
+    let mut export = sql.clone();
+    export["format"] = json!("csv");
+    export["maxRows"] = json!(1);
+    let file = post("sql/export-parameterized", &export)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(file.headers()["x-export-truncated"], "true");
+    assert!(file.text().await.unwrap().contains('2'));
+    post("sql/execute-parameterized", &sql)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let stats: Value = client
+        .get(format!(
+            "{base}/api/sql/history/stats?connectionId={}",
+            conn.id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(stats["summary"]["total"].as_u64().unwrap() > 0);
+    assert!(stats["slowest"][0]["sql"].is_string());
+    let snippet = json!({"sql":"SELECT :id","name":"find","parameters":[{"name":"id","type":"INTEGER","required":true}]});
+    let saved: Value = post("sql-snippets", &snippet)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let path = format!("{base}/api/sql-snippets/{}", saved["id"]);
+    let used: Value = client
+        .post(format!("{path}/use"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(used["useCount"], 1);
+    assert_eq!(used["parameters"], snippet["parameters"]);
+    client
+        .delete(path)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let session: Value = client
+        .get(format!("{base}/api/sessions?connectionId={}", conn.id))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(session["supported"], false);
+
+    let exact: Value = post(
+        "data/search",
+        &json!({"connectionId":conn.id,"mode":"EQUALS","keyword":"thr","rowsPerTable":1}),
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(exact["matchedTables"], 0);
+    let hits: Value = post(
+        "data/search",
+        &json!({"connectionId":conn.id,"keyword":"thr","rowsPerTable":1}),
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(hits["tables"][0]["columns"][0]["sample"], "three", "{hits}");
+    let snapshots = format!("{base}/api/schema-snapshots");
+    let capture = || client.post(format!("{snapshots}/capture?connectionId={}", conn.id));
+    let baseline: Value = capture()
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let first_id = baseline["snapshot"]["id"].as_i64().unwrap();
+    let repeated: Value = capture()
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(repeated["changed"], false);
+    let ddl = json!({"connectionId":conn.id,"sql":"CREATE TABLE other (id INTEGER PRIMARY KEY, note TEXT)"});
+    post("sql/execute", &ddl)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let captured: Value = capture()
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let second_id = captured["snapshot"]["id"].as_i64().unwrap();
+    assert_ne!(first_id, second_id);
+    let drift: Value = client
+        .get(format!(
+            "{snapshots}/{first_id}/drift?targetSnapshotId={second_id}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(drift["summary"]["onlyInSource"], 1, "{drift}");
+    let target: Value = post(
+        "schema-snapshots/targets",
+        &json!({"connectionId":conn.id,"enabled":true,"cron":"0 * * * *"}),
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    client
+        .delete(format!("{snapshots}/targets/{}", target["id"]))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let mut comparison = json!({"sourceConnectionId":conn.id,"sourceTable":"orders",
+        "targetConnectionId":conn.id,"targetTable":"other","keyColumns":["id"]});
+    let diff: Value = post("schema-diff/data", &comparison)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(diff["summary"]["onlyInSource"], 3);
+    let transfer: Value = post("data/transfer", &comparison)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(transfer["rowsTransferred"], 3);
+    let synced: Value = post("schema-diff/data", &comparison)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(synced["summary"]["identical"], 3);
+    comparison["keyColumns"] = json!(["note"]);
+    assert_eq!(
+        post("schema-diff/data", &comparison)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let rel_url = format!("{base}/api/metadata/{}/table-relations", conn.id);
+    let rel = json!({"leftTable":"orders","leftColumn":"id","rightTable":"other","rightColumn":"id","status":"CONFIRMED"});
+    let decided: Value = client
+        .put(&rel_url)
+        .json(&rel)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(decided["decided"].as_array().unwrap().len(), 1);
+    let removed: Value = client
+        .delete(&rel_url)
+        .json(&rel)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(removed["decided"], json!([]));
+
+    let config_url=format!("{base}/api/mcp/config");
+    let config:Value=client.get(&config_url).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let mut update=json!({"allowedOrigins":["https://example.test"],"limits":config["limits"]});
+    let saved:Value=client.put(&config_url).json(&update).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(saved["allowedOrigins"],update["allowedOrigins"]);
+    update["limits"]["maxQueryRows"]=json!(-1);
+    assert_eq!(client.put(&config_url).json(&update).send().await.unwrap().status(),400);
+    let new_agent=json!({"agentId":"test-contract","grants":[{"connectionId":conn.id,"accessLevel":"READ_ONLY"}]});
+    let created:Value=post("mcp/agents",&new_agent).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let agent=created["agent"]["id"].as_i64().unwrap();
+    let first=created["credential"].as_str().unwrap();
+    assert!(store.verify_mcp_agent_key(first).unwrap().is_some());
+    let rotated:Value=client.post(format!("{base}/api/mcp/agents/{agent}/rotate-key")).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert!(store.verify_mcp_agent_key(first).unwrap().is_none());
+    let key=rotated["credential"].as_str().unwrap();
+    assert!(store.verify_mcp_agent_key(key).unwrap().is_some());
+    client.delete(format!("{base}/api/mcp/agents/{agent}")).send().await.unwrap().error_for_status().unwrap();
+    assert!(store.verify_mcp_agent_key(key).unwrap().is_none());
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

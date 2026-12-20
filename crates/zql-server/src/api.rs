@@ -4,6 +4,12 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+mod mcp_admin;
+use mcp_admin::*;
+mod analysis_tools;
+use analysis_tools::*;
+mod sql_tools;
+use sql_tools::*;
 mod scheduled;
 use scheduled::*;
 mod table;
@@ -59,6 +65,11 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/tokens/{id}", delete(revoke_my_token))
         .route("/api/auth/tokens/{id}", delete(revoke_my_token))
         .route("/api/admin/users", get(list_admin_users))
+        .route("/api/mcp/config", get(mcp_config).put(update_mcp_config))
+        .route("/api/mcp/status", axum::routing::put(mcp_status))
+        .route("/api/mcp/agents", post(create_agent))
+        .route("/api/mcp/agents/{id}", delete(delete_agent).put(update_agent))
+        .route("/api/mcp/agents/{id}/rotate-key", post(rotate_agent))
         .route("/api/admin/mcp/settings", get(get_admin_mcp_settings))
         .route("/api/audit", get(get_audit_logs))
         .route("/api/audit/facets", get(get_audit_facets))
@@ -125,6 +136,14 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/scheduled-queries/{id}/runs/{run_id}/download", get(download_scheduled_query))
         .route("/api/scheduled-queries/{id}/run", post(post_scheduled_query_run))
         .route("/api/scheduled-queries/{id}/runs", get(get_scheduled_query_runs))
+        .route("/api/data/search", post(search_data))
+        .route("/api/data/transfer", post(transfer_data))
+        .route("/api/schema-diff/data", post(compare_data))
+        .route("/api/schema-snapshots/capture", post(capture_snapshot))
+        .route("/api/schema-snapshots/{id}/drift", get(snapshot_drift))
+        .route("/api/schema-snapshots/targets", get(snapshot_targets).post(save_snapshot_target))
+        .route("/api/schema-snapshots/targets/{id}", delete(delete_snapshot_target))
+        .route("/api/metadata/{conn_id}/table-relations", get(get_relations).put(change_relation).delete(change_relation))
         .route("/api/schema-diff", post(post_schema_diff))
         .route(
             "/api/schema-snapshots",
@@ -146,6 +165,16 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/connections/{id}/capabilities", get(get_capabilities))
         .route("/api/connections/{id}/pool", delete(evict_pool))
         // SQL Execution, Explain, Format, Cancel
+        .route("/api/sql/parameters", post(parse_parameters))
+        .route("/api/sql/query-page", post(query_page))
+        .route("/api/sql/export-parameterized", post(post_sql_export))
+        .route("/api/sql/history", get(history))
+        .route("/api/sql/history/stats", get(history_stats))
+        .route("/api/sql-snippets", get(list_snippets).post(create_snippet))
+        .route("/api/sql-snippets/{id}", delete(delete_snippet).put(update_snippet))
+        .route("/api/sql-snippets/{id}/use", post(use_snippet))
+        .route("/api/sessions", get(sessions))
+        .route("/api/sessions/{session_id}/kill", post(kill_session))
         .route("/api/sql/query", post(post_sql_query))
         .route("/api/sql/execute", post(post_sql_execute))
         .route("/api/sql/execute-parameterized", post(post_sql_execute))
@@ -900,6 +929,7 @@ struct SchemaSnapshotQuery {
 #[serde(rename_all = "camelCase")]
 struct SchemaSnapshotCaptureRequest {
     connection_id: i64,
+    #[serde(default)]
     schema_name: String,
     label: Option<String>,
 }
@@ -1060,7 +1090,7 @@ async fn get_schema_snapshots(
         query.schema_name.as_deref(),
         query.limit.unwrap_or(100).min(200),
     )?;
-    Ok(Json(serde_json::to_value(snapshots).unwrap_or_else(|_| json!([]))))
+    Ok(Json(json!(snapshots.iter().map(snapshot_summary).collect::<Vec<_>>())))
 }
 
 async fn post_schema_snapshot(
@@ -1083,7 +1113,8 @@ async fn post_schema_snapshot(
         )
         .await?;
     Ok(Json(json!({
-        "snapshot": snapshot,
+        "snapshot": snapshot_summary(&snapshot.snapshot),
+        "changed": !snapshot.deduplicated,
         "warnings": warnings,
     })))
 }
@@ -1268,9 +1299,12 @@ struct HttpSqlRequest {
     page: Option<usize>,
     offset: Option<usize>,
     query: Option<TableQuery>,
+    sort_column: Option<String>,
+    sort_direction: Option<String>,
+    filters: Option<Vec<ResultFilter>>,
     execution_id: Option<String>,
     timeout_secs: Option<u64>,
-    #[serde(alias = "parameters")]
+    #[serde(default, alias = "parameters", deserialize_with = "decode_parameters")]
     params: Option<HashMap<String, CellValue>>,
     production_confirmation: Option<String>,
     #[serde(default)]
@@ -2460,6 +2494,10 @@ struct HttpSqlExportRequest {
     format: String,
     schema_name: Option<String>,
     target_table: Option<String>,
+    #[serde(default, alias = "parameters", deserialize_with = "decode_parameters")]
+    params: Option<HashMap<String, CellValue>>,
+    #[serde(default)]
+    full_result: bool,
     target_table_parts: Option<Vec<String>>,
     #[serde(default)]
     csv_bom: bool,
@@ -2488,17 +2526,17 @@ async fn post_sql_export(
         .services
         .engine
         .data_edit
-        .export_query(&QueryExportRequest {
+        .export_bound_query(&QueryExportRequest {
             connection_id: req.connection_id,
             schema_name: req.schema_name,
             sql: req.sql,
             format,
             target_table,
             csv_bom: req.csv_bom,
-            max_rows: req.max_rows,
+            max_rows: if req.full_result { Some(100_000) } else { req.max_rows },
             production_confirmation: prod_confirm,
             actor: Some(ctx.actor),
-        })
+        }, req.params.as_ref(), tokio_util::sync::CancellationToken::new())
         .await?;
 
     Ok(build_export_response(artifact))
@@ -2632,8 +2670,11 @@ fn build_export_response(artifact: zql_engine::ExportArtifact) -> Response {
     )) {
         resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
     }
-    resp.headers_mut()
-        .insert("x-export-truncated", HeaderValue::from_static("false"));
+    if let Some(limit) = artifact.row_limit {
+        resp.headers_mut().insert("x-export-row-limit", limit.into());
+    }
+    resp.headers_mut().insert("x-export-truncated",
+        HeaderValue::from_static(if artifact.truncated { "true" } else { "false" }));
     resp
 }
 

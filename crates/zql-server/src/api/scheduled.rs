@@ -267,6 +267,8 @@ pub(super) async fn download_scheduled_query(
         content_type: content_type.into(),
         bytes,
         row_count: 0,
+        row_limit: None,
+        truncated: false,
     }))
 }
 

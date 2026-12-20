@@ -945,6 +945,38 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
     }
 
+    pub fn get_schema_snapshot(&self, id: i64) -> ZqlResult<SchemaSnapshotRecord> {
+        self.lock_conn()?.query_row(
+            "SELECT id, connection_id, schema_name, label, table_count, checksum_sha256, content,
+             captured_by, captured_at, last_seen_at FROM schema_snapshot WHERE id=?1",
+            [id], map_snapshot_row,
+        ).optional().map_err(sqlite_err)?
+            .ok_or_else(|| ZqlError::not_found(ErrorCode::SchemaSnapshotNotFound, "快照不存在。"))
+    }
+
+    pub fn snapshot_targets(&self, connection_id: i64) -> ZqlResult<Vec<SchemaSnapshotTargetRecord>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, connection_id, schema_name, cron, schedule_zone, enabled, keep_snapshots,
+             last_run_at, last_status, last_message, created_at, updated_at
+             FROM schema_snapshot_target WHERE connection_id=?1 ORDER BY id DESC"
+        ).map_err(sqlite_err)?;
+        stmt.query_map([connection_id], map_snapshot_target).map_err(sqlite_err)?
+            .collect::<Result<_, _>>().map_err(sqlite_err)
+    }
+
+    pub fn snapshot_target_connection(&self, id: i64) -> ZqlResult<i64> {
+        self.lock_conn()?.query_row("SELECT connection_id FROM schema_snapshot_target WHERE id=?1",
+            [id], |r|r.get(0)).optional().map_err(sqlite_err)?
+            .ok_or_else(||ZqlError::not_found(ErrorCode::SchemaSnapshotTargetNotFound,"快照计划不存在。"))
+    }
+
+    pub fn delete_snapshot_target(&self, id: i64, connection_id: i64) -> ZqlResult<()> {
+        self.lock_conn()?.execute("DELETE FROM schema_snapshot_target WHERE id=?1 AND connection_id=?2",
+            params![id,connection_id]).map_err(sqlite_err)?;
+        Ok(())
+    }
+
     pub fn upsert_schema_snapshot_target(
         &self,
         connection_id: i64,
@@ -982,22 +1014,7 @@ impl Store {
                     last_run_at, last_status, last_message, created_at, updated_at
              FROM schema_snapshot_target WHERE connection_id = ?1 AND schema_name = ?2",
             params![connection_id, schema_name],
-            |r| {
-                Ok(SchemaSnapshotTargetRecord {
-                    id: r.get(0)?,
-                    connection_id: r.get(1)?,
-                    schema_name: r.get(2)?,
-                    cron: r.get(3)?,
-                    schedule_zone: r.get(4)?,
-                    enabled: int_to_bool(r.get(5)?),
-                    keep_snapshots: r.get(6)?,
-                    last_run_at: r.get(7)?,
-                    last_status: r.get(8)?,
-                    last_message: r.get(9)?,
-                    created_at: r.get(10)?,
-                    updated_at: r.get(11)?,
-                })
-            },
+            map_snapshot_target,
         )
         .map_err(sqlite_err)
     }
@@ -1502,5 +1519,22 @@ fn map_restore_job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RestoreJobReco
         started_at: r.get(19)?,
         finished_at: r.get(20)?,
         created_at: r.get(21)?,
+    })
+}
+
+fn map_snapshot_target(r: &rusqlite::Row<'_>) -> rusqlite::Result<SchemaSnapshotTargetRecord> {
+    Ok(SchemaSnapshotTargetRecord {
+        id: r.get(0)?,
+        connection_id: r.get(1)?,
+        schema_name: r.get(2)?,
+        cron: r.get(3)?,
+        schedule_zone: r.get(4)?,
+        enabled: int_to_bool(r.get(5)?),
+        keep_snapshots: r.get(6)?,
+        last_run_at: r.get(7)?,
+        last_status: r.get(8)?,
+        last_message: r.get(9)?,
+        created_at: r.get(10)?,
+        updated_at: r.get(11)?,
     })
 }

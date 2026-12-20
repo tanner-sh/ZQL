@@ -86,6 +86,8 @@ pub struct ExportArtifact {
     pub content_type: String,
     pub bytes: Vec<u8>,
     pub row_count: usize,
+    pub truncated: bool,
+    pub row_limit: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -670,6 +672,8 @@ impl DataEditService {
             file_name: format!("{}.{}", req.table_name, req.format.extension()),
             content_type: req.format.content_type().into(),
             row_count: raw.rows.len(),
+            truncated: raw.has_more,
+            row_limit: Some(max_rows),
             bytes,
         })
     }
@@ -682,6 +686,13 @@ impl DataEditService {
     pub async fn export_query_cancellable(
         &self, req: &QueryExportRequest, cancel: CancellationToken,
     ) -> ZqlResult<ExportArtifact> {
+        self.export_bound_query(req, None, cancel).await
+    }
+
+    pub async fn export_bound_query(
+        &self, req: &QueryExportRequest, params: Option<&HashMap<String, CellValue>>,
+        cancel: CancellationToken,
+    ) -> ZqlResult<ExportArtifact> {
         let profile = self.store.get_connection(req.connection_id)?;
         let sql_trimmed = req.sql.trim().trim_end_matches(';');
         if !SqlClassifier::is_readonly_query(sql_trimmed, profile.db_type) {
@@ -692,6 +703,10 @@ impl DataEditService {
         }
         ExecutionGuard::check_production(&profile, req.production_confirmation.as_deref())?;
 
+        let bound = params.map(|p| zql_dialects::SqlParameters::bind(
+            sql_trimmed, p, profile.db_type == DbType::PostgreSql,
+        )).transpose()?;
+        let (sql, values) = bound.as_ref().map_or((sql_trimmed, &[][..]), |b| (b.sql.as_str(), b.values.as_slice()));
         let max_rows = req.max_rows.unwrap_or(10_000).clamp(1, 100_000);
         let pooled = self.pools.borrow(profile.id).await?;
         let orig_ns = pooled.session().current_namespace().await.ok().flatten();
@@ -700,7 +715,7 @@ impl DataEditService {
         }
         let raw_res = pooled
             .session()
-            .execute_query(sql_trimmed, &[], max_rows, 120, cancel)
+            .execute_query(sql, values, max_rows, 120, cancel)
             .await;
         if let Some(ns) = orig_ns.as_deref() {
             let _ = pooled.session().activate_namespace(ns).await;
@@ -733,6 +748,8 @@ impl DataEditService {
             file_name: format!("export.{}", req.format.extension()),
             content_type: req.format.content_type().into(),
             row_count: raw.rows.len(),
+            truncated: raw.has_more,
+            row_limit: Some(max_rows),
             bytes,
         })
     }

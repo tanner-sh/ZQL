@@ -356,6 +356,7 @@ pub struct DataDiffRequest {
     pub target_schema: Option<String>,
     pub target_table: String,
     #[serde(default)]
+    #[serde(alias = "includeDeletes")]
     pub include_delete: bool, // default false!
     pub max_rows: Option<usize>,
     pub actor: Option<String>,
@@ -411,6 +412,10 @@ impl DataDiffService {
     /// skipping binary/LOB columns with warnings, enforcing memory/cell/concurrency budgets,
     /// and emitting target-dialect sync SQL (no `DELETE` unless explicitly requested).
     pub async fn compare_data(&self, req: &DataDiffRequest) -> ZqlResult<DataDiffResponse> {
+        self.compare_by_keys(req, &[]).await
+    }
+
+    pub async fn compare_by_keys(&self, req: &DataDiffRequest, keys: &[String]) -> ZqlResult<DataDiffResponse> {
         let _permit = self.concurrency.clone().try_acquire_owned().map_err(|_| {
             ZqlError::new(
                 429,
@@ -435,7 +440,7 @@ impl DataDiffService {
             .object_detail(dst_profile.id, req.target_schema.as_deref(), &req.target_table)
             .await?;
 
-        if src_detail.primary_keys.is_empty() || dst_detail.primary_keys.is_empty() {
+        if keys.is_empty() && (src_detail.primary_keys.is_empty() || dst_detail.primary_keys.is_empty()) {
             return Err(ZqlError::bad_request("数据对比要求源表与目标表均具有主键。")
                 .with_details(serde_json::json!({ "code": ErrorCode::DataDiffNoKey })));
         }
@@ -463,7 +468,16 @@ impl DataDiffService {
             compared_columns.push(sc.name.clone());
         }
 
-        let key_columns = src_detail.primary_keys.clone();
+        let requested = if keys.is_empty() { &src_detail.primary_keys } else { keys };
+        let mut key_columns = Vec::new();
+        for name in requested {
+            let col = compared_columns.iter().find(|c|c.eq_ignore_ascii_case(name))
+                .ok_or_else(||ZqlError::bad_request(format!("比对键 {name} 必须是两表共有的可比较列。")))?;
+            if key_columns.contains(col) {
+                return Err(ZqlError::bad_request("比对键不能重复。"));
+            }
+            key_columns.push(col.clone());
+        }
         let max_rows = req.max_rows.unwrap_or(50_000).clamp(1, 200_000);
         let mut estimated_bytes = 0usize;
 
@@ -676,7 +690,11 @@ impl DataDiffService {
                 .iter()
                 .map(|k| (k.clone(), row_map.get(k).cloned().unwrap_or(CellValue::Null)))
                 .collect();
-            let pk_hash = serde_json::to_string(&pk_vals).unwrap_or_default();
+            if pk_vals.iter().any(|(_, val)| val.is_null()) {
+                return Err(ZqlError::bad_request("比对键包含空值，无法安全生成同步 SQL。"));
+            }
+            let pk_hash = serde_json::to_string(&pk_vals)
+                .map_err(|_| ZqlError::bad_request("无法序列化比对键。"))?;
             if map.contains_key(&pk_hash) {
                 return Err(ZqlError::conflict(
                     ErrorCode::DataDiffDuplicateKey,

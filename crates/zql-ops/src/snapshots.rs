@@ -121,20 +121,29 @@ impl SchemaSnapshotService {
         baseline_id: i64,
         actor: &str,
     ) -> ZqlResult<SchemaDriftResponse> {
-        let all = self.store.list_schema_snapshots(connection_id, None, 200)?;
-        let baseline = all
-            .into_iter()
-            .find(|s| s.id == baseline_id)
-            .ok_or_else(|| {
-                ZqlError::not_found(ErrorCode::SchemaSnapshotNotFound, "未找到指定的结构快照基线。")
-            })?;
+        self.drift_to(connection_id, baseline_id, None, actor).await
+    }
 
+    pub async fn drift_to(
+        &self, connection_id: i64, baseline_id: i64, target_id: Option<i64>, actor: &str,
+    ) -> ZqlResult<SchemaDriftResponse> {
+        let baseline = self.store.get_schema_snapshot(baseline_id)?;
+        if baseline.connection_id != connection_id {
+            return Err(ZqlError::bad_request("基线快照不属于当前连接。"));
+        }
+        let target = target_id.map(|id| self.store.get_schema_snapshot(id)).transpose()?;
         let baseline_tables: Vec<ObjectDetail> = serde_json::from_str(&baseline.content)
             .map_err(|e| ZqlError::internal(format!("解析快照内容失败：{e}")))?;
-        let (live_tables, warnings) = self
-            .read_sorted_details(connection_id, &baseline.schema_name)
-            .await?;
-
+        let (live_tables, warnings) = if let Some(other) = &target {
+            if other.connection_id != connection_id || other.schema_name != baseline.schema_name {
+                return Err(ZqlError::bad_request("两个快照应来自同一连接及命名空间。"));
+            }
+            let tables = serde_json::from_str(&other.content)
+                .map_err(|_| ZqlError::internal("解析目标快照失败。"))?;
+            (tables, Vec::new())
+        } else {
+            self.read_sorted_details(connection_id, &baseline.schema_name).await?
+        };
         // Source = live_tables, Target = baseline_tables, dialect = None (intentionally NO rollback DDL!)
         let diff = compare_object_details(&live_tables, &baseline_tables, None, None)?;
 
@@ -142,6 +151,8 @@ impl SchemaSnapshotService {
             .store
             .query_audit_logs(&AuditLogQuery {
                 connection_id: Some(connection_id),
+                from_ms: chrono::DateTime::parse_from_rfc3339(&baseline.captured_at).ok().map(|t|t.timestamp_millis()),
+                to_ms: target.as_ref().and_then(|s|chrono::DateTime::parse_from_rfc3339(&s.captured_at).ok()).map(|t|t.timestamp_millis()),
                 limit: Some(50),
                 ..Default::default()
             })

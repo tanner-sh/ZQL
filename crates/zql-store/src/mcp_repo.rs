@@ -97,9 +97,16 @@ impl Store {
     }
 
     pub fn update_mcp_settings(&self, settings: &McpSettings) -> ZqlResult<McpSettings> {
+        self.save_mcp_configuration(settings, None)
+    }
+
+    pub fn save_mcp_configuration(
+        &self, settings: &McpSettings, origins: Option<&[String]>,
+    ) -> ZqlResult<McpSettings> {
         let now = Utc::now().to_rfc3339();
         {
-            let conn = self.lock_conn()?;
+            let mut guard = self.lock_conn()?;
+            let conn = guard.transaction().map_err(sqlite_err)?;
             conn.execute(
                 "UPDATE mcp_settings SET
                     enabled = ?1, default_query_rows = ?2, max_query_rows = ?3, max_result_cells = ?4,
@@ -130,6 +137,14 @@ impl Store {
                 ],
             )
             .map_err(sqlite_err)?;
+            if let Some(origins) = origins {
+                conn.execute("DELETE FROM mcp_allowed_origin", []).map_err(sqlite_err)?;
+                for origin in origins {
+                    conn.execute("INSERT OR IGNORE INTO mcp_allowed_origin(origin) VALUES (?1)", [origin])
+                        .map_err(sqlite_err)?;
+                }
+            }
+            conn.commit().map_err(sqlite_err)?;
         }
         self.get_mcp_settings()
     }
@@ -275,7 +290,11 @@ impl Store {
     }
 
     pub fn verify_mcp_agent_key(&self, api_key: &str) -> ZqlResult<Option<McpAgentRecord>> {
-        let key_hash = CryptoService::sha256_hex(api_key.trim().as_bytes());
+        let (expected, secret) = match api_key.trim().split_once('.') {
+            Some((agent, key)) => (Some(agent), key),
+            None => (None, api_key.trim()),
+        };
+        let key_hash = CryptoService::sha256_hex(secret.as_bytes());
         let agent_id: Option<String> = {
             let conn = self.lock_conn()?;
             conn.query_row(
@@ -287,8 +306,8 @@ impl Store {
             .map_err(sqlite_err)?
         };
         match agent_id {
-            Some(id) => Ok(Some(self.get_mcp_agent(&id)?)),
-            None => Ok(None),
+            Some(id) if expected.is_none_or(|name| name == id) => Ok(Some(self.get_mcp_agent(&id)?)),
+            _ => Ok(None),
         }
     }
 
@@ -297,9 +316,21 @@ impl Store {
         agent_id: &str,
         grants: &[(i64, McpAccessLevel)],
     ) -> ZqlResult<McpAgentRecord> {
+        self.save_mcp_agent(agent_id, grants, None)
+    }
+
+    pub fn save_mcp_agent(
+        &self, agent_id: &str, grants: &[(i64, McpAccessLevel)], flags: Option<(bool, bool, bool)>,
+    ) -> ZqlResult<McpAgentRecord> {
         {
             let mut conn = self.lock_conn()?;
             let tx = conn.transaction().map_err(sqlite_err)?;
+            if let Some((enabled, production, management)) = flags {
+                tx.execute("UPDATE mcp_agent SET enabled=?1, allow_production=?2,
+                    allow_connection_management=?3, updated_at=?4 WHERE agent_id=?5",
+                    params![enabled, production, management, Utc::now().to_rfc3339(), agent_id])
+                    .map_err(sqlite_err)?;
+            }
             tx.execute(
                 "DELETE FROM mcp_agent_connection WHERE agent_id = ?1",
                 params![agent_id],
