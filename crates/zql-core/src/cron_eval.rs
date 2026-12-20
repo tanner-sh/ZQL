@@ -2,6 +2,111 @@ use crate::error::{ZqlError, ZqlResult};
 use chrono::{DateTime, Datelike, Duration, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CalendarRule {
+    LastDay(u32),
+    LastWorkday,
+    NearestWorkday(u32),
+    LastWeekday(u32),
+    NthWeekday(u32, u32),
+}
+
+impl CalendarRule {
+    fn matches(&self, date: chrono::NaiveDate) -> bool {
+        use chrono::Weekday::{Sat, Sun};
+        let day = date.day();
+        let dow = date.weekday().num_days_from_sunday();
+        let last = || {
+            date.with_day(1)
+                .unwrap()
+                .checked_add_months(chrono::Months::new(1))
+                .and_then(|next| next.pred_opt())
+        };
+        match *self {
+            Self::LastDay(offset) => last().is_some_and(|end| day + offset == end.day()),
+            Self::LastWorkday => last().is_some_and(|end| {
+                day == end.day()
+                    - match end.weekday() {
+                        Sat => 1,
+                        Sun => 2,
+                        _ => 0,
+                    }
+            }),
+            Self::NearestWorkday(n) => date.with_day(n).is_some_and(|target| {
+                day == match target.weekday() {
+                    Sat if n == 1 => 3,
+                    Sat => n - 1,
+                    Sun => n + 1,
+                    _ => n,
+                }
+            }),
+            Self::LastWeekday(n) => dow == n && last().is_some_and(|end| day + 7 > end.day()),
+            Self::NthWeekday(n, occurrence) => dow == n && (day - 1) / 7 + 1 == occurrence,
+        }
+    }
+}
+
+fn parse_days(raw: &str, dow: bool, spring: bool) -> ZqlResult<(Vec<u32>, Vec<CalendarRule>)> {
+    let mut values = vec![];
+    let mut rules = vec![];
+    for part in raw.to_ascii_uppercase().split(',') {
+        let invalid = || ZqlError::bad_request(format!("无效的 cron 日期：{part}"));
+        let positive = |s: &str, max| {
+            s.parse::<u32>()
+                .ok()
+                .filter(|n| (1..=max).contains(n))
+                .ok_or_else(invalid)
+        };
+        let weekday = |s: &str| {
+            parse_atom(s, true)
+                .ok()
+                .filter(|&n| n <= 7)
+                .map(|n| n % 7)
+                .ok_or_else(invalid)
+        };
+        if spring && dow {
+            if let Some(day) = part.strip_suffix('L') {
+                rules.push(CalendarRule::LastWeekday(weekday(day)?));
+                continue;
+            }
+            if let Some((day, n)) = part.split_once('#') {
+                rules.push(CalendarRule::NthWeekday(weekday(day)?, positive(n, 5)?));
+                continue;
+            }
+        }
+        if spring && !dow {
+            if part == "L" {
+                rules.push(CalendarRule::LastDay(0));
+                continue;
+            }
+            if part == "LW" {
+                rules.push(CalendarRule::LastWorkday);
+                continue;
+            }
+            if let Some(n) = part.strip_prefix("L-") {
+                rules.push(CalendarRule::LastDay(positive(n, 30)?));
+                continue;
+            }
+            if let Some(n) = part.strip_suffix('W') {
+                rules.push(CalendarRule::NearestWorkday(positive(n, 31)?));
+                continue;
+            }
+        }
+        if part.contains('?') && raw != "?" {
+            return Err(invalid());
+        }
+        let field = if part == "?" { "*" } else { part };
+        values.extend(if dow {
+            parse_field(field, 0, 7, true, spring)?
+        } else {
+            parse_field(field, 1, 31, false, spring)?
+        });
+    }
+    values.sort_unstable();
+    values.dedup();
+    Ok((values, rules))
+}
+
 /// Parsed cron schedule supporting both standard 5-field (`min hour dom month dow`)
 /// and Spring 6-field (`sec min hour dom month dow`) expressions.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,6 +117,8 @@ pub struct CronSchedule {
     days_of_month: Vec<u32>,
     months: Vec<u32>,
     days_of_week: Vec<u32>, // 0 = Sunday .. 6 = Saturday
+    month_rules: Vec<CalendarRule>,
+    week_rules: Vec<CalendarRule>,
     dom_wildcard: bool,
     dow_wildcard: bool,
     spring: bool,
@@ -19,6 +126,14 @@ pub struct CronSchedule {
 
 impl CronSchedule {
     pub fn parse(expr: &str) -> ZqlResult<Self> {
+        let expr = match expr.trim().to_ascii_lowercase().as_str() {
+            "@yearly" | "@annually" => "0 0 0 1 1 *",
+            "@monthly" => "0 0 0 1 * *",
+            "@weekly" => "0 0 0 * * 0",
+            "@daily" | "@midnight" => "0 0 0 * * *",
+            "@hourly" => "0 0 * * * *",
+            _ => expr,
+        };
         let parts: Vec<&str> = expr.split_whitespace().collect();
         let (sec_f, min_f, hour_f, dom_f, mon_f, dow_f) = match parts.len() {
             5 => ("0", parts[0], parts[1], parts[2], parts[3], parts[4]),
@@ -30,12 +145,13 @@ impl CronSchedule {
             }
         };
 
-        let seconds = parse_field(sec_f, 0, 59, false)?;
-        let minutes = parse_field(min_f, 0, 59, false)?;
-        let hours = parse_field(hour_f, 0, 23, false)?;
+        let spring = parts.len() == 6;
+        let seconds = parse_field(sec_f, 0, 59, false, spring)?;
+        let minutes = parse_field(min_f, 0, 59, false, spring)?;
+        let hours = parse_field(hour_f, 0, 23, false, spring)?;
         let dom_wildcard = dom_f == "*" || dom_f == "?";
         let dow_wildcard = dow_f == "*" || dow_f == "?";
-        let days_of_month = parse_field(dom_f, 1, 31, false)?;
+        let (days_of_month, month_rules) = parse_days(dom_f, false, spring)?;
         let mut month = mon_f.to_ascii_uppercase();
         for (index, name) in [
             "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
@@ -45,8 +161,8 @@ impl CronSchedule {
         {
             month = month.replace(name, &(index + 1).to_string());
         }
-        let months = parse_field(&month, 1, 12, false)?;
-        let days_of_week = parse_field(dow_f, 0, 7, true)?;
+        let months = parse_field(&month, 1, 12, false, spring)?;
+        let (days_of_week, week_rules) = parse_days(dow_f, true, spring)?;
 
         Ok(Self {
             seconds,
@@ -57,7 +173,9 @@ impl CronSchedule {
             days_of_week,
             dom_wildcard,
             dow_wildcard,
-            spring: parts.len() == 6,
+            spring,
+            month_rules,
+            week_rules,
         })
     }
 
@@ -85,8 +203,16 @@ impl CronSchedule {
             }
             // 2. Day match (DOM/DOW standard semantics)
             let dow = cursor.weekday().num_days_from_sunday(); // 0..=6
-            let dom_ok = self.days_of_month.contains(&cursor.day());
-            let dow_ok = self.days_of_week.contains(&dow);
+            let dom_ok = self.days_of_month.contains(&cursor.day())
+                || self
+                    .month_rules
+                    .iter()
+                    .any(|r| r.matches(cursor.date_naive()));
+            let dow_ok = self.days_of_week.contains(&dow)
+                || self
+                    .week_rules
+                    .iter()
+                    .any(|r| r.matches(cursor.date_naive()));
             let day_matches = match (self.dom_wildcard, self.dow_wildcard) {
                 (true, true) => true,
                 (false, true) => dom_ok,
@@ -189,7 +315,7 @@ fn earliest_in_tz(
     }
 }
 
-fn parse_field(field: &str, min: u32, max: u32, is_dow: bool) -> ZqlResult<Vec<u32>> {
+fn parse_field(field: &str, min: u32, max: u32, is_dow: bool, spring: bool) -> ZqlResult<Vec<u32>> {
     let mut values = Vec::new();
     for segment in field.split(',') {
         let seg = segment.trim();
@@ -207,22 +333,31 @@ fn parse_field(field: &str, min: u32, max: u32, is_dow: bool) -> ZqlResult<Vec<u
             }
             None => (seg, 1),
         };
-        let (start, end) = if range_part == "*" || range_part == "?" {
-            (min, if is_dow { 6 } else { max })
+        let atom = |s: &str| {
+            if spring && is_dow && s.eq_ignore_ascii_case("SUN") {
+                Ok(7)
+            } else {
+                parse_atom(s, is_dow)
+            }
+        };
+        let upper = if is_dow && !spring { 6 } else { max };
+        let (start, end) = if range_part == "*" {
+            (if is_dow && spring { 1 } else { min }, upper)
         } else if let Some((a, b)) = range_part.split_once('-') {
-            let sa = parse_atom(a, is_dow)?;
-            let sb = parse_atom(b, is_dow)?;
+            let sa = atom(a)?;
+            let sa = if is_dow && spring && sa == 7 { 0 } else { sa };
+            let sb = atom(b)?;
             if sa > sb || sa < min || sb > max {
                 return Err(ZqlError::bad_request(format!("无效的 cron 范围：{seg}")));
             }
             (sa, sb)
         } else {
-            let v = parse_atom(range_part, is_dow)?;
+            let v = atom(range_part)?;
             if v < min || v > max {
                 return Err(ZqlError::bad_request(format!("cron 字段越界：{seg}")));
             }
             if seg.contains('/') {
-                (v, if is_dow { 6 } else { max })
+                (v, upper)
             } else {
                 (v, v)
             }
@@ -266,6 +401,45 @@ fn parse_atom(raw: &str, is_dow: bool) -> ZqlResult<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spring_calendar_rules_match_reference_runs() {
+        // 从原版项目 Spring CronExpression.next 取得的 UTC 日期序列。
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        for (expr, expected) in [
+            ("0 0 0 L * ?", [131, 228, 331]),
+            ("0 0 0 L-2 * ?", [129, 226, 329]),
+            ("0 0 0 LW * ?", [130, 227, 331]),
+            ("0 0 0 1W * ?", [202, 302, 401]),
+            ("0 0 0 31W * ?", [130, 331, 731]),
+            ("0 0 0 ? * THUL", [129, 226, 326]),
+            ("0 0 0 ? * MON#2", [112, 209, 309]),
+            ("0 0 0 ? * MON#5", [330, 629, 831]),
+            ("0 0 0 ? * FRI-SUN", [102, 103, 104]),
+            ("0 0 0 ? * SUN-TUE", [104, 105, 106]),
+            ("0 0 0 ? * */2", [102, 104, 105]),
+            ("0 0 0 1,L * ?", [131, 201, 228]),
+            ("@weekly", [104, 111, 118]),
+            ("@midnight", [102, 103, 104]),
+        ] {
+            let schedule = CronSchedule::parse(expr).unwrap();
+            let mut cursor = start;
+            for date in expected {
+                cursor = schedule.next_after(cursor, Tz::UTC).unwrap();
+                assert_eq!(cursor.month() * 100 + cursor.day(), date, "{expr}");
+            }
+        }
+        for expr in [
+            "0 0 0 ? * L",
+            "0 0 0 0W * ?",
+            "0 0 0 L-0 * ?",
+            "0 0 0 ? * MON#0",
+            "? 0 0 * * *",
+            "0 0 0 ? * 8L",
+        ] {
+            assert!(CronSchedule::parse(expr).is_err(), "{expr}");
+        }
+    }
 
     #[test]
     fn spring_day_fields_and_dst_transitions() {
