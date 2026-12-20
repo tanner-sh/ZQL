@@ -34,6 +34,42 @@ impl LocalBackupStorage {
     pub fn new(base_dir: PathBuf) -> Self {
         Self { base_dir }
     }
+
+    fn validate_file_name(name: &str) -> ZqlResult<()> {
+        let path = Path::new(name);
+        if name.trim().is_empty()
+            || path.is_absolute()
+            || path.components().count() != 1
+            || path.components().any(|component| {
+                !matches!(component, std::path::Component::Normal(_))
+            })
+        {
+            return Err(ZqlError::bad_request(
+                "备份文件名只能是当前目录下的普通文件名。",
+            ));
+        }
+        Ok(())
+    }
+
+    fn resolve_existing(&self, raw: &str) -> ZqlResult<PathBuf> {
+        let base = std::fs::canonicalize(&self.base_dir)
+            .map_err(|e| ZqlError::bad_request(format!("无法解析本地存储目录：{e}")))?;
+        let candidate = Path::new(raw);
+        let candidate = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            base.join(candidate)
+        };
+        let resolved = std::fs::canonicalize(&candidate)
+            .map_err(|e| ZqlError::bad_request(format!("无法读取本地备份文件：{e}")))?;
+        if !resolved.starts_with(&base) {
+            return Err(ZqlError::forbidden(
+                ErrorCode::StorageConnectionFailed,
+                "本地备份文件路径必须位于配置的存储目录内。",
+            ));
+        }
+        Ok(resolved)
+    }
 }
 
 #[async_trait]
@@ -46,6 +82,7 @@ impl BackupStorage for LocalBackupStorage {
     }
 
     async fn upload_atomic(&self, local_path: &Path, remote_name: &str) -> ZqlResult<String> {
+        Self::validate_file_name(remote_name)?;
         tokio::fs::create_dir_all(&self.base_dir)
             .await
             .map_err(|e| ZqlError::internal(format!("创建目标目录失败：{e}")))?;
@@ -61,14 +98,15 @@ impl BackupStorage for LocalBackupStorage {
     }
 
     async fn download(&self, remote_path: &str, local_dest: &Path) -> ZqlResult<u64> {
-        let bytes = tokio::fs::copy(remote_path, local_dest)
+        let source = self.resolve_existing(remote_path)?;
+        let bytes = tokio::fs::copy(source, local_dest)
             .await
             .map_err(|e| ZqlError::bad_request(format!("读取备份文件失败：{e}")))?;
         Ok(bytes)
     }
 
     async fn delete(&self, remote_path: &str) -> ZqlResult<()> {
-        let p = Path::new(remote_path);
+        let p = self.resolve_existing(remote_path)?;
         if p.exists() {
             tokio::fs::remove_file(p)
                 .await
@@ -536,5 +574,18 @@ impl BackupStorageRegistry {
             }
             other => Err(ZqlError::bad_request(format!("不支持的存储类型：{other}"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LocalBackupStorage;
+
+    #[test]
+    fn local_storage_rejects_path_traversal_names() {
+        assert!(LocalBackupStorage::validate_file_name("backup.zqlpkg").is_ok());
+        assert!(LocalBackupStorage::validate_file_name("../backup.zqlpkg").is_err());
+        assert!(LocalBackupStorage::validate_file_name("nested/backup.zqlpkg").is_err());
+        assert!(LocalBackupStorage::validate_file_name("/tmp/backup.zqlpkg").is_err());
     }
 }

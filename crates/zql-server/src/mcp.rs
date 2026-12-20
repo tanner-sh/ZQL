@@ -123,6 +123,18 @@ fn authenticate_mcp(
     Ok((agent, settings))
 }
 
+/// Scope in-flight JSON-RPC cancellation keys to the authenticated MCP agent
+/// and session. JSON-RPC request IDs are only unique within a client session,
+/// so using the raw ID would let one agent cancel another agent's request.
+fn inflight_key(agent_id: &str, session_id: Option<&str>, request_id: &Value) -> String {
+    format!(
+        "{}\u{1f}{}\u{1f}{}",
+        agent_id,
+        session_id.unwrap_or("-").trim(),
+        rpc_id_key(request_id)
+    )
+}
+
 async fn handle_mcp_delete(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -171,7 +183,14 @@ async fn handle_mcp_post(
     }
     if req.method == "notifications/cancelled" {
         if let Some(rid) = req.params.get("requestId") {
-            let key = rpc_id_key(rid);
+            if let Some(ref sid) = session_hdr
+                && let Err(err) = state
+                    .mcp_sessions
+                    .touch(sid, &agent.agent_id, settings.session_ttl_minutes)
+            {
+                return mcp_http_error(err);
+            }
+            let key = inflight_key(&agent.agent_id, session_hdr.as_deref(), rid);
             if let Some(token) = state.mcp_inflight.lock().await.remove(&key) {
                 token.cancel();
             }
@@ -252,7 +271,7 @@ async fn handle_mcp_post(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
-            let req_key = rpc_id_key(&rpc_id);
+            let req_key = inflight_key(&agent.agent_id, session_hdr.as_deref(), &rpc_id);
             let cancel = CancellationToken::new();
             state
                 .mcp_inflight
@@ -1808,4 +1827,23 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
             }),
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inflight_key;
+    use serde_json::json;
+
+    #[test]
+    fn inflight_keys_are_scoped_to_agent_and_session() {
+        let request_id = json!(7);
+        assert_ne!(
+            inflight_key("agent-a", Some("session-1"), &request_id),
+            inflight_key("agent-b", Some("session-1"), &request_id)
+        );
+        assert_ne!(
+            inflight_key("agent-a", Some("session-1"), &request_id),
+            inflight_key("agent-a", Some("session-2"), &request_id)
+        );
+    }
 }

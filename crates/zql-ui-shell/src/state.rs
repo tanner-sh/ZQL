@@ -588,6 +588,25 @@ impl AppState {
         }
     }
 
+    /// Keep the SQL buffer in the persisted session model. `initial_sql` is
+    /// also used as the restore payload, so only tracking the dirty flag would
+    /// reopen a tab with its original text after a restart.
+    pub fn update_sql_tab_content(
+        &mut self,
+        id: &DocumentTabId,
+        sql: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| &t.id == id)
+            && tab.initial_sql.as_deref() != Some(sql.as_str())
+        {
+            tab.initial_sql = Some(sql);
+            tab.dirty = true;
+            self.persist_preferences();
+            cx.notify();
+        }
+    }
+
     pub fn set_tab_execution_schema(
         &mut self,
         id: &DocumentTabId,

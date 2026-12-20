@@ -179,6 +179,7 @@ struct ActiveTransaction {
     started_at: DateTime<Utc>,
     last_used_at: DateTime<Utc>,
     statement_count: usize,
+    finishing: bool,
     session: Arc<dyn DbSession>,
     _tunnel: Option<SshTunnelGuard>,
 }
@@ -296,7 +297,17 @@ impl SqlService {
         let timeout_secs = req.timeout_secs.unwrap_or(DEFAULT_SQL_TIMEOUT_SECS);
         let started = Instant::now();
 
-        let mut pooled = self.pools.borrow(profile.id).await?;
+        // The execution registry must not retain an entry when acquiring the
+        // database session fails. Otherwise a later cancel request can keep a
+        // dead token alive indefinitely and the caller receives no useful
+        // cancellation target.
+        let mut pooled = match self.pools.borrow(profile.id).await {
+            Ok(pooled) => pooled,
+            Err(err) => {
+                self.executions.unregister(&exec_id).await;
+                return Err(err);
+            }
+        };
         let orig_ns = pooled.session().current_namespace().await.ok().flatten();
         if let Some(ns) = req.schema_name.as_deref().filter(|s| !s.is_empty()) {
             let _ = pooled.session().activate_namespace(ns).await;
@@ -466,14 +477,21 @@ impl SqlService {
         let timeout_secs = req.timeout_secs.unwrap_or(DEFAULT_SQL_TIMEOUT_SECS);
         let started = Instant::now();
 
-        let (session, _tunnel) = self.pools.open_dedicated(profile.id).await?;
+        let (session, _tunnel) = match self.pools.open_dedicated(profile.id).await {
+            Ok(value) => value,
+            Err(err) => {
+                self.executions.unregister(&exec_id).await;
+                return Err(err);
+            }
+        };
         if let Some(ns) = req.schema_name.as_deref().filter(|s| !s.is_empty()) {
             let _ = session.activate_namespace(ns).await;
         }
 
         let use_tx = req.transaction_mode == ScriptTransactionMode::Script;
-        if use_tx {
-            session.begin_transaction().await?;
+        if use_tx && let Err(err) = session.begin_transaction().await {
+            self.executions.unregister(&exec_id).await;
+            return Err(err);
         }
 
         let mut results = Vec::with_capacity(spans.len());
@@ -628,7 +646,13 @@ impl SqlService {
         let cancel = self.executions.register(&exec_id).await;
         let started = Instant::now();
 
-        let mut pooled = self.pools.borrow(profile.id).await?;
+        let mut pooled = match self.pools.borrow(profile.id).await {
+            Ok(pooled) => pooled,
+            Err(err) => {
+                self.executions.unregister(&exec_id).await;
+                return Err(err);
+            }
+        };
         let orig_ns = pooled.session().current_namespace().await.ok().flatten();
         if let Some(ns) = req.schema_name.as_deref().filter(|s| !s.is_empty()) {
             let _ = pooled.session().activate_namespace(ns).await;
@@ -827,6 +851,7 @@ impl SqlService {
             started_at: now,
             last_used_at: now,
             statement_count: 0,
+            finishing: false,
             session,
             _tunnel: tunnel,
         };
@@ -1002,40 +1027,56 @@ impl SqlService {
         commit: bool,
         actor: &str,
     ) -> ZqlResult<SqlTransactionInfo> {
+        // Keep the transaction in the registry until COMMIT/ROLLBACK succeeds.
+        // Removing it first makes a transient database error irrecoverable and
+        // leaks the user's uncommitted work until the dedicated session drops.
         let tx_arc = self
             .transactions
-            .write()
+            .read()
             .await
-            .remove(tx_id)
+            .get(tx_id)
+            .cloned()
             .ok_or_else(|| {
                 ZqlError::not_found(ErrorCode::TransactionNotFound, "手动事务不存在或已结束。")
             })?;
-        let tx = tx_arc.lock().await;
+        let mut tx = tx_arc.lock().await;
         if tx.actor != actor {
-            // Re-insert so owner doesn't lose transaction
-            self.transactions
-                .write()
-                .await
-                .insert(tx_id.to_string(), tx_arc.clone());
             return Err(ZqlError::forbidden(
                 ErrorCode::TransactionNotOwned,
                 "不能提交或回滚其他用户的手动事务。",
             ));
         }
-        if commit {
-            tx.session.commit_transaction().await?;
-        } else {
-            tx.session.rollback_transaction().await?;
+        if tx.finishing {
+            return Err(ZqlError::conflict(
+                ErrorCode::TransactionBusy,
+                "该手动事务正在提交或回滚。",
+            ));
         }
+        tx.finishing = true;
+        let finish_result = if commit {
+            tx.session.commit_transaction().await
+        } else {
+            tx.session.rollback_transaction().await
+        };
+        if let Err(err) = finish_result {
+            tx.finishing = false;
+            return Err(err);
+        }
+        let info = tx.info();
+        let connection_id = tx.connection_id;
+        let statement_count = tx.statement_count;
+        drop(tx);
+        // Remove only after the database operation has completed successfully.
+        self.transactions.write().await.remove(tx_id);
         let _ = self.store.append_audit_log(&NewAuditEvent {
             actor: actor.into(),
             action: if commit { "SQL_TRANSACTION_COMMIT" } else { "SQL_TRANSACTION_ROLLBACK" }.into(),
-            connection_id: Some(tx.connection_id),
-            target: Some(format!("connection:{}", tx.connection_id)),
-            detail: Some(format!("tx={tx_id}, statements={}", tx.statement_count)),
+            connection_id: Some(connection_id),
+            target: Some(format!("connection:{connection_id}")),
+            detail: Some(format!("tx={tx_id}, statements={statement_count}")),
             ..Default::default()
         });
-        Ok(tx.info())
+        Ok(info)
     }
 
     async fn resolve_result_editability(

@@ -242,6 +242,19 @@ impl SqlWorkspaceView {
             }
         });
 
+        // Persist the actual editor buffer on every editor change. The shell
+        // stores SQL text in `DocumentTab::initial_sql` as the session restore
+        // payload, so a dirty marker alone is insufficient for crash/restart
+        // recovery.
+        let editor_tab_id = tab_id.clone();
+        let editor_state = app_state.clone();
+        let editor_obs = cx.observe(&editor, move |_, editor, cx| {
+            let sql = editor.read(cx).sql_text(cx);
+            editor_state.update(cx, |state, cx| {
+                state.update_sql_tab_content(&editor_tab_id, sql, cx);
+            });
+        });
+
         let app_obs = cx.observe(&app_state, |_, _, cx| cx.notify());
 
         let view = Self {
@@ -266,7 +279,7 @@ impl SqlWorkspaceView {
             active_tx: None,
             last_executed_sql: String::new(),
             last_params: HashMap::new(),
-            _subscriptions: vec![app_sub, app_obs],
+            _subscriptions: vec![app_sub, editor_obs, app_obs],
         };
         view.sync_header_dock(cx);
         view
