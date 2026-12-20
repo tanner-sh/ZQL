@@ -64,10 +64,10 @@ fn default_version() -> u32 {
     3
 }
 fn default_theme() -> String {
-    "light".to_string()
+    "dark".to_string()
 }
 fn default_explorer_width() -> f32 {
-    280.0
+    252.0
 }
 fn default_sql_split_ratio() -> f32 {
     0.45

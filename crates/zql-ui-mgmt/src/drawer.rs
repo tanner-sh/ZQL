@@ -16,7 +16,7 @@ use gpui_kit::{
     MouseButton, ParentElement as _, Render, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        Icon, IconName as ComponentIconName, Sizable as _,
+        Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         scroll::ScrollableElement as _,
     },
@@ -25,8 +25,7 @@ use gpui_kit::{
 use zql_core::ManagementSection;
 use zql_ops::AppServices;
 use zql_ui_shell::{
-    AppState, DRAWER_WORKSPACE_WIDTH, FONT_LG, FONT_SM, FONT_XS, PanelEmpty, ThemeTokens,
-    shortcuts::CloseModal,
+    AppState, FONT_MD, FONT_SM, FONT_XS, PanelEmpty, ThemeTokens,
 };
 use std::sync::Arc;
 
@@ -280,10 +279,6 @@ impl ManagementDrawerView {
         }
     }
 
-    fn close(&self, cx: &mut Context<Self>) {
-        self.app_state.update(cx, |s, cx| s.close_management(cx));
-    }
-
     fn select_section(&self, section: ManagementSection, cx: &mut Context<Self>) {
         self.app_state
             .update(cx, |s, cx| s.open_management(section, cx));
@@ -428,10 +423,9 @@ impl ManagementDrawerView {
 
 impl Render for ManagementDrawerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (open, section, tokens, active_conn_id, active_conn_name) = {
+        let (section, tokens, active_conn_id, active_conn_name) = {
             let st = self.app_state.read(cx);
             (
-                st.management_open,
                 st.management_section,
                 st.tokens(),
                 st.active_connection_id,
@@ -439,9 +433,6 @@ impl Render for ManagementDrawerView {
             )
         };
         self.invalidate_connection_scoped_panels(active_conn_id);
-        if !open {
-            return div().into_any_element();
-        }
 
         let active_entry = nav_entry_for_section(section);
         let merged_sub_tabs = active_entry
@@ -450,35 +441,35 @@ impl Render for ManagementDrawerView {
 
         let has_active_conn = active_conn_name.is_some();
 
-        // Left 4-group navigation rail (exact 168px matching original CSS)
+        // Precision 172px left navigation rail (Zed × Winc monochrome hierarchy)
         let left_rail = div()
             .id("mgmt-nav-rail")
-            .w(px(168.0))
+            .w(px(172.0))
             .h_full()
             .flex_shrink_0()
             .bg(ThemeTokens::color(tokens.surface_subtle))
             .border_r_1()
-            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .border_color(ThemeTokens::color(tokens.border))
             .min_h_0()
             .overflow_y_scrollbar()
-            .p(px(12.0))
+            .py(px(8.0))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(14.0))
+                    .gap(px(10.0))
                     .children(MANAGEMENT_NAV_GROUPS.iter().map(|group| {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(3.0))
+                            .gap(px(1.0))
                             .child(
                                 div()
-                                    .px(px(10.0))
-                                    .py(px(2.0))
+                                    .px(px(12.0))
+                                    .py(px(3.0))
                                     .text_size(px(FONT_XS))
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .text_color(ThemeTokens::color(tokens.text_muted))
                                     .child(group.label),
                             )
                             .children(group.entries.iter().map(|entry| {
@@ -500,23 +491,29 @@ impl Render for ManagementDrawerView {
                                 };
                                 let mut row = div()
                                     .id(entry.id)
-                                    .px(px(10.0))
-                                    .py(px(8.0))
-                                    .rounded(ThemeTokens::radius_md())
+                                    .relative()
+                                    .h(px(28.0))
+                                    .px(px(12.0))
                                     .bg(if is_active {
-                                        ThemeTokens::color(tokens.primary_soft)
+                                        ThemeTokens::color(tokens.surface_active)
                                     } else {
-                                        ThemeTokens::color(tokens.surface_subtle)
+                                        ThemeTokens::color_alpha(0x000000, 0.0)
                                     })
                                     .flex()
                                     .items_center()
                                     .gap(px(8.0));
                                 if disabled {
-                                    row = row.opacity(0.55).cursor_default();
+                                    row = row.opacity(0.45).cursor_default();
                                 } else {
                                     row = row
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_hover)))
+                                        .hover(|s| {
+                                            if is_active {
+                                                s
+                                            } else {
+                                                s.bg(ThemeTokens::color(tokens.surface_hover))
+                                            }
+                                        })
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, _, _, cx| {
@@ -524,9 +521,20 @@ impl Render for ManagementDrawerView {
                                             }),
                                         );
                                 }
+                                if is_active {
+                                    row = row.child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .top(px(4.0))
+                                            .bottom(px(4.0))
+                                            .w(px(2.0))
+                                            .bg(ThemeTokens::color(tokens.primary)),
+                                    );
+                                }
                                 row.child(
                                     Icon::new(entry.icon)
-                                        .size(px(14.0))
+                                        .size(px(13.5))
                                         .text_color(ThemeTokens::color(if is_active {
                                             tokens.primary
                                         } else {
@@ -539,14 +547,14 @@ impl Render for ManagementDrawerView {
                                         .truncate()
                                         .text_size(px(FONT_SM))
                                         .font_weight(if is_active {
-                                            gpui_kit::FontWeight::SEMIBOLD
+                                            gpui_kit::FontWeight::MEDIUM
                                         } else {
                                             gpui_kit::FontWeight::NORMAL
                                         })
                                         .text_color(ThemeTokens::color(if is_active {
-                                            tokens.primary
-                                        } else {
                                             tokens.text
+                                        } else {
+                                            tokens.text_secondary
                                         }))
                                         .child(entry.label),
                                 )
@@ -554,70 +562,61 @@ impl Render for ManagementDrawerView {
                     })),
             );
 
-        // Compact left-aligned Segmented pill sub-tabs when entry groups multiple sections
+        // Flat precision inline sub-tabs when entry groups multiple sections
         let sub_tabs_bar = merged_sub_tabs.map(|secs| {
             div()
-                .flex_shrink_0()
-                .mb(px(12.0))
                 .flex()
                 .items_center()
-                .child(
-                    div()
+                .h_full()
+                .gap(px(2.0))
+                .children(secs.iter().enumerate().map(|(i, &sec)| {
+                    let is_active = sec == section;
+                    let disabled =
+                        section_requires_active_connection(sec) && !has_active_conn;
+                    let mut item = div()
+                        .id(("mgmt-seg", i))
+                        .relative()
+                        .h_full()
+                        .px(px(10.0))
                         .flex()
                         .items_center()
-                        .gap(px(2.0))
-                        .p(px(3.0))
-                        .rounded(ThemeTokens::radius_md())
-                        .bg(ThemeTokens::color(tokens.surface))
-                        .border_1()
-                        .border_color(ThemeTokens::color(tokens.border_subtle))
-                        .children(secs.iter().enumerate().map(|(i, &sec)| {
-                            let is_active = sec == section;
-                            let disabled =
-                                section_requires_active_connection(sec) && !has_active_conn;
-                            let mut item = div()
-                                .id(("mgmt-seg", i))
-                                .px(px(10.0))
-                                .py(px(4.0))
-                                .rounded(ThemeTokens::radius_sm())
-                                .text_size(px(FONT_SM))
-                                .font_weight(if is_active {
-                                    gpui_kit::FontWeight::SEMIBOLD
-                                } else {
-                                    gpui_kit::FontWeight::NORMAL
-                                })
-                                .bg(if is_active {
-                                    ThemeTokens::color(tokens.primary_soft)
-                                } else {
-                                    ThemeTokens::color(tokens.surface)
-                                })
-                                .text_color(ThemeTokens::color(if is_active {
-                                    tokens.primary
-                                } else {
-                                    tokens.text_secondary
-                                }));
-                            if disabled {
-                                item = item.opacity(0.55).cursor_default();
-                            } else {
-                                item = item
-                                    .cursor_pointer()
-                                    .hover(|s| {
-                                        if is_active {
-                                            s
-                                        } else {
-                                            s.bg(ThemeTokens::color(tokens.surface_hover))
-                                        }
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.select_section(sec, cx);
-                                        }),
-                                    );
-                            }
-                            item.child(section_label(sec))
-                        })),
-                )
+                        .text_size(px(FONT_SM))
+                        .font_weight(if is_active {
+                            gpui_kit::FontWeight::MEDIUM
+                        } else {
+                            gpui_kit::FontWeight::NORMAL
+                        })
+                        .text_color(ThemeTokens::color(if is_active {
+                            tokens.text
+                        } else {
+                            tokens.text_secondary
+                        }));
+                    if disabled {
+                        item = item.opacity(0.45).cursor_default();
+                    } else {
+                        item = item
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(ThemeTokens::color(tokens.text)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.select_section(sec, cx);
+                                }),
+                            );
+                    }
+                    if is_active {
+                        item = item.child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(2.0))
+                                .bg(ThemeTokens::color(tokens.primary)),
+                        );
+                    }
+                    item.child(section_label(sec))
+                }))
         });
 
         let needs_conn = section_requires_active_connection(section) && !has_active_conn;
@@ -649,114 +648,82 @@ impl Render for ManagementDrawerView {
             self.render_active_panel(section, window, cx)
         };
 
-        div()
-            .id("mgmt-drawer-backdrop")
-            .absolute()
-            .inset_0()
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
-                let has_higher_modal = {
-                    let s = this.app_state.read(cx);
-                    s.pending_confirmation.is_some()
-                        || s.command_palette_open
-                        || s.object_search_open
-                        || s.error_center_open
-                };
-                if has_higher_modal {
-                    cx.propagate();
-                } else {
-                    this.close(cx);
-                }
-            }))
-            .bg(ThemeTokens::color_alpha(0x000000, 0.42))
+        let section_bar = div()
+            .w_full()
+            .h(px(34.0))
+            .flex_shrink_0()
+            .px(px(14.0))
+            .bg(ThemeTokens::color(tokens.surface_subtle))
+            .border_b_1()
+            .border_color(ThemeTokens::color(tokens.border))
             .flex()
-            .justify_end()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.close(cx)),
-            )
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
             .child(
                 div()
-                    .id("mgmt-drawer-panel")
-                    .w(px(DRAWER_WORKSPACE_WIDTH))
-                    .max_w_full()
                     .h_full()
-                    .overflow_hidden()
-                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                    .border_l_1()
-                    .border_color(ThemeTokens::color(tokens.border))
-                    .shadow_lg()
                     .flex()
-                    .flex_col()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    // Drawer header (clean "管理" title matching ZQL)
+                    .items_center()
+                    .gap(px(12.0))
                     .child(
                         div()
-                            .flex_shrink_0()
-                            .px(px(16.0))
-                            .py(px(11.0))
-                            .bg(ThemeTokens::color(tokens.surface))
-                            .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
                             .flex()
                             .items_center()
-                            .justify_between()
+                            .gap(px(6.0))
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        Icon::new(IconName::Settings)
-                                            .size(px(16.0))
-                                            .text_color(ThemeTokens::color(tokens.primary)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_LG))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child("管理"),
-                                    ),
+                                Icon::new(active_entry.map_or(IconName::Settings, |e| e.icon))
+                                    .size(px(13.5))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary)),
                             )
                             .child(
-                                Button::new("mgmt-drawer-close")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(ComponentIconName::Close)
-                                    .tooltip("关闭管理抽屉 (Esc)")
-                                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                                div()
+                                    .text_size(px(FONT_MD))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(ThemeTokens::color(tokens.text))
+                                    .child(section_label(section)),
                             ),
                     )
-                    // Main split: left 168px 4-group nav rail | right surface_subtle content area
+                    .when_some(sub_tabs_bar, |d, bar| d.child(bar)),
+            )
+            .when_some(active_conn_name, |d, cname| {
+                d.child(
+                    div()
+                        .text_size(px(FONT_XS))
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .child(format!("当前连接: {cname}")),
+                )
+            });
+
+        div()
+            .id("mgmt-workspace-root")
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .track_focus(&self.focus_handle)
+            .bg(ThemeTokens::color(tokens.surface))
+            .flex()
+            .flex_row()
+            .child(left_rail)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(section_bar)
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
                             .overflow_hidden()
-                            .flex()
-                            .child(left_rail)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .min_h_0()
-                                    .overflow_hidden()
-                                    .h_full()
-                                    .p(px(14.0))
-                                    .flex()
-                                    .flex_col()
-                                    .when_some(sub_tabs_bar, |d, bar| d.child(bar))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .min_h_0()
-                                            .overflow_hidden()
-                                            .child(panel_body),
-                                    ),
-                            ),
+                            .p(px(14.0))
+                            .child(panel_body),
                     ),
             )
             .into_any_element()

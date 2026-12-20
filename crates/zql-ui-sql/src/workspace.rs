@@ -1058,7 +1058,7 @@ impl Render for SqlWorkspaceView {
         let viewport_w: f32 = viewport.width.into();
         let viewport_h: f32 = viewport.height.into();
         let is_wide = viewport_w >= WIDE_DOCK_BREAKPOINT;
-        let inline_toolbar_h = if is_wide { 0.0 } else { 42.0 };
+        let inline_toolbar_h = if is_wide { 0.0 } else { 34.0 };
         let top_chrome_h = HEADER_HEIGHT + TAB_STRIP_HEIGHT + inline_toolbar_h;
         let available_h = (viewport_h - top_chrome_h - STATUS_BAR_HEIGHT).max(240.0);
         let editor_px = (available_h * self.editor_split_ratio)
@@ -1204,16 +1204,16 @@ impl Render for SqlWorkspaceView {
 
             div()
                 .w_full()
-                .h(px(42.0))
+                .h(px(34.0))
                 .flex_shrink_0()
-                .px(px(10.0))
+                .px(px(8.0))
                 .bg(ThemeTokens::color(tokens.surface_subtle))
                 .border_b_1()
                 .border_color(ThemeTokens::color(tokens.border))
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(6.0))
                 .overflow_hidden()
                 .child(left)
                 .child(right)
@@ -1245,7 +1245,7 @@ impl Render for SqlWorkspaceView {
                     .child(
                         div()
                             .w_full()
-                            .h(px(36.0))
+                            .h(px(28.0))
                             .flex_shrink_0()
                             .px(px(10.0))
                             .bg(ThemeTokens::color(tokens.surface_subtle))

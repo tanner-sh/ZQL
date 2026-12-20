@@ -1,8 +1,8 @@
 use crate::{
-    primitives::PanelEmpty,
+    primitives::{PanelEmpty, kbd_chip},
     shortcuts::CloseModal,
     state::{AppState, CatalogObjectItem, DocumentTab, DocumentTabId, WorkbenchEvent},
-    theme::{FONT_MD, FONT_SM, FONT_XS, MODAL_FORM_WIDTH, ThemeTokens},
+    theme::{FONT_SM, FONT_XS, MODAL_FORM_WIDTH, ThemeTokens},
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyDownEvent,
@@ -11,10 +11,9 @@ use gpui_kit::{
     assets::IconName,
     prelude::FluentBuilder as _,
     component::{
-        Icon, IconName as ComponentIconName, Sizable as _,
+        Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
-        kbd::Kbd,
         scroll::ScrollableElement as _,
     },
     div, px,
@@ -252,15 +251,16 @@ impl Render for CommandPaletteModal {
         let list_view = if scored.is_empty() {
             PanelEmpty::render(IconName::Search, "未找到匹配命令", None, &tokens).into_any_element()
         } else {
-            let mut body = div().flex().flex_col().gap(px(8.0)).p(px(6.0));
+            let mut body = div().flex().flex_col().gap(px(2.0)).py(px(4.0));
             for grp in groups {
                 body = body.child(
                     div()
-                        .px(px(8.0))
-                        .pt(px(4.0))
+                        .px(px(12.0))
+                        .pt(px(6.0))
+                        .pb(px(2.0))
                         .text_size(px(FONT_XS))
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .text_color(ThemeTokens::color(tokens.text_muted))
                         .child(grp.section),
                 );
                 for sc in grp.commands {
@@ -273,13 +273,13 @@ impl Render for CommandPaletteModal {
 
                     let mut row = div()
                         .id(SharedString::from(format!("palette-cmd-{}", cmd.id)))
-                        .px(px(10.0))
-                        .py(px(7.0))
-                        .rounded(ThemeTokens::radius_md())
+                        .relative()
+                        .h(px(30.0))
+                        .px(px(12.0))
                         .bg(if is_sel && !disabled {
-                            ThemeTokens::color(tokens.primary_soft)
+                            ThemeTokens::color(tokens.surface_active)
                         } else {
-                            ThemeTokens::color(tokens.surface_raised)
+                            ThemeTokens::color_alpha(0x000000, 0.0)
                         })
                         .flex()
                         .items_center()
@@ -304,7 +304,7 @@ impl Render for CommandPaletteModal {
                                     div()
                                         .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(if disabled {
-                                            tokens.text_secondary
+                                            tokens.text_muted
                                         } else {
                                             tokens.text
                                         }))
@@ -312,15 +312,27 @@ impl Render for CommandPaletteModal {
                                 )
                                 .children(is_recent.then(|| {
                                     div()
-                                        .px(px(5.0))
+                                        .px(px(4.0))
                                         .py(px(1.0))
-                                        .rounded(px(3.0))
+                                        .rounded(ThemeTokens::radius_xs())
                                         .bg(ThemeTokens::color(tokens.surface_subtle))
                                         .text_size(px(FONT_XS))
-                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .text_color(ThemeTokens::color(tokens.text_muted))
                                         .child("最近")
                                 })),
                         );
+
+                    if is_sel && !disabled {
+                        row = row.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top(px(3.0))
+                                .bottom(px(3.0))
+                                .w(px(2.0))
+                                .bg(ThemeTokens::color(tokens.primary)),
+                        );
+                    }
 
                     if let Some(reason) = cmd.disabled_reason {
                         row = row.child(
@@ -330,7 +342,7 @@ impl Render for CommandPaletteModal {
                                 .child(reason),
                         );
                     } else if let Some(hint) = cmd.hint {
-                        row = row.child(Kbd::label(hint));
+                        row = row.child(kbd_chip(hint, &tokens));
                     }
                     body = body.child(row);
                 }
@@ -339,7 +351,6 @@ impl Render for CommandPaletteModal {
                 .id("cmd-palette-scroll")
                 .flex_1()
                 .min_h_0()
-                .max_h(px(360.0))
                 .overflow_y_scrollbar()
                 .child(body)
                 .into_any_element()
@@ -350,10 +361,10 @@ impl Render for CommandPaletteModal {
             .absolute()
             .inset_0()
             .on_action(cx.listener(|this, _: &CloseModal, _, cx| this.close(cx)))
-            .bg(ThemeTokens::color_alpha(0x000000, 0.40))
+            .bg(ThemeTokens::color_alpha(0x000000, 0.36))
             .flex()
             .justify_center()
-            .pt(px(80.0))
+            .pt(px(64.0))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.close(cx)),
@@ -381,42 +392,40 @@ impl Render for CommandPaletteModal {
                 div()
                     .id("cmd-palette-card")
                     .w(px(MODAL_FORM_WIDTH.min(580.0)))
-                    .h(px(450.0))
+                    .h(px(430.0))
                     .rounded(ThemeTokens::radius_lg())
                     .bg(ThemeTokens::color(tokens.surface_raised))
                     .border_1()
                     .border_color(ThemeTokens::color(tokens.border))
                     .shadow_lg()
-                    .p(px(12.0))
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .border_b_1()
+                            .border_color(ThemeTokens::color(tokens.border))
                             .flex()
                             .items_center()
                             .gap(px(8.0))
                             .child(
                                 div().flex_1().child(
                                     Input::new(&self.query_input)
+                                        .small()
                                         .prefix(
                                             Icon::new(IconName::Search)
-                                                .size(px(14.0))
+                                                .size(px(13.0))
                                                 .text_color(ThemeTokens::color(
-                                                    tokens.text_secondary,
+                                                    tokens.text_muted,
                                                 )),
                                         )
                                         .cleanable(true),
                                 ),
                             )
-                            .child(
-                                Button::new("cmd-palette-close")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(ComponentIconName::Close)
-                                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-                            ),
+                            .child(kbd_chip("ESC", &tokens)),
                     )
                     .child(list_view),
             )
@@ -600,29 +609,27 @@ impl Render for ObjectSearchModal {
                 .id("obj-search-scroll")
                 .flex_1()
                 .min_h_0()
-                .max_h(px(360.0))
                 .overflow_y_scrollbar()
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
-                        .p(px(4.0))
+                        .py(px(4.0))
                         .children(items.iter().enumerate().map(|(ix, item)| {
                             let is_sel = ix == self.selected_idx;
                             let it_open = item.clone();
                             let it_struct = item.clone();
                             let hover_bg = ThemeTokens::color(tokens.surface_hover);
 
-                            div()
+                            let mut row = div()
                                 .id(("obj-search-row", ix))
-                                .px(px(10.0))
-                                .py(px(7.0))
-                                .rounded(ThemeTokens::radius_md())
+                                .relative()
+                                .h(px(30.0))
+                                .px(px(12.0))
                                 .bg(if is_sel {
-                                    ThemeTokens::color(tokens.primary_soft)
+                                    ThemeTokens::color(tokens.surface_active)
                                 } else {
-                                    ThemeTokens::color(tokens.surface_raised)
+                                    ThemeTokens::color_alpha(0x000000, 0.0)
                                 })
                                 .flex()
                                 .items_center()
@@ -644,10 +651,12 @@ impl Render for ObjectSearchModal {
                                         .min_w_0()
                                         .child(
                                             div()
-                                                .px(px(5.0))
+                                                .px(px(4.5))
                                                 .py(px(1.0))
-                                                .rounded(px(3.0))
+                                                .rounded(ThemeTokens::radius_xs())
                                                 .bg(ThemeTokens::color(tokens.surface_subtle))
+                                                .border_1()
+                                                .border_color(ThemeTokens::color(tokens.border))
                                                 .text_size(px(FONT_XS))
                                                 .text_color(ThemeTokens::color(
                                                     tokens.text_secondary,
@@ -656,7 +665,7 @@ impl Render for ObjectSearchModal {
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(FONT_MD))
+                                                .text_size(px(FONT_SM))
                                                 .text_color(ThemeTokens::color(tokens.text))
                                                 .truncate()
                                                 .child(item.name.clone()),
@@ -665,7 +674,7 @@ impl Render for ObjectSearchModal {
                                             div()
                                                 .text_size(px(FONT_XS))
                                                 .text_color(ThemeTokens::color(
-                                                    tokens.text_secondary,
+                                                    tokens.text_muted,
                                                 ))
                                                 .truncate()
                                                 .child(c)
@@ -680,7 +689,19 @@ impl Render for ObjectSearchModal {
                                             cx.stop_propagation();
                                             this.open_item(&it_struct, true, cx);
                                         })),
-                                )
+                                );
+                            if is_sel {
+                                row = row.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top(px(3.0))
+                                        .bottom(px(3.0))
+                                        .w(px(2.0))
+                                        .bg(ThemeTokens::color(tokens.primary)),
+                                );
+                            }
+                            row
                         })),
                 )
                 .into_any_element()
@@ -691,10 +712,10 @@ impl Render for ObjectSearchModal {
             .absolute()
             .inset_0()
             .on_action(cx.listener(|this, _: &CloseModal, _, cx| this.close(cx)))
-            .bg(ThemeTokens::color_alpha(0x000000, 0.40))
+            .bg(ThemeTokens::color_alpha(0x000000, 0.36))
             .flex()
             .justify_center()
-            .pt(px(80.0))
+            .pt(px(64.0))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.close(cx)),
@@ -725,42 +746,40 @@ impl Render for ObjectSearchModal {
                 div()
                     .id("obj-search-card")
                     .w(px(MODAL_FORM_WIDTH.min(580.0)))
-                    .h(px(450.0))
+                    .h(px(430.0))
                     .rounded(ThemeTokens::radius_lg())
                     .bg(ThemeTokens::color(tokens.surface_raised))
                     .border_1()
                     .border_color(ThemeTokens::color(tokens.border))
                     .shadow_lg()
-                    .p(px(12.0))
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .border_b_1()
+                            .border_color(ThemeTokens::color(tokens.border))
                             .flex()
                             .items_center()
                             .gap(px(8.0))
                             .child(
                                 div().flex_1().child(
                                     Input::new(&self.query_input)
+                                        .small()
                                         .prefix(
                                             Icon::new(IconName::Search)
-                                                .size(px(14.0))
+                                                .size(px(13.0))
                                                 .text_color(ThemeTokens::color(
-                                                    tokens.text_secondary,
+                                                    tokens.text_muted,
                                                 )),
                                         )
                                         .cleanable(true),
                                 ),
                             )
-                            .child(
-                                Button::new("obj-search-close")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(ComponentIconName::Close)
-                                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-                            ),
+                            .child(kbd_chip("ESC", &tokens)),
                     )
                     .child(list_body),
             )

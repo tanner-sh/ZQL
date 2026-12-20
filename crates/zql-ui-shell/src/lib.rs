@@ -3,6 +3,7 @@
 //! `DocumentTabStripView`, `ResourceExplorerView`, `WorkspaceStatusBarView`,
 //! `CommandPaletteModal`, `ObjectSearchModal`, and global keybindings.
 
+pub mod activity_rail;
 pub mod brand;
 pub mod explorer;
 pub mod header;
@@ -15,6 +16,7 @@ pub mod status_bar;
 pub mod tab_strip;
 pub mod theme;
 
+pub use activity_rail::ActivityRailView;
 pub use brand::{ZQL_BRAND_GLYPH_SVG, ZQL_BRAND_MARK_PNG, zql_brand_glyph, zql_brand_icon};
 pub use explorer::{ExplorerFilterTab, ExplorerObjectKind, ResourceExplorerView};
 pub use gpui_kit;
@@ -25,20 +27,22 @@ pub use modals::{ErrorCenterModal, TypedConfirmationModal};
 pub use palettes::{CommandPaletteModal, ObjectSearchModal, default_workbench_commands};
 pub use primitives::{
     ErrorBanner, PaneResizer, PanelEmpty, PanelLoading, SectionHeader, db_type_badge, env_badge,
-    pill_badge, readonly_badge, status_dot,
+    hairline_v, kbd_chip, pill_badge, readonly_badge, status_dot,
 };
 pub use shortcuts::register_keybindings;
 pub use state::{
     ActiveOperations, AppState, BackgroundTaskSummary, CatalogObjectItem, ConfirmationPrompt,
     ConfirmationResult, DocumentTab, DocumentTabId, ErrorLogEntry, HeaderDockAction,
-    HeaderDockState, PendingConfirmation, SchemaCatalog, WorkbenchEvent,
+    HeaderDockState, LeftDockMode, PendingConfirmation, SchemaCatalog, WorkbenchEvent,
+    management_tab_title,
 };
 pub use status_bar::WorkspaceStatusBarView;
 pub use tab_strip::DocumentTabStripView;
 pub use theme::{
-    DRAWER_BROWSE_WIDTH, DRAWER_FORM_WIDTH, DRAWER_WORKSPACE_WIDTH, FONT_LG, FONT_MD, FONT_SM,
-    FONT_XL, FONT_XS, HEADER_HEIGHT, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, STATUS_BAR_HEIGHT,
-    TAB_STRIP_HEIGHT, ThemeMode, ThemeTokens, WIDE_DOCK_BREAKPOINT, sync_gpui_theme,
+    ACTIVITY_RAIL_WIDTH, BREADCRUMB_HEIGHT, DRAWER_BROWSE_WIDTH, DRAWER_FORM_WIDTH,
+    DRAWER_WORKSPACE_WIDTH, FONT_LG, FONT_MD, FONT_SM, FONT_XL, FONT_XS, HEADER_HEIGHT,
+    MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, STATUS_BAR_HEIGHT, TAB_STRIP_HEIGHT, ThemeMode,
+    ThemeTokens, WIDE_DOCK_BREAKPOINT, sync_gpui_theme,
 };
 
 #[cfg(test)]
@@ -69,26 +73,27 @@ mod tests {
     }
 
     #[test]
-    fn theme_tokens_match_original_spec_exact_hex_and_8_slot_palette() {
+    fn theme_tokens_match_precision_monochrome_and_8_slot_palette() {
         let light = ThemeTokens::light();
-        assert_eq!(light.app_bg, 0xeef2f7);
+        assert_eq!(light.app_bg, 0xf3f4f6);
         assert_eq!(light.surface, 0xffffff);
-        assert_eq!(light.primary, 0x2769d3);
-        assert_eq!(light.danger, 0xd73a49);
+        assert_eq!(light.primary, 0x2563eb);
+        assert_eq!(light.danger, 0xdc2626);
         assert_eq!(
             light.chart_series,
             [0x2a78d6, 0xeb6834, 0x1baf7a, 0xeda100, 0xe87ba4, 0x008300, 0x4a3aa7, 0xe34948]
         );
 
         let dark = ThemeTokens::dark();
-        assert_eq!(dark.app_bg, 0x0b0f15);
-        assert_eq!(dark.surface, 0x111720);
-        assert_eq!(dark.primary, 0x69a1ff);
-        assert_eq!(dark.danger, 0xff6b77);
+        assert_eq!(dark.app_bg, 0x0f1114);
+        assert_eq!(dark.surface, 0x14161a);
+        assert_eq!(dark.primary, 0x5b9bf8);
+        assert_eq!(dark.danger, 0xe85d68);
         assert_eq!(
             dark.chart_series,
             [0x3987e5, 0xd95926, 0x199e70, 0xc98500, 0xd55181, 0x008300, 0x9085e9, 0xe66767]
         );
+        assert_eq!(ThemeMode::default(), ThemeMode::Dark);
         assert_eq!(ThemeMode::Light.toggle(), ThemeMode::Dark);
         assert_eq!(ThemeMode::Dark.toggle(), ThemeMode::Light);
     }
@@ -406,5 +411,41 @@ mod tests {
         assert!(!fn_caps.can_open_data);
         assert!(!fn_caps.can_open_table_design);
         assert!(!fn_caps.can_manage_table);
+    }
+
+    #[test]
+    fn management_tab_survives_connection_reconcile_and_does_not_trigger_multi_conn() {
+        let mut state = AppState::new(None);
+        state.active_connection_id = Some(1);
+        state.tabs.push(DocumentTab {
+            id: DocumentTabId::Sql("s1".into()),
+            title: "SQL 1".into(),
+            connection_id: 1,
+            execution_schema: None,
+            dirty: false,
+            initial_sql: None,
+        });
+        state.tabs.push(DocumentTab {
+            id: DocumentTabId::Management,
+            title: management_tab_title(zql_core::ManagementSection::Connections),
+            connection_id: 0,
+            execution_schema: None,
+            dirty: false,
+            initial_sql: None,
+        });
+        state.active_tab_id = Some(DocumentTabId::Management);
+        assert!(!state.has_multiple_tab_connections());
+
+        // Reconciling connections must never drop the non-connection-scoped Management tab.
+        let _ = state.apply_set_connections(vec![sample_profile(1, "dev-db", Environment::Dev)]);
+        assert!(state.tabs.iter().any(|t| t.id == DocumentTabId::Management));
+        assert_eq!(state.active_connection_id, Some(1));
+
+        // Closing Management tab restores SQL tab and clears management_open.
+        state.management_open = true;
+        let _ = state.apply_close_tab(&DocumentTabId::Management);
+        assert!(!state.management_open);
+        assert_eq!(state.active_tab_id, Some(DocumentTabId::Sql("s1".into())));
+        assert_eq!(state.active_connection_id, Some(1));
     }
 }

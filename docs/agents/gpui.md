@@ -10,23 +10,23 @@
 
 | 维度 | ZQL 统一约束与检查点 |
 | --- | --- |
-| 表面层级 | 应用底色 `app_bg`；主工作区 `surface`；侧栏、状态栏、管理抽屉底色与分页底条用 `surface_subtle`；顶栏与浮层用 `surface_raised`；悬浮态 `surface_hover` |
-| 边框与分隔 | 主分隔 `border`，轻量分隔 `border_subtle`；侧栏与主工作区之间由 `PaneResizer` 承担唯一分隔线，禁止双边框叠画 |
-| 壳层尺寸 | 顶栏 `HEADER_HEIGHT = 48px`、标签栏 `TAB_STRIP_HEIGHT = 36px`、状态栏 `STATUS_BAR_HEIGHT = 28px`、宽屏停靠断点 `WIDE_DOCK_BREAKPOINT = 1200px` |
-| 抽屉与弹窗宽度 | 表单抽屉 `480px`、浏览抽屉 `720px`、管理抽屉 `1100px`（左侧导航栏 `168px`）；标准弹窗 `640px`、宽弹窗 `880px` |
-| 字号层级 | `FONT_XS = 11` / `FONT_SM = 12` / `FONT_MD = 13`（正文基线）/ `FONT_LG = 14` / `FONT_XL = 17`；保障中文字体清晰可读 |
-| 强调色与状态色 | 主强调 `primary` / `primary_soft`；语义色 `success` / `warning` / `danger`；图表严格沿用 `chart_series` 8 色色盲友好顺序，不得重排 |
-| 宽屏停靠规则 | 视口 `>= 1200px` 时，SQL、表数据、对象详情、可编程对象与 ER 图工作区将主操作同步到 `AppState::header_dock` 并**隐藏行内重复工具栏**；`< 1200px` 时回退显示单行行内工具栏 |
-| 按钮与危险操作 | 一组操作至多一个 `.primary()`；破坏性操作使用 `.danger()`，并在提交生产/无 `WHERE` 变更时走 `TypedConfirmationModal` |
+| 表面层级 | 外壳（标题栏、图标轨、标签底槽、全宽状态栏）`app_bg`；主画布 `surface`；侧栏/子栏/表头 `surface_subtle`；浮层/命令面板 `surface_raised`；中性悬浮 `surface_hover`；中性选中 `surface_active` |
+| 边框与分隔 | 主分隔 `border`，网格内线 `border_subtle`；`PaneResizer` 采用 `1px` 视觉发丝线 + `5px` 透明命中热区（hover 高亮 `2px` `primary`），禁止粗实色条与双边框叠画 |
+| 壳层尺寸 | 一体化透明标题栏 `HEADER_HEIGHT = 38px`、平切标签栏 `TAB_STRIP_HEIGHT = 32px`、全宽状态栏 `STATUS_BAR_HEIGHT = 24px`、左侧图标轨 `ACTIVITY_RAIL_WIDTH = 36px`、SQL 面包屑 `BREADCRUMB_HEIGHT = 26px`、宽屏停靠断点 `WIDE_DOCK_BREAKPOINT = 1200px` |
+| 圆角与弹层宽度 | 4 档精密圆角：`radius_xs = 2px` / `radius_sm = 3px` / `radius_md = 4px` / `radius_lg = 6px`（面板分割 `0px`）；表单抽屉 `460px`、浏览抽屉 `680px`、标准弹窗 `600px`、宽弹窗 `860px` |
+| 字号层级 | `FONT_XS = 11` / `FONT_SM = 12` / `FONT_MD = 13`（正文基线）/ `FONT_LG = 14` / `FONT_XL = 16`；保障中文字体清晰可读 |
+| 强调色与状态色 | 默认 `ThemeMode::Dark`（炭黑精密）+ `Light`（冷白工程纸）；主强调 `primary`；语义色 `success` / `warning` / `danger`；`text_muted` 用于 `NULL`/行号/弱提示；图表严格沿用 `chart_series` 8 色色盲友好顺序，不得重排 |
+| 宽屏停靠规则 | 视口 `>= 1200px` 时，SQL、表数据、对象详情、可编程对象与 ER 图工作区将主操作同步到 `AppState::header_dock` 并**隐藏行内重复工具栏**；`< 1200px` 时回退显示 `34px` 单行行内工具栏 |
+| 按钮与危险操作 | 一组操作至多一个 `.primary()`；破坏性操作使用 `.danger()`，并在提交生产/无 `WHERE` 变更时走带 `3px` 顶部危险警示带的 `TypedConfirmationModal` |
 
 ### 关键场景参照
 
 | 改动对象 | 现有参照 | 可观察验收条件 |
 | --- | --- | --- |
-| 顶栏与连接切换 | `crates/zql-ui-shell/src/header.rs` | 4 栏布局，中间 `HeaderDock` 居中且支持溢出收敛；连接切换器带边框与 `surface_subtle` 底色；Schema 选择器仅在 SQL 标签页显示 |
-| 资源管理器 | `crates/zql-ui-shell/src/explorer.rs` | `surface_subtle` 底色、顶部 `52px` 标题栏、3 行筛选区（Schema / 对象类型+搜索+新建 / 分段计数）、底部 `29px` 统计尾栏 |
-| 文档标签栏与状态栏 | `tab_strip.rs`、`status_bar.rs` | 活动标签用 `primary_soft` + 底部 `2px` `primary` 指示条；无溢出时隐藏 `<`/`>` 箭头；状态栏仅位于右侧工作区底部 |
-| 统一管理抽屉 | `crates/zql-ui-mgmt/src/drawer.rs` | `168px` 导航栏 + `surface_subtle` 内容底色；未选中连接时依赖连接的导航项置灰不可用；合并子项用紧凑左对齐分段条 |
+| 一体化顶栏与连接切换 | `crates/zql-ui-shell/src/header.rs` | `38px` `TitleBar`（macOS 红绿灯直嵌左侧）；左侧为侧栏开关 + 路径式 `连接 [PROD] / Schema` 选择器；中间 `HeaderDock` 居中收敛；右侧为 `⌘K` 触发芯片、后台任务、错误数与主题开关 |
+| 左侧图标轨与资源树 | `activity_rail.rs`、`explorer.rs` | `36px` `ActivityRailView` 切换对象树/连接速切与运维标签；对象树顶部为 `32px` Schema/操作栏 + 单行过滤，下方为可折叠多分组对象树（`24px` 高密度行，中性 `surface_active` + 左侧 `2px` 强调条） |
+| 平切标签栏与全宽状态栏 | `tab_strip.rs`、`status_bar.rs` | `32px` 平切标签（活动标签直连 `surface` 画布 + 顶部 `2px` 指示条，`PROD` 连接标签呈危险红）；`24px` 全宽底部状态栏，最左侧为高对比 `PROD`/`TEST`/`DEV` + `RO` 环境色块 |
+| 原生管理工作区标签 | `crates/zql-ui-mgmt/src/drawer.rs` | 以 `DocumentTabId::Management` 原生标签页承载（无黑幕遮罩）；左侧 `172px` 4 分组导航 + 右侧 `34px` 分区标题与下划线子标签 |
 
 ---
 

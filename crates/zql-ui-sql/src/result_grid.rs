@@ -337,8 +337,10 @@ impl TableDelegate for SqlResultTableDelegate {
         if col_ix == 0 {
             return div()
                 .w_full()
+                .pr(px(4.0))
+                .text_right()
                 .text_size(px(FONT_XS))
-                .text_color(ThemeTokens::color(self.tokens.text_secondary))
+                .text_color(ThemeTokens::color(self.tokens.text_muted))
                 .child(format!("{}", raw_row + 1))
                 .into_any_element();
         }
@@ -348,30 +350,25 @@ impl TableDelegate for SqlResultTableDelegate {
 
         if val.is_null() {
             div()
+                .w_full()
                 .flex()
                 .items_center()
                 .child(
                     div()
-                        .px(px(4.0))
-                        .py(px(1.0))
-                        .rounded(px(3.0))
-                        .bg(ThemeTokens::color(if is_edited {
-                            self.tokens.warning
-                        } else {
-                            self.tokens.surface_subtle
-                        }))
+                        .italic()
                         .text_size(px(FONT_XS))
                         .text_color(ThemeTokens::color(if is_edited {
-                            self.tokens.surface
+                            self.tokens.warning
                         } else {
-                            self.tokens.text_secondary
+                            self.tokens.text_muted
                         }))
                         .child("NULL"),
                 )
                 .into_any_element()
         } else {
+            let is_numeric = matches!(val, CellValue::Int(_) | CellValue::Float(_));
             let text = val.as_display_string();
-            div()
+            let mut el = div()
                 .w_full()
                 .truncate()
                 .text_size(px(FONT_SM))
@@ -379,9 +376,11 @@ impl TableDelegate for SqlResultTableDelegate {
                     self.tokens.warning
                 } else {
                     self.tokens.text
-                }))
-                .child(text)
-                .into_any_element()
+                }));
+            if is_numeric {
+                el = el.text_right();
+            }
+            el.child(text).into_any_element()
         }
     }
 
@@ -1237,15 +1236,15 @@ impl Render for ResultGridView {
                     }),
             );
 
-        // Top 34px result header bar
+        // Precision 28px flat underline result sub-bar (Zed × Winc style)
         let mut tab_row = div()
             .w_full()
-            .h(px(34.0))
+            .h(px(28.0))
             .flex_shrink_0()
             .px(px(10.0))
             .bg(ThemeTokens::color(tokens.surface_subtle))
             .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .border_color(ThemeTokens::color(tokens.border))
             .flex()
             .items_center()
             .justify_between()
@@ -1253,91 +1252,127 @@ impl Render for ResultGridView {
             .overflow_hidden();
 
         let mut left_tabs = div()
+            .h_full()
             .flex()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(2.0))
             .min_w_0()
             .overflow_hidden();
+
+        type SubTabClickFn =
+            Box<dyn Fn(&mut ResultGridView, &mut Window, &mut Context<ResultGridView>)>;
+        let make_sub_tab = |id: SharedString,
+                            label: String,
+                            active: bool,
+                            tokens: &ThemeTokens,
+                            on_click: SubTabClickFn,
+                            cx: &mut Context<ResultGridView>| {
+            let mut item = div()
+                .id(id)
+                .relative()
+                .h_full()
+                .px(px(8.0))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .text_size(px(FONT_XS))
+                .font_weight(if active {
+                    gpui_kit::FontWeight::MEDIUM
+                } else {
+                    gpui_kit::FontWeight::NORMAL
+                })
+                .text_color(ThemeTokens::color(if active {
+                    tokens.text
+                } else {
+                    tokens.text_secondary
+                }))
+                .hover(|s| s.text_color(ThemeTokens::color(tokens.text)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| on_click(this, window, cx)),
+                )
+                .child(label);
+            if active {
+                item = item.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(1.5))
+                        .bg(ThemeTokens::color(tokens.primary)),
+                );
+            }
+            item
+        };
 
         if is_empty_idle {
             left_tabs = left_tabs.child(
                 div()
-                    .text_size(px(FONT_SM))
+                    .text_size(px(FONT_XS))
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child("执行结果"),
+                    .text_color(ThemeTokens::color(tokens.text_muted))
+                    .child("结果"),
             );
         } else {
             for idx in 0..self.results.len() {
                 let active = self.sub_tab == ResultSubTab::Grid && self.active_result_idx == idx;
-                left_tabs = left_tabs.child(
-                    Button::new(SharedString::from(format!("res-tab-{idx}")))
-                        .ghost()
-                        .xsmall()
-                        .label(format!("结果 {}", idx + 1))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.active_result_idx = idx;
-                            this.sub_tab = ResultSubTab::Grid;
-                            this.editing_cell = None;
-                            this.sync_active_result_to_views(false, cx);
-                            cx.notify();
-                        }))
-                        .bg(if active {
-                            ThemeTokens::color(tokens.primary_soft)
-                        } else {
-                            ThemeTokens::color(tokens.surface_subtle)
-                        }),
-                );
+                let lbl = if self.results.len() == 1 {
+                    format!("结果 ({})", self.results[idx].rows.len())
+                } else {
+                    format!("结果 {} ({})", idx + 1, self.results[idx].rows.len())
+                };
+                left_tabs = left_tabs.child(make_sub_tab(
+                    SharedString::from(format!("res-tab-{idx}")),
+                    lbl,
+                    active,
+                    &tokens,
+                    Box::new(move |this, _, cx| {
+                        this.active_result_idx = idx;
+                        this.sub_tab = ResultSubTab::Grid;
+                        this.editing_cell = None;
+                        this.sync_active_result_to_views(false, cx);
+                        cx.notify();
+                    }),
+                    cx,
+                ));
             }
 
             left_tabs = left_tabs
-                .child(
-                    Button::new("res-sub-chart")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Layers)
-                        .label("图表")
-                        .bg(if self.sub_tab == ResultSubTab::Chart {
-                            ThemeTokens::color(tokens.primary_soft)
-                        } else {
-                            ThemeTokens::color(tokens.surface_subtle)
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sub_tab = ResultSubTab::Chart;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("res-sub-explain")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Zap)
-                        .label("执行计划")
-                        .bg(if self.sub_tab == ResultSubTab::Explain {
-                            ThemeTokens::color(tokens.primary_soft)
-                        } else {
-                            ThemeTokens::color(tokens.surface_subtle)
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sub_tab = ResultSubTab::Explain;
-                            cx.notify();
-                        })),
-                )
+                .child(make_sub_tab(
+                    SharedString::from("res-sub-chart"),
+                    "图表".to_string(),
+                    self.sub_tab == ResultSubTab::Chart,
+                    &tokens,
+                    Box::new(|this, _, cx| {
+                        this.sub_tab = ResultSubTab::Chart;
+                        cx.notify();
+                    }),
+                    cx,
+                ))
+                .child(make_sub_tab(
+                    SharedString::from("res-sub-explain"),
+                    "执行计划".to_string(),
+                    self.sub_tab == ResultSubTab::Explain,
+                    &tokens,
+                    Box::new(|this, _, cx| {
+                        this.sub_tab = ResultSubTab::Explain;
+                        cx.notify();
+                    }),
+                    cx,
+                ))
                 .children((!self.script_log.is_empty()).then(|| {
-                    Button::new("res-sub-log")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Terminal)
-                        .label(format!("执行日志 ({})", self.script_log.len()))
-                        .bg(if self.sub_tab == ResultSubTab::ScriptLog {
-                            ThemeTokens::color(tokens.primary_soft)
-                        } else {
-                            ThemeTokens::color(tokens.surface_subtle)
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
+                    make_sub_tab(
+                        SharedString::from("res-sub-log"),
+                        format!("日志 ({})", self.script_log.len()),
+                        self.sub_tab == ResultSubTab::ScriptLog,
+                        &tokens,
+                        Box::new(|this, _, cx| {
                             this.sub_tab = ResultSubTab::ScriptLog;
                             cx.notify();
-                        }))
+                        }),
+                        cx,
+                    )
                 }));
         }
 
@@ -1509,12 +1544,12 @@ impl Render for ResultGridView {
             Some(
                 div()
                     .w_full()
-                    .h(px(34.0))
+                    .h(px(26.0))
                     .flex_shrink_0()
                     .px(px(10.0))
                     .bg(ThemeTokens::color(tokens.surface_subtle))
                     .border_t_1()
-                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .border_color(ThemeTokens::color(tokens.border))
                     .flex()
                     .items_center()
                     .justify_between()

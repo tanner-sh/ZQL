@@ -1233,29 +1233,27 @@ impl TableDelegate for EditableTableDelegate {
             None
         };
 
-        let value_node = match &val {
+            let value_node = match &val {
             CellValue::Null => div()
-                .px(px(5.0))
-                .py(px(0.5))
-                .rounded(px(3.0))
-                .bg(ThemeTokens::color(tokens.surface_subtle))
                 .text_size(px(FONT_XS))
                 .italic()
-                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .text_color(ThemeTokens::color(tokens.text_muted))
                 .child("NULL")
                 .into_any_element(),
             CellValue::String(s) if s.is_empty() => div()
-                .px(px(5.0))
+                .px(px(4.0))
                 .py(px(0.5))
-                .rounded(px(3.0))
-                .bg(ThemeTokens::color_alpha(tokens.primary, 0.08))
+                .rounded(ThemeTokens::radius_xs())
+                .bg(ThemeTokens::color_alpha(tokens.primary, 0.10))
                 .text_size(px(FONT_XS))
                 .text_color(ThemeTokens::color(tokens.primary))
-                .child(if oracle_hint { "\"\" (Oracle=NULL)" } else { "\"\" (空串)" })
+                .child(if oracle_hint { "\"\" (Oracle=NULL)" } else { "\"\"" })
                 .into_any_element(),
             other => {
+                let is_numeric = matches!(other, CellValue::Int(_) | CellValue::Float(_));
                 let text = other.as_display_string();
                 let mut el = div()
+                    .w_full()
                     .truncate()
                     .text_size(px(FONT_SM))
                     .text_color(ThemeTokens::color(if is_deleted {
@@ -1263,6 +1261,9 @@ impl TableDelegate for EditableTableDelegate {
                     } else {
                         tokens.text
                     }));
+                if is_numeric {
+                    el = el.text_right();
+                }
                 if is_deleted {
                     el = el.line_through();
                 }

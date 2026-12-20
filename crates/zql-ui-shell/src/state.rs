@@ -11,6 +11,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 
+/// Active panel displayed inside the collapsible left dock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LeftDockMode {
+    #[default]
+    Explorer,
+    Connections,
+}
+
 /// Unique identifier for a flat multi-connection workbench document tab.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DocumentTabId {
@@ -37,6 +45,38 @@ pub enum DocumentTabId {
         connection_id: i64,
         schema: Option<String>,
     },
+    /// Native in-workbench management tab (replaces the heavy modal drawer).
+    Management,
+}
+
+impl DocumentTabId {
+    pub fn is_connection_scoped(&self) -> bool {
+        !matches!(self, Self::Management)
+    }
+}
+
+pub fn management_tab_title(section: ManagementSection) -> String {
+    let label = match section {
+        ManagementSection::Connections => "连接管理",
+        ManagementSection::Backups => "备份与恢复",
+        ManagementSection::Sessions => "活动会话",
+        ManagementSection::ServerInfo => "服务器信息",
+        ManagementSection::Pool => "连接池",
+        ManagementSection::SchemaDiff => "结构对比",
+        ManagementSection::SchemaSnapshots => "结构快照",
+        ManagementSection::DataDiff => "数据对比",
+        ManagementSection::SchemaExport => "Schema 导出",
+        ManagementSection::ScheduledExports => "定时导出",
+        ManagementSection::DataTransfer => "跨连接传输",
+        ManagementSection::DatabaseMigration => "异构迁移",
+        ManagementSection::TableRelations => "表关系",
+        ManagementSection::DataSearch => "数据检索",
+        ManagementSection::Mcp => "MCP Server",
+        ManagementSection::Audit => "审计日志",
+        ManagementSection::Users => "用户管理",
+        ManagementSection::Access => "访问与 PAT",
+    };
+    format!("管理 · {label}")
 }
 
 #[derive(Clone, Debug)]
@@ -292,6 +332,7 @@ pub struct AppState {
 
     pub explorer_collapsed: bool,
     pub explorer_width: f32,
+    pub left_dock_mode: LeftDockMode,
     pub explorer_schema: Option<String>,
     pub catalogs: HashMap<i64, SchemaCatalog>,
 
@@ -364,6 +405,7 @@ impl AppState {
             favorite_connection_ids,
             explorer_collapsed: prefs.explorer_collapsed,
             explorer_width: prefs.explorer_width.clamp(200.0, 480.0),
+            left_dock_mode: LeftDockMode::Explorer,
             explorer_schema: None,
             catalogs: HashMap::new(),
             favorite_objects: prefs.favorite_objects,
@@ -432,6 +474,9 @@ impl AppState {
     pub fn has_multiple_tab_connections(&self) -> bool {
         let mut seen: Option<i64> = None;
         for t in &self.tabs {
+            if !t.id.is_connection_scoped() {
+                continue;
+            }
             match seen {
                 None => seen = Some(t.connection_id),
                 Some(prev) if prev != t.connection_id => return true,
@@ -474,16 +519,17 @@ impl AppState {
         let removed_tabs: Vec<DocumentTabId> = self
             .tabs
             .iter()
-            .filter(|t| !valid_ids.contains(&t.connection_id))
+            .filter(|t| t.id.is_connection_scoped() && !valid_ids.contains(&t.connection_id))
             .map(|t| t.id.clone())
             .collect();
         if !removed_tabs.is_empty() {
             for tid in &removed_tabs {
                 self.saved_sql_baselines.remove(tid);
             }
-            self.tabs.retain(|t| valid_ids.contains(&t.connection_id));
+            self.tabs
+                .retain(|t| !t.id.is_connection_scoped() || valid_ids.contains(&t.connection_id));
             self.closed_tabs
-                .retain(|t| valid_ids.contains(&t.connection_id));
+                .retain(|t| !t.id.is_connection_scoped() || valid_ids.contains(&t.connection_id));
             let active_removed = self
                 .active_tab_id
                 .as_ref()
@@ -492,7 +538,9 @@ impl AppState {
             if active_removed {
                 if let Some(next) = self.tabs.first() {
                     self.active_tab_id = Some(next.id.clone());
-                    self.active_connection_id = Some(next.connection_id);
+                    if next.id.is_connection_scoped() {
+                        self.active_connection_id = Some(next.connection_id);
+                    }
                     next_activated = Some(next.id.clone());
                 } else {
                     self.active_tab_id = None;
@@ -603,6 +651,19 @@ impl AppState {
         cx.notify();
     }
 
+    /// Switch left dock mode; clicking the currently visible mode collapses the dock.
+    pub fn select_left_dock_mode(&mut self, mode: LeftDockMode, cx: &mut Context<Self>) {
+        if !self.explorer_collapsed && self.left_dock_mode == mode {
+            self.explorer_collapsed = true;
+        } else {
+            self.left_dock_mode = mode;
+            self.explorer_collapsed = false;
+        }
+        self.persist_preferences();
+        cx.emit(WorkbenchEvent::ToggleExplorer);
+        cx.notify();
+    }
+
     pub fn set_explorer_width(&mut self, width: f32, cx: &mut Context<Self>) {
         self.explorer_width = width.clamp(200.0, 480.0);
         self.persist_preferences();
@@ -621,7 +682,9 @@ impl AppState {
         if let Some(existing) = self.tabs.iter_mut().find(|t| t.id == tab.id) {
             existing.title = tab.title.clone();
             self.active_tab_id = Some(existing.id.clone());
-            self.active_connection_id = Some(existing.connection_id);
+            if existing.id.is_connection_scoped() {
+                self.active_connection_id = Some(existing.connection_id);
+            }
             cx.emit(WorkbenchEvent::ActivateTab(existing.id.clone()));
         } else {
             let id = tab.id.clone();
@@ -629,7 +692,9 @@ impl AppState {
                 self.saved_sql_baselines
                     .insert(id.clone(), tab.initial_sql.clone().unwrap_or_default());
             }
-            self.active_connection_id = Some(tab.connection_id);
+            if id.is_connection_scoped() {
+                self.active_connection_id = Some(tab.connection_id);
+            }
             self.tabs.push(tab.clone());
             self.active_tab_id = Some(id);
             self.persist_preferences();
@@ -664,7 +729,12 @@ impl AppState {
     pub fn activate_tab(&mut self, id: &DocumentTabId, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.iter().find(|t| &t.id == id) {
             self.active_tab_id = Some(tab.id.clone());
-            self.active_connection_id = Some(tab.connection_id);
+            if tab.id.is_connection_scoped() {
+                self.active_connection_id = Some(tab.connection_id);
+            } else {
+                self.header_dock = HeaderDockState::default();
+            }
+            self.management_open = matches!(tab.id, DocumentTabId::Management);
             self.persist_preferences();
             cx.emit(WorkbenchEvent::ActivateTab(tab.id.clone()));
             cx.notify();
@@ -684,8 +754,12 @@ impl AppState {
         };
         let removed = self.tabs.remove(pos);
         self.saved_sql_baselines.remove(id);
-        self.closed_tabs.insert(0, removed);
-        self.closed_tabs.truncate(20);
+        if matches!(removed.id, DocumentTabId::Management) {
+            self.management_open = false;
+        } else {
+            self.closed_tabs.insert(0, removed);
+            self.closed_tabs.truncate(20);
+        }
 
         let mut next_activated: Option<DocumentTabId> = None;
         if self.active_tab_id.as_ref() == Some(id) {
@@ -696,10 +770,16 @@ impl AppState {
             };
             if let Some(next) = next_tab {
                 self.active_tab_id = Some(next.id.clone());
-                self.active_connection_id = Some(next.connection_id);
+                if next.id.is_connection_scoped() {
+                    self.active_connection_id = Some(next.connection_id);
+                } else {
+                    self.header_dock = HeaderDockState::default();
+                }
+                self.management_open = matches!(next.id, DocumentTabId::Management);
                 next_activated = Some(next.id.clone());
             } else {
                 self.active_tab_id = None;
+                self.management_open = false;
                 self.header_dock = HeaderDockState::default();
             }
         }
@@ -916,12 +996,23 @@ impl AppState {
     pub fn open_management(&mut self, section: ManagementSection, cx: &mut Context<Self>) {
         self.management_open = true;
         self.management_section = section;
+        self.header_dock = HeaderDockState::default();
+        let tab = DocumentTab {
+            id: DocumentTabId::Management,
+            title: management_tab_title(section),
+            connection_id: 0,
+            execution_schema: None,
+            dirty: false,
+            initial_sql: None,
+        };
+        self.open_or_activate_tab(tab, cx);
         cx.emit(WorkbenchEvent::OpenManagement(section));
         cx.notify();
     }
 
     pub fn close_management(&mut self, cx: &mut Context<Self>) {
         self.management_open = false;
+        self.close_tab(&DocumentTabId::Management, cx);
         cx.emit(WorkbenchEvent::CloseManagement);
         cx.notify();
     }

@@ -16,10 +16,11 @@ use gpui_kit::{
 };
 use zql_core::Environment;
 
-/// Flat multi-connection horizontal scrollable document tab strip (`36px`) matching original
-/// ZQL `.document-tab-bar`: raised folder tabs, `primary_soft` + `2px` bottom accent active
-/// state, semantic icon colors, `数据`/`结构` kind pill badges, conditional overflow arrows, and
-/// closed-tab recovery menu.
+/// Zed × Winc `32px` flat precision document tab strip:
+/// - `app_bg` trough with `1px` hairline vertical dividers
+/// - Active tab seamlessly shares `surface` canvas with the pane below + crisp `1.5px` top accent line
+///   (danger red when the tab targets a `PROD` connection!)
+/// - Clean semantic micro-icons without cluttered folder borders or redundant kind pills
 pub struct DocumentTabStripView {
     app_state: Entity<AppState>,
     scroll_handle: ScrollHandle,
@@ -52,28 +53,21 @@ impl DocumentTabStripView {
             DocumentTabId::ObjectDetail { .. } => IconName::Layers,
             DocumentTabId::SchemaObject { .. } => IconName::Code,
             DocumentTabId::ErDiagram { .. } => IconName::Sparkles,
+            DocumentTabId::Management => IconName::SlidersHorizontal,
         }
     }
 
-    fn tab_icon_color(id: &DocumentTabId, tokens: &ThemeTokens) -> u32 {
+    fn tab_icon_color(id: &DocumentTabId, is_active: bool, tokens: &ThemeTokens) -> u32 {
+        if !is_active {
+            return tokens.text_muted;
+        }
         match id {
             DocumentTabId::Sql(_) | DocumentTabId::CommandWindow(_) => tokens.primary,
             DocumentTabId::TableData { .. } => tokens.success,
             DocumentTabId::ObjectDetail { .. } | DocumentTabId::SchemaObject { .. } => {
                 tokens.warning
             }
-            DocumentTabId::ErDiagram { .. } => tokens.primary,
-        }
-    }
-
-    fn tab_kind_badge(id: &DocumentTabId) -> Option<&'static str> {
-        match id {
-            DocumentTabId::TableData { .. } => Some("数据"),
-            DocumentTabId::ObjectDetail { .. } => Some("结构"),
-            DocumentTabId::SchemaObject { .. } => Some("对象"),
-            DocumentTabId::CommandWindow(_) => Some("命令"),
-            DocumentTabId::ErDiagram { .. } => Some("ER"),
-            DocumentTabId::Sql(_) => None,
+            DocumentTabId::ErDiagram { .. } | DocumentTabId::Management => tokens.primary,
         }
     }
 
@@ -135,7 +129,7 @@ impl Render for DocumentTabStripView {
             .filter(|t| matches!(t.id, DocumentTabId::Sql(_)))
             .count();
         let show_overflow_arrows =
-            tabs.len() > 6 || f32::from(self.scroll_handle.max_offset().x) > 1.0;
+            tabs.len() > 7 || f32::from(self.scroll_handle.max_offset().x) > 1.0;
 
         let tabs_for_menu = tabs.clone();
         let closed_for_menu = closed_tabs.clone();
@@ -146,46 +140,41 @@ impl Render for DocumentTabStripView {
             let tid_activate = tab.id.clone();
             let tid_close = tab.id.clone();
             let can_close = !(matches!(tab.id, DocumentTabId::Sql(_)) && sql_tab_count <= 1);
+            let is_prod_tab = tab.id.is_connection_scoped()
+                && conn_map
+                    .get(&tab.connection_id)
+                    .is_some_and(|(_, env)| *env == Environment::Prod);
 
             let bg = if is_active {
-                ThemeTokens::color(tokens.primary_soft)
-            } else {
                 ThemeTokens::color(tokens.surface)
-            };
-            let border_color = if is_active {
-                ThemeTokens::color_alpha(tokens.primary, 0.35)
             } else {
-                ThemeTokens::color(tokens.border_subtle)
+                ThemeTokens::color(tokens.app_bg)
             };
             let hover_bg = if is_active {
-                ThemeTokens::color(tokens.primary_soft)
+                ThemeTokens::color(tokens.surface)
             } else {
                 ThemeTokens::color(tokens.surface_hover)
             };
             let text_color = if is_active {
-                ThemeTokens::color(tokens.primary)
-            } else {
                 ThemeTokens::color(tokens.text)
+            } else {
+                ThemeTokens::color(tokens.text_secondary)
             };
-            let icon_color = Self::tab_icon_color(&tab.id, &tokens);
-            let kind_badge = Self::tab_kind_badge(&tab.id);
-            let display_title = tab
-                .title
-                .strip_suffix(" · 结构")
-                .unwrap_or(&tab.title)
-                .to_string();
+            let icon_color = Self::tab_icon_color(&tab.id, is_active, &tokens);
+            let top_accent = if is_prod_tab {
+                tokens.danger
+            } else {
+                tokens.primary
+            };
 
             let mut item = div()
                 .id(("doc-tab", ix))
                 .relative()
-                .h(px(TAB_STRIP_HEIGHT - 4.0))
-                .px(px(10.0))
-                .rounded_t(px(5.0))
+                .h_full()
+                .px(px(11.0))
                 .bg(bg)
-                .border_t_1()
-                .border_l_1()
                 .border_r_1()
-                .border_color(border_color)
+                .border_color(ThemeTokens::color(tokens.border_subtle))
                 .flex()
                 .items_center()
                 .gap(px(6.0))
@@ -201,88 +190,60 @@ impl Render for DocumentTabStripView {
                 )
                 .child(
                     Icon::new(Self::tab_icon(&tab.id))
-                        .size(px(13.0))
+                        .size(px(12.5))
                         .text_color(ThemeTokens::color(icon_color)),
                 );
 
-            // 2px BOTTOM primary accent bar matching original `.document-tab-item.is-active`
+            // Crisp 1.5px TOP indicator bar on active tab (danger red for PROD connections)
             if is_active {
                 item = item.child(
                     div()
                         .absolute()
-                        .bottom_0()
+                        .top_0()
                         .left_0()
                         .right_0()
                         .h(px(2.0))
-                        .bg(ThemeTokens::color(tokens.primary)),
+                        .bg(ThemeTokens::color(top_accent)),
                 );
             }
 
-            // Show connection badge when open tabs span >1 connection (red for Prod)
-            if multi_conn && let Some((cname, env)) = conn_map.get(&tab.connection_id) {
+            // Compact connection prefix only when tabs span >1 connection
+            if multi_conn
+                && tab.id.is_connection_scoped()
+                && let Some((cname, env)) = conn_map.get(&tab.connection_id)
+            {
                 let is_prod = *env == Environment::Prod;
                 let badge_fg = if is_prod {
                     tokens.danger
                 } else {
-                    tokens.text_secondary
-                };
-                let badge_bg = if is_prod {
-                    ThemeTokens::color_alpha(tokens.danger, 0.14)
-                } else {
-                    ThemeTokens::color(tokens.surface_subtle)
+                    tokens.text_muted
                 };
                 item = item.child(
                     div()
-                        .max_w(px(120.0))
+                        .max_w(px(90.0))
                         .min_w_0()
                         .overflow_hidden()
                         .truncate()
                         .flex_shrink_0()
-                        .px(px(4.0))
-                        .py(px(1.0))
-                        .rounded(px(3.0))
-                        .bg(badge_bg)
                         .text_size(px(FONT_XS))
                         .text_color(ThemeTokens::color(badge_fg))
-                        .child(cname.clone()),
+                        .child(format!("{cname}:")),
                 );
             }
 
             item = item.child(
                 div()
-                    .max_w(px(160.0))
+                    .max_w(px(168.0))
                     .truncate()
                     .text_size(px(FONT_SM))
                     .text_color(text_color)
                     .font_weight(if is_active {
-                        gpui_kit::FontWeight::SEMIBOLD
+                        gpui_kit::FontWeight::MEDIUM
                     } else {
                         gpui_kit::FontWeight::NORMAL
                     })
-                    .child(display_title),
+                    .child(tab.title.clone()),
             );
-
-            if let Some(kind_lbl) = kind_badge {
-                item = item.child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(4.0))
-                        .py(px(1.0))
-                        .rounded(px(3.0))
-                        .bg(if is_active {
-                            ThemeTokens::color_alpha(tokens.primary, 0.12)
-                        } else {
-                            ThemeTokens::color(tokens.surface_subtle)
-                        })
-                        .text_size(px(FONT_XS))
-                        .text_color(ThemeTokens::color(if is_active {
-                            tokens.primary
-                        } else {
-                            tokens.text_secondary
-                        }))
-                        .child(kind_lbl),
-                );
-            }
 
             if tab.dirty {
                 item = item.child(status_dot(tokens.warning));
@@ -290,16 +251,21 @@ impl Render for DocumentTabStripView {
 
             if can_close {
                 item = item.child(
-                    Button::new(("doc-tab-close", ix))
-                        .ghost()
-                        .xsmall()
-                        .compact()
-                        .icon(ComponentIconName::Close)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.app_state
-                                .update(cx, |s, cx| s.close_tab(&tid_close, cx));
-                        })),
+                    div()
+                        .opacity(if is_active { 0.85 } else { 0.45 })
+                        .hover(|s| s.opacity(1.0))
+                        .child(
+                            Button::new(("doc-tab-close", ix))
+                                .ghost()
+                                .xsmall()
+                                .compact()
+                                .icon(ComponentIconName::Close)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.app_state
+                                        .update(cx, |s, cx| s.close_tab(&tid_close, cx));
+                                })),
+                        ),
                 );
             }
 
@@ -310,24 +276,25 @@ impl Render for DocumentTabStripView {
             .w_full()
             .h(px(TAB_STRIP_HEIGHT))
             .flex_shrink_0()
-            .bg(ThemeTokens::color(tokens.surface_subtle))
+            .bg(ThemeTokens::color(tokens.app_bg))
             .border_b_1()
             .border_color(ThemeTokens::color(tokens.border))
-            .pt(px(3.0))
-            .px(px(8.0))
             .flex()
-            .items_end()
-            .gap(px(4.0));
+            .items_center();
 
         if show_overflow_arrows {
             bar = bar.child(
-                div().pb(px(3.0)).child(
-                    Button::new("tab-scroll-left")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::ChevronLeft)
-                        .on_click(cx.listener(|this, _, _, _| this.scroll_by(160.0))),
-                ),
+                div()
+                    .px(px(2.0))
+                    .border_r_1()
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .child(
+                        Button::new("tab-scroll-left")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ChevronLeft)
+                            .on_click(cx.listener(|this, _, _, _| this.scroll_by(160.0))),
+                    ),
             );
         }
 
@@ -340,26 +307,32 @@ impl Render for DocumentTabStripView {
                 .overflow_x_scroll()
                 .track_scroll(&self.scroll_handle)
                 .flex()
-                .items_end()
-                .gap(px(4.0))
+                .items_center()
                 .children(tab_elements),
         );
 
         if show_overflow_arrows {
             bar = bar.child(
-                div().pb(px(3.0)).child(
-                    Button::new("tab-scroll-right")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::ChevronRight)
-                        .on_click(cx.listener(|this, _, _, _| this.scroll_by(-160.0))),
-                ),
+                div()
+                    .px(px(2.0))
+                    .border_l_1()
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .child(
+                        Button::new("tab-scroll-right")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ChevronRight)
+                            .on_click(cx.listener(|this, _, _, _| this.scroll_by(-160.0))),
+                    ),
             );
         }
 
         bar.child(
             div()
-                .pb(px(3.0))
+                .px(px(6.0))
+                .h_full()
+                .border_l_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
                 .flex()
                 .items_center()
                 .gap(px(2.0))
@@ -385,7 +358,7 @@ impl Render for DocumentTabStripView {
                         .icon(IconName::ChevronDown)
                         .tooltip("全部标签页 / 恢复已关闭标签")
                         .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
-                            menu = menu.min_w(px(240.0)).max_h(px(360.0)).scrollable(true);
+                            menu = menu.min_w(px(230.0)).max_h(px(340.0)).scrollable(true);
                             if tabs_for_menu.is_empty() {
                                 menu =
                                     menu.item(PopupMenuItem::new("暂无打开的标签页").disabled(true));

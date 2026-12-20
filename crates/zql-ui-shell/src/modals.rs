@@ -222,9 +222,28 @@ impl Render for TypedConfirmationModal {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.text))
-                            .child(format!("请输入「{expected}」以确认：")),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child("请输入精确确认词："),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(ThemeTokens::radius_xs())
+                                    .bg(ThemeTokens::color_alpha(tokens.danger, 0.14))
+                                    .border_1()
+                                    .border_color(ThemeTokens::color_alpha(tokens.danger, 0.40))
+                                    .text_size(px(FONT_SM))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(ThemeTokens::color(tokens.danger))
+                                    .child(expected.clone()),
+                            ),
                     )
                     .child(Input::new(&self.confirm_input)),
             );
@@ -257,65 +276,79 @@ impl Render for TypedConfirmationModal {
                     .rounded(ThemeTokens::radius_lg())
                     .bg(ThemeTokens::color(tokens.surface_raised))
                     .border_1()
-                    .border_color(ThemeTokens::color(tokens.border))
+                    .border_color(ThemeTokens::color_alpha(tokens.danger, 0.45))
                     .shadow_lg()
-                    .p(px(20.0))
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .gap(px(16.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
+                            .w_full()
+                            .h(px(3.0))
+                            .bg(ThemeTokens::color(tokens.danger)),
+                    )
+                    .child(
+                        div()
+                            .p(px(18.0))
                             .flex()
-                            .items_center()
-                            .justify_between()
+                            .flex_col()
+                            .gap(px(14.0))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        Icon::new(IconName::TriangleAlert)
-                                            .size(px(18.0))
-                                            .text_color(ThemeTokens::color(tokens.danger)),
-                                    )
+                                    .justify_between()
                                     .child(
                                         div()
-                                            .text_size(px(FONT_LG))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child(title),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                Icon::new(IconName::TriangleAlert)
+                                                    .size(px(16.0))
+                                                    .text_color(ThemeTokens::color(tokens.danger)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_LG))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(ThemeTokens::color(tokens.text))
+                                                    .child(title),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("confirm-close-x")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(ComponentIconName::Close)
+                                            .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                                     ),
                             )
+                            .child(body)
                             .child(
-                                Button::new("confirm-close-x")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(ComponentIconName::Close)
-                                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
-                            ),
-                    )
-                    .child(body)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(8.0))
-                            .child(
-                                Button::new("confirm-cancel-btn")
-                                    .ghost()
-                                    .label("取消")
-                                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
-                            )
-                            .child(
-                                Button::new("confirm-ok-btn")
-                                    .danger()
-                                    .label("确认执行")
-                                    .disabled(!can_submit)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.try_confirm(window, cx);
-                                    })),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(8.0))
+                                    .child(
+                                        Button::new("confirm-cancel-btn")
+                                            .ghost()
+                                            .small()
+                                            .label("取消")
+                                            .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                                    )
+                                    .child(
+                                        Button::new("confirm-ok-btn")
+                                            .danger()
+                                            .small()
+                                            .label("确认执行")
+                                            .disabled(!can_submit)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.try_confirm(window, cx);
+                                            })),
+                                    ),
                             ),
                     ),
             )

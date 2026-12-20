@@ -3,7 +3,7 @@ use crate::runtime::DesktopRuntime;
 use crate::workbench::WorkbenchRootView;
 use gpui_kit::{
     App, AppContext as _, Bounds, Focusable as _, TaskExt as _, TitlebarOptions, WeakEntity,
-    WindowBounds, WindowOptions, px, size,
+    WindowBounds, WindowOptions, component::TitleBar, point, px, size,
 };
 use zql_store::PreferencesStore;
 use zql_ui_shell::{AppState, ThemeMode, register_keybindings, sync_gpui_theme};
@@ -108,10 +108,10 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
                 window_min_size: Some(size(px(min_w), px(min_h))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("ZQL".into()),
-                    appears_transparent: false,
-                    traffic_light_position: None,
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(12.0), px(12.0))),
                 }),
-                ..Default::default()
+                ..TitleBar::window_options()
             };
 
             let services_for_win = services.clone();

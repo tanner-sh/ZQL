@@ -17,8 +17,8 @@ use zql_core::{
 use zql_dialects::SqlFormatter;
 use zql_engine::EngineHub;
 use zql_ui_shell::{
-    AppState, CatalogObjectItem, DocumentTab, DocumentTabId, FONT_SM, FONT_XS, SchemaCatalog,
-    ThemeTokens,
+    AppState, BREADCRUMB_HEIGHT, CatalogObjectItem, DocumentTab, DocumentTabId, FONT_SM, FONT_XS,
+    SchemaCatalog, ThemeTokens,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -758,77 +758,124 @@ impl SqlEditorView {
 
 impl Render for SqlEditorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = self.app_state.read(cx).tokens();
+        let (tokens, conn_name, db_label) = {
+            let s = self.app_state.read(cx);
+            let conn = s.connection_by_id(self.connection_id);
+            (
+                s.tokens(),
+                conn.map(|c| c.name.clone()).unwrap_or_else(|| "SQL".to_string()),
+                conn.map(|c| c.db_type.label()).unwrap_or(""),
+            )
+        };
+        let schema_crumb = self
+            .execution_schema
+            .clone()
+            .unwrap_or_else(|| "default".to_string());
 
-        // Only show compact status/diagnostics strip when there are actual warnings or a custom delimiter
-        let show_status_strip = !self.diagnostics.is_empty() || self.delimiter.is_some();
-        let status_strip = show_status_strip.then(|| {
-            let mut bar = div()
-                .w_full()
-                .h(px(26.0))
-                .flex_shrink_0()
-                .px(px(10.0))
-                .bg(ThemeTokens::color(tokens.surface_subtle))
-                .border_t_1()
-                .border_color(ThemeTokens::color(tokens.border_subtle))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0));
+        // Crisp 26px Zed-style breadcrumb & inline context bar above the borderless editor
+        let mut crumb_left = div()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .min_w_0()
+            .overflow_hidden()
+            .text_size(px(FONT_XS))
+            .child(
+                div()
+                    .truncate()
+                    .max_w(px(140.0))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(conn_name),
+            )
+            .child(
+                div()
+                    .text_color(ThemeTokens::color(tokens.text_muted))
+                    .child("›"),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .max_w(px(120.0))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(schema_crumb),
+            );
+        if !db_label.is_empty() {
+            crumb_left = crumb_left.child(
+                div()
+                    .ml(px(4.0))
+                    .px(px(4.5))
+                    .py(px(0.5))
+                    .rounded(ThemeTokens::radius_xs())
+                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .text_color(ThemeTokens::color(tokens.text_muted))
+                    .child(db_label),
+            );
+        }
 
-            let mut left = div().flex().items_center().gap(px(8.0)).min_w_0();
-            if let Some(first) = self.diagnostics.first() {
-                left = left.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .text_size(px(FONT_XS))
-                        .text_color(ThemeTokens::color(tokens.warning))
-                        .child(
-                            Icon::new(IconName::TriangleAlert)
-                                .size(px(12.0))
-                                .text_color(ThemeTokens::color(tokens.warning)),
-                        )
-                        .child(format!(
-                            "未知对象: {} (共 {} 处)",
-                            first.name,
-                            self.diagnostics.len()
-                        )),
-                );
-            }
-            if let Some(ref delim) = self.delimiter {
-                left = left.child(
-                    div()
-                        .px(px(5.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .bg(ThemeTokens::color(tokens.primary_soft))
-                        .text_size(px(FONT_XS))
-                        .text_color(ThemeTokens::color(tokens.primary))
-                        .child(format!("分隔符: {delim}")),
-                );
-            }
+        let mut crumb_right = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .flex_shrink_0();
+        if let Some(first) = self.diagnostics.first() {
+            crumb_right = crumb_right.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(FONT_XS))
+                    .text_color(ThemeTokens::color(tokens.warning))
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .size(px(11.5))
+                            .text_color(ThemeTokens::color(tokens.warning)),
+                    )
+                    .child(format!(
+                        "未知对象: {} ({})",
+                        first.name,
+                        self.diagnostics.len()
+                    )),
+            );
+        }
+        if let Some(ref delim) = self.delimiter {
+            crumb_right = crumb_right.child(
+                div()
+                    .px(px(4.5))
+                    .py(px(0.5))
+                    .rounded(ThemeTokens::radius_xs())
+                    .bg(ThemeTokens::color(tokens.surface_active))
+                    .text_size(px(FONT_XS))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(format!("分隔符 {delim}")),
+            );
+        }
+        crumb_right = crumb_right.child(
+            Button::new("sql-ed-goto-def")
+                .ghost()
+                .xsmall()
+                .icon(IconName::ExternalLink)
+                .tooltip("跳转到光标处对象定义")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.goto_definition_under_cursor(cx);
+                })),
+        );
 
-            let right = div()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .flex_shrink_0()
-                .child(
-                    Button::new("sql-ed-goto-def")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::ExternalLink)
-                        .label("跳转定义")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.goto_definition_under_cursor(cx);
-                        })),
-                );
-
-            bar = bar.child(left).child(right);
-            bar
-        });
+        let breadcrumb_bar = div()
+            .w_full()
+            .h(px(BREADCRUMB_HEIGHT))
+            .flex_shrink_0()
+            .px(px(10.0))
+            .bg(ThemeTokens::color(tokens.surface))
+            .border_b_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(crumb_left)
+            .child(crumb_right);
 
         let completion_strip = (self.show_completions && !self.completions.is_empty()).then(|| {
             div()
@@ -838,7 +885,7 @@ impl Render for SqlEditorView {
                 .py(px(4.0))
                 .bg(ThemeTokens::color(tokens.surface_raised))
                 .border_t_1()
-                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .border_color(ThemeTokens::color(tokens.border))
                 .flex()
                 .flex_wrap()
                 .items_center()
@@ -846,17 +893,23 @@ impl Render for SqlEditorView {
                 .children(self.completions.iter().enumerate().map(|(ix, item)| {
                     let comp_item = item.clone();
                     let hover_bg = ThemeTokens::color(tokens.surface_hover);
+                    let kind_color = match item.kind {
+                        "TABLE" => tokens.success,
+                        "COL" => tokens.primary,
+                        "JOIN" => tokens.warning,
+                        _ => tokens.text_muted,
+                    };
                     div()
                         .id(SharedString::from(format!("sql-comp-{ix}")))
+                        .h(px(22.0))
                         .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(ThemeTokens::radius_sm())
+                        .rounded(ThemeTokens::radius_xs())
                         .bg(ThemeTokens::color(tokens.surface_subtle))
                         .border_1()
                         .border_color(ThemeTokens::color(tokens.border_subtle))
                         .flex()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap(px(5.0))
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover_bg))
                         .on_mouse_down(
@@ -868,7 +921,8 @@ impl Render for SqlEditorView {
                         .child(
                             div()
                                 .text_size(px(FONT_XS))
-                                .text_color(ThemeTokens::color(tokens.primary))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(kind_color))
                                 .child(item.kind),
                         )
                         .child(
@@ -888,6 +942,7 @@ impl Render for SqlEditorView {
             .flex()
             .flex_col()
             .bg(ThemeTokens::color(tokens.surface))
+            .child(breadcrumb_bar)
             .child(
                 div()
                     .flex_1()
@@ -896,7 +951,6 @@ impl Render for SqlEditorView {
                     .child(Editor::new(&self.editor_state).h_full().bordered(false)),
             )
             .children(completion_strip)
-            .children(status_strip)
     }
 }
 

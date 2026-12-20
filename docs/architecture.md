@@ -175,6 +175,6 @@
 本节覆盖 `zql-ui-shell`、`zql-ui-sql`、`zql-ui-table`、`zql-ui-mgmt` 与 `zql-app`。
 
 - **单一状态总线**：`zql-ui-shell` 维护共享 `Entity<AppState>`（含当前连接、标签页列表、`HeaderDockState`、抽屉状态、后台任务摘要、主题模式）并通过 `WorkbenchEvent` 在视图间广播事件。
-- **6 类文档标签**：`Sql`、`CommandWindow`、`TableData`、`ObjectDetail`、`SchemaObject`、`ErDiagram`，其中 `Sql` 标签各自维护独立的 `execution_schema`。
-- **桌面组合（`zql-app`）**：`RootWorkbenchView` 组合顶栏（`48px`）、左侧资源管理器 + 拖拽分隔线、右侧工作区（`36px` 标签栏 + 活动视图 + `28px` 状态栏）及 1100px 管理抽屉与弹窗浮层；启动前先注册 `rustls::crypto::ring::default_provider()`，每 `ZQL_HOME` 持有独立单实例锁并运行 30 秒周期的 Cron 定时导出检查。
+- **7 类文档标签**：`Sql`、`CommandWindow`、`TableData`、`ObjectDetail`、`SchemaObject`、`ErDiagram`、`Management`（原生管理工作区标签，不绑定单一数据库连接），其中 `Sql` 标签各自维护独立的 `execution_schema`。
+- **桌面组合（`zql-app`）**：`WorkbenchRootView` 组合 `38px` 一体化透明标题栏、主体区（`36px` 左侧图标轨 + 可折叠左侧 Dock + `1px` 发丝拖拽分隔线 + 右侧 `32px` 平切标签栏与活动视图）、`24px` 全宽底部状态栏及命令面板/确认弹窗浮层；启动前先注册 `rustls::crypto::ring::default_provider()`，每 `ZQL_HOME` 持有独立单实例锁并运行 30 秒周期的 Cron 定时导出检查。
 - 详细的 GPUI API 用法、布局避坑与视觉变量见 [GPUI 开发与视觉验收规范](agents/gpui.md)。

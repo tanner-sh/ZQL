@@ -1,11 +1,15 @@
 use crate::{
-    primitives::{ErrorBanner, PanelEmpty, PanelLoading},
-    state::{AppState, CatalogObjectItem, DocumentTab, DocumentTabId, SchemaCatalog, WorkbenchEvent},
-    theme::{FONT_MD, FONT_SM, FONT_XS, ThemeTokens},
+    primitives::{ErrorBanner, PanelEmpty, PanelLoading, env_badge, readonly_badge, status_dot},
+    state::{
+        AppState, CatalogObjectItem, DocumentTab, DocumentTabId, LeftDockMode, SchemaCatalog,
+        WorkbenchEvent,
+    },
+    theme::{FONT_SM, FONT_XS, ThemeTokens},
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Render, Styled as _, Subscription, Window,
+    MouseButton, ParentElement as _, Render, SharedString,
+    Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Icon, Sizable as _,
@@ -16,7 +20,8 @@ use gpui_kit::{
     },
     div, px,
 };
-use zql_core::{ManagementSection, SchemaObjectKind};
+use std::collections::HashSet;
+use zql_core::{Environment, ManagementSection, SchemaObjectKind};
 use zql_store::ObjectRef;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,7 +31,7 @@ pub enum ExplorerFilterTab {
     Recent,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum ExplorerObjectKind {
     #[default]
     Tables,
@@ -61,6 +66,18 @@ impl ExplorerObjectKind {
         }
     }
 
+    pub fn group_heading(self) -> &'static str {
+        match self {
+            Self::Tables => "TABLES",
+            Self::Views => "VIEWS",
+            Self::MaterializedViews => "MAT VIEWS",
+            Self::Sequences => "SEQUENCES",
+            Self::Triggers => "TRIGGERS",
+            Self::Procedures => "PROCEDURES",
+            Self::Functions => "FUNCTIONS",
+        }
+    }
+
     pub fn icon(self) -> IconName {
         match self {
             Self::Tables => IconName::Table2,
@@ -84,15 +101,14 @@ impl ExplorerObjectKind {
     }
 }
 
-/// Collapsible left Resource Explorer matching ZQL `.resource-explorer`:
-/// `--surface-subtle` background, `52px` title header (`资源管理器 / 数据库对象` + `刷新` + `⋯`),
-/// dashed empty-connection CTA, 3-row filter block (`full-width Schema` → `[112px Object Kind | Search | +]`
-/// → Segmented `全部 N | 收藏 M | 最近 K` with live counts), `30px` active-highlighted rows, and
-/// `29px` `.explorer-footer`.
+/// Zed × Winc collapsible left dock hosting:
+/// - `LeftDockMode::Explorer`: 32px schema/action bar + single-row filter + collapsible multi-group object tree (`24px` rows)
+/// - `LeftDockMode::Connections`: fast connection switcher list with env/RO badges & favorites
 pub struct ResourceExplorerView {
     app_state: Entity<AppState>,
     search_input: Entity<InputState>,
-    selected_kind: ExplorerObjectKind,
+    conn_search_input: Entity<InputState>,
+    expanded_kinds: HashSet<ExplorerObjectKind>,
     filter_tab: ExplorerFilterTab,
     _subscriptions: Vec<Subscription>,
 }
@@ -108,19 +124,43 @@ impl ResourceExplorerView {
                 .placeholder("过滤对象名...")
                 .clean_on_escape()
         });
+        let conn_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("过滤连接...")
+                .clean_on_escape()
+        });
         let input_sub = cx.subscribe_in(&search_input, window, |_, _, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
                 cx.notify();
             }
         });
+        let conn_sub =
+            cx.subscribe_in(&conn_search_input, window, |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
         let app_obs = cx.observe(&app_state, |_, _, cx| cx.notify());
+
+        let mut expanded_kinds = HashSet::new();
+        expanded_kinds.insert(ExplorerObjectKind::Tables);
+        expanded_kinds.insert(ExplorerObjectKind::Views);
+
         Self {
             app_state,
             search_input,
-            selected_kind: ExplorerObjectKind::Tables,
+            conn_search_input,
+            expanded_kinds,
             filter_tab: ExplorerFilterTab::All,
-            _subscriptions: vec![input_sub, app_obs],
+            _subscriptions: vec![input_sub, conn_sub, app_obs],
         }
+    }
+
+    fn toggle_kind_group(&mut self, kind: ExplorerObjectKind, cx: &mut Context<Self>) {
+        if !self.expanded_kinds.remove(&kind) {
+            self.expanded_kinds.insert(kind);
+        }
+        cx.notify();
     }
 
     fn open_item_primary(&self, item: &CatalogObjectItem, cx: &mut Context<Self>) {
@@ -211,6 +251,229 @@ impl ResourceExplorerView {
             Some(SchemaObjectKind::Procedure | SchemaObjectKind::Function) => IconName::Code,
         }
     }
+
+    fn render_connections_dock(
+        &self,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let (sorted_conns, active_conn_id, fav_ids) = {
+            let s = self.app_state.read(cx);
+            (
+                s.sorted_connections().into_iter().cloned().collect::<Vec<_>>(),
+                s.active_connection_id,
+                s.favorite_connection_ids.clone(),
+            )
+        };
+        let kw = self.conn_search_input.read(cx).value().trim().to_lowercase();
+        let filtered: Vec<_> = sorted_conns
+            .into_iter()
+            .filter(|c| {
+                kw.is_empty()
+                    || c.name.to_lowercase().contains(&kw)
+                    || c.db_type.label().to_lowercase().contains(&kw)
+                    || c.jdbc_url.to_lowercase().contains(&kw)
+            })
+            .collect();
+
+        let top_bar = div()
+            .w_full()
+            .h(px(32.0))
+            .flex_shrink_0()
+            .px(px(10.0))
+            .border_b_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(FONT_XS))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child("CONNECTIONS"),
+            )
+            .child(
+                Button::new("dock-conn-new")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Plus)
+                    .tooltip("管理 / 新建连接")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.app_state.update(cx, |s, cx| {
+                            s.open_management(ManagementSection::Connections, cx);
+                        });
+                    })),
+            );
+
+        let search_row = div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(8.0))
+            .py(px(6.0))
+            .border_b_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .child(
+                Input::new(&self.conn_search_input)
+                    .xsmall()
+                    .prefix(
+                        Icon::new(IconName::Search)
+                            .size(px(12.0))
+                            .text_color(ThemeTokens::color(tokens.text_muted)),
+                    )
+                    .cleanable(true),
+            );
+
+        let total = filtered.len();
+        let body = if filtered.is_empty() {
+            div()
+                .flex_1()
+                .min_h_0()
+                .child(PanelEmpty::render(
+                    IconName::Database,
+                    if kw.is_empty() {
+                        "暂无数据库连接"
+                    } else {
+                        "无匹配连接"
+                    },
+                    Some("点击右上角 + 新建数据库连接".into()),
+                    tokens,
+                ))
+                .into_any_element()
+        } else {
+            let mut list = div().flex().flex_col().py(px(4.0));
+            for (ix, conn) in filtered.into_iter().enumerate() {
+                let cid = conn.id;
+                let is_active = active_conn_id == Some(cid);
+                let is_fav = fav_ids.contains(&cid);
+                let dot_hex = match conn.environment {
+                    Environment::Prod => tokens.danger,
+                    Environment::Test => tokens.warning,
+                    Environment::Dev => tokens.success,
+                };
+                let hover_bg = if is_active {
+                    ThemeTokens::color(tokens.surface_active)
+                } else {
+                    ThemeTokens::color(tokens.surface_hover)
+                };
+                let mut row = div()
+                    .id(("dock-conn-row", ix))
+                    .relative()
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .bg(if is_active {
+                        ThemeTokens::color(tokens.surface_active)
+                    } else {
+                        ThemeTokens::color_alpha(0x000000, 0.0)
+                    })
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.app_state
+                                .update(cx, |s, cx| s.select_connection(cid, cx));
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .min_w_0()
+                            .flex_1()
+                            .child(status_dot(dot_hex))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(FONT_SM))
+                                    .font_weight(if is_active {
+                                        gpui_kit::FontWeight::MEDIUM
+                                    } else {
+                                        gpui_kit::FontWeight::NORMAL
+                                    })
+                                    .text_color(ThemeTokens::color(if is_active {
+                                        tokens.text
+                                    } else {
+                                        tokens.text_secondary
+                                    }))
+                                    .child(conn.name.clone()),
+                            ),
+                    );
+                if is_active {
+                    row = row.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(3.0))
+                            .bottom(px(3.0))
+                            .w(px(2.0))
+                            .bg(ThemeTokens::color(if conn.environment == Environment::Prod {
+                                tokens.danger
+                            } else {
+                                tokens.primary
+                            })),
+                    );
+                }
+
+                let mut trailing = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
+                if conn.environment == Environment::Prod || conn.environment == Environment::Test {
+                    trailing = trailing.child(env_badge(conn.environment, tokens));
+                }
+                if conn.readonly {
+                    trailing = trailing.child(readonly_badge(tokens));
+                }
+                if is_fav {
+                    trailing = trailing.child(
+                        Icon::new(IconName::Star)
+                            .size(px(11.0))
+                            .text_color(ThemeTokens::color(tokens.warning)),
+                    );
+                }
+                row = row.child(trailing);
+                list = list.child(row);
+            }
+            div()
+                .id("dock-conns-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .child(list)
+                .into_any_element()
+        };
+
+        let footer = div()
+            .w_full()
+            .h(px(24.0))
+            .flex_shrink_0()
+            .px(px(10.0))
+            .border_t_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_size(px(FONT_XS))
+            .text_color(ThemeTokens::color(tokens.text_muted))
+            .child(format!("{total} 个连接"))
+            .child("单击切换");
+
+        div()
+            .size_full()
+            .min_w_0()
+            .overflow_hidden()
+            .bg(ThemeTokens::color(tokens.surface_subtle))
+            .flex()
+            .flex_col()
+            .child(top_bar)
+            .child(search_row)
+            .child(body)
+            .child(footer)
+            .into_any_element()
+    }
 }
 
 impl Render for ResourceExplorerView {
@@ -218,6 +481,7 @@ impl Render for ResourceExplorerView {
         let (
             tokens,
             collapsed,
+            dock_mode,
             active_conn_id,
             explorer_schema,
             catalog,
@@ -229,6 +493,7 @@ impl Render for ResourceExplorerView {
             (
                 state.tokens(),
                 state.explorer_collapsed,
+                state.left_dock_mode,
                 state.active_connection_id,
                 state.explorer_schema.clone(),
                 state.active_catalog().cloned(),
@@ -242,59 +507,127 @@ impl Render for ResourceExplorerView {
             return div().w(px(0.0)).overflow_hidden().into_any_element();
         }
 
+        if dock_mode == LeftDockMode::Connections {
+            return self.render_connections_dock(&tokens, cx);
+        }
+
         let keyword = self.search_input.read(cx).value().trim().to_lowercase();
         let cat_ref = catalog.as_ref();
         let schemas = cat_ref.map(|c| c.schemas.clone()).unwrap_or_default();
 
-        // 52px `.explorer-header`: 2-line title on left + `刷新` & `⋯` dropdown on right
+        // Compact 32px header bar: Schema selector on left + Refresh / Create / More icons on right
+        let state_for_schema = self.app_state.clone();
         let state_for_more = self.app_state.clone();
         let schema_for_more = explorer_schema.clone();
+        let schema_label = explorer_schema
+            .clone()
+            .unwrap_or_else(|| "默认 Schema".to_string());
+
+        let header_left: gpui_kit::AnyElement = if active_conn_id.is_some() {
+            Button::new("explorer-schema-select")
+                .ghost()
+                .xsmall()
+                .dropdown_caret(true)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .min_w_0()
+                        .max_w(px(140.0))
+                        .child(
+                            Icon::new(IconName::Database)
+                                .size(px(12.0))
+                                .flex_shrink_0()
+                                .text_color(ThemeTokens::color(tokens.text_secondary)),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(FONT_SM))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text))
+                                .child(schema_label),
+                        ),
+                )
+                .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
+                    menu = menu.min_w(px(200.0)).max_h(px(300.0)).scrollable(true);
+                    if schemas.is_empty() {
+                        menu = menu.item(PopupMenuItem::new("暂无可用 Schema").disabled(true));
+                    } else {
+                        for sc in &schemas {
+                            let sc_val = sc.clone();
+                            let st = state_for_schema.clone();
+                            menu = menu.item(PopupMenuItem::new(sc.clone()).on_click(
+                                move |_, _, cx| {
+                                    st.update(cx, |s, cx| {
+                                        s.set_explorer_schema(Some(sc_val.clone()), cx);
+                                    });
+                                },
+                            ));
+                        }
+                    }
+                    menu
+                })
+                .into_any_element()
+        } else {
+            div()
+                .text_size(px(FONT_XS))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child("EXPLORER")
+                .into_any_element()
+        };
+
         let explorer_header = div()
             .w_full()
-            .h(px(52.0))
+            .h(px(32.0))
             .flex_shrink_0()
-            .pl(px(12.0))
-            .pr(px(10.0))
+            .pl(px(8.0))
+            .pr(px(6.0))
             .border_b_1()
             .border_color(ThemeTokens::color(tokens.border_subtle))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .justify_center()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(px(FONT_MD))
-                            .line_height(px(16.0))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(ThemeTokens::color(tokens.text))
-                            .child("资源管理器"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(FONT_XS))
-                            .line_height(px(14.0))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child("数据库对象"),
-                    ),
-            )
+            .gap(px(4.0))
+            .child(div().min_w_0().flex_1().overflow_hidden().child(header_left))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(2.0))
+                    .gap(px(1.0))
                     .flex_shrink_0()
+                    .child(
+                        Button::new("explorer-create-table")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .tooltip("新建表")
+                            .on_click(cx.listener({
+                                let schema = explorer_schema.clone();
+                                move |this, _, _, cx| {
+                                    if let Some(cid) = active_conn_id {
+                                        let sc = schema.clone();
+                                        this.app_state.update(cx, |_, cx| {
+                                            cx.emit(WorkbenchEvent::OpenCreateTable {
+                                                connection_id: cid,
+                                                schema: sc,
+                                            });
+                                        });
+                                    } else {
+                                        this.app_state.update(cx, |s, cx| {
+                                            s.open_management(ManagementSection::Connections, cx);
+                                        });
+                                    }
+                                }
+                            })),
+                    )
                     .child(
                         Button::new("explorer-refresh")
                             .ghost()
                             .xsmall()
                             .icon(IconName::RefreshCw)
-                            .label("刷新")
                             .tooltip("刷新元数据")
                             .on_click(cx.listener({
                                 let schema = explorer_schema.clone();
@@ -324,9 +657,9 @@ impl Render for ResourceExplorerView {
                                 let sc1 = schema_for_more.clone();
                                 let sc2 = schema_for_more.clone();
                                 let sc3 = schema_for_more.clone();
-                                menu.min_w(px(210.0))
+                                menu.min_w(px(200.0))
                                     .item(
-                                        PopupMenuItem::new("ER 图（按当前 Schema 外键）")
+                                        PopupMenuItem::new("ER 关系图")
                                             .icon(IconName::Sparkles)
                                             .disabled(active_conn_id.is_none())
                                             .on_click(move |_, _, cx| {
@@ -388,9 +721,8 @@ impl Render for ResourceExplorerView {
                     ),
             );
 
-        // No-connection dashed clickable CTA card matching ZQL
         if active_conn_id.is_none() {
-            let hover_bg = ThemeTokens::color(tokens.primary_soft);
+            let hover_bg = ThemeTokens::color(tokens.surface_hover);
             return div()
                 .size_full()
                 .min_w_0()
@@ -407,19 +739,17 @@ impl Render for ResourceExplorerView {
                             .min_w_0()
                             .overflow_hidden()
                             .px(px(10.0))
-                            .py(px(12.0))
-                            .rounded(px(8.0))
+                            .py(px(10.0))
+                            .rounded(ThemeTokens::radius_md())
                             .bg(ThemeTokens::color(tokens.surface))
                             .border_1()
                             .border_color(ThemeTokens::color(tokens.border))
                             .flex()
-                            .flex_col()
                             .items_center()
                             .justify_center()
                             .gap(px(6.0))
                             .text_size(px(FONT_SM))
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(ThemeTokens::color(tokens.primary))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
                             .on_mouse_down(
@@ -432,450 +762,254 @@ impl Render for ResourceExplorerView {
                             )
                             .child(
                                 Icon::new(IconName::Plus)
-                                    .size(px(14.0))
+                                    .size(px(13.0))
                                     .flex_shrink_0()
                                     .text_color(ThemeTokens::color(tokens.primary)),
                             )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .truncate()
-                                    .text_center()
-                                    .child("尚未选择连接，打开连接管理"),
-                            ),
+                            .child(div().truncate().child("连接数据库")),
                     ),
                 )
                 .into_any_element();
         }
 
         let cid = active_conn_id.unwrap_or_default();
-        let state_for_schema = self.app_state.clone();
-        let schema_label = explorer_schema
-            .clone()
-            .unwrap_or_else(|| "默认 Schema".to_string());
-
-        // Compute counts for Object Kind dropdown and Segmented `全部 N | 收藏 M | 最近 K`
-        let kind_counts: [(ExplorerObjectKind, usize); 7] = [
-            (
-                ExplorerObjectKind::Tables,
-                cat_ref.map_or(0, |c| c.tables.len()),
-            ),
-            (
-                ExplorerObjectKind::Views,
-                cat_ref.map_or(0, |c| c.views.len()),
-            ),
-            (
-                ExplorerObjectKind::MaterializedViews,
-                cat_ref.map_or(0, |c| c.materialized_views.len()),
-            ),
-            (
-                ExplorerObjectKind::Sequences,
-                cat_ref.map_or(0, |c| c.sequences.len()),
-            ),
-            (
-                ExplorerObjectKind::Triggers,
-                cat_ref.map_or(0, |c| c.triggers.len()),
-            ),
-            (
-                ExplorerObjectKind::Procedures,
-                cat_ref.map_or(0, |c| c.procedures.len()),
-            ),
-            (
-                ExplorerObjectKind::Functions,
-                cat_ref.map_or(0, |c| c.functions.len()),
-            ),
-        ];
-
-        let table_all_count = cat_ref.map_or(0, |c| c.tables.len());
         let fav_count = fav_objects.iter().filter(|o| o.connection_id == cid).count();
         let recent_count = recent_objects
             .iter()
             .filter(|o| o.connection_id == cid)
             .count();
 
-        let self_ent = cx.entity().clone();
-        let selected_kind = self.selected_kind;
+        // Compact single search input + micro filter tabs (`全部` / `★` / `最近`)
+        let tab_pill = |id: &'static str,
+                        label: String,
+                        tab: ExplorerFilterTab,
+                        active: bool,
+                        tokens: &ThemeTokens,
+                        cx: &mut Context<Self>| {
+            let hover_bg = ThemeTokens::color(tokens.surface_hover);
+            div()
+                .id(SharedString::from(id))
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(ThemeTokens::radius_xs())
+                .bg(if active {
+                    ThemeTokens::color(tokens.surface_active)
+                } else {
+                    ThemeTokens::color_alpha(0x000000, 0.0)
+                })
+                .text_size(px(FONT_XS))
+                .font_weight(if active {
+                    gpui_kit::FontWeight::MEDIUM
+                } else {
+                    gpui_kit::FontWeight::NORMAL
+                })
+                .text_color(ThemeTokens::color(if active {
+                    tokens.text
+                } else {
+                    tokens.text_secondary
+                }))
+                .cursor_pointer()
+                .hover(move |s| if active { s } else { s.bg(hover_bg) })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.filter_tab = tab;
+                        cx.notify();
+                    }),
+                )
+                .child(label)
+        };
 
-        // Exact 3-row `.explorer-filters`
-        let mut filters_block = div()
+        let filter_bar = div()
             .w_full()
             .flex_shrink_0()
-            .px(px(10.0))
-            .pt(px(8.0))
-            .pb(px(9.0))
+            .px(px(8.0))
+            .py(px(6.0))
             .border_b_1()
             .border_color(ThemeTokens::color(tokens.border_subtle))
             .flex()
             .flex_col()
-            .gap(px(6.0))
-            // Row 1: Full-width bordered Schema Select
+            .gap(px(5.0))
+            .child(
+                Input::new(&self.search_input)
+                    .xsmall()
+                    .prefix(
+                        Icon::new(IconName::Search)
+                            .size(px(12.0))
+                            .text_color(ThemeTokens::color(tokens.text_muted)),
+                    )
+                    .cleanable(true),
+            )
             .child(
                 div()
-                    .w_full()
-                    .h(px(30.0))
-                    .rounded(px(6.0))
-                    .bg(ThemeTokens::color(tokens.surface))
-                    .border_1()
-                    .border_color(ThemeTokens::color(tokens.border))
-                    .px(px(4.0))
                     .flex()
                     .items_center()
-                    .overflow_hidden()
-                    .child(
-                        Button::new("explorer-schema-select")
-                            .ghost()
-                            .xsmall()
-                            .w_full()
-                            .dropdown_caret(true)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        Icon::new(IconName::Database)
-                                            .size(px(12.0))
-                                            .text_color(ThemeTokens::color(tokens.text_secondary)),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(FONT_SM))
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child(schema_label),
-                                    ),
-                            )
-                            .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
-                                menu = menu.min_w(px(210.0)).max_h(px(300.0)).scrollable(true);
-                                if schemas.is_empty() {
-                                    menu = menu
-                                        .item(PopupMenuItem::new("暂无可用 Schema").disabled(true));
-                                } else {
-                                    for sc in &schemas {
-                                        let sc_val = sc.clone();
-                                        let st = state_for_schema.clone();
-                                        menu = menu.item(PopupMenuItem::new(sc.clone()).on_click(
-                                            move |_, _, cx| {
-                                                st.update(cx, |s, cx| {
-                                                    s.set_explorer_schema(Some(sc_val.clone()), cx);
-                                                });
-                                            },
-                                        ));
-                                    }
-                                }
-                                menu
-                            }),
-                    ),
-            )
-            // Row 2: [112px Object Kind dropdown | flex_1 Search Input | + Create]
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .w(px(108.0))
-                            .h(px(30.0))
-                            .flex_shrink_0()
-                            .rounded(px(6.0))
-                            .bg(ThemeTokens::color(tokens.surface))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border))
-                            .px(px(4.0))
-                            .flex()
-                            .items_center()
-                            .child(
-                                Button::new("explorer-kind-select")
-                                    .ghost()
-                                    .xsmall()
-                                    .w_full()
-                                    .dropdown_caret(true)
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .min_w_0()
-                                            .child(
-                                                Icon::new(selected_kind.icon())
-                                                    .size(px(12.0))
-                                                    .text_color(ThemeTokens::color(tokens.primary)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_size(px(FONT_SM))
-                                                    .text_color(ThemeTokens::color(tokens.text))
-                                                    .child(selected_kind.label()),
-                                            ),
-                                    )
-                                    .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                                        menu = menu.min_w(px(170.0));
-                                        for (kind, count) in kind_counts {
-                                            let ent = self_ent.clone();
-                                            menu = menu.item(
-                                                PopupMenuItem::new(format!(
-                                                    "{} ({count})",
-                                                    kind.label()
-                                                ))
-                                                .icon(kind.icon())
-                                                .checked(selected_kind == kind)
-                                                .on_click(move |_, _, cx| {
-                                                    ent.update(cx, |this, cx| {
-                                                        this.selected_kind = kind;
-                                                        if kind != ExplorerObjectKind::Tables {
-                                                            this.filter_tab = ExplorerFilterTab::All;
-                                                        }
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                            );
-                                        }
-                                        menu
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.search_input)
-                                .small()
-                                .cleanable(true)
-                                .prefix(
-                                    Icon::new(IconName::Search)
-                                        .size(px(12.0))
-                                        .text_color(ThemeTokens::color(tokens.text_secondary)),
-                                ),
-                        ),
-                    )
-                    .child(
-                        Button::new("explorer-new-table")
-                            .ghost()
-                            .small()
-                            .compact()
-                            .icon(IconName::Plus)
-                            .tooltip("新建表")
-                            .on_click(cx.listener({
-                                let schema = explorer_schema.clone();
-                                move |this, _, _, cx| {
-                                    let sc = schema.clone();
-                                    this.app_state.update(cx, |_, cx| {
-                                        cx.emit(WorkbenchEvent::OpenCreateTable {
-                                            connection_id: cid,
-                                            schema: sc,
-                                        });
-                                    });
-                                }
-                            })),
-                    ),
-            );
-
-        // Row 3 (Tables only): Segmented `全部 N | 收藏 M | 最近 K` with live counts
-        if selected_kind == ExplorerObjectKind::Tables {
-            let tabs_spec = [
-                (ExplorerFilterTab::All, format!("全部 {table_all_count}")),
-                (ExplorerFilterTab::Favorites, format!("收藏 {fav_count}")),
-                (ExplorerFilterTab::Recent, format!("最近 {recent_count}")),
-            ];
-            filters_block = filters_block.child(
-                div()
-                    .w_full()
-                    .p(px(2.0))
-                    .rounded(px(7.0))
-                    .bg(ThemeTokens::color(tokens.app_bg))
-                    .border_1()
-                    .border_color(ThemeTokens::color(tokens.border_subtle))
-                    .flex()
-                    .items_center()
-                    .gap(px(2.0))
-                    .children(tabs_spec.into_iter().enumerate().map(|(ix, (tab_kind, label))| {
-                        let active = self.filter_tab == tab_kind;
-                        div()
-                            .id(("explorer-seg-tab", ix))
-                            .flex_1()
-                            .min_w_0()
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .bg(if active {
-                                ThemeTokens::color(tokens.surface)
-                            } else {
-                                ThemeTokens::color_alpha(0x000000, 0.0)
-                            })
-                            .text_color(ThemeTokens::color(if active {
-                                tokens.primary
-                            } else {
-                                tokens.text_secondary
-                            }))
-                            .text_size(px(FONT_XS))
-                            .font_weight(if active {
-                                gpui_kit::FontWeight::SEMIBOLD
-                            } else {
-                                gpui_kit::FontWeight::NORMAL
-                            })
-                            .flex()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.filter_tab = tab_kind;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(label)
-                    })),
-            );
-        }
-
-        // Compute displayed items & footer count
-        let (tree_body, loaded_count) = if let Some(ref cat) = catalog
-            && cat.loading
-        {
-            (
-                PanelLoading::render("正在加载元数据...", &tokens).into_any_element(),
-                0usize,
-            )
-        } else if let Some(ref cat) = catalog
-            && let Some(ref err) = cat.error
-        {
-            let schema = explorer_schema.clone();
-            let st = self.app_state.clone();
-            (
-                div()
-                    .flex_1()
-                    .p(px(8.0))
-                    .child(ErrorBanner::render(
-                        "explorer-retry",
-                        err.clone(),
-                        Some(
-                            move |_: &gpui_kit::ClickEvent,
-                                  _: &mut Window,
-                                  cx: &mut gpui_kit::App| {
-                                st.update(cx, |_, cx| {
-                                    cx.emit(WorkbenchEvent::MetadataInvalidated {
-                                        connection_id: cid,
-                                        schema: schema.clone(),
-                                    });
-                                });
-                            },
-                        ),
+                    .gap(px(3.0))
+                    .child(tab_pill(
+                        "exp-tab-all",
+                        "对象树".to_string(),
+                        ExplorerFilterTab::All,
+                        self.filter_tab == ExplorerFilterTab::All,
                         &tokens,
+                        cx,
                     ))
-                    .into_any_element(),
-                0usize,
-            )
-        } else {
-            let items: Vec<CatalogObjectItem> = match self.filter_tab {
-                ExplorerFilterTab::Favorites if selected_kind == ExplorerObjectKind::Tables => {
-                    fav_objects
-                        .iter()
-                        .filter(|o| {
-                            o.connection_id == cid
-                                && (keyword.is_empty()
-                                    || o.object_name.to_lowercase().contains(&keyword))
-                        })
-                        .map(|o| CatalogObjectItem {
-                            connection_id: o.connection_id,
-                            schema: o.schema_name.clone(),
-                            name: o.object_name.clone(),
-                            object_type: o.object_type.clone(),
-                            kind: object_type_to_kind(&o.object_type),
-                            comment: None,
-                        })
-                        .collect()
-                }
-                ExplorerFilterTab::Recent if selected_kind == ExplorerObjectKind::Tables => {
-                    recent_objects
-                        .iter()
-                        .filter(|o| {
-                            o.connection_id == cid
-                                && (keyword.is_empty()
-                                    || o.object_name.to_lowercase().contains(&keyword))
-                        })
-                        .map(|o| CatalogObjectItem {
-                            connection_id: o.connection_id,
-                            schema: o.schema_name.clone(),
-                            name: o.object_name.clone(),
-                            object_type: o.object_type.clone(),
-                            kind: object_type_to_kind(&o.object_type),
-                            comment: None,
-                        })
-                        .collect()
-                }
-                _ => {
-                    let cat = catalog.unwrap_or_default();
-                    selected_kind
-                        .items(&cat)
-                        .iter()
-                        .filter(|i| {
-                            keyword.is_empty()
-                                || i.name.to_lowercase().contains(&keyword)
-                                || i.comment
-                                    .as_deref()
-                                    .is_some_and(|c| c.to_lowercase().contains(&keyword))
-                        })
-                        .cloned()
-                        .collect()
-                }
-            };
-
-            let count = items.len();
-            let body = if items.is_empty() {
-                let (icon, title) = match self.filter_tab {
-                    ExplorerFilterTab::Favorites => (IconName::Star, "暂无收藏对象".to_string()),
-                    ExplorerFilterTab::Recent => (IconName::Clock, "暂无最近访问".to_string()),
-                    ExplorerFilterTab::All => (
-                        selected_kind.icon(),
-                        if keyword.is_empty() {
-                            format!("当前 Schema 暂无{}对象", selected_kind.label())
+                    .child(tab_pill(
+                        "exp-tab-fav",
+                        if fav_count > 0 {
+                            format!("收藏 {fav_count}")
                         } else {
-                            "未找到匹配的数据库对象".to_string()
+                            "收藏".to_string()
                         },
-                    ),
-                };
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(PanelEmpty::render(icon, title, None, &tokens))
+                        ExplorerFilterTab::Favorites,
+                        self.filter_tab == ExplorerFilterTab::Favorites,
+                        &tokens,
+                        cx,
+                    ))
+                    .child(tab_pill(
+                        "exp-tab-recent",
+                        if recent_count > 0 {
+                            format!("最近 {recent_count}")
+                        } else {
+                            "最近".to_string()
+                        },
+                        ExplorerFilterTab::Recent,
+                        self.filter_tab == ExplorerFilterTab::Recent,
+                        &tokens,
+                        cx,
+                    )),
+            );
+
+        let total_tables = cat_ref.map_or(0, |c| c.tables.len());
+        let total_views = cat_ref.map_or(0, |c| c.views.len() + c.materialized_views.len());
+
+        let tree_body: gpui_kit::AnyElement = if cat_ref.is_some_and(|c| c.loading) {
+            div()
+                .flex_1()
+                .min_h_0()
+                .child(PanelLoading::render("加载元数据...", &tokens))
+                .into_any_element()
+        } else if let Some(err) = cat_ref.and_then(|c| c.error.clone()) {
+            let sc_retry = explorer_schema.clone();
+            div()
+                .flex_1()
+                .min_h_0()
+                .p(px(8.0))
+                .child(ErrorBanner::render(
+                    "explorer-retry-load",
+                    err,
+                    Some(cx.listener(move |this, _, _, cx| {
+                        let sc = sc_retry.clone();
+                        this.app_state.update(cx, |_, cx| {
+                            cx.emit(WorkbenchEvent::MetadataInvalidated {
+                                connection_id: cid,
+                                schema: sc,
+                            });
+                        });
+                    })),
+                    &tokens,
+                ))
+                .into_any_element()
+        } else {
+            match self.filter_tab {
+                ExplorerFilterTab::Favorites => {
+                    let items: Vec<CatalogObjectItem> = fav_objects
+                        .iter()
+                        .filter(|o| {
+                            o.connection_id == cid
+                                && (keyword.is_empty()
+                                    || o.object_name.to_lowercase().contains(&keyword))
+                        })
+                        .map(|o| CatalogObjectItem {
+                            connection_id: o.connection_id,
+                            schema: o.schema_name.clone(),
+                            name: o.object_name.clone(),
+                            object_type: o.object_type.clone(),
+                            kind: object_type_to_kind(&o.object_type),
+                            comment: None,
+                        })
+                        .collect();
+                    if items.is_empty() {
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(PanelEmpty::render(IconName::Star, "暂无收藏对象", None, &tokens))
+                            .into_any_element()
+                    } else {
+                        self.render_flat_list(&items, active_tab_id.as_ref(), &tokens, cx)
+                            .into_any_element()
+                    }
+                }
+                ExplorerFilterTab::Recent => {
+                    let items: Vec<CatalogObjectItem> = recent_objects
+                        .iter()
+                        .filter(|o| {
+                            o.connection_id == cid
+                                && (keyword.is_empty()
+                                    || o.object_name.to_lowercase().contains(&keyword))
+                        })
+                        .map(|o| CatalogObjectItem {
+                            connection_id: o.connection_id,
+                            schema: o.schema_name.clone(),
+                            name: o.object_name.clone(),
+                            object_type: o.object_type.clone(),
+                            kind: object_type_to_kind(&o.object_type),
+                            comment: None,
+                        })
+                        .collect();
+                    if items.is_empty() {
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(PanelEmpty::render(
+                                IconName::Clock,
+                                "暂无最近访问",
+                                None,
+                                &tokens,
+                            ))
+                            .into_any_element()
+                    } else {
+                        self.render_flat_list(&items, active_tab_id.as_ref(), &tokens, cx)
+                            .into_any_element()
+                    }
+                }
+                ExplorerFilterTab::All => {
+                    let cat = catalog.unwrap_or_default();
+                    self.render_collapsible_tree(
+                        &cat,
+                        &keyword,
+                        active_tab_id.as_ref(),
+                        &tokens,
+                        cx,
+                    )
                     .into_any_element()
-            } else {
-                self.render_object_list(&items, active_tab_id.as_ref(), &tokens, cx)
-                    .into_any_element()
-            };
-            (body, count)
+                }
+            }
         };
 
-        // 29px `.explorer-footer` inside sidebar
+        let footer_summary = if total_views > 0 {
+            format!("{total_tables} 表 · {total_views} 视图")
+        } else {
+            format!("{total_tables} 表")
+        };
+
         let footer = div()
             .w_full()
-            .h(px(29.0))
+            .h(px(24.0))
             .flex_shrink_0()
             .px(px(10.0))
             .border_t_1()
             .border_color(ThemeTokens::color(tokens.border_subtle))
-            .bg(ThemeTokens::color(tokens.surface_subtle))
             .flex()
             .items_center()
             .justify_between()
             .text_size(px(FONT_XS))
-            .text_color(ThemeTokens::color(tokens.text_secondary))
-            .child(format!(
-                "已加载 {loaded_count} 个{}对象",
-                selected_kind.label()
-            ))
+            .text_color(ThemeTokens::color(tokens.text_muted))
+            .child(footer_summary)
             .child(
-                explorer_schema
-                    .as_deref()
-                    .unwrap_or("默认")
-                    .to_string(),
+                div()
+                    .max_w(px(110.0))
+                    .truncate()
+                    .child(explorer_schema.as_deref().unwrap_or("default").to_string()),
             );
 
         div()
@@ -886,7 +1020,7 @@ impl Render for ResourceExplorerView {
             .flex()
             .flex_col()
             .child(explorer_header)
-            .child(filters_block)
+            .child(filter_bar)
             .child(tree_body)
             .child(footer)
             .into_any_element()
@@ -894,19 +1028,158 @@ impl Render for ResourceExplorerView {
 }
 
 impl ResourceExplorerView {
-    fn render_object_list(
+    fn render_collapsible_tree(
+        &self,
+        cat: &SchemaCatalog,
+        keyword: &str,
+        active_tab_id: Option<&DocumentTabId>,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let searching = !keyword.is_empty();
+        let mut tree = div().flex().flex_col().py(px(4.0));
+        let mut any_rendered = false;
+        let mut row_seq = 0usize;
+
+        for kind in ExplorerObjectKind::ALL {
+            let all_items = kind.items(cat);
+            let matched: Vec<&CatalogObjectItem> = all_items
+                .iter()
+                .filter(|i| {
+                    !searching
+                        || i.name.to_lowercase().contains(keyword)
+                        || i.comment
+                            .as_deref()
+                            .is_some_and(|c| c.to_lowercase().contains(keyword))
+                })
+                .collect();
+
+            // Always show TABLES group when not searching; hide empty non-table groups to keep tree ultra-clean
+            if matched.is_empty() && (searching || kind != ExplorerObjectKind::Tables) {
+                continue;
+            }
+            any_rendered = true;
+            let expanded = searching || self.expanded_kinds.contains(&kind);
+            let hover_bg = ThemeTokens::color(tokens.surface_hover);
+
+            let group_header = div()
+                .id(SharedString::from(format!("tree-grp-{kind:?}")))
+                .h(px(24.0))
+                .px(px(8.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.toggle_kind_group(kind, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            Icon::new(if expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .size(px(12.0))
+                            .text_color(ThemeTokens::color(tokens.text_muted)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(FONT_XS))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(kind.group_heading()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(FONT_XS))
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .child(format!("{}", matched.len())),
+                );
+
+            tree = tree.child(group_header);
+
+            if expanded {
+                if matched.is_empty() {
+                    tree = tree.child(
+                        div()
+                            .pl(px(24.0))
+                            .py(px(4.0))
+                            .text_size(px(FONT_XS))
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child("暂无对象"),
+                    );
+                } else {
+                    let mut group_rows = div()
+                        .ml(px(13.0))
+                        .border_l_1()
+                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                        .flex()
+                        .flex_col();
+                    for item in matched {
+                        group_rows = group_rows.child(self.render_object_row(
+                            row_seq,
+                            item,
+                            active_tab_id,
+                            tokens,
+                            true,
+                            cx,
+                        ));
+                        row_seq += 1;
+                    }
+                    tree = tree.child(group_rows);
+                }
+            }
+        }
+
+        if !any_rendered {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .child(PanelEmpty::render(
+                    IconName::Search,
+                    if searching {
+                        "未找到匹配对象"
+                    } else {
+                        "当前 Schema 暂无对象"
+                    },
+                    None,
+                    tokens,
+                ))
+                .into_any_element();
+        }
+
+        div()
+            .id("explorer-tree-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .child(tree)
+            .into_any_element()
+    }
+
+    fn render_flat_list(
         &self,
         items: &[CatalogObjectItem],
         active_tab_id: Option<&DocumentTabId>,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mut col = div().flex().flex_col().gap(px(2.0)).p(px(6.0));
+        let mut col = div().flex().flex_col().py(px(4.0));
         for (ix, item) in items.iter().enumerate() {
-            col = col.child(self.render_object_row(ix, item, active_tab_id, tokens, cx));
+            col = col.child(self.render_object_row(ix, item, active_tab_id, tokens, false, cx));
         }
         div()
-            .id("explorer-tree-scroll")
+            .id("explorer-flat-scroll")
             .flex_1()
             .min_h_0()
             .overflow_y_scrollbar()
@@ -919,6 +1192,7 @@ impl ResourceExplorerView {
         item: &CatalogObjectItem,
         active_tab_id: Option<&DocumentTabId>,
         tokens: &ThemeTokens,
+        indented: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_active = Self::is_item_active(item, active_tab_id);
@@ -933,33 +1207,34 @@ impl ResourceExplorerView {
         let item_fav_quick = item.clone();
         let app_state_menu = self.app_state.clone();
         let hover_bg = if is_active {
-            ThemeTokens::color(tokens.primary_soft)
+            ThemeTokens::color(tokens.surface_active)
         } else {
             ThemeTokens::color(tokens.surface_hover)
         };
         let row_bg = if is_active {
-            ThemeTokens::color(tokens.primary_soft)
+            ThemeTokens::color(tokens.surface_active)
         } else {
             ThemeTokens::color_alpha(0x000000, 0.0)
         };
         let icon_color = if is_active {
             tokens.primary
         } else if item.kind.is_none() {
-            tokens.success
+            tokens.text_secondary
         } else {
             tokens.warning
         };
 
         let mut row = div()
             .id(("explorer-obj-row", ix))
-            .h(px(30.0))
-            .px(px(8.0))
-            .rounded(px(8.0))
+            .relative()
+            .h(px(24.0))
+            .pl(px(if indented { 8.0 } else { 10.0 }))
+            .pr(px(6.0))
             .bg(row_bg)
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(6.0))
+            .gap(px(5.0))
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .on_mouse_down(
@@ -972,12 +1247,13 @@ impl ResourceExplorerView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(7.0))
+                    .gap(px(6.0))
                     .min_w_0()
                     .flex_1()
                     .child(
                         Icon::new(Self::item_icon(item))
-                            .size(px(14.0))
+                            .size(px(12.5))
+                            .flex_shrink_0()
                             .text_color(ThemeTokens::color(icon_color)),
                     )
                     .child(
@@ -989,9 +1265,9 @@ impl ResourceExplorerView {
                                 gpui_kit::FontWeight::NORMAL
                             })
                             .text_color(ThemeTokens::color(if is_active {
-                                tokens.primary
-                            } else {
                                 tokens.text
+                            } else {
+                                tokens.text_secondary
                             }))
                             .truncate()
                             .child(item.name.clone()),
@@ -999,14 +1275,25 @@ impl ResourceExplorerView {
                     .children(item.comment.as_ref().filter(|c| !c.is_empty()).map(|c| {
                         div()
                             .text_size(px(FONT_XS))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .text_color(ThemeTokens::color(tokens.text_muted))
                             .truncate()
                             .child(c.clone())
                     })),
             );
 
-        // Compact right-side quick actions on active or favorited rows
-        let mut quick = div().flex().items_center().gap(px(2.0)).flex_shrink_0();
+        if is_active {
+            row = row.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(2.0))
+                    .bottom(px(2.0))
+                    .w(px(2.0))
+                    .bg(ThemeTokens::color(tokens.primary)),
+            );
+        }
+
+        let mut quick = div().flex().items_center().gap(px(1.0)).flex_shrink_0();
         if is_active && item.kind.is_none() {
             quick = quick.child(
                 Button::new(("explorer-row-struct", ix))
@@ -1024,7 +1311,7 @@ impl ResourceExplorerView {
                                 name: item_struct_quick.name.clone(),
                                 object_type: item_struct_quick.object_type.clone(),
                             },
-                            title: item_struct_quick.name.clone(),
+                            title: format!("{} · 结构", item_struct_quick.name),
                             connection_id: item_struct_quick.connection_id,
                             execution_schema: item_struct_quick.schema.clone(),
                             dirty: false,
@@ -1112,7 +1399,7 @@ impl ResourceExplorerView {
                                     name: it_struct.name.clone(),
                                     object_type: it_struct.object_type.clone(),
                                 },
-                                title: it_struct.name.clone(),
+                                title: format!("{} · 结构", it_struct.name),
                                 connection_id: it_struct.connection_id,
                                 execution_schema: it_struct.schema.clone(),
                                 dirty: false,

@@ -11,6 +11,7 @@ use gpui_kit::{
     Styled as _, Subscription, Window,
     assets::IconName,
     component::{
+        Sizable as _,
         button::{Button, ButtonVariants as _},
     },
     div, px,
@@ -19,11 +20,12 @@ use zql_core::{ManagementSection, SchemaObjectKind, StatusKind, WorkspaceStatus}
 use zql_ops::{ActiveOperationItem, AppServices, BackendEvent, OperationKind};
 use zql_ui_mgmt::{AccessTokenModal, ManagementDrawerView};
 use zql_ui_shell::{
-    ActiveOperations, AppHeaderView, AppState, BackgroundTaskSummary, CatalogObjectItem,
-    CommandPaletteModal, ConfirmationPrompt, DocumentTab, DocumentTabId, DocumentTabStripView,
-    ErrorCenterModal, FONT_MD, FONT_SM, FONT_XL, HeaderDockState,
-    ObjectSearchModal, PaneResizer, ResourceExplorerView, SchemaCatalog, ThemeTokens,
-    TypedConfirmationModal, WorkbenchEvent, WorkspaceStatusBarView, zql_brand_icon,
+    ACTIVITY_RAIL_WIDTH, ActiveOperations, ActivityRailView, AppHeaderView, AppState,
+    BackgroundTaskSummary, CatalogObjectItem, CommandPaletteModal, ConfirmationPrompt, DocumentTab,
+    DocumentTabId, DocumentTabStripView, ErrorCenterModal, FONT_MD, FONT_SM, FONT_XL, FONT_XS,
+    HeaderDockState, ObjectSearchModal, PaneResizer, ResourceExplorerView, SchemaCatalog,
+    ThemeTokens, TypedConfirmationModal, WorkbenchEvent, WorkspaceStatusBarView, kbd_chip,
+    zql_brand_glyph,
     shortcuts::{
         ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
         ActivateTab7, ActivateTab8, ActivateTab9, CloseActiveTab, CloseModal, ExecuteSql,
@@ -48,6 +50,7 @@ enum TabView {
     ObjectDetail(Entity<ObjectDetailWorkspaceView>),
     SchemaObject(Entity<SchemaObjectManagerView>),
     ErDiagram(Entity<ErDiagramView>),
+    Management(Entity<ManagementDrawerView>),
 }
 
 impl TabView {
@@ -59,6 +62,7 @@ impl TabView {
             Self::ObjectDetail(v) => v.clone().into_any_element(),
             Self::SchemaObject(v) => v.clone().into_any_element(),
             Self::ErDiagram(v) => v.clone().into_any_element(),
+            Self::Management(v) => v.clone().into_any_element(),
         }
     }
 }
@@ -75,6 +79,7 @@ pub struct WorkbenchRootView {
     focus_handle: FocusHandle,
 
     header: Entity<AppHeaderView>,
+    activity_rail: Entity<ActivityRailView>,
     explorer: Entity<ResourceExplorerView>,
     tab_strip: Entity<DocumentTabStripView>,
     status_bar: Entity<WorkspaceStatusBarView>,
@@ -113,6 +118,7 @@ impl WorkbenchRootView {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         let header = cx.new(|cx| AppHeaderView::new(app_state.clone(), cx));
+        let activity_rail = cx.new(|cx| ActivityRailView::new(app_state.clone(), cx));
         let explorer = cx.new(|cx| ResourceExplorerView::new(app_state.clone(), window, cx));
         let tab_strip = cx.new(|cx| DocumentTabStripView::new(app_state.clone(), cx));
         let status_bar = cx.new(|cx| WorkspaceStatusBarView::new(app_state.clone(), cx));
@@ -145,6 +151,7 @@ impl WorkbenchRootView {
             server_base_url: server_base_url.clone(),
             focus_handle,
             header,
+            activity_rail,
             explorer,
             tab_strip,
             status_bar,
@@ -559,6 +566,7 @@ impl WorkbenchRootView {
                 let view = cx.new(|cx| ErDiagramView::new(engine, app_state, cid, sc, window, cx));
                 TabView::ErDiagram(view)
             }
+            DocumentTabId::Management => TabView::Management(self.management_drawer.clone()),
         };
         self.tab_views.insert(tab.id.clone(), tab_view);
     }
@@ -910,6 +918,23 @@ impl WorkbenchRootView {
     }
 
     fn render_welcome_empty(&self, tokens: &ThemeTokens, cx: &mut Context<Self>) -> impl IntoElement {
+        let shortcut_row = |label: &'static str, keys: &'static str| {
+            div()
+                .w(px(260.0))
+                .h(px(26.0))
+                .px(px(8.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(FONT_SM))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(label),
+                )
+                .child(kbd_chip(keys, tokens))
+        };
+
         div()
             .size_full()
             .bg(ThemeTokens::color(tokens.surface))
@@ -917,9 +942,9 @@ impl WorkbenchRootView {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(14.0))
+            .gap(px(18.0))
             .p(px(24.0))
-            .child(zql_brand_icon(52.0))
+            .child(zql_brand_glyph(38.0, ThemeTokens::color(tokens.text_muted)))
             .child(
                 div()
                     .flex()
@@ -931,25 +956,64 @@ impl WorkbenchRootView {
                             .text_size(px(FONT_XL))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(ThemeTokens::color(tokens.text))
-                            .child("选择数据库连接后加载 SQL 工作台"),
+                            .child("ZQL"),
                     )
                     .child(
                         div()
                             .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child("编辑器和数据库元数据会在连接确定后按需加载。"),
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child("选择或新建数据库连接即可进入 SQL 工作台"),
                     ),
             )
             .child(
-                Button::new("welcome-open-conn-mgmt")
-                    .primary()
-                    .icon(IconName::Settings)
-                    .label("打开连接管理")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.app_state.update(cx, |s, cx| {
-                            s.open_management(ManagementSection::Connections, cx);
-                        });
-                    })),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        Button::new("welcome-open-conn-mgmt")
+                            .primary()
+                            .small()
+                            .icon(IconName::Plus)
+                            .label("连接管理")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.app_state.update(cx, |s, cx| {
+                                    s.open_management(ManagementSection::Connections, cx);
+                                });
+                            })),
+                    )
+                    .child(
+                        Button::new("welcome-open-cmd")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Search)
+                            .label("命令面板")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.app_state
+                                    .update(cx, |s, cx| s.open_command_palette(cx));
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .mt(px(4.0))
+                    .py(px(6.0))
+                    .rounded(ThemeTokens::radius_md())
+                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .flex()
+                    .flex_col()
+                    .child(shortcut_row("命令面板", "⌘K"))
+                    .child(shortcut_row("快速跳转对象", "⌘P"))
+                    .child(shortcut_row("切换侧栏", "⌘B"))
+                    .child(shortcut_row("新建 SQL 查询", "Alt+N")),
+            )
+            .child(
+                div()
+                    .text_size(px(FONT_XS))
+                    .text_color(ThemeTokens::color(tokens.text_muted))
+                    .child(format!("Pure-Rust GPUI · {}", self.server_base_url)),
             )
     }
 }
@@ -963,6 +1027,7 @@ impl Clone for TabView {
             Self::ObjectDetail(v) => Self::ObjectDetail(v.clone()),
             Self::SchemaObject(v) => Self::SchemaObject(v.clone()),
             Self::ErDiagram(v) => Self::ErDiagram(v.clone()),
+            Self::Management(v) => Self::Management(v.clone()),
         }
     }
 }
@@ -999,7 +1064,8 @@ impl Render for WorkbenchRootView {
             .w_full()
             .flex()
             .flex_row()
-            .overflow_hidden();
+            .overflow_hidden()
+            .child(self.activity_rail.clone());
 
         if !explorer_collapsed {
             body_row = body_row
@@ -1036,8 +1102,7 @@ impl Render for WorkbenchRootView {
                     .w_full()
                     .overflow_hidden()
                     .child(workspace_content),
-            )
-            .child(self.status_bar.clone());
+            );
 
         body_row = body_row.child(main_pane);
 
@@ -1052,12 +1117,13 @@ impl Render for WorkbenchRootView {
             .flex()
             .flex_col()
             .overflow_hidden()
-            // Draggable Explorer PaneResizer handlers
+            // Draggable Explorer PaneResizer handlers (offset by Activity Rail width)
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if this.resizing_explorer {
                     let x: f32 = ev.position.x.into();
+                    let dock_w = x - ACTIVITY_RAIL_WIDTH;
                     this.app_state
-                        .update(cx, |s, cx| s.set_explorer_width(x, cx));
+                        .update(cx, |s, cx| s.set_explorer_width(dock_w, cx));
                 }
             }))
             .on_mouse_up(
@@ -1282,11 +1348,11 @@ impl Render for WorkbenchRootView {
             .on_action(cx.listener(|this, _: &OpenAccessTokens, _, cx| {
                 this.access_token_modal.update(cx, |m, cx| m.open(cx));
             }))
-            // Main workbench layout (2 rows: 48px Header + flex_1 Body; StatusBar lives inside right main_pane)
+            // Main workbench layout: 38px integrated TitleBar + flex_1 Body (ActivityRail | Dock | MainPane) + 24px full-width StatusBar
             .child(self.header.clone())
             .child(body_row)
-            // Overlay stack: Management Drawer, Lifecycle Panel, Palettes, Error Center, PAT Modal, Confirmation Modal (topmost)
-            .child(self.management_drawer.clone())
+            .child(self.status_bar.clone())
+            // Overlay stack: Lifecycle Panel, Palettes, Error Center, PAT Modal, Confirmation Modal (topmost)
             .children(self.lifecycle_panel.clone())
             .child(self.command_palette.clone())
             .child(self.object_search.clone())
