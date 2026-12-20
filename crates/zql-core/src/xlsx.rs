@@ -168,7 +168,7 @@ fn parse_col_index(cell_ref: &str) -> Option<usize> {
     for b in cell_ref.bytes() {
         if b.is_ascii_alphabetic() {
             seen = true;
-            col = col * 26 + ((b.to_ascii_uppercase() - b'A') as usize + 1);
+            col = col.saturating_mul(26).saturating_add((b.to_ascii_uppercase() - b'A') as usize + 1);
         } else {
             break;
         }
@@ -215,6 +215,11 @@ pub fn read_xlsx(bytes: &[u8]) -> ZqlResult<XlsxTable> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))
         .map_err(|e| ZqlError::bad_request(format!("无法打开 Excel 文件：{e}")))?;
 
+    for name in ["xl/sharedStrings.xml", "xl/styles.xml", "xl/worksheets/sheet1.xml"] {
+        if archive.by_name(name).is_ok_and(|f| f.size() > 64 * 1024 * 1024) {
+            return Err(ZqlError::bad_request("Excel 解压后的单个 XML 文件超过 64 MiB。"));
+        }
+    }
     let shared_strings = read_zip_text(&mut archive, "xl/sharedStrings.xml")
         .map(|xml| parse_shared_strings(&xml))
         .transpose()?
@@ -237,6 +242,9 @@ pub fn read_xlsx(bytes: &[u8]) -> ZqlResult<XlsxTable> {
     }
 
     let width = raw_rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    if width.saturating_mul(raw_rows.len()) > 4_000_000 {
+        return Err(ZqlError::bad_request("Excel 数据区域超过 400 万个单元格。"));
+    }
     let headers: Vec<String> = (0..width)
         .map(|i| {
             raw_rows[0]
@@ -259,10 +267,11 @@ pub fn read_xlsx(bytes: &[u8]) -> ZqlResult<XlsxTable> {
 }
 
 fn read_zip_text(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> Option<String> {
-    let mut file = archive.by_name(name).ok()?;
+    let file = archive.by_name(name).ok()?;
+    let mut file = file.take(64 * 1024 * 1024 + 1);
     let mut s = String::new();
     file.read_to_string(&mut s).ok()?;
-    Some(s)
+    (s.len() <= 64 * 1024 * 1024).then_some(s)
 }
 
 fn parse_shared_strings(xml: &str) -> ZqlResult<Vec<String>> {
@@ -427,6 +436,8 @@ fn parse_sheet_rows(
 ) -> ZqlResult<Vec<Vec<Option<String>>>> {
     let mut reader = Reader::from_str(xml);
     let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+    let mut cells = 0usize;
+    let mut text_bytes = 0usize;
     let mut cur_row: Vec<Option<String>> = Vec::new();
     let mut in_row = false;
     let mut cur_col_idx: usize = 0;
@@ -511,6 +522,11 @@ fn parse_sheet_rows(
                             }
                         }
                     };
+                    cells = cells.saturating_add(cur_col_idx.saturating_add(1).saturating_sub(cur_row.len()));
+                    text_bytes = text_bytes.saturating_add(resolved.as_ref().map_or(0,String::len));
+                    if cur_col_idx >= 16_384 || cells > 4_000_000 || text_bytes > 64 * 1024 * 1024 {
+                        return Err(ZqlError::bad_request("Excel 列号或单元格内容超过导入限制。"));
+                    }
                     if cur_row.len() <= cur_col_idx {
                         cur_row.resize(cur_col_idx + 1, None);
                     }
@@ -519,6 +535,9 @@ fn parse_sheet_rows(
                 }
                 b"row" if in_row => {
                     in_row = false;
+                    if rows.len() >= XLSX_MAX_ROWS {
+                        return Err(ZqlError::bad_request("Excel 超过单表行数上限。"));
+                    }
                     rows.push(std::mem::take(&mut cur_row));
                 }
                 _ => {}
@@ -546,6 +565,12 @@ mod tests {
             source_column: None,
             editable: false,
         }
+    }
+
+    #[test]
+    fn oversized_column_reference_is_rejected_before_allocation() {
+        let xml = r#"<worksheet><row><c r="ZZZZZZZZZZZZZZZZ1"><v>1</v></c></row></worksheet>"#;
+        assert!(parse_sheet_rows(xml, &[], &HashSet::new()).is_err());
     }
 
     #[test]

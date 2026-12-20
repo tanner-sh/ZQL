@@ -580,6 +580,44 @@ impl Store {
         self.get_sql_file_execution(id)
     }
 
+    /// 只有已完成分析且尚未开始的文件可以被领取，避免重复执行。
+    pub fn claim_sql_file_execution(&self, rec:&SqlFileExecutionRecord)->ZqlResult<()> {
+        let conn=self.lock_conn()?;
+        let changed=conn.execute(
+            "UPDATE sql_file_execution SET status='RUNNING',phase='EXECUTING',started_at=?1,
+                transaction_mode=?2,end_of_file_action=?3,statement_total=?4
+             WHERE id=?5 AND status='READY' AND connection_id=?6 AND checksum_sha256=?7 AND actor=?8",
+            params![rec.started_at,rec.transaction_mode,rec.end_of_file_action,rec.statement_total,rec.id,rec.connection_id,rec.checksum_sha256,rec.actor]
+        ).map_err(sqlite_err)?;
+        if changed!=1 {
+            return Err(ZqlError::conflict(ErrorCode::SqlFileNotReady,"当前文件无法再次执行。"));
+        }
+        Ok(())
+    }
+
+    pub fn request_sql_file_cancel(&self,id:i64)->ZqlResult<()> {
+        let conn=self.lock_conn()?;
+        conn.execute(
+            "UPDATE sql_file_execution SET cancel_requested=1,
+              phase=CASE WHEN status='READY' THEN 'CANCELLED' ELSE phase END,
+              finished_at=CASE WHEN status='READY' THEN ?2 ELSE finished_at END,
+              status=CASE WHEN status='READY' THEN 'CANCELLED' ELSE status END
+              WHERE id=?1 AND status IN ('RUNNING','READY')",
+            params![id,Utc::now().to_rfc3339()]
+        ).map_err(sqlite_err)?;
+        Ok(())
+    }
+
+    pub fn sql_command_job(&self, id:i64)->ZqlResult<Option<SqlCommandJobRecord>> {
+        let conn=self.lock_conn()?;
+        conn.query_row(
+            "SELECT job_id,on_error,failed_count,first_failed_index,log_count,log_truncated
+             FROM sql_command_job WHERE job_id=?1",params![id],
+            |r|Ok(SqlCommandJobRecord{job_id:r.get(0)?,on_error:r.get(1)?,failed_count:r.get(2)?,
+                first_failed_index:r.get(3)?,log_count:r.get(4)?,log_truncated:r.get(5)?})
+        ).optional().map_err(sqlite_err)
+    }
+
     pub fn update_sql_file_execution(&self, rec: &SqlFileExecutionRecord) -> ZqlResult<()> {
         let conn = self.lock_conn()?;
         conn.execute(
@@ -588,7 +626,7 @@ impl Store {
                 transaction_control_count = ?6, opaque_count = ?7, commit_count = ?8, rollback_count = ?9,
                 last_commit_index = ?10, transaction_outcome = ?11,
                 failed_start_line = ?12, failed_end_line = ?13, failed_sql = ?14,
-                compilation_errors = ?15, message = ?16, cancel_requested = ?17,
+                compilation_errors = ?15, message = ?16, cancel_requested = MAX(cancel_requested, ?17),
                 started_at = ?18, finished_at = ?19
              WHERE id = ?20",
             params![
@@ -711,8 +749,11 @@ impl Store {
         )
         .map_err(sqlite_err)?;
         conn.execute(
-            "UPDATE sql_command_job SET log_count = log_count + 1 WHERE job_id = ?1",
-            params![job_id],
+            "UPDATE sql_command_job SET log_count = log_count + 1,
+                failed_count=failed_count+CASE WHEN ?2='ERROR' THEN 1 ELSE 0 END,
+                first_failed_index=CASE WHEN ?2='ERROR' THEN COALESCE(first_failed_index, ?3) ELSE first_failed_index END
+              WHERE job_id = ?1",
+            params![job_id,kind,statement_index],
         )
         .map_err(sqlite_err)?;
         Ok(SqlCommandLogRecord {

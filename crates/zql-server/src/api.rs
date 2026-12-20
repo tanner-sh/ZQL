@@ -4,6 +4,8 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+mod files;
+use files::*;
 mod schema;
 use schema::*;
 mod access;
@@ -225,6 +227,12 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/sql/transactions/{id}/rollback", post(post_tx_rollback))
         .route("/api/sql/tx/{id}/rollback", post(post_tx_rollback))
         // Background SQL Scripts (CLI `/api/sql-file-executions/*`, `/api/sql/scripts/*`, `/api/sql/commands/*`)
+        .route("/api/sql-file-executions", get(list_files))
+        .route("/api/sql-file-executions/{id}/command-log", get(command_log))
+        .route("/api/sql-file-executions/{id}/start", post(start_file))
+        .route("/api/sql-file-executions/uploads", post(upload_file::<0>).layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)))
+        .route("/api/sql-file-executions/csv-imports", post(upload_file::<1>).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)))
+        .route("/api/sql-file-executions/xlsx-imports", post(upload_file::<2>).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)))
         .route("/api/sql-file-executions/scripts", post(post_script_submit))
         .route("/api/sql-file-executions/commands", post(post_script_submit))
         .route("/api/sql/scripts", post(post_script_submit))
@@ -1817,6 +1825,14 @@ pub(crate) async fn spawn_background_script(
     state: &ServerState,
     spec: BackgroundScriptSpec,
 ) -> Result<SqlFileExecutionRecord, ZqlError> {
+    run_script(state,spec,None).await
+}
+
+async fn run_script(
+    state:&ServerState,
+    spec:BackgroundScriptSpec,
+    uploaded:Option<SqlFileExecutionRecord>
+)->Result<SqlFileExecutionRecord,ZqlError>{
     let BackgroundScriptSpec {
         connection_id,
         sql,
@@ -1841,7 +1857,7 @@ pub(crate) async fn spawn_background_script(
         let c = SqlClassifier::classify(&sp.sql, profile.db_type);
         if c.kind == StatementKind::Ddl {
             worst = StatementKind::Ddl;
-        } else if c.kind == StatementKind::Mutation && worst == StatementKind::Query {
+        } else if c.kind != StatementKind::Query && worst == StatementKind::Query {
             worst = StatementKind::Mutation;
         }
         if c.is_unscoped_mutation {
@@ -1872,11 +1888,10 @@ pub(crate) async fn spawn_background_script(
         .await?;
     let cancel = op_guard.cancel_token();
 
-    let sql_dir = state.services.store.home().sql_files_dir();
-    let _ = std::fs::create_dir_all(&sql_dir);
-    let file_path = sql_dir.join(format!("script_{}.sql", Uuid::new_v4()));
-    let _ = std::fs::write(&file_path, sql.as_bytes());
-
+    let file_path = match &uploaded {
+        Some(rec) => std::path::PathBuf::from(&rec.file_path),
+        None => persist_script(state,&sql).await?,
+    };
     let now = Utc::now().to_rfc3339();
     let initial = SqlFileExecutionRecord {
         id: 0,
@@ -1914,7 +1929,27 @@ pub(crate) async fn spawn_background_script(
         finished_at: None,
         created_at: now,
     };
-    let rec = state.services.store.create_sql_file_execution(&initial)?;
+    let store=&state.services.store;
+    let mut rec=if let Some(uploaded)=uploaded {
+        let rec=SqlFileExecutionRecord{
+            id:uploaded.id,file_name:uploaded.file_name,created_at:uploaded.created_at,..initial
+        };
+        store.claim_sql_file_execution(&rec)?;
+        rec
+    } else {
+        match store.create_sql_file_execution(&initial) {
+            Ok(rec)=>rec,
+            Err(err)=>{let _=tokio::fs::remove_file(file_path).await;return Err(err);}
+        }
+    };
+    if let Err(err)=store.create_sql_command_job(rec.id,&on_error){
+        rec.status="FAILED".into();
+        rec.phase=Some("FAILED".into());
+        rec.finished_at=Some(Utc::now().to_rfc3339());
+        rec.message=Some(err.message.clone());
+        store.update_sql_file_execution(&rec)?;
+        return Err(err);
+    }
     if let Ok(mut guard) = state.script_op_ids.write() {
         guard.insert(rec.id, op_id.clone());
     }
@@ -1935,7 +1970,8 @@ pub(crate) async fn spawn_background_script(
             }
             let mut done = 0i64;
             let mut failed_any = false;
-            for span in &spans {
+            for (index,span) in spans.iter().enumerate() {
+                let started=std::time::Instant::now();
                 if cancel.is_cancelled() {
                     bg_rec.cancel_requested = true;
                     break;
@@ -1952,6 +1988,14 @@ pub(crate) async fn spawn_background_script(
                         .await
                         .map(|_| ())
                 };
+                let (kind,text)=match &res {
+                    Ok(())=>("SUCCESS","执行成功"),
+                    Err(e)=>("ERROR",e.message.as_str()),
+                };
+                let _=services.store.append_sql_command_log(bg_rec.id,kind,Some(index as i64+1),
+                    Some(span.start_line as i64),Some(span.end_line as i64),Some(started.elapsed().as_millis() as i64),text);
+                bg_rec.processed_bytes=span.end_offset as i64;
+                if cancel.is_cancelled() { bg_rec.cancel_requested=true;break; }
                 match res {
                     Ok(()) => {
                         done += 1;
@@ -2023,6 +2067,7 @@ pub(crate) async fn spawn_background_script(
             bg_rec.finished_at = Some(Utc::now().to_rfc3339());
             let _ = services.store.update_sql_file_execution(&bg_rec);
         }
+        services.engine.metadata.invalidate_connection(profile.id).await;
         if let Ok(mut guard) = script_op_ids.write() {
             guard.remove(&bg_rec.id);
         }
@@ -2036,7 +2081,7 @@ async fn post_script_submit(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Json(req): Json<ScriptSubmitBody>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<(StatusCode, Json<Value>)> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     authorize_sql(&state, &ctx, req.connection_id, &req.sql, req.delimiter.as_deref())?;
     let prod_confirm = req
@@ -2061,6 +2106,9 @@ async fn post_script_submit(
         Some("COMMIT") => ScriptEofAction::Commit,
         _ => ScriptEofAction::Rollback,
     };
+    if tx_mode == ScriptTransactionMode::Script {
+        ctx.require_permissions(&state.services.store, req.connection_id, &[Perm::DataWrite])?;
+    }
     let on_error = req.on_error.unwrap_or_else(|| "STOP".into());
 
     let rec = spawn_background_script(
@@ -2080,8 +2128,7 @@ async fn post_script_submit(
     )
     .await?;
 
-    let resp = ScriptTaskResponse::from(&rec);
-    Ok(Json(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))))
+    Ok((StatusCode::ACCEPTED, Json(file_view(&rec))))
 }
 
 async fn get_script_status(
@@ -2092,9 +2139,8 @@ async fn get_script_status(
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_authenticated()?;
     let rec = state.services.store.get_sql_file_execution(id)?;
-    ctx.require_permissions(&state.services.store, rec.connection_id, &[Perm::Query])?;
-    let resp = ScriptTaskResponse::from(&rec);
-    Ok(Json(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))))
+    check_file(&state,&ctx,&rec)?;
+    Ok(Json(file_view(&rec)))
 }
 
 async fn post_script_cancel(
@@ -2104,8 +2150,9 @@ async fn post_script_cancel(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_authenticated()?;
-    let mut rec = state.services.store.get_sql_file_execution(id)?;
-    ctx.require_permissions(&state.services.store, rec.connection_id, &[Perm::Query])?;
+    let rec = state.services.store.get_sql_file_execution(id)?;
+    check_file(&state,&ctx,&rec)?;
+    state.services.store.request_sql_file_cancel(id)?;
     let mapped_op = state
         .script_op_ids
         .read()
@@ -2132,15 +2179,7 @@ async fn post_script_cancel(
         .coordinator
         .cancel(&format!("cmd:{id}"))
         .await;
-    rec.cancel_requested = true;
-    if rec.status == "RUNNING" {
-        rec.status = "CANCELLED".into();
-        rec.phase = Some("CANCELLED".into());
-        rec.finished_at = Some(Utc::now().to_rfc3339());
-    }
-    let _ = state.services.store.update_sql_file_execution(&rec);
-    let resp = ScriptTaskResponse::from(&rec);
-    Ok(Json(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))))
+    Ok(Json(file_view(&state.services.store.get_sql_file_execution(id)?)))
 }
 
 // ---------------------------------------------------------------------------

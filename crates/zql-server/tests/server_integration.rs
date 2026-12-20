@@ -2916,3 +2916,164 @@ async fn schema_ddl_round_trip_and_guardrails() {
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn sql_upload_import_start_once_and_command_log() {
+    init_tls();
+    let (home, dir) = temp_home("sql-upload");
+    let store = Arc::new(
+        Store::open_with_crypto(
+            home,
+            Arc::new(zql_store::CryptoService::new("test-sql-upload")),
+        )
+        .unwrap(),
+    );
+    let services = AppServices::from_store(store.clone());
+    let conn = services
+        .engine
+        .create_connection(
+            &ConnectionRequest {
+                name: "contract-db".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: temp_sqlite_url(&dir, "contract"),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            },
+            "setup",
+        )
+        .unwrap();
+    let handle = ZqlServer::start(services.clone(), ephemeral_loopback())
+        .await
+        .unwrap();
+    let base = handle.base_url();
+    let client = Client::new();
+    let url = format!("{base}/api/sql-file-executions");
+    let upload = |path: &str, name: &str, body: Vec<u8>| {
+        client
+            .post(format!(
+                "{url}/{path}?connectionId={}&fileName={name}&tableName=items",
+                conn.id
+            ))
+            .header("content-type", "application/octet-stream")
+            .body(body)
+    };
+    let submit = |id: i64| client.post(format!("{url}/{id}/start")).json(&json!({}));
+    let workbook = zql_core::xlsx::write_xlsx(
+        "items",
+        &[zql_core::ResultColumn {
+            key: "id".into(),
+            label: "id".into(),
+            type_name: None,
+            nullable: false,
+            source_table: None,
+            source_column: None,
+            editable: false,
+        }],
+        &[vec![zql_core::CellValue::Int(3)]],
+    )
+    .unwrap();
+    for (path, name, body) in [
+        (
+            "uploads",
+            "items.sql",
+            b"CREATE TABLE items(id INTEGER PRIMARY KEY); INSERT INTO items VALUES (1);".to_vec(),
+        ),
+        ("csv-imports", "items.csv", b"id\n2\n".to_vec()),
+        ("xlsx-imports", "items.xlsx", workbook),
+    ] {
+        let rec: Value = upload(path, name, body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(rec.get("filePath").is_none());
+        assert_eq!(rec["status"], "READY");
+        let id = rec["id"].as_i64().unwrap();
+        let (a, b) = tokio::join!(submit(id).send(), submit(id).send());
+        let mut statuses = [a.unwrap().status().as_u16(), b.unwrap().status().as_u16()];
+        statuses.sort();
+        assert_eq!(statuses, [202, 409]);
+        let mut done = false;
+        for _ in 0..100 {
+            let r: Value = client
+                .get(format!("{url}/{id}/command-log?limit=1"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if r["job"]["status"] != "RUNNING" {
+                assert_eq!(r["job"]["status"], "SUCCESS", "{r}");
+                assert_eq!(r["entries"].as_array().unwrap().len(), 1);
+                assert_eq!(r["hasMore"], path == "uploads");
+                assert_eq!(r["command"]["logCount"], rec["statementTotal"]);
+                done = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(done);
+    }
+    let list: Value = client
+        .get(format!("{url}?page=0&pageSize=2"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list["items"].as_array().unwrap().len(), 2);
+    assert_eq!(list["hasMore"], true);
+    let rec: Value = upload("uploads", "check.sql", b"SELECT * FROM items".to_vec())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = rec["id"].as_i64().unwrap();
+    let file = store.get_sql_file_execution(id).unwrap();
+    std::fs::write(&file.file_path, "DELETE FROM items").unwrap();
+    assert_eq!(submit(id).send().await.unwrap().status(), 400);
+    let cancelled: Value = client
+        .post(format!("{url}/{id}/cancel"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cancelled["status"], "CANCELLED");
+    assert_eq!(submit(id).send().await.unwrap().status(), 409);
+    let rows: Value = client
+        .post(format!("{base}/api/sql/execute"))
+        .json(&json!({"connectionId":conn.id,"sql":"SELECT id FROM items ORDER BY id"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rows["rows"].as_array().unwrap().len(), 3, "{rows}");
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
