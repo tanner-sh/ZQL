@@ -3398,3 +3398,312 @@ async fn archive_java_fixture_roundtrip_skip_rename_and_authentication() {
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn migration_plan_package_and_storage_round_trip() {
+    init_tls();
+    let (home, dir) = temp_home("migration-contract");
+    let store = Arc::new(
+        Store::open_with_crypto(
+            home,
+            Arc::new(zql_store::CryptoService::new("isolated-test")),
+        )
+        .unwrap(),
+    );
+    let services = AppServices::from_store(store.clone());
+    let connection = |name: &str| {
+        store
+            .create_connection(&ConnectionRequest {
+                name: name.into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: temp_sqlite_url(&dir, name),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap()
+            .id
+    };
+    let src = connection("source");
+    let dest = connection("target");
+    services.engine.sql.execute_script(&zql_engine::SqlScriptRequest{
+        connection_id:src,script:"CREATE TABLE samples (id INTEGER PRIMARY KEY, note TEXT); INSERT INTO samples VALUES (1, 'hello');".into(),..Default::default()
+    }).await.unwrap();
+    let server = ZqlServer::start(services.clone(), ephemeral_loopback())
+        .await
+        .unwrap();
+    let base = server.base_url();
+    let client = Client::new();
+    let post = |path: &str, v: &Value| client.post(format!("{base}/api/{path}")).json(v);
+    let profile = json!({"name":"local-store","type":"LOCAL","host":"local","enabled":true,"basePath":dir.join("simulated-storage"),"nfsGroups":[1,2]});
+    post("storage-profiles/test", &profile)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(store.list_storage_profiles().unwrap().is_empty());
+    let saved: Value = post("storage-profiles", &profile)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved["type"], "LOCAL");
+    let root = format!("{base}/api/migrations");
+    let get = |path: &str| client.get(format!("{root}/{path}"));
+    let direct = connection("direct");
+    let mut artifact_id = 0i64;
+    for mode in ["EXPORT_ARTIFACT", "IMPORT_ARTIFACT", "ONLINE_DIRECT"] {
+        let mut assess = json!({"mode":mode,"options":{"selectedTables":["samples"],"conflictMode":"FAIL","verifyLevel":"L1","includeIndexes":true}});
+        match mode {
+            "EXPORT_ARTIFACT" => assess["sourceConnectionId"] = json!(src),
+            "IMPORT_ARTIFACT" => {
+                assess["sourceArtifactId"] = json!(artifact_id);
+                assess["targetConnectionId"] = json!(dest);
+            }
+            _ => {
+                assess["sourceConnectionId"] = json!(src);
+                assess["targetConnectionId"] = json!(direct);
+            }
+        }
+        let response = post("migrations/assess", &assess).send().await.unwrap();
+        assert!(
+            response.status().is_success(),
+            "{}",
+            response.text().await.unwrap()
+        );
+        let plan: Value = response.json().await.unwrap();
+        assert_eq!(plan["summary"]["tableCount"], 1, "{plan}");
+        let token = plan["planToken"].as_str().unwrap();
+        let details: Value = get(&format!("plans/{token}/tables/samples"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(details["columnCount"], 2);
+        let ddl = get(&format!("plans/{token}/ddl"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            ddl.contains("CREATE TABLE") && ddl.contains("samples"),
+            "{ddl}"
+        );
+        let mut changed = json!({"planToken":token,"options":{"conflictMode":"RECREATE"}});
+        assert_eq!(
+            post("migrations/jobs", &changed)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            409
+        );
+        changed["options"] = assess["options"].clone();
+        let start = post("migrations/jobs", &changed).send().await.unwrap();
+        assert_eq!(start.status(), 202, "{}", start.text().await.unwrap());
+        let started: Value = start.json().await.unwrap();
+        let job_id = started["id"].as_i64().unwrap();
+        assert_eq!(started["status"], "RUNNING");
+        assert_eq!(
+            post("migrations/jobs", &changed)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        let mut detail = Value::Null;
+        for _ in 0..200 {
+            detail = get(&format!("jobs/{job_id}"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if detail["job"]["status"] != "RUNNING" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(detail["job"]["status"], "COMPLETED", "{detail}");
+        assert_eq!(detail["items"][0]["migratedRows"], 1, "{detail}");
+        if mode == "EXPORT_ARTIFACT" {
+            let item = &detail["outputArtifact"];
+            assert!(item.get("filePath").is_none());
+            let id = item["id"].as_i64().unwrap();
+            let bytes = get(&format!("artifacts/{id}/download"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            let upload = |body: Vec<u8>| {
+                client
+                    .post(format!("{root}/artifacts/upload?filename=copy.zqlpkg"))
+                    .header("content-type", "application/octet-stream")
+                    .body(body)
+            };
+            let invalid = upload(b"invalid".to_vec()).send().await.unwrap();
+            assert!(
+                invalid.status().is_client_error(),
+                "{:?}",
+                invalid.text().await
+            );
+            let copy: Value = upload(bytes.to_vec())
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(copy["checksumSha256"], item["checksumSha256"]);
+            artifact_id = copy["id"].as_i64().unwrap();
+            let storage = dir.join("simulated-storage");
+            std::fs::create_dir_all(&storage).unwrap();
+            let path = storage.join("remote.zqlpkg");
+            std::fs::write(&path, &bytes).unwrap();
+            let remote: Value = post(
+                "migrations/artifacts/from-storage",
+                &json!({"storageProfileId":saved["id"],"remotePath":"remote.zqlpkg"}),
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+            assert_eq!(remote["checksumSha256"], item["checksumSha256"]);
+            let remote_id = remote["id"].as_i64().unwrap();
+            let reg = services.ops.migration.get_artifact(remote_id).unwrap();
+            std::fs::write(reg.file_path, "corrupt").unwrap();
+            assert_eq!(
+                get(&format!("artifacts/{remote_id}/download"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                400
+            );
+            assert_eq!(
+                client
+                    .delete(format!("{root}/artifacts/{remote_id}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                204
+            );
+            assert!(path.exists());
+            assert_eq!(
+                get(&format!("artifacts/{remote_id}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                404
+            );
+        }
+    }
+    for id in [dest, direct] {
+        let rows: Value = post(
+            "sql/execute",
+            &json!({"connectionId":id,"sql":"SELECT note FROM samples"}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert!(rows["rows"].to_string().contains("hello"), "{rows}");
+    }
+    let jobs: Value = get("jobs?page=0&pageSize=2")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(jobs["hasMore"], true);
+
+    services.engine.sql.execute_script(&zql_engine::SqlScriptRequest{
+        connection_id:src,script:"WITH RECURSIVE n(x) AS (SELECT 2 UNION ALL SELECT x+1 FROM n WHERE x<30000) INSERT INTO samples SELECT x,'wait' FROM n".into(),..Default::default()
+    }).await.unwrap();
+    let plan: Value = post(
+        "migrations/assess",
+        &json!({"mode":"EXPORT_ARTIFACT","sourceConnectionId":src}),
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let started: Value = post("migrations/jobs", &json!({"planToken":plan["planToken"]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = started["id"].as_i64().unwrap();
+    let cancel: Value = post(&format!("migrations/jobs/{id}/cancel"), &json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cancel["cancelRequested"], true);
+    for _ in 0..200 {
+        if services.ops.migration.get_job(id).unwrap().status != "RUNNING" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let cancelled = services.ops.migration.get_job(id).unwrap();
+    assert_eq!(cancelled.status, "CANCELLED");
+    assert!(cancelled.output_artifact_id.is_none());
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}

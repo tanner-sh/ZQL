@@ -5,6 +5,9 @@
 //! and Markdown report generation.
 
 pub mod package;
+mod artifacts;
+mod submit;
+pub use submit::MigrationTask;
 
 use crate::coordinator::{BackgroundTaskCoordinator, OperationKind};
 use crate::storage::BackupStorageRegistry;
@@ -25,7 +28,7 @@ use zql_store::{
 };
 use package::{
     ZQLB_FORMAT_VERSION, ZqlPackageReader, ZqlPackageWriter, ZqlbCell, PackageManifest,
-    PackageSchema, hex_sha256,
+    PackageSchema,
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -124,6 +127,7 @@ pub struct MigrationOptions {
     pub production_confirmed: bool,
     /// Exact target connection name confirmation for production (PROD) connections.
     #[serde(default)]
+    #[serde(skip_serializing)]
     pub production_confirmation: Option<String>,
 }
 
@@ -334,6 +338,12 @@ impl MigrationEngine {
     /// Assess source schema -> target dialect mappings, topological execution order,
     /// DDL preview, program object warnings, and production/readonly policy checks.
     pub async fn assess(&self, req: &MigrationAssessRequest) -> ZqlResult<MigrationAssessment> {
+        if req.options.column_type_overrides.values().any(|value| {
+            let ty=value.trim();
+            let (name,args)=ty.split_once('(').map_or((ty,None),|(name,args)|(name,Some(args)));
+            name.trim().is_empty() || !name.chars().all(|c|c.is_ascii_alphanumeric()||c=='_'||c==' ')
+                || args.is_some_and(|s|!s.strip_suffix(')').is_some_and(|v|v.split(',').all(|n|n.trim().parse::<u32>().is_ok())))
+        }) {return Err(ZqlError::bad_request("迁移目标类型覆盖值无效。"));}
         let (source_db_type, source_schema, mut source_details, program_warnings) =
             if let Some(conn_id) = req.source_connection_id {
                 self.load_source_from_connection(conn_id, req.source_schema.as_deref(), &req.tables)
@@ -438,6 +448,10 @@ impl MigrationEngine {
         &self,
         req: DirectMigrationRequest,
     ) -> ZqlResult<MigrationRunSummary> {
+        self.start_direct_migration_run(req,None).await
+    }
+
+    async fn start_direct_migration_run(&self,req:DirectMigrationRequest,accepted:Option<tokio::sync::oneshot::Sender<MigrationJobRecord>>)->ZqlResult<MigrationRunSummary>{
         let target_conn = self.store.get_connection(req.target_connection_id)?;
         enforce_target_write_policy(&target_conn, &req.options)?;
         let source_conn = self.store.get_connection(req.source_connection_id)?;
@@ -491,6 +505,7 @@ impl MigrationEngine {
             finished_at: None,
             created_at: now,
         })?;
+        let mut running=submit::RunningJob::new(&self.store,job.id);
 
         let mut items = Vec::with_capacity(assessment.tables.len());
         for (idx, tbl) in assessment.tables.iter().enumerate() {
@@ -536,6 +551,8 @@ impl MigrationEngine {
             )
             .await?;
         let cancel = op_guard.cancel_token();
+        running.cancel=Some(cancel.clone());
+        if let Some(tx)=accepted {let _=tx.send(job.clone());}
 
         // Load full source table details for column types
         let (_, _, source_details, _) = self
@@ -693,6 +710,10 @@ impl MigrationEngine {
         &self,
         req: ExportArtifactRequest,
     ) -> ZqlResult<MigrationRunSummary> {
+        self.export_to_artifact_run(req,None).await
+    }
+
+    async fn export_to_artifact_run(&self,req:ExportArtifactRequest,accepted:Option<tokio::sync::oneshot::Sender<MigrationJobRecord>>)->ZqlResult<MigrationRunSummary>{
         let source_conn = self.store.get_connection(req.source_connection_id)?;
         ExecutionGuard::check_production(&source_conn, req.options.production_confirmation.as_deref())?;
         let (source_db_type, source_schema, source_details, _) = self
@@ -721,7 +742,8 @@ impl MigrationEngine {
         } else {
             format!("{base_name}.zqlpkg")
         };
-        let artifact_path = migrations_dir.join(&file_name);
+        let artifact_path = migrations_dir.join(format!("{}.zqlpkg",uuid::Uuid::new_v4()));
+        let mut cleanup=artifacts::TempPackage::new(artifact_path.clone());
 
         let now = Utc::now().to_rfc3339();
         let job = self.store.insert_migration_job(&MigrationJobRecord {
@@ -755,6 +777,7 @@ impl MigrationEngine {
             finished_at: None,
             created_at: now,
         })?;
+        let mut running=submit::RunningJob::new(&self.store,job.id);
 
         let op_key = format!("migration-export-{}", job.id);
         let op_guard = self
@@ -768,6 +791,8 @@ impl MigrationEngine {
             )
             .await?;
         let cancel = op_guard.cancel_token();
+        running.cancel=Some(cancel.clone());
+        if let Some(tx)=accepted {let _=tx.send(job.clone());}
 
         let mut writer = ZqlPackageWriter::create(
             &artifact_path,
@@ -895,11 +920,14 @@ impl MigrationEngine {
             items.push(item);
         }
 
+        if cancel.is_cancelled() {
+            self.finalize_job_counts(job.id,true)?;
+            return Err(ZqlError::new(409,ErrorCode::SqlCancelled,"导出已取消。"));
+        }
         let manifest: PackageManifest = writer.finish()?;
-        let file_bytes = std::fs::read(&artifact_path).map_err(io_err)?;
-        let checksum = hex_sha256(&file_bytes);
-        let file_size = file_bytes.len() as i64;
+        let (checksum,file_size)=artifacts::file_digest(&artifact_path)?;
 
+        let mut remote_path=None;
         // Optional remote storage upload
         if let Some(profile_id) = req.storage_profile_id {
             let profile = self.store.get_storage_profile(profile_id)?;
@@ -910,6 +938,7 @@ impl MigrationEngine {
                 .clone()
                 .unwrap_or_else(|| format!("migrations/{file_name}"));
             adapter.upload_atomic(&artifact_path, &remote_rel).await?;
+            remote_path=Some(remote_rel);
         }
 
         let artifact = self.store.insert_migration_artifact(&MigrationArtifactRecord {
@@ -917,7 +946,7 @@ impl MigrationEngine {
             name: file_name.clone(),
             file_path: artifact_path.to_string_lossy().to_string(),
             storage_profile_id: req.storage_profile_id,
-            remote_path: req.remote_path.clone(),
+            remote_path,
             file_size,
             checksum,
             source_db_type: source_db_type.code().to_string(),
@@ -933,6 +962,7 @@ impl MigrationEngine {
             expires_at: None,
         })?;
 
+        cleanup.keep();
         self.store.with_conn(|conn| {
             conn.execute(
                 "UPDATE migration_job SET output_artifact_id = ?1 WHERE id = ?2",
@@ -975,6 +1005,10 @@ impl MigrationEngine {
         &self,
         req: ImportArtifactRequest,
     ) -> ZqlResult<MigrationRunSummary> {
+        self.import_from_artifact_run(req,None).await
+    }
+
+    async fn import_from_artifact_run(&self,req:ImportArtifactRequest,accepted:Option<tokio::sync::oneshot::Sender<MigrationJobRecord>>)->ZqlResult<MigrationRunSummary>{
         let artifact = self.get_artifact(req.artifact_id)?;
         let target_conn = self.store.get_connection(req.target_connection_id)?;
         enforce_target_write_policy(&target_conn, &req.options)?;
@@ -1032,6 +1066,7 @@ impl MigrationEngine {
             finished_at: None,
             created_at: now,
         })?;
+        let mut running=submit::RunningJob::new(&self.store,job.id);
 
         let table_meta_by_name: HashMap<String, package::PackageTableMeta> = reader
             .manifest
@@ -1085,6 +1120,8 @@ impl MigrationEngine {
             )
             .await?;
         let cancel = op_guard.cancel_token();
+        running.cancel=Some(cancel.clone());
+        if let Some(tx)=accepted {let _=tx.send(job.clone());}
 
         // Phase 1: DDL sequentially in topological order
         let mut work_items = Vec::new();
@@ -1225,6 +1262,10 @@ impl MigrationEngine {
         job_id: i64,
         actor: &str,
     ) -> ZqlResult<MigrationRunSummary> {
+        self.retry_confirmed(job_id,actor,None).await
+    }
+
+    pub async fn retry_confirmed(&self,job_id:i64,actor:&str,confirmation:Option<String>)->ZqlResult<MigrationRunSummary>{
         let job = self.get_job(job_id)?;
         let items = self.list_job_items(job_id)?;
         let failed_items: Vec<MigrationItemRecord> = items
@@ -1242,8 +1283,9 @@ impl MigrationEngine {
             ZqlError::bad_request("仅支持对包含目标连接的迁移任务执行失败项重试")
         })?;
         let target_conn = self.store.get_connection(target_conn_id)?;
-        let options: MigrationOptions =
-            serde_json::from_str(&job.options_json).unwrap_or_default();
+        let mut options: MigrationOptions =
+            serde_json::from_str(&job.options_json).map_err(|_|ZqlError::bad_request("原任务配置无效。"))?;
+        options.production_confirmation=confirmation;
         enforce_target_write_policy(&target_conn, &options)?;
 
         let assessment: MigrationAssessment = job
@@ -1735,7 +1777,9 @@ impl MigrationEngine {
         filter_tables: &[String],
     ) -> ZqlResult<LoadedMigrationSource> {
         let artifact = self.get_artifact(artifact_id)?;
-        let reader = ZqlPackageReader::open(Path::new(&artifact.file_path))?;
+        artifacts::check_digest(&artifact)?;
+        let mut reader = ZqlPackageReader::open(Path::new(&artifact.file_path))?;
+        reader.verify_checksums()?;
         let tables: Vec<ObjectDetail> = reader
             .schema
             .tables

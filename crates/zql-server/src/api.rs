@@ -8,6 +8,8 @@ mod files;
 use files::*;
 mod schema;
 use schema::*;
+pub(crate) mod migration;
+use migration::*;
 mod access;
 use access::*;
 mod backups;
@@ -122,8 +124,14 @@ pub fn api_router() -> Router<ServerState> {
             get(get_migration_jobs).post(post_migration_direct),
         )
         .route("/api/migrations/dialects", get(get_migration_dialects))
-        .route("/api/migrations/jobs", get(get_migration_jobs).post(post_migration_direct))
-        .route("/api/migrations/jobs/{id}", get(get_migration_job))
+        .route("/api/migrations/jobs", get(job_page).post(start_migration))
+        .route("/api/migrations/jobs/{id}/cancel", post(cancel_migration))
+        .route("/api/migrations/plans/{token}/tables/{table}", get(plan_table))
+        .route("/api/migrations/plans/{token}/ddl", get(plan_ddl))
+        .route("/api/migrations/artifacts/upload", post(package_upload).layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024)))
+        .route("/api/migrations/artifacts/from-storage", post(package_storage))
+        .route("/api/migrations/artifacts/{id}/download", get(package_download))
+        .route("/api/migrations/jobs/{id}", get(job_detail))
         .route("/api/migrations/jobs/{id}/items", get(get_migration_items))
         .route("/api/migrations/jobs/{id}/retry-failed", post(post_migration_retry))
         .route("/api/migrations/jobs/{id}/verify", post(post_migration_verify))
@@ -133,7 +141,7 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/migrations/export", post(post_migration_export))
         .route("/api/migrations/import", post(post_migration_import))
         .route("/api/migrations/artifacts", get(get_migration_artifacts))
-        .route("/api/migrations/artifacts/{id}", get(get_migration_artifact))
+        .route("/api/migrations/artifacts/{id}", get(get_migration_artifact).delete(package_delete))
         .route("/api/migrations/{id}", get(get_migration_job))
         .route("/api/migrations/{id}/items", get(get_migration_items))
         .route("/api/migrations/{id}/retry", post(post_migration_retry))
@@ -754,26 +762,6 @@ async fn get_migration_dialects(
     })))
 }
 
-async fn post_migration_assess(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Json(mut request): Json<MigrationAssessRequest>,
-) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.require_authenticated()?;
-    if let Some(connection_id) = request.source_connection_id {
-        ctx.require_permissions(&state.services.store, connection_id, &[Perm::ViewMetadata])?;
-    }
-    if let Some(connection_id) = request.target_connection_id {
-        ctx.require_permissions(&state.services.store, connection_id, &[Perm::ViewMetadata])?;
-    }
-    if request.options.production_confirmation.is_none() {
-        request.options.production_confirmation = extract_production_confirmation(&headers);
-    }
-    let assessment = state.services.ops.migration.assess(&request).await?;
-    Ok(Json(serde_json::to_value(assessment).unwrap_or_else(|_| json!({}))))
-}
-
 async fn post_migration_direct(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -823,21 +811,6 @@ async fn post_migration_import(
     Ok(Json(serde_json::to_value(summary).unwrap_or_else(|_| json!({}))))
 }
 
-async fn get_migration_artifacts(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Query(query): Query<LimitQuery>,
-) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.require_admin()?;
-    let artifacts = state
-        .services
-        .ops
-        .migration
-        .list_artifacts(query.limit.unwrap_or(100))?;
-    Ok(Json(serde_json::to_value(artifacts).unwrap_or_else(|_| json!([]))))
-}
-
 async fn get_migration_artifact(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -846,7 +819,7 @@ async fn get_migration_artifact(
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_admin()?;
     let artifact = state.services.ops.migration.get_artifact(id)?;
-    Ok(Json(serde_json::to_value(artifact).unwrap_or_else(|_| json!({}))))
+    Ok(Json(package_view(&artifact)))
 }
 
 fn check_migration_access(
@@ -910,18 +883,15 @@ async fn post_migration_retry(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Path(id): Path<i64>,
+    body:Option<Json<Value>>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_authenticated()?;
     let job = state.services.ops.migration.get_job(id)?;
     check_migration_access(&state, &ctx, &job)?;
-    if let Some(id) = job.target_connection_id {
-        ExecutionGuard::check_production(
-            &state.services.store.get_connection(id)?,
-            extract_production_confirmation(&headers).as_deref(),
-        )?;
-    }
-    let summary = state.services.ops.migration.retry_failed(id, &ctx.actor).await?;
+    let confirmation=body.and_then(|v|v["targetProductionConfirmation"].as_str().map(str::to_owned))
+        .or_else(||extract_production_confirmation(&headers));
+    let summary = state.services.ops.migration.retry_confirmed(id, &ctx.actor,confirmation).await?;
     Ok(Json(serde_json::to_value(summary).unwrap_or_else(|_| json!({}))))
 }
 
@@ -1015,6 +985,7 @@ struct ScheduledQueryQuery {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MigrationVerifyRequest {
+    #[serde(alias="verifyLevel")]
     level: String,
 }
 

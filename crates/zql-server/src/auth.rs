@@ -173,6 +173,7 @@ pub struct ServerState {
     /// Maps active manual transaction UUID -> `connection_id` for PAT scope checks.
     pub tx_connections: Arc<RwLock<HashMap<String, i64>>>,
     /// Maps background script record ID -> coordinator operation ID for cancellation.
+    pub(crate) migration_plans: crate::api::migration::PlanCache,
     pub(crate) restore_plans: Arc<Mutex<HashMap<String, (i64, String)>>>,
     pub script_op_ids: Arc<RwLock<HashMap<i64, String>>>,
 }
@@ -187,6 +188,7 @@ impl ServerState {
             mcp_sessions: Arc::new(McpSessionStore::default()),
             mcp_inflight: Arc::new(Mutex::new(HashMap::new())),
             tx_connections: Arc::new(RwLock::new(HashMap::new())),
+            migration_plans: Default::default(),
             restore_plans: Default::default(),
             script_op_ids: Arc::new(RwLock::new(HashMap::new())),
         }

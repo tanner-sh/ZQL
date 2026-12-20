@@ -282,9 +282,12 @@ fn decode_smart_bytes(codec: u8, payload: &[u8]) -> ZqlResult<Vec<u8>> {
     match codec {
         CODEC_RAW => Ok(payload.to_vec()),
         CODEC_GZIP => {
-            let mut dec = GzDecoder::new(payload);
+            let mut dec = GzDecoder::new(payload).take(MAX_PART_BYTES + 1);
             let mut out = Vec::new();
             dec.read_to_end(&mut out).map_err(io_err)?;
+            if out.len() as u64 > MAX_PART_BYTES {
+                return Err(ZqlError::bad_request("解压后的单个字段超过 128 MiB。"));
+            }
             Ok(out)
         }
         other => Err(ZqlError::bad_request(format!("不支持的 ZQLB 压缩编码: {other}"))),
@@ -432,6 +435,9 @@ impl<R: Read> ZqlbPartReader<R> {
         let mut col_buf = [0u8; 4];
         reader.read_exact(&mut col_buf).map_err(io_err)?;
         let column_count = u32::from_be_bytes(col_buf);
+        if !(1..=16384).contains(&column_count) {
+            return Err(ZqlError::bad_request("无效的迁移分片列数。"));
+        }
         Ok(Self {
             reader,
             column_count,
@@ -481,6 +487,9 @@ impl<R: Read> ZqlbPartReader<R> {
 
     fn read_len_prefixed(&mut self) -> ZqlResult<Vec<u8>> {
         let len = self.read_u32()? as usize;
+        if len as u64 > MAX_PART_BYTES {
+            return Err(ZqlError::bad_request("迁移字段过大。"));
+        }
         let mut buf = vec![0u8; len];
         self.reader.read_exact(&mut buf).map_err(io_err)?;
         Ok(buf)
@@ -495,6 +504,9 @@ impl<R: Read> ZqlbPartReader<R> {
                 break;
             }
             let start = compressed.len();
+            if start.saturating_add(chunk_len) as u64 > MAX_PART_BYTES {
+                return Err(ZqlError::bad_request("迁移字段分块过大。"));
+            }
             compressed.resize(start + chunk_len, 0);
             self.reader
                 .read_exact(&mut compressed[start..])
@@ -889,6 +901,14 @@ impl ZqlPackageReader {
 
     /// Verify every entry listed in `verify/checksums.json` matches its SHA-256 digest.
     pub fn verify_checksums(&mut self) -> ZqlResult<()> {
+        if self.checksums.algorithm != "SHA-256"
+            || !self.checksums.files.contains_key("schema.json")
+            || self.manifest.parts.iter().any(|p|self.checksums.files.get(&p.path)!=Some(&p.sha256))
+            || self.manifest.table_count!=self.manifest.tables.len()
+            || self.manifest.source_db_type!=self.schema.source_db_type {
+            return Err(ZqlError::bad_request("迁移包清单、表结构与校验记录不一致。"));
+        }
+        let mut expanded = 0u64;
         let entries: Vec<(String, String)> = self
             .checksums
             .files
@@ -897,6 +917,10 @@ impl ZqlPackageReader {
             .collect();
         for (path, expected) in entries {
             let bytes = read_zip_entry(&mut self.archive, &path)?;
+            expanded = expanded.saturating_add(bytes.len() as u64);
+            if expanded > 16 * 1024 * 1024 * 1024 {
+                return Err(ZqlError::bad_request("迁移包展开后超过 16 GiB。"));
+            }
             let actual = hex_sha256(&bytes);
             if actual != expected {
                 return Err(ZqlError::bad_request(format!(
@@ -910,7 +934,8 @@ impl ZqlPackageReader {
     /// Read all rows for a single part path inside the archive.
     pub fn read_part_rows(&mut self, part_path: &str) -> ZqlResult<Vec<Vec<ZqlbCell>>> {
         let bytes = read_zip_entry(&mut self.archive, part_path)?;
-        if let Some(expected) = self.checksums.files.get(part_path) {
+        {
+            let expected=self.checksums.files.get(part_path).ok_or_else(||ZqlError::bad_request("分片缺少校验记录。"))?;
             let actual = hex_sha256(&bytes);
             if actual != *expected {
                 return Err(ZqlError::bad_request(format!(
@@ -920,7 +945,14 @@ impl ZqlPackageReader {
         }
         let mut reader = ZqlbPartReader::new(Cursor::new(bytes))?;
         let mut rows = Vec::new();
+        let mut decoded=0usize;
         while let Some(row) = reader.next_row()? {
+            for cell in &row {
+                decoded=decoded.saturating_add(cell.approx_bytes().max(std::mem::size_of::<ZqlbCell>()));
+            }
+            if decoded > 512 * 1024 * 1024 {
+                return Err(ZqlError::bad_request("迁移分片解码后超过 512 MiB。"));
+            }
             rows.push(row);
         }
         Ok(rows)
@@ -954,11 +986,14 @@ pub fn hex_sha256(bytes: &[u8]) -> String {
 }
 
 fn read_zip_entry(archive: &mut ZipArchive<File>, name: &str) -> ZqlResult<Vec<u8>> {
-    let mut entry = archive
+    let entry = archive
         .by_name(name)
         .map_err(|e| ZqlError::bad_request(format!(".zqlpkg 缺少条目 {name}: {e}")))?;
     let mut buf = Vec::new();
-    entry.read_to_end(&mut buf).map_err(io_err)?;
+    let limit = if name.starts_with("data/") { MAX_PART_BYTES * 2 } else { 32 * 1024 * 1024 };
+    if entry.size()>limit { return Err(ZqlError::bad_request("迁移包条目过大。")); }
+    entry.take(limit+1).read_to_end(&mut buf).map_err(io_err)?;
+    if buf.len() as u64>limit { return Err(ZqlError::bad_request("迁移包展开后条目过大。")); }
     Ok(buf)
 }
 
