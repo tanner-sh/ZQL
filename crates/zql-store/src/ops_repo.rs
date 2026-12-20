@@ -728,6 +728,20 @@ impl Store {
         Ok(out)
     }
 
+    pub fn get_restore_upload(&self, id: i64) -> ZqlResult<RestoreUploadRecord> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT id, original_name, file_path, file_size, checksum_sha256, file_format,
+                    source_db_type, owner_user_id, created_at, expires_at
+             FROM restore_upload WHERE id = ?1",
+            params![id],
+            map_restore_upload_row,
+        )
+        .optional()
+        .map_err(sqlite_err)?
+        .ok_or_else(|| ZqlError::not_found(ErrorCode::NotFound, format!("Restore upload {id} not found")))
+    }
+
     pub fn insert_restore_job(&self, rec: &RestoreJobRecord) -> ZqlResult<RestoreJobRecord> {
         let now = if rec.created_at.is_empty() {
             Utc::now().to_rfc3339()
@@ -771,6 +785,39 @@ impl Store {
         out.id = conn.last_insert_rowid();
         out.created_at = now;
         Ok(out)
+    }
+
+    pub fn get_restore_job(&self, id: i64) -> ZqlResult<RestoreJobRecord> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT id, source_kind, source_id, source_name, source_file_path, source_checksum,
+                    file_format, source_db_type, target_connection_id, target_db_type,
+                    conflict_mode, namespace_mapping, status, phase, progress_current,
+                    progress_total, message, cancel_requested, actor, started_at, finished_at, created_at
+             FROM restore_job WHERE id = ?1",
+            params![id],
+            map_restore_job_row,
+        )
+        .optional()
+        .map_err(sqlite_err)?
+        .ok_or_else(|| ZqlError::not_found(ErrorCode::NotFound, format!("Restore job {id} not found")))
+    }
+
+    pub fn list_restore_jobs(&self, limit: usize) -> ZqlResult<Vec<RestoreJobRecord>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, source_kind, source_id, source_name, source_file_path, source_checksum,
+                        file_format, source_db_type, target_connection_id, target_db_type,
+                        conflict_mode, namespace_mapping, status, phase, progress_current,
+                        progress_total, message, cancel_requested, actor, started_at, finished_at, created_at
+                 FROM restore_job ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(sqlite_err)?;
+        stmt.query_map(params![limit.clamp(1, 1_000) as i64], map_restore_job_row)
+            .map_err(sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite_err)
     }
 
     // ── Schema Snapshots (with Deduplication) & Targets ──────────────────────
@@ -1355,5 +1402,47 @@ fn map_scheduled_query_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledQ
         last_file: r.get(12)?,
         created_at: r.get(13)?,
         updated_at: r.get(14)?,
+    })
+}
+
+fn map_restore_upload_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RestoreUploadRecord> {
+    Ok(RestoreUploadRecord {
+        id: r.get(0)?,
+        original_name: r.get(1)?,
+        file_path: r.get(2)?,
+        file_size: r.get(3)?,
+        checksum_sha256: r.get(4)?,
+        file_format: r.get(5)?,
+        source_db_type: r.get(6)?,
+        owner_user_id: r.get(7)?,
+        created_at: r.get(8)?,
+        expires_at: r.get(9)?,
+    })
+}
+
+fn map_restore_job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RestoreJobRecord> {
+    Ok(RestoreJobRecord {
+        id: r.get(0)?,
+        source_kind: r.get(1)?,
+        source_id: r.get(2)?,
+        source_name: r.get(3)?,
+        source_file_path: r.get(4)?,
+        source_checksum: r.get(5)?,
+        file_format: r.get(6)?,
+        source_db_type: r.get(7)?,
+        target_connection_id: r.get(8)?,
+        target_db_type: r.get(9)?,
+        conflict_mode: r.get(10)?,
+        namespace_mapping: r.get(11)?,
+        status: r.get(12)?,
+        phase: r.get(13)?,
+        progress_current: r.get(14)?,
+        progress_total: r.get(15)?,
+        message: r.get(16)?,
+        cancel_requested: int_to_bool(r.get(17)?),
+        actor: r.get(18)?,
+        started_at: r.get(19)?,
+        finished_at: r.get(20)?,
+        created_at: r.get(21)?,
     })
 }

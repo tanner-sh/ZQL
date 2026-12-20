@@ -4,6 +4,8 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::Utc;
 use futures::stream::Stream;
 use zql_core::{
@@ -16,8 +18,9 @@ use zql_engine::{
     TableDataRequest, TableExportRequest, TestConnectionRequest,
 };
 use zql_ops::{
-    BackendEvent, BackupStorageRegistry, OperationKind, SchemaDiffRequest,
-    ScheduledQueryCreateRequest,
+    BackendEvent, BackupStorageRegistry, OperationKind, RestoreStartRequest,
+    DirectMigrationRequest, ExportArtifactRequest, ImportArtifactRequest, MigrationAssessRequest,
+    SchemaDiffRequest, ScheduledQueryCreateRequest, VerificationLevel,
 };
 use zql_store::{AuditLogQuery, BackupTaskRequest, SqlFileExecutionRecord, StorageProfileRequest};
 use serde::{Deserialize, Serialize};
@@ -66,6 +69,25 @@ pub fn api_router() -> Router<ServerState> {
                 .delete(delete_storage_profile),
         )
         .route("/api/storage-profiles/{id}/test", post(test_storage_profile))
+        .route("/api/restores/uploads", post(post_restore_upload))
+        .route("/api/restores/preflight", post(post_restore_preflight))
+        .route("/api/restores", get(get_restore_jobs).post(post_restore_start))
+        .route("/api/restores/{id}", get(get_restore_job))
+        .route(
+            "/api/migrations",
+            get(get_migration_jobs).post(post_migration_direct),
+        )
+        .route("/api/migrations/supported-dialects", get(get_migration_dialects))
+        .route("/api/migrations/assess", post(post_migration_assess))
+        .route("/api/migrations/export", post(post_migration_export))
+        .route("/api/migrations/import", post(post_migration_import))
+        .route("/api/migrations/artifacts", get(get_migration_artifacts))
+        .route("/api/migrations/artifacts/{id}", get(get_migration_artifact))
+        .route("/api/migrations/{id}", get(get_migration_job))
+        .route("/api/migrations/{id}/items", get(get_migration_items))
+        .route("/api/migrations/{id}/retry", post(post_migration_retry))
+        .route("/api/migrations/{id}/verify", post(post_migration_verify))
+        .route("/api/migrations/{id}/report", get(get_migration_report))
         // Operations compatibility endpoints
         .route("/api/native-tools", get(get_native_tools))
         .route(
@@ -560,6 +582,323 @@ async fn test_storage_profile(
     Ok(Json(json!({ "ok": true, "message": message })))
 }
 
+async fn post_restore_upload(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(request): Json<RestoreUploadRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_authenticated()?;
+    if request.original_name.trim().is_empty() {
+        return Err(ApiError::from(ZqlError::bad_request("恢复文件名不能为空。")));
+    }
+    let bytes = BASE64
+        .decode(request.content_base64.trim())
+        .map_err(|e| ZqlError::bad_request(format!("恢复文件 Base64 无效：{e}")))?;
+    if bytes.is_empty() {
+        return Err(ApiError::from(ZqlError::bad_request("恢复文件不能为空。")));
+    }
+    let upload = state.services.ops.restore.register_upload(
+        request.original_name.trim(),
+        &bytes,
+        request.source_db_type.as_deref(),
+        ctx.user.as_ref().map(|user| user.id),
+    )?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(upload).unwrap_or_else(|_| json!({}))),
+    ))
+}
+
+async fn post_restore_preflight(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(request): Json<RestorePreflightRequest>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    ctx.check_connection_scope(request.target_connection_id)?;
+    let upload = state.services.store.get_restore_upload(request.upload_id)?;
+    let preflight = state.services.ops.restore.preflight(
+        std::path::Path::new(&upload.file_path),
+        request.target_connection_id,
+        request
+            .source_db_type
+            .as_deref()
+            .or(upload.source_db_type.as_deref()),
+    )?;
+    Ok(Json(serde_json::to_value(preflight).unwrap_or_else(|_| json!({}))))
+}
+
+async fn post_restore_start(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(mut request): Json<RestoreStartRequest>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_authenticated()?;
+    ctx.check_connection_scope(request.target_connection_id)?;
+    request.production_confirmation = request
+        .production_confirmation
+        .or_else(|| extract_production_confirmation(&headers));
+    request.actor = Some(ctx.actor);
+
+    if request.source_kind.eq_ignore_ascii_case("UPLOAD") {
+        let upload = state.services.store.get_restore_upload(request.source_id)?;
+        request.source_name = upload.original_name;
+        request.source_file_path = upload.file_path;
+    } else {
+        let allowed_root = state.services.store.home().backups_dir();
+        let source = std::fs::canonicalize(&request.source_file_path)
+            .map_err(|e| ZqlError::bad_request(format!("无法访问恢复文件：{e}")))?;
+        let root = std::fs::canonicalize(allowed_root)
+            .map_err(|e| ZqlError::bad_request(format!("无法解析备份目录：{e}")))?;
+        if !source.starts_with(root) {
+            return Err(ApiError::from(ZqlError::forbidden(
+                ErrorCode::AccessDenied,
+                "恢复文件必须位于 ZQL 备份目录内。",
+            )));
+        }
+        request.source_file_path = source.display().to_string();
+    }
+    let job = state.services.ops.restore.execute_restore(&request).await?;
+    Ok(Json(serde_json::to_value(job).unwrap_or_else(|_| json!({}))))
+}
+
+async fn get_restore_jobs(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<LimitQuery>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    let jobs = state.services.store.list_restore_jobs(query.limit.unwrap_or(100))?;
+    let jobs: Vec<_> = jobs
+        .into_iter()
+        .filter(|job| ctx.allows_connection(job.target_connection_id))
+        .collect();
+    Ok(Json(serde_json::to_value(jobs).unwrap_or_else(|_| json!([]))))
+}
+
+async fn get_restore_job(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    let job = state.services.store.get_restore_job(id)?;
+    ctx.check_connection_scope(job.target_connection_id)?;
+    Ok(Json(serde_json::to_value(job).unwrap_or_else(|_| json!({}))))
+}
+
+async fn get_migration_dialects(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    Ok(Json(json!({
+        "items": state.services.ops.migration.supported_dialects(),
+    })))
+}
+
+async fn post_migration_assess(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(mut request): Json<MigrationAssessRequest>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    if let Some(connection_id) = request.source_connection_id {
+        ctx.check_connection_scope(connection_id)?;
+    }
+    if let Some(connection_id) = request.target_connection_id {
+        ctx.check_connection_scope(connection_id)?;
+    }
+    if request.options.production_confirmation.is_none() {
+        request.options.production_confirmation = extract_production_confirmation(&headers);
+    }
+    let assessment = state.services.ops.migration.assess(&request).await?;
+    Ok(Json(serde_json::to_value(assessment).unwrap_or_else(|_| json!({}))))
+}
+
+async fn post_migration_direct(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(mut request): Json<DirectMigrationRequest>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_authenticated()?;
+    ctx.check_connection_scope(request.source_connection_id)?;
+    ctx.check_connection_scope(request.target_connection_id)?;
+    request.actor = ctx.actor;
+    if request.options.production_confirmation.is_none() {
+        request.options.production_confirmation = extract_production_confirmation(&headers);
+    }
+    let summary = state.services.ops.migration.start_direct_migration(request).await?;
+    Ok(Json(serde_json::to_value(summary).unwrap_or_else(|_| json!({}))))
+}
+
+async fn post_migration_export(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(mut request): Json<ExportArtifactRequest>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_authenticated()?;
+    ctx.check_connection_scope(request.source_connection_id)?;
+    request.actor = ctx.actor;
+    let summary = state.services.ops.migration.export_to_artifact(request).await?;
+    Ok(Json(serde_json::to_value(summary).unwrap_or_else(|_| json!({}))))
+}
+
+async fn post_migration_import(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(mut request): Json<ImportArtifactRequest>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_authenticated()?;
+    ctx.check_connection_scope(request.target_connection_id)?;
+    request.actor = ctx.actor;
+    let summary = state.services.ops.migration.import_from_artifact(request).await?;
+    Ok(Json(serde_json::to_value(summary).unwrap_or_else(|_| json!({}))))
+}
+
+async fn get_migration_artifacts(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<LimitQuery>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    let artifacts = state
+        .services
+        .ops
+        .migration
+        .list_artifacts(query.limit.unwrap_or(100))?;
+    Ok(Json(serde_json::to_value(artifacts).unwrap_or_else(|_| json!([]))))
+}
+
+async fn get_migration_artifact(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    let artifact = state.services.ops.migration.get_artifact(id)?;
+    Ok(Json(serde_json::to_value(artifact).unwrap_or_else(|_| json!({}))))
+}
+
+async fn get_migration_jobs(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<LimitQuery>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    let jobs = state.services.ops.migration.list_jobs(query.limit.unwrap_or(100))?;
+    let jobs: Vec<_> = jobs
+        .into_iter()
+        .filter(|job| {
+            job.source_connection_id
+                .or(job.target_connection_id)
+                .map(|id| ctx.allows_connection(id))
+                .unwrap_or(true)
+        })
+        .collect();
+    Ok(Json(serde_json::to_value(jobs).unwrap_or_else(|_| json!([]))))
+}
+
+async fn get_migration_job(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    let job = state.services.ops.migration.get_job(id)?;
+    if let Some(connection_id) = job.source_connection_id.or(job.target_connection_id) {
+        ctx.check_connection_scope(connection_id)?;
+    }
+    Ok(Json(serde_json::to_value(job).unwrap_or_else(|_| json!({}))))
+}
+
+async fn get_migration_items(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    let job = state.services.ops.migration.get_job(id)?;
+    if let Some(connection_id) = job.source_connection_id.or(job.target_connection_id) {
+        ctx.check_connection_scope(connection_id)?;
+    }
+    let items = state.services.ops.migration.list_job_items(id)?;
+    Ok(Json(serde_json::to_value(items).unwrap_or_else(|_| json!([]))))
+}
+
+async fn post_migration_retry(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_authenticated()?;
+    let job = state.services.ops.migration.get_job(id)?;
+    if let Some(connection_id) = job.target_connection_id {
+        ctx.check_connection_scope(connection_id)?;
+    }
+    let summary = state.services.ops.migration.retry_failed(id, &ctx.actor).await?;
+    Ok(Json(serde_json::to_value(summary).unwrap_or_else(|_| json!({}))))
+}
+
+async fn post_migration_verify(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(request): Json<MigrationVerifyRequest>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    let job = state.services.ops.migration.get_job(id)?;
+    if let Some(connection_id) = job.target_connection_id {
+        ctx.check_connection_scope(connection_id)?;
+    }
+    let level = match request.level.trim().to_ascii_uppercase().as_str() {
+        "NONE" => VerificationLevel::None,
+        "L1" | "L1_COUNT" => VerificationLevel::L1Count,
+        "L2" | "L2_SAMPLED" => VerificationLevel::L2Sampled,
+        "L3" | "L3_FULL_HASH" | "L3FULLHASH" => VerificationLevel::L3FullHash,
+        _ => return Err(ApiError::from(ZqlError::bad_request("无效的迁移校验级别。"))),
+    };
+    let report = state.services.ops.migration.verify_job(id, level).await?;
+    Ok(Json(serde_json::to_value(report).unwrap_or_else(|_| json!({}))))
+}
+
+async fn get_migration_report(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<Response> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    let job = state.services.ops.migration.get_job(id)?;
+    if let Some(connection_id) = job.source_connection_id.or(job.target_connection_id) {
+        ctx.check_connection_scope(connection_id)?;
+    }
+    let report = state.services.ops.migration.generate_markdown_report(id)?;
+    let mut response = report.into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/markdown; charset=utf-8"),
+    );
+    Ok(response)
+}
+
 // ---------------------------------------------------------------------------
 // Operations compatibility handlers
 // ---------------------------------------------------------------------------
@@ -604,6 +943,28 @@ struct SchemaSnapshotCaptureRequest {
 #[serde(rename_all = "camelCase")]
 struct ScheduledQueryQuery {
     connection_id: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestoreUploadRequest {
+    original_name: String,
+    content_base64: String,
+    source_db_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestorePreflightRequest {
+    upload_id: i64,
+    target_connection_id: i64,
+    source_db_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MigrationVerifyRequest {
+    level: String,
 }
 
 async fn get_native_tools(
