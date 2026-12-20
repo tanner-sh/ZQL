@@ -4,6 +4,8 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+mod schema;
+use schema::*;
 mod access;
 use access::*;
 mod backups;
@@ -243,6 +245,21 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/metadata/{conn_id}/objects/columns", get(get_metadata_detail))
         .route("/api/metadata/{conn_id}/objects/structure", get(get_metadata_detail))
         .route("/api/metadata/{conn_id}/objects/relations", get(get_metadata_detail))
+        .route("/api/metadata/{conn_id}/objects/design/preview", post(change_design::<false>))
+        .route("/api/metadata/{conn_id}/objects/design/execute", post(change_design::<true>))
+        .route("/api/metadata/{conn_id}/tables/lifecycle/preview", post(table_lifecycle::<false>))
+        .route("/api/metadata/{conn_id}/tables/lifecycle/execute", post(table_lifecycle::<true>))
+        .route("/api/metadata/{conn_id}/schema-objects/lifecycle/preview", post(object_lifecycle::<false>))
+        .route("/api/metadata/{conn_id}/schema-objects/lifecycle/execute", post(object_lifecycle::<true>))
+        .route("/api/metadata/{conn_id}/table-properties/preview", post(change_properties::<false>))
+        .route("/api/metadata/{conn_id}/table-properties/execute", post(change_properties::<true>))
+        .route("/api/metadata/{conn_id}/schema-objects", get(schema_objects))
+        .route("/api/metadata/{conn_id}/schema-objects/detail", get(object_detail))
+        .route("/api/metadata/{conn_id}/schema-objects/template", get(object_template))
+        .route("/api/metadata/{conn_id}/schema-objects/invoke", post(invoke_routine::<false>))
+        .route("/api/metadata/{conn_id}/schema-objects/invoke-background", post(invoke_routine::<true>))
+        .route("/api/metadata/{conn_id}/schema-export/candidates", get(export_candidates))
+        .route("/api/metadata/{conn_id}/schema-export", post(export_schema))
         .route("/api/metadata/{conn_id}/objects/row-count", get(get_metadata_row_count))
         .route("/api/metadata/{conn_id}/diagram", get(get_metadata_schema_diagram))
         .route("/api/metadata/{conn_id}/describe", get(get_metadata_detail))
@@ -2362,7 +2379,7 @@ async fn get_metadata_row_count(
     Query(q): Query<MetadataRowCountQuery>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.require_permissions(&state.services.store, conn_id, &[Perm::ViewMetadata])?;
+    ctx.require_permissions(&state.services.store, conn_id, &[Perm::Query])?;
     let started = std::time::Instant::now();
     let count = state
         .services
@@ -2392,7 +2409,10 @@ async fn get_metadata_table_properties(
         .metadata
         .inspect_mysql_table_properties(conn_id, q.schema_name.as_deref(), &q.object_name)
         .await?;
-    Ok(Json(serde_json::to_value(properties).unwrap_or_else(|_| json!({}))))
+    let mut result = json!(properties);
+    result["version"] = json!(schema::version(&result));
+    result["characterSet"] = result["charset"].clone();
+    Ok(Json(result))
 }
 
 async fn get_metadata_oracle_storage(

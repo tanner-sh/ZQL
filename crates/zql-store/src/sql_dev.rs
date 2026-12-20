@@ -88,7 +88,7 @@ pub struct SqlSnippetRequest {
     pub actor: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Default, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SqlFileExecutionRecord {
     pub id: i64,

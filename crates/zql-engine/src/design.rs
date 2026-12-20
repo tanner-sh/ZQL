@@ -66,6 +66,7 @@ impl TableDesignService {
     ) -> ZqlResult<TableDesignResponse> {
         let profile = self.store.get_connection(connection_id)?;
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        self.metadata.invalidate_connection(connection_id).await;
         let original = self
             .metadata
             .object_detail(connection_id, req.schema_name.as_deref(), &req.table_name)
@@ -208,6 +209,15 @@ impl TableDesignService {
         }
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let qualified = dialect.qualified_name(change.schema_name.as_deref(), &change.table_name);
+        for token in [&change.engine, &change.charset, &change.collation].into_iter().flatten() {
+            if !token.trim().chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Err(ZqlError::bad_request("引擎、字符集或排序规则不合法。"));
+            }
+        }
+        if change.auto_increment.is_some_and(|v| v < 1)
+            || change.table_comment.as_deref().is_some_and(|v| v.contains(['\\', '\0'])) {
+            return Err(ZqlError::bad_request("自增值或表注释不合法。"));
+        }
         let mut clauses = Vec::new();
         if let Some(eng) = change.engine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             clauses.push(format!("ENGINE = {eng}"));

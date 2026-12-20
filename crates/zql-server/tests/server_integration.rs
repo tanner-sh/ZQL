@@ -2699,3 +2699,220 @@ async fn admin_policy_group_token_and_disabled_user() {
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn schema_ddl_round_trip_and_guardrails() {
+    init_tls();
+    let (home, dir) = temp_home("schema-ddl");
+    let store = Arc::new(
+        Store::open_with_crypto(
+            home,
+            Arc::new(zql_store::CryptoService::new("test-schema-ddl")),
+        )
+        .unwrap(),
+    );
+    let services = AppServices::from_store(store.clone());
+    let conn = services
+        .engine
+        .create_connection(
+            &ConnectionRequest {
+                name: "contract-db".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: temp_sqlite_url(&dir, "contract"),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            },
+            "setup",
+        )
+        .unwrap();
+    let handle = ZqlServer::start(services, ephemeral_loopback())
+        .await
+        .unwrap();
+    let base = handle.base_url();
+    let client = Client::new();
+    let post = |path: &str, body: &Value| client.post(format!("{base}/api/{path}")).json(body);
+    let api = format!("metadata/{}", conn.id);
+    let ddl = |path: &str, body: &Value| post(&format!("{api}/{path}"), body);
+    let get = |path: &str| client.get(format!("{base}/api/{api}/{path}"));
+    let mut create = json!({"operation":"CREATE","tableName":"products","columns":[{"name":"id","type":"INTEGER","nullable":false}],"primaryKeys":["id"]});
+    let preview: Value = ddl("tables/lifecycle/preview", &create)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(preview["sql"][0].as_str().unwrap().contains("CREATE TABLE"));
+    assert_eq!(
+        ddl("tables/lifecycle/execute", &create)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    create["confirmation"] = json!("products");
+    let mut bad = create.clone();
+    bad["columns"][0]["type"] = json!("INTEGER); DROP TABLE products; --");
+    assert_eq!(
+        ddl("tables/lifecycle/execute", &bad)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    ddl("tables/lifecycle/execute", &create)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let detail = "objects/detail?objectName=products";
+    let old: Value = get(detail)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let change = json!({"tableName":"products","confirmation":"products","structureVersion":old["structureVersion"],"columns":[{"name":"id","type":"INTEGER","originalName":"id","nullable":false},{"name":"title","type":"VARCHAR","size":80,"nullable":true}],"primaryKeys":["id"]});
+    for action in ["preview", "execute"] {
+        let r = ddl(&format!("objects/design/{action}"), &change)
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success(), "{:?}", r.text().await);
+    }
+    assert_eq!(
+        ddl("objects/design/execute", &change)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    let new: Value = get(detail)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(new["columns"].as_array().unwrap().len(), 2);
+    let mut missing = change.clone();
+    missing["structureVersion"] = new["structureVersion"].clone();
+    missing["columns"].as_array_mut().unwrap().pop();
+    assert_eq!(
+        ddl("objects/design/execute", &missing)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let mut view = json!({"operation":"CREATE","kind":"VIEW","objectName":"v_products","confirmation":"v_products","source":"CREATE VIEW v_products AS SELECT id FROM products; DROP TABLE products"});
+    assert_eq!(
+        ddl("schema-objects/lifecycle/execute", &view)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    view["source"] = json!("CREATE VIEW v_products AS SELECT id FROM products");
+    ddl("schema-objects/lifecycle/execute", &view)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let views: Value = get("schema-objects?kind=VIEW")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let key = views["items"][0]["objectKey"].as_str().unwrap();
+    let v: Value = get(&format!("schema-objects/detail?objectKey={key}"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["object"]["name"], "v_products");
+    let candidates: Value = get("schema-export/candidates?keyword=products")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        candidates["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["name"] == "products")
+    );
+    let export: Value = ddl(
+        "schema-export",
+        &json!({"objects":[{"kind":"TABLE","name":"products"}]}),
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert!(export["script"].as_str().unwrap().contains("products"));
+    let drop_view = json!({"operation":"DROP","kind":"VIEW","objectName":"v_products","objectKey":key,"schemaName":v["object"]["schemaName"],"confirmation":"main.v_products","structureVersion":v["structureVersion"]});
+    ddl("schema-objects/lifecycle/execute", &drop_view)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let mut drop = json!({"operation":"DROP","tableName":"products","confirmation":"products","structureVersion":old["structureVersion"]});
+    assert_eq!(
+        ddl("tables/lifecycle/execute", &drop)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    drop["structureVersion"] = new["structureVersion"].clone();
+    ddl("tables/lifecycle/execute", &drop)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}

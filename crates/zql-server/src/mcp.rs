@@ -1518,7 +1518,7 @@ fn parse_schema_object_kind(raw: &str) -> ZqlResult<SchemaObjectKind> {
     }
 }
 
-fn parse_object_key(key: &str) -> ZqlResult<(SchemaObjectKind, Option<String>, String)> {
+pub(crate) fn parse_object_key(key: &str) -> ZqlResult<(SchemaObjectKind, Option<String>, String)> {
     let parts: Vec<&str> = key.splitn(3, ':').collect();
     if parts.len() != 3 || parts[2].trim().is_empty() {
         return Err(ZqlError::bad_request(format!(
