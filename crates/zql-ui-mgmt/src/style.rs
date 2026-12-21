@@ -1,5 +1,7 @@
 //! Shared Winc minimalist layout & surface primitives for `zql-ui-mgmt` panels.
 
+#![allow(dead_code)]
+
 use gpui_kit::{
     AnyElement, Div, ElementId, InteractiveElement as _, ParentElement as _, SharedString,
     Stateful, Styled as _,
@@ -170,33 +172,37 @@ pub fn field_label(label: impl Into<SharedString>, tokens: &ThemeTokens) -> Div 
         .child(label.into())
 }
 
-/// Borderless soft-tinted semantic status pill (`radius_xs`, `FONT_XS`).
+/// Borderless soft-tinted semantic status pill (`radius_xs`, `FONT_XS`, aligned to 14px body text).
 pub fn soft_pill(label: impl Into<SharedString>, fg: u32, tokens: &ThemeTokens) -> Div {
     let _ = tokens;
     div()
         .px(px(SPACE_SM))
-        .py(px(1.0))
+        .py(px(SPACE_2XS))
         .rounded(ThemeTokens::radius_xs())
         .bg(ThemeTokens::color_alpha(fg, 0.12))
         .text_color(ThemeTokens::color(fg))
         .text_size(px(FONT_XS))
         .font_weight(gpui_kit::FontWeight::MEDIUM)
         .line_height(px(14.0))
+        .flex()
+        .items_center()
         .flex_shrink_0()
         .child(label.into())
 }
 
-/// Neutral inset pill for non-semantic metadata tags (`radius_xs`, `FONT_XS`).
+/// Neutral inset pill for non-semantic metadata tags (`radius_xs`, `FONT_XS`, aligned to 14px body text).
 pub fn neutral_pill(label: impl Into<SharedString>, tokens: &ThemeTokens) -> Div {
     div()
         .px(px(SPACE_SM))
-        .py(px(1.0))
+        .py(px(SPACE_2XS))
         .rounded(ThemeTokens::radius_xs())
         .bg(ThemeTokens::color(tokens.surface_inset))
         .text_color(ThemeTokens::color(tokens.text_secondary))
         .text_size(px(FONT_XS))
         .font_weight(gpui_kit::FontWeight::MEDIUM)
         .line_height(px(14.0))
+        .flex()
+        .items_center()
         .flex_shrink_0()
         .child(label.into())
 }
@@ -276,20 +282,30 @@ pub fn panel_toolbar() -> Div {
         .gap(px(SPACE_MD))
 }
 
-/// Semantic form section: `FONT_LG` semibold title (+ optional `FONT_SM` muted description),
-/// then the caller's fields stacked with `SPACE_LG`. Sections are separated by whitespace, not cards.
+/// Semantic form section: `FONT_LG` semibold title (+ optional `FONT_SM` muted description)
+/// with subtle hairline bottom rule, then the caller's fields stacked with `SPACE_LG`.
+/// Sections are separated by whitespace and hairlines, never nested boxed cards.
 pub fn form_section(
     title: impl Into<SharedString>,
     description: Option<SharedString>,
     tokens: &ThemeTokens,
 ) -> Div {
-    let mut head = div().flex().flex_col().gap(px(SPACE_2XS)).child(
-        div()
-            .text_size(px(FONT_LG))
-            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-            .text_color(ThemeTokens::color(tokens.text))
-            .child(title.into()),
-    );
+    let mut head = div()
+        .w_full()
+        .min_w_0()
+        .pb(px(SPACE_SM))
+        .border_b_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_2XS))
+        .child(
+            div()
+                .text_size(px(FONT_LG))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(ThemeTokens::color(tokens.text))
+                .child(title.into()),
+        );
     if let Some(desc) = description {
         head = head.child(
             div()
@@ -335,6 +351,35 @@ pub fn labeled_field(
             div()
                 .text_size(px(FONT_SM))
                 .text_color(ThemeTokens::color(tokens.text_muted))
+                .child(h),
+        );
+    }
+    cell
+}
+
+/// Label-over-control field with a trailing lightweight action/switch on the label row.
+pub fn labeled_field_with_action(
+    label: impl Into<SharedString>,
+    trailing: AnyElement,
+    control: AnyElement,
+    hint: Option<(SharedString, u32)>,
+    tokens: &ThemeTokens,
+) -> Div {
+    let label_row = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(SPACE_MD))
+        .child(field_label(label, tokens))
+        .child(div().flex_shrink_0().child(trailing));
+    let mut cell = form_cell().child(label_row).child(control);
+    if let Some((h, color)) = hint {
+        cell = cell.child(
+            div()
+                .text_size(px(FONT_SM))
+                .text_color(ThemeTokens::color(color))
                 .child(h),
         );
     }
