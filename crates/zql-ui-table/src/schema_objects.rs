@@ -1,6 +1,10 @@
 use crate::{
     routine_invoke::{RoutineInvokeModal, extract_routine_params},
     runtime::{ensure_production_confirmation, request_confirmation, run_on_tokio, update_weak},
+    style::{
+        action_bar, metadata_row, modal_header, segmented_sm_item, sub_tab_pill, sub_toolbar,
+        workspace_toolbar,
+    },
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
@@ -10,6 +14,7 @@ use gpui_kit::{
         Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, Input, InputEvent, InputState},
+        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
     },
     div, px,
@@ -22,10 +27,10 @@ use zql_engine::{
     CapabilityReport, EngineHub, SchemaObjectLifecycleRequest, SchemaObjectSummary,
 };
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, DocumentTabId, ErrorBanner, FONT_LG, FONT_MD, FONT_SM,
-    HeaderDockAction, HeaderDockState, ICON_SM, MODAL_FORM_WIDTH, PanelEmpty, PanelLoading,
-    ROW_MENU, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
-    WIDE_DOCK_BREAKPOINT, WorkbenchEvent, hairline_v, inline_feedback_banner, pill_badge,
+    AppState, ConfirmationPrompt, DocumentTabId, ErrorBanner, FONT_MD, FONT_SM, HeaderDockAction,
+    HeaderDockState, ICON_SM, MODAL_FORM_WIDTH, PanelEmpty, PanelLoading, ROW_LIST, SPACE_2XS,
+    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT,
+    WorkbenchEvent, hairline_v, inline_feedback_banner, pill_badge, segmented_trough,
     shortcuts::CloseModal, type_chip,
 };
 use std::sync::Arc;
@@ -60,6 +65,26 @@ impl ObjectStatusFilter {
             Self::All => "全部状态",
             Self::Valid => "VALID",
             Self::Invalid => "INVALID",
+        }
+    }
+
+    fn short_label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Valid => "有效",
+            Self::Invalid => "失效",
+        }
+    }
+}
+
+fn kind_icon_and_color(kind: SchemaObjectKind, tokens: &ThemeTokens) -> (IconName, u32) {
+    match kind {
+        SchemaObjectKind::View => (IconName::Eye, tokens.object_view),
+        SchemaObjectKind::MaterializedView => (IconName::Layers, tokens.object_matview),
+        SchemaObjectKind::Sequence => (IconName::Hash, tokens.object_sequence),
+        SchemaObjectKind::Trigger => (IconName::Zap, tokens.object_trigger),
+        SchemaObjectKind::Procedure | SchemaObjectKind::Function => {
+            (IconName::Braces, tokens.object_routine)
         }
     }
 }
@@ -363,16 +388,7 @@ impl SchemaObjectManagerView {
                 disabled: false,
             });
         }
-        if can_drop {
-            actions.push(HeaderDockAction {
-                id: "so.drop".into(),
-                label: "删除".into(),
-                shortcut: None,
-                primary: false,
-                danger: true,
-                disabled: false,
-            });
-        }
+        let _ = can_drop;
         actions.push(HeaderDockAction {
             id: "so.refresh_list".into(),
             label: "刷新".into(),
@@ -802,37 +818,21 @@ impl SchemaObjectManagerView {
                         .flex()
                         .flex_col()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(SPACE_XL))
-                                .py(px(SPACE_LG))
-                                .border_b_1()
-                                .border_color(ThemeTokens::color(tokens.border))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(FONT_LG))
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(ThemeTokens::color(tokens.text))
-                                        .child(format!("SQL 预览 — {title}（{stmt_cnt} 条）")),
-                                )
-                                .child(
-                                    Button::new("so-prev-close")
-                                        .ghost()
-                                        .small()
-                                        .icon(ComponentIconName::Close)
-                                        .disabled(executing)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.preview_modal = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
+                        .child(modal_header(
+                            IconName::FileCode,
+                            format!("SQL 预览 — {title}（{stmt_cnt} 条）"),
+                            Button::new("so-prev-close")
+                                .ghost()
+                                .small()
+                                .icon(ComponentIconName::Close)
+                                .disabled(executing)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.preview_modal = None;
+                                    cx.notify();
+                                }))
+                                .into_any_element(),
+                            tokens,
+                        ))
                         .when_some(err, |d, msg| {
                             d.child(
                                 div()
@@ -846,56 +846,50 @@ impl SchemaObjectManagerView {
                             div()
                                 .flex_1()
                                 .min_h_0()
-                                .p(px(SPACE_LG))
+                                .bg(ThemeTokens::color(tokens.surface))
+                                .overflow_hidden()
                                 .child(
-                                    div()
-                                        .size_full()
-                                        .rounded(ThemeTokens::radius_md())
-                                        .bg(ThemeTokens::color(tokens.surface_inset))
-                                        .border_1()
-                                        .border_color(ThemeTokens::color(tokens.border_subtle))
-                                        .overflow_hidden()
-                                        .child(
-                                            Editor::new(&editor)
-                                                .h_full()
-                                                .appearance(false)
-                                                .bordered(false)
-                                                .readonly(true),
-                                        ),
+                                    Editor::new(&editor)
+                                        .h_full()
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .readonly(true),
                                 ),
                         )
                         .child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(SPACE_XL))
-                                .py(px(SPACE_LG))
-                                .border_t_1()
-                                .border_color(ThemeTokens::color(tokens.border))
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .gap(px(SPACE_MD))
+                            action_bar(tokens)
+                                .child(div())
                                 .child(
-                                    Button::new("so-prev-cancel")
-                                        .ghost()
-                                        .label("取消")
-                                        .disabled(executing)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.preview_modal = None;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("so-prev-exec")
-                                        .when(is_drop, |b| b.danger())
-                                        .when(!is_drop, |b| b.primary())
-                                        .icon(IconName::Check)
-                                        .label("确认执行")
-                                        .loading(executing)
-                                        .disabled(executing)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.execute_previewed_operation(window, cx);
-                                        })),
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(SPACE_MD))
+                                        .child(
+                                            Button::new("so-prev-cancel")
+                                                .ghost()
+                                                .label("取消")
+                                                .disabled(executing)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.preview_modal = None;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("so-prev-exec")
+                                                .when(is_drop, |b| b.danger())
+                                                .when(!is_drop, |b| b.primary())
+                                                .icon(if is_drop {
+                                                    IconName::Trash
+                                                } else {
+                                                    IconName::Check
+                                                })
+                                                .label("确认执行")
+                                                .loading(executing)
+                                                .disabled(executing)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.execute_previewed_operation(window, cx);
+                                                })),
+                                        ),
                                 ),
                         ),
                 ),
@@ -926,36 +920,32 @@ impl Render for SchemaObjectManagerView {
 
         let hover_bg = ThemeTokens::color(tokens.surface_hover);
         let active_bg = ThemeTokens::color(tokens.surface_active);
-        let kind_bar = div()
-            .flex()
-            .items_center()
-            .gap(px(SPACE_XS))
-            .children(kinds.iter().enumerate().map(|(ix, &k)| {
-                let active = k == active_kind;
-                div()
-                    .id(("so-kind-tab", ix))
-                    .px(px(SPACE_MD))
-                    .py(px(SPACE_XS))
-                    .rounded(ThemeTokens::radius_md())
-                    .cursor_pointer()
-                    .text_size(px(FONT_SM))
-                    .font_weight(if active {
-                        gpui_kit::FontWeight::MEDIUM
-                    } else {
-                        gpui_kit::FontWeight::NORMAL
-                    })
-                    .bg(if active {
-                        active_bg
-                    } else {
-                        ThemeTokens::transparent()
-                    })
-                    .text_color(ThemeTokens::color(if active {
-                        tokens.text
-                    } else {
-                        tokens.text_secondary
-                    }))
-                    .hover(move |s| s.bg(if active { active_bg } else { hover_bg }))
-                    .on_mouse_down(
+        let kind_bar = if kinds.len() <= 4 {
+            segmented_trough(&tokens)
+                .children(kinds.iter().enumerate().map(|(ix, &k)| {
+                    let active = k == active_kind;
+                    segmented_sm_item(("so-kind-tab", ix), k.label(), active, false, &tokens)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.active_kind = k;
+                                this.selected_name.clear();
+                                this.introspected_params.clear();
+                                this.compilation_errors.clear();
+                                this.dependencies.clear();
+                                this.load_list(window, cx);
+                            }),
+                        )
+                }))
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_XS))
+                .children(kinds.iter().enumerate().map(|(ix, &k)| {
+                    let active = k == active_kind;
+                    sub_tab_pill(("so-kind-tab", ix), k.label(), active, &tokens).on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
                             this.active_kind = k;
@@ -966,10 +956,11 @@ impl Render for SchemaObjectManagerView {
                             this.load_list(window, cx);
                         }),
                     )
-                    .child(k.label())
-            }));
+                }))
+                .into_any_element()
+        };
 
-        // Left list sidebar
+        // Left list sidebar (hairline master-detail split, no boxed cards)
         let kw_lower = self.keyword_input.read(cx).value().trim().to_lowercase();
         let filtered_objects: Vec<SchemaObjectSummary> = self
             .objects
@@ -978,8 +969,10 @@ impl Render for SchemaObjectManagerView {
             .cloned()
             .collect();
 
+        let (item_icon, item_icon_color) = kind_icon_and_color(active_kind, &tokens);
+
         let object_list = div()
-            .w(px(260.0))
+            .w(px(268.0))
             .h_full()
             .flex_shrink_0()
             .border_r_1()
@@ -1004,7 +997,7 @@ impl Render for SchemaObjectManagerView {
                             .justify_between()
                             .gap(px(SPACE_XS))
                             .child(
-                                div().flex().items_center().gap(px(SPACE_2XS)).children(
+                                segmented_trough(&tokens).children(
                                     [
                                         ObjectStatusFilter::All,
                                         ObjectStatusFilter::Valid,
@@ -1014,39 +1007,20 @@ impl Render for SchemaObjectManagerView {
                                     .enumerate()
                                     .map(|(i, sf)| {
                                         let active = self.status_filter == sf;
-                                        div()
-                                            .id(("so-sf", i))
-                                            .px(px(SPACE_SM))
-                                            .py(px(SPACE_2XS))
-                                            .rounded(ThemeTokens::radius_md())
-                                            .cursor_pointer()
-                                            .text_size(px(FONT_SM))
-                                            .font_weight(if active {
-                                                gpui_kit::FontWeight::MEDIUM
-                                            } else {
-                                                gpui_kit::FontWeight::NORMAL
-                                            })
-                                            .bg(if active {
-                                                active_bg
-                                            } else {
-                                                ThemeTokens::transparent()
-                                            })
-                                            .text_color(ThemeTokens::color(if active {
-                                                tokens.text
-                                            } else {
-                                                tokens.text_secondary
-                                            }))
-                                            .hover(move |s| {
-                                                s.bg(if active { active_bg } else { hover_bg })
-                                            })
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, window, cx| {
-                                                    this.status_filter = sf;
-                                                    this.load_list(window, cx);
-                                                }),
-                                            )
-                                            .child(sf.label())
+                                        segmented_sm_item(
+                                            ("so-sf", i),
+                                            sf.short_label(),
+                                            active,
+                                            sf == ObjectStatusFilter::Invalid,
+                                            &tokens,
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.status_filter = sf;
+                                                this.load_list(window, cx);
+                                            }),
+                                        )
                                     }),
                                 ),
                             )
@@ -1055,6 +1029,7 @@ impl Render for SchemaObjectManagerView {
                                     .ghost()
                                     .small()
                                     .icon(IconName::RefreshCw)
+                                    .tooltip("刷新列表")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.load_list(window, cx);
                                     })),
@@ -1089,7 +1064,7 @@ impl Render for SchemaObjectManagerView {
                                 let name_click = item.name.clone();
                                 div()
                                     .id(("so-item", i))
-                                    .h(px(ROW_MENU))
+                                    .h(px(ROW_LIST))
                                     .px(px(SPACE_MD))
                                     .rounded(ThemeTokens::radius_md())
                                     .cursor_pointer()
@@ -1108,22 +1083,41 @@ impl Render for SchemaObjectManagerView {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(SPACE_XS))
+                                    .gap(px(SPACE_SM))
                                     .child(
                                         div()
                                             .min_w_0()
-                                            .truncate()
-                                            .text_size(px(FONT_MD))
-                                            .font_weight(if is_sel {
-                                                gpui_kit::FontWeight::MEDIUM
-                                            } else {
-                                                gpui_kit::FontWeight::NORMAL
-                                            })
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child(item.name),
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_SM))
+                                            .child(
+                                                Icon::new(item_icon)
+                                                    .size(px(ICON_SM))
+                                                    .flex_shrink_0()
+                                                    .text_color(ThemeTokens::color(item_icon_color)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(FONT_MD))
+                                                    .font_weight(if is_sel {
+                                                        gpui_kit::FontWeight::MEDIUM
+                                                    } else {
+                                                        gpui_kit::FontWeight::NORMAL
+                                                    })
+                                                    .text_color(ThemeTokens::color(tokens.text))
+                                                    .child(item.name),
+                                            ),
                                     )
                                     .when(is_invalid, |d| {
-                                        d.child(pill_badge("INVALID", tokens.danger, tokens.surface_inset))
+                                        d.child(pill_badge(
+                                            "INVALID",
+                                            tokens.danger,
+                                            tokens.surface_inset,
+                                        ))
                                     })
                             })),
                     )
@@ -1152,64 +1146,30 @@ impl Render for SchemaObjectManagerView {
                 format!("依赖关系 ({})", self.dependencies.len()),
             ),
         ];
-        let sub_tab_bar = div()
-            .flex()
-            .items_center()
-            .gap(px(SPACE_XS))
-            .children(sub_tabs.into_iter().enumerate().map(|(ix, (tab, label))| {
+        let sub_tab_bar = segmented_trough(&tokens).children(sub_tabs.into_iter().enumerate().map(
+            |(ix, (tab, label))| {
                 let active = self.sub_tab == tab;
-                div()
-                    .id(("so-sub-tab", ix))
-                    .px(px(SPACE_MD))
-                    .py(px(SPACE_XS))
-                    .rounded(ThemeTokens::radius_md())
-                    .cursor_pointer()
-                    .text_size(px(FONT_SM))
-                    .font_weight(if active {
-                        gpui_kit::FontWeight::MEDIUM
-                    } else {
-                        gpui_kit::FontWeight::NORMAL
-                    })
-                    .bg(if active {
-                        active_bg
-                    } else {
-                        ThemeTokens::transparent()
-                    })
-                    .text_color(ThemeTokens::color(if active {
-                        tokens.text
-                    } else {
-                        tokens.text_secondary
-                    }))
-                    .hover(move |s| s.bg(if active { active_bg } else { hover_bg }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.sub_tab = tab;
-                            cx.notify();
-                        }),
-                    )
-                    .child(label)
-            }));
+                segmented_sm_item(("so-sub-tab", ix), label, active, false, &tokens).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.sub_tab = tab;
+                        cx.notify();
+                    }),
+                )
+            },
+        ));
 
         let inspector_body = match self.sub_tab {
             InspectorSubTab::Source => div()
                 .flex_1()
                 .min_h_0()
-                .p(px(SPACE_LG))
+                .bg(ThemeTokens::color(tokens.surface))
+                .overflow_hidden()
                 .child(
-                    div()
-                        .size_full()
-                        .rounded(ThemeTokens::radius_md())
-                        .bg(ThemeTokens::color(tokens.surface_inset))
-                        .border_1()
-                        .border_color(ThemeTokens::color(tokens.border_subtle))
-                        .overflow_hidden()
-                        .child(
-                            Editor::new(&self.source_editor)
-                                .h_full()
-                                .appearance(false)
-                                .bordered(false),
-                        ),
+                    Editor::new(&self.source_editor)
+                        .h_full()
+                        .appearance(false)
+                        .bordered(false),
                 )
                 .into_any_element(),
             InspectorSubTab::Parameters => {
@@ -1221,16 +1181,16 @@ impl Render for SchemaObjectManagerView {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scrollbar()
-                        .p(px(SPACE_LG))
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .child(
                                     div()
-                                        .pb(px(SPACE_SM))
+                                        .px(px(SPACE_LG))
+                                        .py(px(SPACE_SM))
                                         .border_b_1()
-                                        .border_color(ThemeTokens::color(tokens.border))
+                                        .border_color(ThemeTokens::color(tokens.border_subtle))
                                         .flex()
                                         .items_center()
                                         .gap(px(SPACE_SM))
@@ -1241,13 +1201,7 @@ impl Render for SchemaObjectManagerView {
                                         )),
                                 )
                                 .children(sorted.into_iter().map(|p| {
-                                    div()
-                                        .py(px(SPACE_MD))
-                                        .border_b_1()
-                                        .border_color(ThemeTokens::color(tokens.border_subtle))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_MD))
+                                    metadata_row(&tokens)
                                         .flex_wrap()
                                         .child(pill_badge(
                                             p.mode.as_str(),
@@ -1256,7 +1210,7 @@ impl Render for SchemaObjectManagerView {
                                         ))
                                         .child(
                                             div()
-                                                .text_size(px(FONT_SM))
+                                                .text_size(px(FONT_MD))
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(ThemeTokens::color(tokens.text))
                                                 .child(p.name),
@@ -1301,16 +1255,16 @@ impl Render for SchemaObjectManagerView {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scrollbar()
-                        .p(px(SPACE_LG))
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .child(
                                     div()
-                                        .pb(px(SPACE_SM))
+                                        .px(px(SPACE_LG))
+                                        .py(px(SPACE_SM))
                                         .border_b_1()
-                                        .border_color(ThemeTokens::color(tokens.border))
+                                        .border_color(ThemeTokens::color(tokens.border_subtle))
                                         .flex()
                                         .items_center()
                                         .gap(px(SPACE_SM))
@@ -1321,13 +1275,7 @@ impl Render for SchemaObjectManagerView {
                                         )),
                                 )
                                 .children(parsed_params.into_iter().map(|p| {
-                                    div()
-                                        .py(px(SPACE_MD))
-                                        .border_b_1()
-                                        .border_color(ThemeTokens::color(tokens.border_subtle))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_MD))
+                                    metadata_row(&tokens)
                                         .child(pill_badge(
                                             format!("{:?}", p.mode).to_uppercase(),
                                             tokens.primary,
@@ -1335,7 +1283,7 @@ impl Render for SchemaObjectManagerView {
                                         ))
                                         .child(
                                             div()
-                                                .text_size(px(FONT_SM))
+                                                .text_size(px(FONT_MD))
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(ThemeTokens::color(tokens.text))
                                                 .child(p.name),
@@ -1356,14 +1304,9 @@ impl Render for SchemaObjectManagerView {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scrollbar()
-                        .p(px(SPACE_LG))
                         .child(div().flex().flex_col().children(
                             self.dependencies.iter().map(|dep| {
-                                div()
-                                    .py(px(SPACE_MD))
-                                    .border_b_1()
-                                    .border_color(ThemeTokens::color(tokens.border_subtle))
-                                    .text_size(px(FONT_SM))
+                                metadata_row(&tokens)
                                     .text_color(ThemeTokens::color(tokens.text))
                                     .child(dep.clone())
                             }),
@@ -1451,6 +1394,9 @@ impl Render for SchemaObjectManagerView {
             )
         };
 
+        let entity_for_menu = cx.entity().clone();
+        let drop_kind_label = active_kind.label();
+
         let right_pane = div()
             .flex_1()
             .min_w_0()
@@ -1459,50 +1405,51 @@ impl Render for SchemaObjectManagerView {
             .h_full()
             .flex()
             .flex_col()
-            // Action bar (when docked >= 1200px, lifecycle action buttons live in HeaderDock)
+            // Object identity & action bar (`TOOLBAR_HEIGHT = 36px`, destructive Drop tucked inside `…` menu)
             .child(
-                div()
-                    .flex_shrink_0()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .px(px(SPACE_LG))
-                    .py(px(SPACE_SM))
-                    .bg(ThemeTokens::color(tokens.surface))
-                    .border_b_1()
-                    .border_color(ThemeTokens::color(tokens.border))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(SPACE_MD))
+                workspace_toolbar(&tokens)
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap(px(SPACE_SM))
-                            .child(div().w(px(200.0)).flex_shrink_0().child(Input::new(&self.name_input).small()))
-                            .when(!is_docked, |d| {
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child("对象名称"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(210.0))
+                                    .flex_shrink_0()
+                                    .child(Input::new(&self.name_input).small()),
+                            )
+                            .when(!is_docked && can_create, |d| {
                                 d.child(
                                     Button::new("so-load-template")
                                         .ghost()
                                         .small()
                                         .icon(IconName::FileCode)
                                         .label("载入模板")
-                                        .disabled(!can_create)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.load_starter_template(window, cx);
                                         })),
                                 )
                             }),
                     )
-                    .when(!is_docked, |d| {
-                        d.child(
-                            div()
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(SPACE_XS))
-                                .when(can_invoke, |d| {
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_XS))
+                            .when(!is_docked, |d| {
+                                d.when(can_invoke, |d| {
                                     d.child(
                                         Button::new("so-invoke-btn")
                                             .secondary()
@@ -1561,9 +1508,10 @@ impl Render for SchemaObjectManagerView {
                                             })),
                                     )
                                 })
-                                .when((can_invoke || can_refresh || can_toggle) && (can_create || can_drop), |d| {
-                                    d.child(hairline_v(14.0, &tokens))
-                                })
+                                .when(
+                                    (can_invoke || can_refresh || can_toggle) && can_create,
+                                    |d| d.child(hairline_v(14.0, &tokens)),
+                                )
                                 .when(can_create, |d| {
                                     d.child(
                                         Button::new("so-create-replace")
@@ -1574,42 +1522,74 @@ impl Render for SchemaObjectManagerView {
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.open_lifecycle_preview(
                                                     SchemaObjectOperation::Replace,
-                                                    format!("创建 / 替换{}", this.active_kind.label()),
+                                                    format!(
+                                                        "创建 / 替换{}",
+                                                        this.active_kind.label()
+                                                    ),
                                                     window,
                                                     cx,
                                                 );
                                             })),
                                     )
                                 })
-                                .when(can_drop, |d| {
-                                    d.child(
-                                        Button::new("so-drop")
-                                            .danger()
-                                            .small()
-                                            .icon(IconName::Trash)
-                                            .label("删除")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_lifecycle_preview(
-                                                    SchemaObjectOperation::Drop,
-                                                    format!("删除{}", this.active_kind.label()),
-                                                    window,
-                                                    cx,
+                            })
+                            .when(can_create || can_drop, |d| {
+                                let ent = entity_for_menu.clone();
+                                d.child(
+                                    Button::new("so-more-menu")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Ellipsis)
+                                        .tooltip("更多对象操作")
+                                        .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                                            menu = menu.min_w(px(176.0));
+                                            if can_create {
+                                                let e_tpl = ent.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new("载入初始 DDL 模板")
+                                                        .icon(IconName::FileCode)
+                                                        .on_click(move |_, window, cx| {
+                                                            e_tpl.update(cx, |this, cx| {
+                                                                this.load_starter_template(
+                                                                    window, cx,
+                                                                );
+                                                            });
+                                                        }),
                                                 );
-                                            })),
-                                    )
-                                }),
-                        )
-                    }),
+                                            }
+                                            if can_create && can_drop {
+                                                menu = menu.separator();
+                                            }
+                                            if can_drop {
+                                                let e_drop = ent.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(format!(
+                                                        "删除{drop_kind_label}…"
+                                                    ))
+                                                    .icon(IconName::Trash)
+                                                    .danger()
+                                                    .on_click(move |_, window, cx| {
+                                                        e_drop.update(cx, |this, cx| {
+                                                            this.open_lifecycle_preview(
+                                                                SchemaObjectOperation::Drop,
+                                                                format!(
+                                                                    "删除{}",
+                                                                    this.active_kind.label()
+                                                                ),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                                );
+                                            }
+                                            menu
+                                        }),
+                                )
+                            }),
+                    ),
             )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(SPACE_LG))
-                    .py(px(SPACE_SM))
-                    .border_b_1()
-                    .border_color(ThemeTokens::color(tokens.border_subtle))
-                    .child(sub_tab_bar),
-            )
+            .child(sub_toolbar(&tokens).child(sub_tab_bar))
             .when_some(self.error.clone(), |d, err| {
                 d.child(
                     div().flex_shrink_0().p(px(SPACE_MD)).child(ErrorBanner::render(
@@ -1639,31 +1619,15 @@ impl Render for SchemaObjectManagerView {
             .flex_col()
             .bg(ThemeTokens::color(tokens.surface))
             .child(
-                div()
-                    .flex_shrink_0()
-                    .min_w_0()
-                    .px(px(SPACE_LG))
-                    .py(px(SPACE_SM))
-                    .border_b_1()
-                    .border_color(ThemeTokens::color(tokens.border))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(SPACE_MD))
+                workspace_toolbar(&tokens)
                     .child(kind_bar)
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .max_w(px(200.0))
-                            .truncate()
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child(
-                                self.schema_name
-                                    .clone()
-                                    .unwrap_or_else(|| "默认 Schema".into()),
-                            ),
-                    ),
+                    .child(pill_badge(
+                        self.schema_name
+                            .clone()
+                            .unwrap_or_else(|| "默认 Schema".into()),
+                        tokens.text_secondary,
+                        tokens.surface_inset,
+                    )),
             )
             .child(
                 div()

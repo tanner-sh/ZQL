@@ -1,4 +1,9 @@
-use crate::runtime::{ensure_production_confirmation, run_on_tokio, update_weak};
+use crate::{
+    runtime::{ensure_production_confirmation, run_on_tokio, update_weak},
+    style::{
+        action_bar, group_header, modal_header, segmented_sm_item, sub_tab_pill, table_head_strip,
+    },
+};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, Styled as _, Subscription,
@@ -20,9 +25,10 @@ use zql_engine::{
     EngineHub, RoutineInvokeRequest, RoutineInvokeResponse, RoutineParamInput, RoutineParamMode,
 };
 use zql_ui_shell::{
-    AppState, DocumentTab, DocumentTabId, FONT_LG, FONT_MD, FONT_SM, ICON_MD, ICON_SM,
-    MODAL_WIDE_WIDTH, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
-    inline_feedback_banner, null_pill, pill_badge, shortcuts::CloseModal, type_chip,
+    AppState, DocumentTab, DocumentTabId, FONT_GRID, FONT_SM, ICON_SM, MODAL_WIDE_WIDTH, ROW_GRID,
+    ROW_LIST, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
+    inline_feedback_banner, null_pill, pill_badge, segmented_trough, shortcuts::CloseModal,
+    type_chip,
 };
 use std::sync::Arc;
 use uuid::Uuid;
@@ -565,7 +571,7 @@ impl RoutineInvokeModal {
 
     fn render_result_set(rs: &SqlResult, tokens: &ThemeTokens) -> impl IntoElement {
         let header = div()
-            .h(px(28.0))
+            .h(px(ROW_GRID))
             .px(px(SPACE_MD))
             .bg(ThemeTokens::color(tokens.surface_subtle))
             .border_b_1()
@@ -584,7 +590,7 @@ impl RoutineInvokeModal {
 
         let body_rows = rs.rows.iter().take(200).map(|row| {
             div()
-                .h(px(26.0))
+                .h(px(ROW_GRID))
                 .px(px(SPACE_MD))
                 .bg(ThemeTokens::color(tokens.surface))
                 .border_b_1()
@@ -592,7 +598,7 @@ impl RoutineInvokeModal {
                 .flex()
                 .items_center()
                 .gap(px(SPACE_MD))
-                .text_size(px(FONT_SM))
+                .text_size(px(FONT_GRID))
                 .children(row.iter().map(|v| {
                     if v.is_null() {
                         div()
@@ -616,8 +622,7 @@ impl RoutineInvokeModal {
 
         div()
             .w_full()
-            .rounded(ThemeTokens::radius_lg())
-            .border_1()
+            .border_y_1()
             .border_color(ThemeTokens::color(tokens.border_subtle))
             .overflow_hidden()
             .flex()
@@ -649,44 +654,129 @@ impl Render for RoutineInvokeModal {
         }
         let tokens = self.app_state.read(cx).tokens();
 
+        let param_head = (!self.params.is_empty()).then(|| {
+            table_head_strip(&tokens)
+                .px(px(SPACE_SM))
+                .gap(px(SPACE_SM))
+                .child(div().w(px(140.0)).flex_shrink_0().child("参数名"))
+                .child(div().w(px(148.0)).flex_shrink_0().child("参数方向"))
+                .child(div().w(px(110.0)).flex_shrink_0().child("数据类型"))
+                .child(div().flex_1().min_w_0().child("参数值"))
+                .child(div().w(px(56.0)).flex_shrink_0().child("置空"))
+                .child(div().w(px(28.0)).flex_shrink_0())
+        });
+
+        let param_empty = self.params.is_empty().then(|| {
+            div()
+                .py(px(SPACE_MD))
+                .text_size(px(FONT_SM))
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child("当前例程无入参签名，可直接调用，或点击右上角「添加参数」手动添加。")
+        });
+
         let param_rows = self.params.iter().map(|p| {
             let pid = p.id;
             let mode = p.mode;
             let is_null = p.is_null;
             let is_out_only = mode == RoutineParamMode::Out;
-            let mode_label = match mode {
-                RoutineParamMode::In => "IN",
-                RoutineParamMode::Out => "OUT",
-                RoutineParamMode::InOut => "INOUT",
-            };
             div()
                 .w_full()
-                .py(px(SPACE_SM))
+                .min_h(px(ROW_LIST))
+                .px(px(SPACE_SM))
+                .py(px(SPACE_XS))
                 .border_b_1()
                 .border_color(ThemeTokens::color(tokens.border_subtle))
                 .flex()
                 .items_center()
                 .gap(px(SPACE_SM))
-                .child(div().w(px(130.0)).flex_shrink_0().child(Input::new(&p.name_input).small()))
                 .child(
-                    Button::new(("ri-mode", pid))
-                        .small()
-                        .secondary()
-                        .label(mode_label)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(row) = this.params.iter_mut().find(|r| r.id == pid) {
-                                row.mode = match row.mode {
-                                    RoutineParamMode::In => RoutineParamMode::InOut,
-                                    RoutineParamMode::InOut => RoutineParamMode::Out,
-                                    RoutineParamMode::Out => RoutineParamMode::In,
-                                };
-                                cx.notify();
-                            }
-                        })),
+                    div()
+                        .w(px(140.0))
+                        .flex_shrink_0()
+                        .child(Input::new(&p.name_input).small()),
                 )
-                .when(!p.type_hint.is_empty(), |d| {
-                    d.child(type_chip(p.type_hint.clone(), &tokens))
-                })
+                .child(
+                    div().w(px(148.0)).flex_shrink_0().child(
+                        segmented_trough(&tokens)
+                            .child(
+                                segmented_sm_item(
+                                    ("ri-m-in", pid),
+                                    "IN",
+                                    mode == RoutineParamMode::In,
+                                    false,
+                                    &tokens,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if let Some(row) =
+                                            this.params.iter_mut().find(|r| r.id == pid)
+                                        {
+                                            row.mode = RoutineParamMode::In;
+                                            cx.notify();
+                                        }
+                                    }),
+                                ),
+                            )
+                            .child(
+                                segmented_sm_item(
+                                    ("ri-m-out", pid),
+                                    "OUT",
+                                    mode == RoutineParamMode::Out,
+                                    false,
+                                    &tokens,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if let Some(row) =
+                                            this.params.iter_mut().find(|r| r.id == pid)
+                                        {
+                                            row.mode = RoutineParamMode::Out;
+                                            cx.notify();
+                                        }
+                                    }),
+                                ),
+                            )
+                            .child(
+                                segmented_sm_item(
+                                    ("ri-m-inout", pid),
+                                    "INOUT",
+                                    mode == RoutineParamMode::InOut,
+                                    false,
+                                    &tokens,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if let Some(row) =
+                                            this.params.iter_mut().find(|r| r.id == pid)
+                                        {
+                                            row.mode = RoutineParamMode::InOut;
+                                            cx.notify();
+                                        }
+                                    }),
+                                ),
+                            ),
+                    ),
+                )
+                .child(
+                    div()
+                        .w(px(110.0))
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .child(if p.type_hint.is_empty() {
+                            div()
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child("-")
+                                .into_any_element()
+                        } else {
+                            type_chip(p.type_hint.clone(), &tokens).into_any_element()
+                        }),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -694,33 +784,36 @@ impl Render for RoutineInvokeModal {
                         .child(Input::new(&p.value_input).small().disabled(is_null || is_out_only)),
                 )
                 .child(
-                    Button::new(("ri-null", pid))
-                        .small()
-                        .label("NULL")
-                        .disabled(is_out_only)
-                        .when(is_null, |b| b.warning())
-                        .when(!is_null, |b| b.ghost())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(row) = this.params.iter_mut().find(|r| r.id == pid) {
-                                row.is_null = !row.is_null;
-                                cx.notify();
-                            }
-                        })),
+                    div().w(px(56.0)).flex_shrink_0().child(
+                        Button::new(("ri-null", pid))
+                            .small()
+                            .w_full()
+                            .label("NULL")
+                            .disabled(is_out_only)
+                            .when(is_null, |b| b.warning())
+                            .when(!is_null, |b| b.ghost())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(row) = this.params.iter_mut().find(|r| r.id == pid) {
+                                    row.is_null = !row.is_null;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
                 )
                 .child(
-                    Button::new(("ri-del", pid))
-                        .ghost()
-                        .small()
-                        .icon(IconName::Trash)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.params.retain(|r| r.id != pid);
-                            cx.notify();
-                        })),
+                    div().w(px(28.0)).flex_shrink_0().child(
+                        Button::new(("ri-del", pid))
+                            .ghost()
+                            .small()
+                            .icon(IconName::Trash)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.params.retain(|r| r.id != pid);
+                                cx.notify();
+                            })),
+                    ),
                 )
         });
 
-        let hover_bg = ThemeTokens::color(tokens.surface_hover);
-        let active_bg = ThemeTokens::color(tokens.surface_active);
         let response_section = self.response.as_ref().map(|resp| {
             let console_text = resp.output_lines.join("\n");
             let rs_count = resp.result_sets.len();
@@ -818,37 +911,19 @@ impl Render for RoutineInvokeModal {
                         .gap(px(SPACE_XS))
                         .children((0..rs_count).map(|i| {
                             let active = self.active_result_tab == i;
-                            div()
-                                .id(("routine-rs-tab", i))
-                                .px(px(SPACE_MD))
-                                .py(px(SPACE_XS))
-                                .rounded(ThemeTokens::radius_md())
-                                .cursor_pointer()
-                                .text_size(px(FONT_SM))
-                                .font_weight(if active {
-                                    gpui_kit::FontWeight::MEDIUM
-                                } else {
-                                    gpui_kit::FontWeight::NORMAL
-                                })
-                                .bg(if active {
-                                    active_bg
-                                } else {
-                                    ThemeTokens::transparent()
-                                })
-                                .text_color(ThemeTokens::color(if active {
-                                    tokens.text
-                                } else {
-                                    tokens.text_secondary
-                                }))
-                                .hover(move |s| s.bg(if active { active_bg } else { hover_bg }))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.active_result_tab = i;
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(format!("结果集 {}", i + 1))
+                            sub_tab_pill(
+                                ("routine-rs-tab", i),
+                                format!("结果集 {}", i + 1),
+                                active,
+                                &tokens,
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.active_result_tab = i;
+                                    cx.notify();
+                                }),
+                            )
                         }));
 
                     let mut box_el = div().flex().flex_col().gap(px(SPACE_SM));
@@ -963,50 +1038,18 @@ impl Render for RoutineInvokeModal {
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(SPACE_XL))
-                            .py(px(SPACE_LG))
-                            .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.border))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_MD))
-                                    .child(
-                                        Icon::new(IconName::Play)
-                                            .size(px(ICON_MD))
-                                            .flex_shrink_0()
-                                            .text_color(ThemeTokens::color(tokens.text_secondary)),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(FONT_LG))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child(format!(
-                                                "调用{} — {}",
-                                                self.kind.label(),
-                                                self.routine_name
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                Button::new("ri-close")
-                                    .ghost()
-                                    .small()
-                                    .icon(ComponentIconName::Close)
-                                    .disabled(self.running)
-                                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-                            ),
-                    )
+                    .child(modal_header(
+                        IconName::Play,
+                        format!("调用{} — {}", self.kind.label(), self.routine_name),
+                        Button::new("ri-close")
+                            .ghost()
+                            .small()
+                            .icon(ComponentIconName::Close)
+                            .disabled(self.running)
+                            .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
+                            .into_any_element(),
+                        &tokens,
+                    ))
                     .child(
                         div()
                             .id("ri-body-scroll")
@@ -1021,54 +1064,50 @@ impl Render for RoutineInvokeModal {
                                     .gap(px(SPACE_XL))
                                     .child(
                                         div()
-                                            .pb(px(SPACE_SM))
-                                            .border_b_1()
-                                            .border_color(ThemeTokens::color(tokens.border))
                                             .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(SPACE_SM))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(FONT_MD))
-                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                            .text_color(ThemeTokens::color(tokens.text))
-                                                            .child(format!(
-                                                                "参数列表 ({}) — 支持 IN / OUT / INOUT 与 NULL 开关",
-                                                                self.params.len()
-                                                            )),
-                                                    )
-                                                    .child(pill_badge(
-                                                        if self.params_from_introspection {
-                                                            "服务端自省"
-                                                        } else {
-                                                            "DDL 解析"
-                                                        },
-                                                        if self.params_from_introspection {
-                                                            tokens.success
-                                                        } else {
-                                                            tokens.text_secondary
-                                                        },
-                                                        tokens.surface_inset,
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new("ri-add-param")
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(IconName::Plus)
-                                                    .label("添加参数")
-                                                    .disabled(self.running)
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.add_param(window, cx);
-                                                    })),
-                                            ),
+                                            .flex_col()
+                                            .child(group_header(
+                                                format!("参数列表 ({})", self.params.len()),
+                                                None,
+                                                Some(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(SPACE_SM))
+                                                        .child(pill_badge(
+                                                            if self.params_from_introspection {
+                                                                "服务端自省"
+                                                            } else {
+                                                                "DDL 解析"
+                                                            },
+                                                            if self.params_from_introspection {
+                                                                tokens.success
+                                                            } else {
+                                                                tokens.text_secondary
+                                                            },
+                                                            tokens.surface_inset,
+                                                        ))
+                                                        .child(
+                                                            Button::new("ri-add-param")
+                                                                .ghost()
+                                                                .small()
+                                                                .icon(IconName::Plus)
+                                                                .label("添加参数")
+                                                                .disabled(self.running)
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        this.add_param(window, cx);
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .into_any_element(),
+                                                ),
+                                                &tokens,
+                                            ))
+                                            .children(param_head)
+                                            .children(param_empty)
+                                            .children(param_rows),
                                     )
-                                    .child(div().flex().flex_col().children(param_rows))
                                     .when_some(self.error.clone(), |d, err| {
                                         d.child(inline_feedback_banner(false, err, &tokens))
                                     })
@@ -1076,18 +1115,10 @@ impl Render for RoutineInvokeModal {
                             ),
                     )
                     .child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(SPACE_XL))
-                            .py(px(SPACE_LG))
-                            .border_t_1()
-                            .border_color(ThemeTokens::color(tokens.border))
-                            .flex()
-                            .items_center()
-                            .justify_between()
+                        action_bar(&tokens)
                             .child(
                                 Button::new("ri-bg-invoke")
-                                    .secondary()
+                                    .outline()
                                     .icon(IconName::Terminal)
                                     .label("后台调用（派发至命令窗口）")
                                     .disabled(self.running)

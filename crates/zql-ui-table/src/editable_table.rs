@@ -1,10 +1,11 @@
+use crate::style::{action_bar, modal_header};
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
-    Styled as _, Subscription, Window,
+    Stateful, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
+        Disableable as _, Icon, IconName as ComponentIconName, Sizable as _, Size,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, Input, InputEvent, InputState},
         menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -19,9 +20,9 @@ use zql_core::{
 };
 use zql_engine::{DataChangeBatch, RowDeleteChange, RowUpdateChange};
 use zql_ui_shell::{
-    AppState, FONT_LG, FONT_SM, FONT_XS, ICON_MD, ICON_SM, ICON_XS, MODAL_FORM_WIDTH,
-    MODAL_WIDE_WIDTH, PanelEmpty, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
-    hairline_v, key_badge, null_pill, pill_badge,
+    AppState, FONT_GRID, FONT_SM, FONT_XS, ICON_SM, ICON_XS, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH,
+    PanelEmpty, ROW_GRID, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
+    TOOLBAR_HEIGHT, ThemeTokens, hairline_v, key_badge, null_pill, pill_badge,
     shortcuts::{CloseModal, TableRedo, TableUndo},
     type_chip,
 };
@@ -1293,26 +1294,44 @@ impl TableDelegate for EditableTableDelegate {
     fn column(&self, col_ix: usize, _cx: &App) -> Column {
         if col_ix == 0 {
             return Column::new("__select__", "#")
-                .width(px(58.0))
-                .min_width(px(52.0))
-                .max_width(px(72.0))
+                .width(px(68.0))
+                .min_width(px(60.0))
+                .max_width(px(84.0))
+                .p_0()
                 .resizable(false)
                 .movable(false)
+                .selectable(false)
                 .fixed_left();
         }
         let Some(data_idx) = Self::data_col_idx(col_ix) else {
-            return Column::new("?", "?");
+            return Column::new("?", "?").p_0();
         };
         let Some(col) = self.store.columns.get(data_idx) else {
-            return Column::new("?", "?");
+            return Column::new("?", "?").p_0();
         };
         Column::new(col.name.clone(), col.name.clone())
-            .width(px(155.0))
-            .min_width(px(72.0))
+            .width(px(160.0))
+            .min_width(px(80.0))
             .max_width(px(520.0))
+            .p_0()
             .sortable()
             .resizable(true)
             .selectable(true)
+    }
+
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _window: &mut Window,
+        _cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<gpui_kit::Div> {
+        let mut tr = div().id(("et-row", row_ix));
+        if self.store.is_row_deleted(row_ix) {
+            tr = tr.bg(ThemeTokens::color(self.tokens.row_delete_bg));
+        } else if self.store.is_row_inserted(row_ix) {
+            tr = tr.bg(ThemeTokens::color(self.tokens.row_insert_bg));
+        }
+        tr
     }
 
     fn render_th(
@@ -1329,9 +1348,12 @@ impl TableDelegate for EditableTableDelegate {
             return div()
                 .id("et-select-all-th")
                 .w_full()
+                .h_full()
+                .px(px(SPACE_MD))
                 .flex()
                 .items_center()
-                .justify_center()
+                .justify_between()
+                .gap(px(SPACE_XS))
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     let _ = parent.update(cx, |view, cx| view.toggle_select_all(cx));
@@ -1340,6 +1362,7 @@ impl TableDelegate for EditableTableDelegate {
                     div()
                         .w(px(ICON_SM))
                         .h(px(ICON_SM))
+                        .flex_shrink_0()
                         .rounded(ThemeTokens::radius_xs())
                         .border_1()
                         .border_color(ThemeTokens::color(if all_sel {
@@ -1363,6 +1386,13 @@ impl TableDelegate for EditableTableDelegate {
                             )
                         }),
                 )
+                .child(
+                    div()
+                        .text_size(px(FONT_SM))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_disabled))
+                        .child("#"),
+                )
                 .into_any_element();
         }
         let Some(data_idx) = Self::data_col_idx(col_ix) else {
@@ -1374,6 +1404,9 @@ impl TableDelegate for EditableTableDelegate {
         let is_fk = find_foreign_key_for_column(&self.store.foreign_keys, &col.name).is_some();
         let mut header = div()
             .w_full()
+            .h_full()
+            .pl(px(SPACE_MD))
+            .pr(px(SPACE_XS))
             .flex()
             .items_center()
             .gap(px(SPACE_XS))
@@ -1452,7 +1485,7 @@ impl TableDelegate for EditableTableDelegate {
             } else if is_modified {
                 ("~", tokens.warning)
             } else {
-                ("", tokens.text_secondary)
+                ("", tokens.text_disabled)
             };
             let parent = self.parent.clone();
             let mut row_lead = div()
@@ -1460,9 +1493,10 @@ impl TableDelegate for EditableTableDelegate {
                 .relative()
                 .w_full()
                 .h_full()
+                .px(px(SPACE_MD))
                 .flex()
                 .items_center()
-                .justify_center()
+                .justify_between()
                 .gap(px(SPACE_XS))
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -1487,37 +1521,40 @@ impl TableDelegate for EditableTableDelegate {
                 );
             }
             row_lead = row_lead.child(
-                    div()
-                        .w(px(ICON_SM))
-                        .h(px(ICON_SM))
-                        .rounded(ThemeTokens::radius_xs())
-                        .border_1()
-                        .border_color(ThemeTokens::color(if selected {
-                            tokens.primary
-                        } else {
-                            tokens.border_strong
-                        }))
-                        .bg(if selected {
-                            ThemeTokens::color(tokens.primary)
-                        } else {
-                            ThemeTokens::color(tokens.surface)
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(selected, |d| {
-                            d.child(
-                                Icon::new(IconName::Check)
-                                    .size(px(ICON_XS))
-                                    .text_color(ThemeTokens::color(tokens.primary_foreground())),
-                            )
-                        }),
-                );
+                div()
+                    .w(px(ICON_SM))
+                    .h(px(ICON_SM))
+                    .flex_shrink_0()
+                    .rounded(ThemeTokens::radius_xs())
+                    .border_1()
+                    .border_color(ThemeTokens::color(if selected {
+                        tokens.primary
+                    } else {
+                        tokens.border_strong
+                    }))
+                    .bg(if selected {
+                        ThemeTokens::color(tokens.primary)
+                    } else {
+                        ThemeTokens::color(tokens.surface)
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(selected, |d| {
+                        d.child(
+                            Icon::new(IconName::Check)
+                                .size(px(ICON_XS))
+                                .text_color(ThemeTokens::color(tokens.primary_foreground())),
+                        )
+                    }),
+            );
 
             if !badge.0.is_empty() {
                 row_lead = row_lead.child(
                     div()
-                        .text_size(px(FONT_XS))
+                        .text_right()
+                        .text_size(px(FONT_SM))
+                        .line_height(px(FONT_SM))
                         .font_weight(gpui_kit::FontWeight::BOLD)
                         .text_color(ThemeTokens::color(badge.1))
                         .child(badge.0),
@@ -1525,8 +1562,10 @@ impl TableDelegate for EditableTableDelegate {
             } else {
                 row_lead = row_lead.child(
                     div()
-                        .text_size(px(FONT_XS))
-                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .text_right()
+                        .text_size(px(FONT_SM))
+                        .line_height(px(FONT_SM))
+                        .text_color(ThemeTokens::color(tokens.text_disabled))
                         .child(format!("{}", row_ix + 1)),
                 );
             }
@@ -1537,11 +1576,12 @@ impl TableDelegate for EditableTableDelegate {
             return div().into_any_element();
         };
 
-        // Active inline editor
+        // Active inline editor (`CONTROL_SM = 24px` centered inside `ROW_GRID = 28px` cell)
         if self.editing_cell == Some((row_ix, data_idx)) {
             return div()
                 .w_full()
                 .h_full()
+                .px(px(SPACE_2XS))
                 .flex()
                 .items_center()
                 .child(Input::new(&self.inline_input).small().bordered(true))
@@ -1558,13 +1598,12 @@ impl TableDelegate for EditableTableDelegate {
             .as_ref()
             .and_then(|c| find_foreign_key_for_column(&self.store.foreign_keys, &c.name).cloned());
 
+        // Row-level insert/delete tints are painted seamlessly on `render_tr`; cell-level tints
+        // apply only to validation errors or individually updated cells on existing rows.
+        let is_cell_updated = dirty && !is_inserted && !is_deleted;
         let cell_bg = if invalid_err.is_some() {
-            Some(ThemeTokens::color_alpha(tokens.danger, 0.18))
-        } else if is_deleted {
-            Some(ThemeTokens::color(tokens.row_delete_bg))
-        } else if is_inserted {
-            Some(ThemeTokens::color(tokens.row_insert_bg))
-        } else if dirty {
+            Some(ThemeTokens::color_alpha(tokens.danger, 0.16))
+        } else if is_cell_updated {
             Some(ThemeTokens::color(tokens.row_update_bg))
         } else {
             None
@@ -1588,7 +1627,7 @@ impl TableDelegate for EditableTableDelegate {
                 let mut el = div()
                     .w_full()
                     .truncate()
-                    .text_size(px(FONT_SM))
+                    .text_size(px(FONT_GRID))
                     .text_color(ThemeTokens::color(if is_deleted {
                         tokens.danger
                     } else if let CellValue::Bool(b) = other {
@@ -1623,9 +1662,10 @@ impl TableDelegate for EditableTableDelegate {
 
         let mut cell = div()
             .id(("et-cell", row_ix * 1024 + data_idx))
+            .relative()
             .w_full()
             .h_full()
-            .px(px(SPACE_XS))
+            .px(px(SPACE_MD))
             .flex()
             .items_center()
             .justify_between()
@@ -1635,6 +1675,17 @@ impl TableDelegate for EditableTableDelegate {
 
         if let Some(bg) = cell_bg {
             cell = cell.bg(bg);
+        }
+        if is_cell_updated && invalid_err.is_none() {
+            cell = cell.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(2.0))
+                    .bg(ThemeTokens::color(tokens.warning)),
+            );
         }
         if invalid_err.is_some() {
             cell = cell
@@ -2224,20 +2275,24 @@ impl EditableTableView {
             div()
                 .w_full()
                 .min_w_0()
+                .min_h(px(TOOLBAR_HEIGHT))
                 .flex_shrink_0()
                 .overflow_hidden()
                 .px(px(SPACE_LG))
-                .py(px(SPACE_SM))
+                .py(px(SPACE_XS))
                 .bg(ThemeTokens::color(tokens.surface_subtle))
                 .border_b_1()
                 .border_color(ThemeTokens::color(tokens.border))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(SPACE_MD))
                 .child(
                     div()
+                        .flex_1()
                         .min_w_0()
+                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .gap(px(SPACE_SM))
@@ -2252,7 +2307,7 @@ impl EditableTableView {
                         .child(hairline_v(14.0, tokens))
                         .child(
                             Button::new("batch-col-picker")
-                                .ghost()
+                                .outline()
                                 .small()
                                 .label(if target_col.is_empty() {
                                     "选择列".to_string()
@@ -2278,17 +2333,24 @@ impl EditableTableView {
                                     menu
                                 }),
                         )
-                        .child(div().w(px(180.0)).flex_shrink_0().child(Input::new(&self.batch_value_input).small()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(96.0))
+                                .max_w(px(168.0))
+                                .child(Input::new(&self.batch_value_input).small()),
+                        )
                         .child(
                             Button::new("batch-apply-val")
-                                .primary()
+                                .secondary()
                                 .small()
                                 .label("批量更新")
                                 .disabled(!editable || target_col.is_empty())
                                 .on_click(cx.listener({
                                     let col = target_col.clone();
                                     move |this, _, _, cx| {
-                                        let val = this.batch_value_input.read(cx).value().to_string();
+                                        let val =
+                                            this.batch_value_input.read(cx).value().to_string();
                                         this.update_store(cx, |s| {
                                             s.batch_update_column(&col, CellValue::String(val));
                                         });
@@ -2314,13 +2376,20 @@ impl EditableTableView {
                             Button::new("batch-set-empty")
                                 .ghost()
                                 .small()
-                                .label(if oracle_hint { "设为 \"\" (Oracle=NULL)" } else { "设为 \"\"" })
+                                .label(if oracle_hint {
+                                    "设为 \"\" (Oracle=NULL)"
+                                } else {
+                                    "设为 \"\""
+                                })
                                 .disabled(!editable || target_col.is_empty())
                                 .on_click(cx.listener({
                                     let col = target_col.clone();
                                     move |this, _, _, cx| {
                                         this.update_store(cx, |s| {
-                                            s.batch_update_column(&col, CellValue::String(String::new()));
+                                            s.batch_update_column(
+                                                &col,
+                                                CellValue::String(String::new()),
+                                            );
                                         });
                                     }
                                 })),
@@ -2337,7 +2406,7 @@ impl EditableTableView {
                                 .ghost()
                                 .small()
                                 .icon(IconName::Copy)
-                                .label("批量复制行")
+                                .label("批量复制")
                                 .disabled(!editable)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.update_store(cx, |s| {
@@ -2350,7 +2419,7 @@ impl EditableTableView {
                                 .danger()
                                 .small()
                                 .icon(IconName::Trash)
-                                .label("批量删除")
+                                .label("标记删除")
                                 .disabled(!editable)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.update_store(cx, |s| {
@@ -2433,85 +2502,54 @@ impl EditableTableView {
                         .flex()
                         .flex_col()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
+                        .child(modal_header(
+                            IconName::Braces,
+                            format!("单元格编辑 — {col_name} (第 {} 行)", row_ix + 1),
                             div()
-                                .flex_shrink_0()
-                                .px(px(SPACE_XL))
-                                .py(px(SPACE_LG))
-                                .border_b_1()
-                                .border_color(ThemeTokens::color(tokens.border))
                                 .flex()
                                 .items_center()
-                                .justify_between()
+                                .gap(px(SPACE_SM))
                                 .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_MD))
-                                        .child(
-                                            Icon::new(IconName::Braces)
-                                                .size(px(ICON_MD))
-                                                .flex_shrink_0()
-                                                .text_color(ThemeTokens::color(tokens.text_secondary)),
-                                        )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(FONT_LG))
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .text_color(ThemeTokens::color(tokens.text))
-                                                .child(format!(
-                                                    "单元格编辑 — {col_name} (第 {} 行)",
-                                                    row_ix + 1
-                                                )),
-                                        ),
+                                    Button::new("cell-modal-fmt-json")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Sparkles)
+                                        .label("格式化 JSON")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            if let Some(ref mut m) = this.cell_modal {
+                                                let raw = m.editor.read(cx).value().to_string();
+                                                match serde_json::from_str::<serde_json::Value>(&raw)
+                                                    .and_then(|v| serde_json::to_string_pretty(&v))
+                                                {
+                                                    Ok(pretty) => {
+                                                        m.json_mode = true;
+                                                        m.json_error = None;
+                                                        m.editor.update(cx, |st, cx| {
+                                                            st.set_value(pretty, window, cx);
+                                                        });
+                                                    }
+                                                    Err(e) => {
+                                                        m.json_error =
+                                                            Some(format!("JSON 格式错误：{e}"));
+                                                    }
+                                                }
+                                                cx.notify();
+                                            }
+                                        })),
                                 )
                                 .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_SM))
-                                        .child(
-                                            Button::new("cell-modal-fmt-json")
-                                                .ghost()
-                                                .small()
-                                                .icon(IconName::Sparkles)
-                                                .label("格式化 JSON")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    if let Some(ref mut m) = this.cell_modal {
-                                                        let raw = m.editor.read(cx).value().to_string();
-                                                        match serde_json::from_str::<serde_json::Value>(&raw)
-                                                            .and_then(|v| serde_json::to_string_pretty(&v))
-                                                        {
-                                                            Ok(pretty) => {
-                                                                m.json_mode = true;
-                                                                m.json_error = None;
-                                                                m.editor.update(cx, |st, cx| {
-                                                                    st.set_value(pretty, window, cx);
-                                                                });
-                                                            }
-                                                            Err(e) => {
-                                                                m.json_error = Some(format!("JSON 格式错误：{e}"));
-                                                            }
-                                                        }
-                                                        cx.notify();
-                                                    }
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("cell-modal-close")
-                                                .ghost()
-                                                .small()
-                                                .icon(ComponentIconName::Close)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cell_modal = None;
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                ),
-                        )
+                                    Button::new("cell-modal-close")
+                                        .ghost()
+                                        .small()
+                                        .icon(ComponentIconName::Close)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cell_modal = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .into_any_element(),
+                            tokens,
+                        ))
                         .when(oracle_hint, |d| {
                             d.child(
                                 div()
@@ -2540,34 +2578,18 @@ impl EditableTableView {
                             div()
                                 .flex_1()
                                 .min_h_0()
-                                .p(px(SPACE_LG))
+                                .bg(ThemeTokens::color(tokens.surface))
+                                .overflow_hidden()
                                 .child(
-                                    div()
-                                        .size_full()
-                                        .rounded(ThemeTokens::radius_md())
-                                        .bg(ThemeTokens::color(tokens.surface_inset))
-                                        .border_1()
-                                        .border_color(ThemeTokens::color(tokens.border_subtle))
-                                        .overflow_hidden()
-                                        .child(
-                                            Editor::new(&editor)
-                                                .h_full()
-                                                .appearance(false)
-                                                .bordered(false)
-                                                .readonly(!editable),
-                                        ),
+                                    Editor::new(&editor)
+                                        .h_full()
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .readonly(!editable),
                                 ),
                         )
                         .child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(SPACE_XL))
-                                .py(px(SPACE_LG))
-                                .border_t_1()
-                                .border_color(ThemeTokens::color(tokens.border))
-                                .flex()
-                                .items_center()
-                                .justify_between()
+                            action_bar(tokens)
                                 .child(
                                     div()
                                         .flex()
@@ -2635,7 +2657,8 @@ impl EditableTableView {
                                                 .disabled(!editable)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if let Some(m) = this.cell_modal.take() {
-                                                        let text = m.editor.read(cx).value().to_string();
+                                                        let text =
+                                                            m.editor.read(cx).value().to_string();
                                                         this.set_cell_value(
                                                             row_ix,
                                                             col_idx,
@@ -2741,9 +2764,9 @@ impl Render for EditableTableView {
             .child(
                 div().flex_1().min_w_0().min_h_0().overflow_hidden().child(
                     DataTable::new(&self.table_state)
-                        .small()
-                        .header_row_height(px(28.0))
-                        .stripe(false)
+                        .with_size(Size::Size(px(ROW_GRID)))
+                        .header_row_height(px(ROW_GRID))
+                        .stripe(true)
                         .bordered(true)
                         .scrollbar_visible(true, true),
                 ),
@@ -2894,34 +2917,12 @@ pub fn render_conflict_resolution_modal(
                             tokens.warning
                         })),
                 )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(SPACE_XL))
-                        .py(px(SPACE_LG))
-                        .border_b_1()
-                        .border_color(ThemeTokens::color(tokens.border))
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_MD))
-                        .child(
-                            Icon::new(IconName::TriangleAlert)
-                                .size(px(ICON_MD))
-                                .flex_shrink_0()
-                                .text_color(ThemeTokens::color(if deleted_remotely {
-                                    tokens.danger
-                                } else {
-                                    tokens.warning
-                                })),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(FONT_LG))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(ThemeTokens::color(tokens.text))
-                                .child("数据并发冲突解决（Optimistic Concurrency）"),
-                        ),
-                )
+                .child(modal_header(
+                    IconName::TriangleAlert,
+                    "数据并发冲突解决（Optimistic Concurrency）",
+                    div().into_any_element(),
+                    tokens,
+                ))
                 .child(
                     div()
                         .flex_shrink_0()
@@ -2968,16 +2969,7 @@ pub fn render_conflict_resolution_modal(
                         .child(div().flex().flex_col().children(rows)),
                 )
                 .child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(SPACE_XL))
-                        .py(px(SPACE_LG))
-                        .border_t_1()
-                        .border_color(ThemeTokens::color(tokens.border))
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(SPACE_MD))
+                    action_bar(tokens)
                         .child(
                             Button::new("conflict-cancel")
                                 .ghost()
@@ -2985,23 +2977,28 @@ pub fn render_conflict_resolution_modal(
                                 .on_click(move |_, window, cx| cancel_btn(window, cx)),
                         )
                         .child(
-                            Button::new("conflict-take-latest")
-                                .secondary()
-                                .icon(IconName::RefreshCw)
-                                .label("采用最新值 (Take Latest)")
-                                .on_click(on_take_latest),
-                        )
-                        .child(
-                            Button::new("conflict-keep-mine")
-                                .primary()
-                                .icon(IconName::Save)
-                                .label(if deleted_remotely {
-                                    "保留我的修改（该行已被删除）"
-                                } else {
-                                    "保留我的修改 (Keep Mine)"
-                                })
-                                .disabled(deleted_remotely)
-                                .on_click(on_keep_mine),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_MD))
+                                .child(
+                                    Button::new("conflict-take-latest")
+                                        .outline()
+                                        .icon(IconName::RefreshCw)
+                                        .label("采用最新值")
+                                        .on_click(on_take_latest),
+                                )
+                                .child(
+                                    Button::new("conflict-keep-mine")
+                                        .primary()
+                                        .icon(IconName::Save)
+                                        .label(if deleted_remotely {
+                                            "保留我的修改（将转为新增行）"
+                                        } else {
+                                            "保留我的修改"
+                                        })
+                                        .on_click(on_keep_mine),
+                                ),
                         ),
                 ),
         )
