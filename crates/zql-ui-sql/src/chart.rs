@@ -1,3 +1,4 @@
+use crate::style::small_segmented_item;
 use gpui_kit::{
     Bounds, Context, Entity, InteractiveElement as _, IntoElement, MouseButton, MouseMoveEvent,
     ParentElement as _, PathBuilder, Pixels, Point, Render, SharedString, Styled as _, Subscription,
@@ -18,8 +19,8 @@ use zql_core::{
     },
 };
 use zql_ui_shell::{
-    AppState, FONT_SM, FONT_XS, ICON_SM, PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
-    SPACE_XS, ThemeTokens,
+    AppState, CONTROL_SM, FONT_SM, FOOTER_BAR_HEIGHT, ICON_SM, PanelEmpty, SPACE_2XS, SPACE_LG,
+    SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens, segmented_trough,
 };
 
 /// Hovered data point tooltip info computed from chart canvas hit-testing.
@@ -255,39 +256,22 @@ impl Render for ResultChartView {
 
         let model = build_chart_model(&res.columns, &res.rows, &cfg);
 
-        // Chart type selector (Bar / Line / Pie)
-        let type_buttons = [
-            (ChartType::Bar, "柱状图"),
-            (ChartType::Line, "折线图"),
-            (ChartType::Pie, "饼图"),
-        ]
-        .into_iter()
-        .map(|(ct, label)| {
-            let active = cfg.chart_type == ct;
-            let hover_bg = ThemeTokens::color(tokens.surface_hover);
-            div()
-                .id(SharedString::from(format!("chart-type-{label}")))
-                .px(px(SPACE_MD))
-                .py(px(SPACE_XS))
-                .rounded(ThemeTokens::radius_md())
-                .bg(if active {
-                    ThemeTokens::color(tokens.surface_active)
-                } else {
-                    ThemeTokens::transparent()
-                })
-                .text_size(px(FONT_SM))
-                .font_weight(if active {
-                    gpui_kit::FontWeight::MEDIUM
-                } else {
-                    gpui_kit::FontWeight::NORMAL
-                })
-                .text_color(ThemeTokens::color(if active {
-                    tokens.text
-                } else {
-                    tokens.text_secondary
-                }))
-                .hover(move |s| s.bg(hover_bg))
-                .cursor_pointer()
+        // Chart type selector (Bar / Line / Pie) — 24px segmented trough matching toolbar controls
+        let type_trough = segmented_trough(&tokens).children(
+            [
+                (ChartType::Bar, "柱状图"),
+                (ChartType::Line, "折线图"),
+                (ChartType::Pie, "饼图"),
+            ]
+            .into_iter()
+            .map(|(ct, label)| {
+                let active = cfg.chart_type == ct;
+                small_segmented_item(
+                    SharedString::from(format!("chart-type-{label}")),
+                    label,
+                    active,
+                    &tokens,
+                )
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -297,8 +281,8 @@ impl Render for ResultChartView {
                         }
                     }),
                 )
-                .child(label)
-        });
+            }),
+        );
 
         // Category column pills (all available columns + __row_number__, no arbitrary truncation)
         let mut cat_options: Vec<(String, String)> = cols
@@ -313,15 +297,17 @@ impl Render for ResultChartView {
             let hover_bg = ThemeTokens::color(tokens.surface_hover);
             div()
                 .id(SharedString::from(format!("chart-cat-{key}")))
-                .px(px(SPACE_SM))
-                .py(px(SPACE_2XS))
+                .h(px(CONTROL_SM))
+                .px(px(SPACE_MD))
                 .rounded(ThemeTokens::radius_md())
                 .bg(if active {
                     ThemeTokens::color(tokens.surface_active)
                 } else {
                     ThemeTokens::color(tokens.surface_subtle)
                 })
-                .text_size(px(FONT_XS))
+                .flex()
+                .items_center()
+                .text_size(px(FONT_SM))
                 .font_weight(if active {
                     gpui_kit::FontWeight::MEDIUM
                 } else {
@@ -353,8 +339,8 @@ impl Render for ResultChartView {
             let key_click = col.key.clone();
             div()
                 .id(SharedString::from(format!("chart-series-{}", col.key)))
-                .px(px(SPACE_SM))
-                .py(px(SPACE_2XS))
+                .h(px(CONTROL_SM))
+                .px(px(SPACE_MD))
                 .rounded(ThemeTokens::radius_md())
                 .bg(if active {
                     ThemeTokens::color_alpha(slot_color, 0.14)
@@ -389,7 +375,12 @@ impl Render for ResultChartView {
                 )
                 .child(
                     div()
-                        .text_size(px(FONT_XS))
+                        .text_size(px(FONT_SM))
+                        .font_weight(if active {
+                            gpui_kit::FontWeight::MEDIUM
+                        } else {
+                            gpui_kit::FontWeight::NORMAL
+                        })
                         .text_color(ThemeTokens::color(if active {
                             tokens.text
                         } else {
@@ -411,7 +402,7 @@ impl Render for ResultChartView {
             .flex_wrap()
             .items_center()
             .gap(px(SPACE_LG))
-            .child(div().flex().items_center().gap(px(SPACE_XS)).children(type_buttons))
+            .child(type_trough)
             .child(
                 div()
                     .flex()
@@ -420,7 +411,7 @@ impl Render for ResultChartView {
                     .gap(px(SPACE_XS))
                     .child(
                         div()
-                            .text_size(px(FONT_XS))
+                            .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.text_secondary))
                             .child("维度:"),
                     )
@@ -434,7 +425,7 @@ impl Render for ResultChartView {
                     .gap(px(SPACE_XS))
                     .child(
                         div()
-                            .text_size(px(FONT_XS))
+                            .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.text_secondary))
                             .child("指标:"),
                     )
@@ -514,7 +505,7 @@ impl Render for ResultChartView {
                 }
             };
             let tip_left = (tip.local_x + 14.0).max(SPACE_MD);
-            let tip_top = (tip.local_y - 36.0).max(SPACE_MD);
+            let tip_top = (tip.local_y - 40.0).max(SPACE_MD);
             div()
                 .absolute()
                 .left(px(tip_left))
@@ -531,7 +522,7 @@ impl Render for ResultChartView {
                 .gap(px(SPACE_2XS))
                 .child(
                     div()
-                        .text_size(px(FONT_XS))
+                        .text_size(px(FONT_SM))
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(ThemeTokens::color(tokens.text))
                         .child(tip.category.clone()),
@@ -541,7 +532,7 @@ impl Render for ResultChartView {
                         .flex()
                         .items_center()
                         .gap(px(SPACE_XS))
-                        .text_size(px(FONT_XS))
+                        .text_size(px(FONT_SM))
                         .child(
                             div()
                                 .w(px(SPACE_MD))
@@ -566,9 +557,10 @@ impl Render for ResultChartView {
         // Bottom legend + tick summary
         let ticks = nice_ticks(model.min, model.max, 5);
         let legend = div()
+            .min_h(px(FOOTER_BAR_HEIGHT))
             .flex_shrink_0()
             .px(px(SPACE_LG))
-            .py(px(SPACE_SM))
+            .py(px(SPACE_XS))
             .bg(ThemeTokens::color(tokens.surface))
             .border_t_1()
             .border_color(ThemeTokens::color(tokens.border_subtle))
@@ -599,7 +591,7 @@ impl Render for ResultChartView {
                                     .flex()
                                     .items_center()
                                     .gap(px(SPACE_XS))
-                                    .text_size(px(FONT_XS))
+                                    .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text))
                                     .child(
                                         div()
@@ -621,7 +613,7 @@ impl Render for ResultChartView {
                                     .flex()
                                     .items_center()
                                     .gap(px(SPACE_XS))
-                                    .text_size(px(FONT_XS))
+                                    .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text))
                                     .child(
                                         div()
@@ -638,7 +630,7 @@ impl Render for ResultChartView {
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_size(px(FONT_XS))
+                    .text_size(px(FONT_SM))
                     .text_color(ThemeTokens::color(tokens.text_secondary))
                     .child(format!(
                         "范围: {:.2} ~ {:.2} ({} 分类)",

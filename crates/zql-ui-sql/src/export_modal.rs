@@ -16,8 +16,9 @@ use zql_core::{
 };
 use zql_engine::{EngineHub, QueryExportRequest};
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, FONT_LG, FONT_SM, ICON_MD, MODAL_FORM_WIDTH, SPACE_LG, SPACE_MD,
-    SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, shortcuts::CloseModal,
+    AppState, CONTROL_MD, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, ICON_MD, MODAL_FORM_WIDTH,
+    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, segmented_text_item,
+    segmented_trough, shortcuts::CloseModal,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -329,21 +330,24 @@ impl Render for SqlExportModal {
             let hover_bg = ThemeTokens::color(tokens.surface_hover);
             div()
                 .id(SharedString::from(format!("exp-fmt-{label}")))
+                .h(px(CONTROL_MD))
                 .px(px(SPACE_LG))
-                .py(px(SPACE_SM))
                 .rounded(ThemeTokens::radius_md())
                 .border_1()
                 .border_color(ThemeTokens::color(if active {
                     tokens.border_strong
                 } else {
-                    tokens.border_subtle
+                    tokens.border
                 }))
                 .bg(ThemeTokens::color(if active {
                     tokens.surface_active
                 } else {
                     tokens.surface_subtle
                 }))
-                .text_size(px(FONT_SM))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(FONT_MD))
                 .font_weight(if active {
                     gpui_kit::FontWeight::MEDIUM
                 } else {
@@ -365,6 +369,43 @@ impl Render for SqlExportModal {
                 )
                 .child(label)
         });
+
+        let scope_control = segmented_trough(&tokens)
+            .w_full()
+            .child(
+                segmented_text_item(
+                    "exp-scope-batch",
+                    "当前已加载批次",
+                    self.scope == SqlExportScope::LoadedBatch,
+                    false,
+                    &tokens,
+                )
+                .flex_1()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.scope = SqlExportScope::LoadedBatch;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                segmented_text_item(
+                    "exp-scope-full",
+                    "重新执行完整查询",
+                    self.scope == SqlExportScope::FullQuery,
+                    false,
+                    &tokens,
+                )
+                .flex_1()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.scope = SqlExportScope::FullQuery;
+                        cx.notify();
+                    }),
+                ),
+            );
 
         div()
             .id("sql-export-backdrop")
@@ -389,7 +430,7 @@ impl Render for SqlExportModal {
             .child(
                 div()
                     .id("sql-export-card")
-                    .w(px(MODAL_FORM_WIDTH.min(540.0)))
+                    .w(px(MODAL_FORM_WIDTH))
                     .rounded(ThemeTokens::radius_lg())
                     .bg(ThemeTokens::color(tokens.surface_raised))
                     .border_1()
@@ -435,7 +476,7 @@ impl Render for SqlExportModal {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(SPACE_SM))
+                            .gap(px(SPACE_XS))
                             .child(
                                 div()
                                     .text_size(px(FONT_SM))
@@ -454,82 +495,64 @@ impl Render for SqlExportModal {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(SPACE_SM))
+                            .gap(px(SPACE_XS))
                             .child(
                                 div()
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .child("导出范围"),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_MD))
-                                    .children(
-                                        [
-                                            (SqlExportScope::LoadedBatch, "导出当前已加载批次"),
-                                            (SqlExportScope::FullQuery, "重新执行完整查询导出"),
-                                        ]
-                                        .into_iter()
-                                        .map(|(sc, lbl)| {
-                                            let active = self.scope == sc;
-                                            let hover_bg = ThemeTokens::color(tokens.surface_hover);
-                                            div()
-                                                .id(SharedString::from(format!("exp-scope-{lbl}")))
-                                                .flex_1()
-                                                .py(px(SPACE_SM))
-                                                .px(px(SPACE_LG))
-                                                .rounded(ThemeTokens::radius_md())
-                                                .border_1()
-                                                .border_color(ThemeTokens::color(if active {
-                                                    tokens.border_strong
-                                                } else {
-                                                    tokens.border_subtle
-                                                }))
-                                                .bg(ThemeTokens::color(if active {
-                                                    tokens.surface_active
-                                                } else {
-                                                    tokens.surface_subtle
-                                                }))
-                                                .text_size(px(FONT_SM))
-                                                .font_weight(if active {
-                                                    gpui_kit::FontWeight::MEDIUM
-                                                } else {
-                                                    gpui_kit::FontWeight::NORMAL
-                                                })
-                                                .text_color(ThemeTokens::color(if active {
-                                                    tokens.text
-                                                } else {
-                                                    tokens.text_secondary
-                                                }))
-                                                .hover(move |s| s.bg(hover_bg))
-                                                .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.scope = sc;
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                                .child(lbl)
-                                        }),
-                                    ),
-                            ),
+                            .child(scope_control),
                     )
                     .children((self.format == ExportFormat::Csv).then(|| {
-                        Button::new("exp-csv-bom")
-                            .ghost()
-                            .small()
-                            .label(if self.csv_bom {
-                                "包含 UTF-8 BOM (Excel 兼容) ✓"
-                            } else {
-                                "包含 UTF-8 BOM (Excel 兼容)"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.csv_bom = !this.csv_bom;
-                                cx.notify();
-                            }))
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(SPACE_XS))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child("字符编码"),
+                            )
+                            .child(
+                                segmented_trough(&tokens)
+                                    .w_full()
+                                    .child(
+                                        segmented_text_item(
+                                            "exp-csv-bom-on",
+                                            "UTF-8 + BOM（Excel 兼容）",
+                                            self.csv_bom,
+                                            false,
+                                            &tokens,
+                                        )
+                                        .flex_1()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.csv_bom = true;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        segmented_text_item(
+                                            "exp-csv-bom-off",
+                                            "纯 UTF-8（无 BOM）",
+                                            !self.csv_bom,
+                                            false,
+                                            &tokens,
+                                        )
+                                        .flex_1()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.csv_bom = false;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
+                            )
                     }))
                     .children((self.format == ExportFormat::Sql).then(|| {
                         div()
@@ -555,28 +578,43 @@ impl Render for SqlExportModal {
                     }))
                     .child(
                         div()
+                            .pt(px(SPACE_MD))
+                            .border_t_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
                             .flex()
                             .items_center()
-                            .justify_end()
+                            .justify_between()
                             .gap(px(SPACE_MD))
                             .child(
-                                Button::new("exp-copy")
+                                Button::new("exp-cancel")
                                     .ghost()
-                                    .icon(IconName::Copy)
-                                    .label("复制到剪贴板")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.copy_text_export(cx);
-                                    })),
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                             )
                             .child(
-                                Button::new("exp-file")
-                                    .primary()
-                                    .icon(IconName::Download)
-                                    .label("导出到文件")
-                                    .loading(self.exporting)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.export_to_file(cx);
-                                    })),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_MD))
+                                    .children((self.format != ExportFormat::Xlsx).then(|| {
+                                        Button::new("exp-copy")
+                                            .secondary()
+                                            .icon(IconName::Copy)
+                                            .label("复制到剪贴板")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.copy_text_export(cx);
+                                            }))
+                                    }))
+                                    .child(
+                                        Button::new("exp-file")
+                                            .primary()
+                                            .icon(IconName::Download)
+                                            .label("导出到文件")
+                                            .loading(self.exporting)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.export_to_file(cx);
+                                            })),
+                                    ),
                             ),
                     ),
             )

@@ -11,6 +11,7 @@ pub mod explain;
 pub mod export_modal;
 pub mod params_modal;
 pub mod result_grid;
+pub mod style;
 pub mod workspace;
 
 pub use chart::{ChartHoverTooltip, ResultChartView, hit_test_chart};
