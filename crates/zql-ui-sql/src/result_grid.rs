@@ -1,8 +1,13 @@
-use crate::{chart::ResultChartView, explain::ExplainInsightsView, workspace::ResultsPaneMode};
+use crate::{
+    chart::ResultChartView,
+    explain::ExplainInsightsView,
+    style::{guide_strip, tool_button},
+    workspace::ResultsPaneMode,
+};
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement as _,
-    Render, SharedString, Styled as _, Subscription, Window,
+    App, AppContext as _, ClipboardItem, Context, Edges, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
@@ -23,9 +28,10 @@ use zql_engine::{
     DataChangeBatch, EngineHub, ExplainResponse, RowUpdateChange, SqlStatementResult,
 };
 use zql_ui_shell::{
-    AppState, CONTROL_SM, ConfirmationPrompt, ErrorBanner, FONT_LG, FONT_SM, FONT_XS, ICON_MD,
-    MODAL_WIDE_WIDTH, PaneResizer, PanelEmpty, PanelLoading, SPACE_2XS, SPACE_LG, SPACE_MD,
-    SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, hairline_v, null_pill, pill_badge,
+    AppState, BREADCRUMB_HEIGHT, CONTROL_SM, ConfirmationPrompt, ErrorBanner, FONT_GRID, FONT_LG,
+    FONT_MD, FONT_SM, ICON_MD, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, PaneResizer, PanelEmpty,
+    PanelLoading, ROW_GRID, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
+    STATUS_BAR_HEIGHT, TOOLBAR_HEIGHT, ThemeTokens, hairline_v, null_pill, pill_badge,
     shortcuts::CloseModal, type_chip, workspace_footer_bar,
 };
 use std::collections::{HashMap, HashSet};
@@ -421,9 +427,15 @@ impl TableDelegate for SqlResultTableDelegate {
     fn column(&self, col_ix: usize, _cx: &App) -> Column {
         if col_ix == 0 {
             return Column::new("__row_num__", "#")
-                .width(px(48.0))
-                .min_width(px(40.0))
+                .width(px(52.0))
+                .min_width(px(44.0))
                 .max_width(px(90.0))
+                .paddings(Edges {
+                    top: px(0.0),
+                    bottom: px(0.0),
+                    left: px(SPACE_SM),
+                    right: px(SPACE_MD),
+                })
                 .fixed_left()
                 .resizable(false)
                 .movable(false)
@@ -432,9 +444,15 @@ impl TableDelegate for SqlResultTableDelegate {
         }
         let col = &self.columns[col_ix - 1];
         let mut c = Column::new(col.key.clone(), col.label.clone())
-            .width(px(140.0))
-            .min_width(px(64.0))
+            .width(px(148.0))
+            .min_width(px(72.0))
             .max_width(px(600.0))
+            .paddings(Edges {
+                top: px(0.0),
+                bottom: px(0.0),
+                left: px(SPACE_MD),
+                right: px(SPACE_MD),
+            })
             .sortable()
             .resizable(true);
         if let Some((sc, dir)) = self.sort_col
@@ -483,8 +501,10 @@ impl TableDelegate for SqlResultTableDelegate {
         if col_ix == 0 {
             return div()
                 .w_full()
-                .pr(px(SPACE_XS))
-                .text_right()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_end()
                 .text_size(px(FONT_SM))
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(ThemeTokens::color(self.tokens.text_disabled))
@@ -498,11 +518,19 @@ impl TableDelegate for SqlResultTableDelegate {
             .unwrap_or_default();
         div()
             .w_full()
-            .truncate()
-            .text_size(px(FONT_SM))
-            .font_weight(gpui_kit::FontWeight::MEDIUM)
-            .text_color(ThemeTokens::color(self.tokens.text_secondary))
-            .child(label)
+            .h_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(FONT_SM))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(self.tokens.text_secondary))
+                    .child(label),
+            )
             .into_any_element()
     }
 
@@ -520,10 +548,12 @@ impl TableDelegate for SqlResultTableDelegate {
         if col_ix == 0 {
             return div()
                 .w_full()
-                .pr(px(SPACE_XS))
-                .text_right()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_end()
                 .font_family(mono_font)
-                .text_size(px(FONT_XS))
+                .text_size(px(FONT_SM))
                 .text_color(ThemeTokens::color(self.tokens.text_disabled))
                 .child(format!("{}", raw_row + 1))
                 .into_any_element();
@@ -577,7 +607,7 @@ impl TableDelegate for SqlResultTableDelegate {
                 .w_full()
                 .truncate()
                 .font_family(mono_font)
-                .text_size(px(FONT_SM))
+                .text_size(px(FONT_GRID))
                 .text_color(ThemeTokens::color(text_color));
             if is_numeric {
                 el = el.text_right();
@@ -846,10 +876,11 @@ impl ResultGridView {
                 .sortable(true)
                 .row_selectable(true)
                 .cell_selectable(true)
+                .row_header(false)
         });
         let filter_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("筛选结果 (回车服务端下推)...")
+                .placeholder("筛选结果（回车查询）")
                 .clean_on_escape()
         });
         let cell_edit_input = cx.new(|cx| {
@@ -988,6 +1019,15 @@ impl ResultGridView {
 
     pub fn active_result(&self) -> Option<&SqlResult> {
         self.results.get(self.active_result_idx)
+    }
+
+    /// True once any query result, script log, EXPLAIN output, error, or active loading exists.
+    pub fn has_output(&self, cx: &App) -> bool {
+        self.loading
+            || !self.results.is_empty()
+            || !self.script_log.is_empty()
+            || self.stale_error.is_some()
+            || self.explain_view.read(cx).has_response()
     }
 
     pub fn current_pushdown_query(&self, cx: &App) -> TableQuery {
@@ -1612,11 +1652,7 @@ impl Render for ResultGridView {
             )
         };
         let is_local_fallback = active_res.is_some() && !can_pushdown;
-        let is_empty_idle = self.results.is_empty()
-            && self.script_log.is_empty()
-            && self.sub_tab == ResultSubTab::Grid
-            && !self.loading
-            && self.stale_error.is_none();
+        let is_empty_idle = !self.has_output(cx) && self.sub_tab == ResultSubTab::Grid;
 
         // 3 explicit pane-mode buttons (`折叠` / `还原` / `最大化`) on results header right edge
         let on_mode_1 = self.on_pane_mode.clone();
@@ -1631,11 +1667,7 @@ impl Render for ResultGridView {
             .child(hairline_v(14.0, &tokens))
             .child(div().w(px(SPACE_2XS)))
             .child(
-                Button::new("res-pane-collapse")
-                    .ghost()
-                    .small()
-                    .compact()
-                    .icon(IconName::ChevronDown)
+                tool_button("res-pane-collapse", IconName::ChevronDown, None)
                     .tooltip("折叠结果区")
                     .on_click(move |_, window, cx| {
                         if let Some(ref cb) = on_mode_1 {
@@ -1644,11 +1676,7 @@ impl Render for ResultGridView {
                     }),
             )
             .child(
-                Button::new("res-pane-normal")
-                    .ghost()
-                    .small()
-                    .compact()
-                    .icon(IconName::PanelBottom)
+                tool_button("res-pane-normal", IconName::PanelBottom, None)
                     .tooltip("标准分屏")
                     .bg(if cur_mode == ResultsPaneMode::Normal {
                         ThemeTokens::color(tokens.surface_active)
@@ -1662,41 +1690,41 @@ impl Render for ResultGridView {
                     }),
             )
             .child(
-                Button::new("res-pane-maximize")
-                    .ghost()
-                    .small()
-                    .compact()
-                    .icon(if cur_mode == ResultsPaneMode::Maximized {
+                tool_button(
+                    "res-pane-maximize",
+                    if cur_mode == ResultsPaneMode::Maximized {
                         IconName::Minimize2
                     } else {
                         IconName::Maximize2
-                    })
-                    .tooltip(if cur_mode == ResultsPaneMode::Maximized {
-                        "还原分屏"
-                    } else {
-                        "最大化结果区"
-                    })
-                    .bg(if cur_mode == ResultsPaneMode::Maximized {
-                        ThemeTokens::color(tokens.surface_active)
-                    } else {
-                        ThemeTokens::transparent()
-                    })
-                    .on_click(move |_, window, cx| {
-                        if let Some(ref cb) = on_mode_3 {
-                            let next = if cur_mode == ResultsPaneMode::Maximized {
-                                ResultsPaneMode::Normal
-                            } else {
-                                ResultsPaneMode::Maximized
-                            };
-                            cb(next, window, cx);
-                        }
-                    }),
+                    },
+                    None,
+                )
+                .tooltip(if cur_mode == ResultsPaneMode::Maximized {
+                    "还原分屏"
+                } else {
+                    "最大化结果区"
+                })
+                .bg(if cur_mode == ResultsPaneMode::Maximized {
+                    ThemeTokens::color(tokens.surface_active)
+                } else {
+                    ThemeTokens::transparent()
+                })
+                .on_click(move |_, window, cx| {
+                    if let Some(ref cb) = on_mode_3 {
+                        let next = if cur_mode == ResultsPaneMode::Maximized {
+                            ResultsPaneMode::Normal
+                        } else {
+                            ResultsPaneMode::Maximized
+                        };
+                        cb(next, window, cx);
+                    }
+                }),
             );
 
-        // Winc light-capsule result sub-tab bar (same surface as panel, hairline bottom border)
+        // Winc light-capsule result sub-tab bar (TOOLBAR_HEIGHT, CONTROL_SM controls, ICON_MD icons)
         let mut tab_row = div()
             .w_full()
-            .h(px(32.0))
+            .h(px(TOOLBAR_HEIGHT))
             .flex_shrink_0()
             .px(px(SPACE_LG))
             .bg(ThemeTokens::color(tokens.surface))
@@ -1738,8 +1766,9 @@ impl Render for ResultGridView {
                 })
                 .flex()
                 .items_center()
+                .flex_shrink_0()
                 .cursor_pointer()
-                .text_size(px(FONT_SM))
+                .text_size(px(FONT_MD))
                 .font_weight(if active {
                     gpui_kit::FontWeight::MEDIUM
                 } else {
@@ -1770,35 +1799,49 @@ impl Render for ResultGridView {
                     .text_size(px(FONT_SM))
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child("结果"),
+                    .child("执行结果"),
             );
         } else {
-            for idx in 0..self.results.len() {
-                let active = self.sub_tab == ResultSubTab::Grid && self.active_result_idx == idx;
-                let custom_name = self
-                    .result_labels
-                    .get(idx)
-                    .and_then(|opt| opt.as_deref());
-                let row_cnt = self.results[idx].rows.len();
-                let lbl = match custom_name {
-                    Some(name) => format!("{name} ({row_cnt})"),
-                    None if self.results.len() == 1 => format!("结果 ({row_cnt})"),
-                    None => format!("结果 {} ({row_cnt})", idx + 1),
-                };
+            if self.results.is_empty() {
                 left_tabs = left_tabs.child(make_sub_tab(
-                    SharedString::from(format!("res-tab-{idx}")),
-                    lbl,
-                    active,
+                    SharedString::from("res-tab-empty"),
+                    "结果".to_string(),
+                    self.sub_tab == ResultSubTab::Grid,
                     &tokens,
-                    Box::new(move |this, _, cx| {
-                        this.active_result_idx = idx;
+                    Box::new(|this, _, cx| {
                         this.sub_tab = ResultSubTab::Grid;
-                        this.editing_cell = None;
-                        this.sync_active_result_to_views(false, cx);
                         cx.notify();
                     }),
                     cx,
                 ));
+            } else {
+                for idx in 0..self.results.len() {
+                    let active = self.sub_tab == ResultSubTab::Grid && self.active_result_idx == idx;
+                    let custom_name = self
+                        .result_labels
+                        .get(idx)
+                        .and_then(|opt| opt.as_deref());
+                    let row_cnt = self.results[idx].rows.len();
+                    let lbl = match custom_name {
+                        Some(name) => format!("{name} ({row_cnt})"),
+                        None if self.results.len() == 1 => format!("结果 ({row_cnt})"),
+                        None => format!("结果 {} ({row_cnt})", idx + 1),
+                    };
+                    left_tabs = left_tabs.child(make_sub_tab(
+                        SharedString::from(format!("res-tab-{idx}")),
+                        lbl,
+                        active,
+                        &tokens,
+                        Box::new(move |this, _, cx| {
+                            this.active_result_idx = idx;
+                            this.sub_tab = ResultSubTab::Grid;
+                            this.editing_cell = None;
+                            this.sync_active_result_to_views(false, cx);
+                            cx.notify();
+                        }),
+                        cx,
+                    ));
+                }
             }
 
             left_tabs = left_tabs
@@ -1837,13 +1880,33 @@ impl Render for ResultGridView {
                         cx,
                     )
                 }));
+
+            if let Some(ref res) = active_res
+                && self.sub_tab == ResultSubTab::Grid
+            {
+                let summary = if res.columns.is_empty() {
+                    format!("影响 {} 行 · {} ms", res.affected_rows, res.elapsed_ms)
+                } else {
+                    format!("耗时 {} ms", res.elapsed_ms)
+                };
+                left_tabs = left_tabs
+                    .child(hairline_v(14.0, &tokens))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .pl(px(SPACE_XS))
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child(summary),
+                    );
+            }
         }
 
         // Right toolbar: filter input, inline edit/commit, export, + 3 pane-mode icons (hidden when empty)
         let mut right_tools = div()
             .flex()
             .items_center()
-            .gap(px(SPACE_SM))
+            .gap(px(SPACE_XS))
             .flex_shrink_0();
 
         if let Some(ref res) = active_res
@@ -1852,7 +1915,8 @@ impl Render for ResultGridView {
         {
             right_tools = right_tools.child(
                 div()
-                    .w(px(150.0))
+                    .w(px(184.0))
+                    .mr(px(SPACE_2XS))
                     .child(Input::new(&self.filter_input).small().cleanable(true)),
             );
             let filter_badge = if col_filters.is_empty() {
@@ -1861,28 +1925,25 @@ impl Render for ResultGridView {
                 format!("列筛选 ({})", col_filters.len())
             };
             right_tools = right_tools.child(
-                Button::new("res-toggle-col-filters")
-                    .ghost()
-                    .small()
-                    .icon(IconName::ListFilter)
-                    .label(filter_badge)
-                    .bg(if self.show_filter_builder || !col_filters.is_empty() {
-                        ThemeTokens::color(tokens.surface_active)
-                    } else {
-                        ThemeTokens::transparent()
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_filter_builder = !this.show_filter_builder;
-                        cx.notify();
-                    })),
+                tool_button(
+                    "res-toggle-col-filters",
+                    IconName::ListFilter,
+                    Some(filter_badge.into()),
+                )
+                .bg(if self.show_filter_builder || !col_filters.is_empty() {
+                    ThemeTokens::color(tokens.surface_active)
+                } else {
+                    ThemeTokens::transparent()
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_filter_builder = !this.show_filter_builder;
+                    cx.notify();
+                })),
             );
             if can_pushdown {
                 right_tools = right_tools.child(
-                    Button::new("res-pushdown-filter")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Search)
-                        .tooltip("应用服务端筛选/排序")
+                    tool_button("res-pushdown-filter", IconName::Search, None)
+                        .tooltip("应用服务端筛选与排序")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.trigger_pushdown(window, cx);
                         })),
@@ -1891,10 +1952,7 @@ impl Render for ResultGridView {
 
             if let Some((raw_row, data_col)) = selected_any_cell {
                 right_tools = right_tools.child(
-                    Button::new("res-view-cell-btn")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Braces)
+                    tool_button("res-view-cell-btn", IconName::Braces, None)
                         .tooltip("查看完整单元格 / JSON 格式化")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_cell_viewer(raw_row, data_col, window, cx);
@@ -1904,14 +1962,14 @@ impl Render for ResultGridView {
 
             if let Some((raw_row, data_col)) = selected_editable_cell {
                 right_tools = right_tools.child(
-                    Button::new("res-inline-edit-btn")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Pencil)
-                        .label("编辑")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.begin_cell_edit(raw_row, data_col, window, cx);
-                        })),
+                    tool_button(
+                        "res-inline-edit-btn",
+                        IconName::Pencil,
+                        Some("编辑".into()),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.begin_cell_edit(raw_row, data_col, window, cx);
+                    })),
                 );
             }
 
@@ -1944,33 +2002,33 @@ impl Render for ResultGridView {
             let on_export = self.on_export.clone();
             right_tools = right_tools
                 .child(
-                    Button::new("res-toggle-inspector")
-                        .ghost()
-                        .small()
-                        .icon(IconName::PanelRight)
-                        .label("检视")
-                        .tooltip("切换右侧行/单元格垂直检视面板")
-                        .bg(if self.inspector_open {
-                            ThemeTokens::color(tokens.surface_active)
-                        } else {
-                            ThemeTokens::transparent()
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.inspector_open = !this.inspector_open;
-                            cx.notify();
-                        })),
+                    tool_button(
+                        "res-toggle-inspector",
+                        IconName::PanelRight,
+                        Some("检视".into()),
+                    )
+                    .tooltip("切换右侧行/单元格垂直检视面板")
+                    .bg(if self.inspector_open {
+                        ThemeTokens::color(tokens.surface_active)
+                    } else {
+                        ThemeTokens::transparent()
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.inspector_open = !this.inspector_open;
+                        cx.notify();
+                    })),
                 )
                 .child(
-                    Button::new("res-export-btn")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Download)
-                        .label("导出")
-                        .on_click(move |_, window, cx| {
-                            if let Some(ref cb) = on_export {
-                                cb(window, cx);
-                            }
-                        }),
+                    tool_button(
+                        "res-export-btn",
+                        IconName::Download,
+                        Some("导出".into()),
+                    )
+                    .on_click(move |_, window, cx| {
+                        if let Some(ref cb) = on_export {
+                            cb(window, cx);
+                        }
+                    }),
                 );
         }
 
@@ -2006,7 +2064,7 @@ impl Render for ResultGridView {
                 .gap(px(SPACE_MD))
                 .min_w_0()
                 .overflow_hidden()
-                .text_size(px(FONT_XS))
+                .text_size(px(FONT_SM))
                 .text_color(ThemeTokens::color(tokens.text_secondary))
                 .child(range_text);
             if is_local_fallback {
@@ -2082,7 +2140,7 @@ impl Render for ResultGridView {
                 )
                 .child(
                     div()
-                        .text_size(px(FONT_XS))
+                        .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(format!("第 {page_num} 页")),
                 )
@@ -2237,7 +2295,7 @@ impl Render for ResultGridView {
                                             .flex()
                                             .items_center()
                                             .justify_between()
-                                            .text_size(px(FONT_XS))
+                                            .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(if ok {
                                                 tokens.success
                                             } else {
@@ -2291,10 +2349,10 @@ impl Render for ResultGridView {
                                 .overflow_hidden()
                                 .child(
                                     DataTable::new(&self.table_state)
-                                        .small()
-                                        .header_row_height(px(28.0))
+                                        .with_size(px(ROW_GRID))
+                                        .header_row_height(px(ROW_GRID))
                                         .stripe(true)
-                                        .bordered(true)
+                                        .bordered(false)
                                         .scrollbar_visible(true, true),
                                 );
 
@@ -2371,7 +2429,7 @@ impl Render for ResultGridView {
                                                         .child(
                                                             div()
                                                                 .truncate()
-                                                                .text_size(px(FONT_XS))
+                                                                .text_size(px(FONT_SM))
                                                                 .font_weight(if is_cur_col {
                                                                     gpui_kit::FontWeight::SEMIBOLD
                                                                 } else {
@@ -2532,7 +2590,7 @@ impl Render for ResultGridView {
                                         )
                                         .child(
                                             div()
-                                                .h(px(24.0))
+                                                .h(px(STATUS_BAR_HEIGHT))
                                                 .flex_shrink_0()
                                                 .px(px(SPACE_LG))
                                                 .bg(ThemeTokens::color(tokens.surface))
@@ -2543,7 +2601,7 @@ impl Render for ResultGridView {
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
-                                                .text_size(px(FONT_XS))
+                                                .text_size(px(FONT_SM))
                                                 .text_color(ThemeTokens::color(tokens.text_muted))
                                                 .child(format!(
                                                     "第 {} 行 · {} 列",
@@ -2581,7 +2639,7 @@ impl Render for ResultGridView {
                                     .overflow_hidden()
                                     .child(
                                         div()
-                                            .h(px(28.0))
+                                            .h(px(BREADCRUMB_HEIGHT))
                                             .flex_shrink_0()
                                             .px(px(SPACE_LG))
                                             .border_b_1()
@@ -2634,14 +2692,15 @@ impl Render for ResultGridView {
                                 grid_pane.into_any_element()
                             }
                         }
+                    } else if self.stale_error.is_some() {
+                        div().size_full().into_any_element()
                     } else {
-                        PanelEmpty::render(
+                        guide_strip(
                             IconName::Table2,
                             "尚无执行结果",
-                            Some("选中 SQL 后按 ⌘↵ / Ctrl+Enter，或直接执行光标所在语句。".into()),
+                            "按 ⌘↵ 执行当前语句，或点击右上角「执行」运行查询",
                             &tokens,
                         )
-                        .into_any_element()
                     }
                 }
             }
@@ -2786,7 +2845,7 @@ impl Render for ResultGridView {
                     .child(
                         div()
                             .id("res-conflict-card")
-                            .w(px(MODAL_WIDE_WIDTH.min(760.0)))
+                            .w(px(MODAL_WIDE_WIDTH))
                             .max_h(px(560.0))
                             .rounded(ThemeTokens::radius_lg())
                             .bg(ThemeTokens::color(tokens.surface_raised))
@@ -3114,7 +3173,7 @@ impl Render for ResultGridView {
                                 .gap(px(SPACE_XS))
                                 .child(
                                     div()
-                                        .text_size(px(FONT_XS))
+                                        .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text))
                                         .child(summary),
                                 )
@@ -3172,7 +3231,7 @@ impl Render for ResultGridView {
                 .child(
                     div()
                         .id("res-cell-viewer-card")
-                        .w(px(620.0))
+                        .w(px(MODAL_FORM_WIDTH))
                         .h(px(460.0))
                         .rounded(ThemeTokens::radius_lg())
                         .bg(ThemeTokens::color(tokens.surface_raised))

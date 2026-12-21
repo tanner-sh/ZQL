@@ -4,6 +4,7 @@ use crate::{
     export_modal::SqlExportModal,
     params_modal::SqlParameterModal,
     result_grid::ResultGridView,
+    style::{emit_dock_action, keycap, tool_button},
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
@@ -12,6 +13,7 @@ use gpui_kit::{
     component::{
         Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
+        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     },
     div, px,
 };
@@ -24,10 +26,11 @@ use zql_engine::{
     EngineHub, SqlExecuteRequest, SqlPageRequest, SqlScriptRequest, SqlTransactionInfo,
 };
 use zql_ui_shell::{
-    ActiveTxStatus, AppState, ConfirmationPrompt, DocumentTab, DocumentTabId, FONT_SM, FONT_XS,
-    FOOTER_BAR_HEIGHT, HeaderDockAction, HeaderDockState, ICON_XS, PaneResizer, SHELL_INSET,
-    SHELL_VERTICAL_CHROME, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TAB_STRIP_HEIGHT,
-    ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, hairline_v,
+    ActiveTxStatus, AppState, ConfirmationPrompt, DocumentTab, DocumentTabId, FONT_MD, FONT_SM,
+    FONT_XS, FOOTER_BAR_HEIGHT, HeaderDockAction, HeaderDockState, ICON_SM, PaneResizer,
+    SHELL_INSET, SHELL_VERTICAL_CHROME, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
+    TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent,
+    hairline_v,
     shortcuts::{ExecuteScript, ExecuteSql, FormatSql},
 };
 use std::collections::HashMap;
@@ -64,6 +67,7 @@ pub struct SqlWorkspaceView {
     pub results_mode: ResultsPaneMode,
     pub editor_split_ratio: f32,
     resizing_split: bool,
+    user_resized_empty: bool,
     pub running: bool,
     pub active_exec_id: Option<String>,
     pub started_at: Option<Instant>,
@@ -272,8 +276,9 @@ impl SqlWorkspaceView {
             snippet_drawer,
             file_drawer,
             results_mode: ResultsPaneMode::Normal,
-            editor_split_ratio: 0.48,
+            editor_split_ratio: 0.46,
             resizing_split: false,
+            user_resized_empty: false,
             running: false,
             active_exec_id: None,
             started_at: None,
@@ -360,19 +365,19 @@ impl SqlWorkspaceView {
 
         if self.active_tx.is_some() {
             actions.push(HeaderDockAction {
-                id: "sql.tx.rollback".into(),
-                label: "回滚".into(),
-                shortcut: None,
-                primary: false,
-                danger: true,
-                disabled: self.running,
-            });
-            actions.push(HeaderDockAction {
                 id: "sql.tx.commit".into(),
                 label: "提交".into(),
                 shortcut: None,
                 primary: false,
                 danger: false,
+                disabled: self.running,
+            });
+            actions.push(HeaderDockAction {
+                id: "sql.tx.rollback".into(),
+                label: "回滚".into(),
+                shortcut: None,
+                primary: false,
+                danger: true,
                 disabled: self.running,
             });
         } else {
@@ -1127,19 +1132,59 @@ impl SqlWorkspaceView {
 
 impl Render for SqlWorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        const EMPTY_RESULTS_HEIGHT: f32 = 96.0;
+
         let tokens = self.app_state.read(cx).tokens();
         let viewport = window.viewport_size();
         let viewport_w: f32 = viewport.width.into();
         let viewport_h: f32 = viewport.height.into();
         let is_wide = viewport_w >= WIDE_DOCK_BREAKPOINT;
-        let inline_toolbar_h = if is_wide { 0.0 } else { 34.0 };
-        let top_chrome_h = SHELL_INSET + TAB_STRIP_HEIGHT + inline_toolbar_h;
-        let available_h = (viewport_h - (SHELL_VERTICAL_CHROME + inline_toolbar_h)).max(240.0);
+        let inline_toolbar_h = if is_wide { 0.0 } else { TOOLBAR_HEIGHT };
+        let tx_banner_h = if self.active_tx.is_some() {
+            FOOTER_BAR_HEIGHT
+        } else {
+            0.0
+        };
+        let top_chrome_h = SHELL_INSET + TAB_STRIP_HEIGHT + inline_toolbar_h + tx_banner_h;
+        let available_h =
+            (viewport_h - (SHELL_VERTICAL_CHROME + inline_toolbar_h + tx_banner_h)).max(240.0);
         let editor_px = (available_h * self.editor_split_ratio)
             .clamp(120.0, (available_h - 120.0).max(120.0));
+        let has_results_output = self.results.read(cx).has_output(cx);
+        let cur_delim = self.editor.read(cx).delimiter.clone();
 
         // On wide screens (>= 1200px), ALL SQL actions dock into the tab-strip right dock -> ZERO inline toolbar!
+        // On narrow screens (< 1200px), render a single TOOLBAR_HEIGHT row sharing the exact S1 action groups:
+        // `[格式化  历史  更多▾] | [事务模式]` on the left, `[取消] [▶ 执行 ⌘↵ | ▾]` on the right.
         let inline_toolbar = (!is_wide).then(|| {
+            let st_more = self.app_state.clone();
+            let more_menu_btn = tool_button("sql-tb-more", IconName::Ellipsis, Some("更多".into()))
+                .dropdown_caret(true)
+                .dropdown_menu(move |menu: PopupMenu, _, _| {
+                    menu.min_w(px(184.0))
+                        .item(
+                            PopupMenuItem::new("SQL 片段库")
+                                .icon(IconName::BookOpen)
+                                .on_click(emit_dock_action(&st_more, "sql.snippets")),
+                        )
+                        .item(
+                            PopupMenuItem::new("查看执行计划 (EXPLAIN)")
+                                .icon(IconName::Zap)
+                                .on_click(emit_dock_action(&st_more, "sql.explain")),
+                        )
+                        .separator()
+                        .item(
+                            PopupMenuItem::new("执行本地 SQL 文件…")
+                                .icon(IconName::FileCode)
+                                .on_click(emit_dock_action(&st_more, "sql.files")),
+                        )
+                        .item(
+                            PopupMenuItem::new("在命令窗口执行")
+                                .icon(IconName::Terminal)
+                                .on_click(emit_dock_action(&st_more, "sql.cmd_window")),
+                        )
+                });
+
             let mut left = div()
                 .flex()
                 .items_center()
@@ -1147,64 +1192,21 @@ impl Render for SqlWorkspaceView {
                 .min_w_0()
                 .overflow_hidden()
                 .child(
-                    Button::new("sql-tb-run")
-                        .primary()
-                        .small()
-                        .icon(IconName::Play)
-                        .label("执行语句")
-                        .tooltip("执行选中或光标所在当前语句 (⌘↵)")
-                        .disabled(self.running)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.trigger_execute(false, window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("sql-tb-script")
-                        .ghost()
-                        .small()
-                        .label("执行全部脚本")
-                        .tooltip("按语句切分执行全部脚本 (⌘⇧↵)")
-                        .disabled(self.running)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.trigger_execute(true, window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("sql-tb-explain")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Zap)
-                        .label("执行计划")
-                        .disabled(self.running)
-                        .on_click(cx.listener(|this, _, _, cx| this.trigger_explain(cx))),
-                )
-                .child(
-                    Button::new("sql-tb-format")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Sparkles)
-                        .label("格式化")
+                    tool_button("sql-tb-format", IconName::Sparkles, Some("格式化".into()))
+                        .tooltip("格式化 SQL (⌘⇧F)")
                         .on_click(cx.listener(|this, _, window, cx| this.format_sql(window, cx))),
-                );
-            if self.running {
-                left = left.child(
-                    Button::new("sql-tb-cancel")
-                        .danger()
-                        .small()
-                        .icon(IconName::Square)
-                        .label("取消")
-                        .on_click(cx.listener(|this, _, _, cx| this.cancel_execution(cx))),
-                );
-            }
-
-            left = left.child(hairline_v(14.0, &tokens));
+                )
+                .child(
+                    tool_button("sql-tb-history", IconName::Clock, Some("历史".into()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let cid = Some(this.connection_id);
+                            this.history_drawer.update(cx, |d, cx| d.open(cid, cx));
+                        })),
+                )
+                .child(more_menu_btn)
+                .child(hairline_v(14.0, &tokens));
 
             if let Some(ref tx) = self.active_tx {
-                let lock_schema = tx
-                    .schema_name
-                    .as_deref()
-                    .map(|s| format!(" · 锁定 {s}"))
-                    .unwrap_or_default();
                 left = left
                     .child(
                         div()
@@ -1213,87 +1215,157 @@ impl Render for SqlWorkspaceView {
                             .rounded(ThemeTokens::radius_xs())
                             .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
                             .text_size(px(FONT_XS))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
                             .text_color(ThemeTokens::color(tokens.warning))
                             .flex_shrink_0()
-                            .child(format!("事务中 ({} 条{lock_schema})", tx.statement_count)),
+                            .child(format!("事务中 ({} 条)", tx.statement_count)),
                     )
                     .child(
-                        Button::new("sql-tx-commit")
-                            .secondary()
-                            .small()
-                            .label("提交")
+                        tool_button("sql-tx-commit", IconName::Save, Some("提交".into()))
+                            .disabled(self.running)
                             .on_click(cx.listener(|this, _, _, cx| this.finish_tx(true, cx))),
                     )
                     .child(
                         Button::new("sql-tx-rollback")
                             .danger()
                             .small()
+                            .icon(IconName::Undo2)
                             .label("回滚")
+                            .disabled(self.running)
                             .on_click(cx.listener(|this, _, _, cx| this.finish_tx(false, cx))),
                     );
             } else {
                 left = left.child(
-                    Button::new("sql-tx-begin")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Lock)
-                        .label("手动事务")
+                    tool_button("sql-tx-begin", IconName::Lock, Some("手动事务".into()))
+                        .disabled(self.running)
                         .on_click(cx.listener(|this, _, _, cx| this.begin_tx(cx))),
                 );
             }
 
-            let right = div()
+            let st_exec_menu = self.app_state.clone();
+            let delim_for_menu = cur_delim.clone();
+            let run_main_btn = Button::new("sql-tb-run")
+                .primary()
+                .small()
+                .rounded_r_none()
+                .icon(IconName::Play)
+                .disabled(self.running)
+                .tooltip("执行选中或光标所在当前语句 (⌘↵)")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.trigger_execute(false, window, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_SM))
+                        .child(
+                            div()
+                                .text_size(px(FONT_MD))
+                                .text_color(ThemeTokens::color(tokens.primary_foreground()))
+                                .child("执行"),
+                        )
+                        .child(keycap("⌘↵", true, &tokens)),
+                );
+            let run_split_menu = Button::new("sql-tb-run-menu")
+                .primary()
+                .small()
+                .compact()
+                .rounded_l_none()
+                .icon(IconName::ChevronDown)
+                .disabled(self.running)
+                .tooltip("更多执行方式与语句分隔符")
+                .dropdown_menu(move |menu: PopupMenu, _, _| {
+                    let is_auto = delim_for_menu.is_none();
+                    let is_semi = delim_for_menu.as_deref() == Some(";");
+                    let is_go = delim_for_menu.as_deref() == Some("GO");
+                    let is_slash = delim_for_menu.as_deref() == Some("/");
+                    menu.min_w(px(200.0))
+                        .item(
+                            PopupMenuItem::new("执行整个脚本 (⌘⇧↵)")
+                                .icon(IconName::FileCode)
+                                .on_click(emit_dock_action(&st_exec_menu, "sql.script")),
+                        )
+                        .item(
+                            PopupMenuItem::new("在命令窗口执行")
+                                .icon(IconName::Terminal)
+                                .on_click(emit_dock_action(&st_exec_menu, "sql.cmd_window")),
+                        )
+                        .item(
+                            PopupMenuItem::new("执行本地 SQL 文件…")
+                                .icon(IconName::FolderOpen)
+                                .on_click(emit_dock_action(&st_exec_menu, "sql.files")),
+                        )
+                        .separator()
+                        .label("语句分隔符")
+                        .item(
+                            PopupMenuItem::new("自动识别")
+                                .checked(is_auto)
+                                .on_click(emit_dock_action(&st_exec_menu, "sql.delim.auto")),
+                        )
+                        .item(
+                            PopupMenuItem::new("分号 (;)")
+                                .checked(is_semi)
+                                .on_click(emit_dock_action(&st_exec_menu, "sql.delim.semicolon")),
+                        )
+                        .item(
+                            PopupMenuItem::new("T-SQL (GO)")
+                                .checked(is_go)
+                                .on_click(emit_dock_action(&st_exec_menu, "sql.delim.go")),
+                        )
+                        .item(
+                            PopupMenuItem::new("PL/SQL (/)")
+                                .checked(is_slash)
+                                .on_click(emit_dock_action(&st_exec_menu, "sql.delim.slash")),
+                        )
+                });
+
+            let mut right = div()
                 .flex()
                 .items_center()
-                .gap(px(SPACE_XS))
-                .flex_shrink_0()
-                .child(hairline_v(14.0, &tokens))
-                .child(
-                    Button::new("sql-open-history")
-                        .ghost()
+                .gap(px(SPACE_SM))
+                .flex_shrink_0();
+            if self.running {
+                right = right.child(
+                    Button::new("sql-tb-cancel")
+                        .danger()
                         .small()
-                        .icon(IconName::Clock)
-                        .label("历史")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let cid = Some(this.connection_id);
-                            this.history_drawer.update(cx, |d, cx| d.open(cid, cx));
-                        })),
-                )
-                .child(
-                    Button::new("sql-open-snippets")
-                        .ghost()
-                        .small()
-                        .icon(IconName::BookOpen)
-                        .label("片段")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.snippet_drawer.update(cx, |d, cx| d.open(cx));
-                        })),
-                )
-                .child(
-                    Button::new("sql-open-files")
-                        .ghost()
-                        .small()
-                        .icon(IconName::FileCode)
-                        .label("大文件")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let cid = this.connection_id;
-                            let sc = this.execution_schema.clone();
-                            this.file_drawer.update(cx, |d, cx| d.open(cid, sc, cx));
-                        })),
+                        .icon(IconName::Square)
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_execution(cx))),
                 );
+            }
+            right = right.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .rounded(ThemeTokens::radius_md())
+                    .overflow_hidden()
+                    .bg(ThemeTokens::color(tokens.primary_button_bg()))
+                    .flex_shrink_0()
+                    .child(run_main_btn)
+                    .child(
+                        div()
+                            .w(px(1.0))
+                            .h(px(14.0))
+                            .bg(ThemeTokens::color_alpha(tokens.primary_foreground(), 0.25))
+                            .flex_shrink_0(),
+                    )
+                    .child(run_split_menu),
+            );
 
             div()
                 .w_full()
-                .h(px(34.0))
+                .h(px(TOOLBAR_HEIGHT))
                 .flex_shrink_0()
-                .px(px(SPACE_MD))
+                .px(px(SPACE_LG))
                 .bg(ThemeTokens::color(tokens.surface))
                 .border_b_1()
                 .border_color(ThemeTokens::color(tokens.border))
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(SPACE_SM))
+                .gap(px(SPACE_MD))
                 .overflow_hidden()
                 .child(left)
                 .child(right)
@@ -1359,27 +1431,25 @@ impl Render for SqlWorkspaceView {
                                     .items_center()
                                     .gap(px(SPACE_XS))
                                     .child(
-                                        Button::new("sql-res-expand")
-                                            .ghost()
-                                            .small()
-                                            .icon(IconName::ChevronUp)
-                                            .label("展开")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.set_results_mode(ResultsPaneMode::Normal, cx);
-                                            })),
+                                        tool_button(
+                                            "sql-res-expand",
+                                            IconName::ChevronUp,
+                                            Some("展开".into()),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_results_mode(ResultsPaneMode::Normal, cx);
+                                        })),
                                     )
                                     .child(
-                                        Button::new("sql-res-max-from-col")
-                                            .ghost()
-                                            .small()
-                                            .icon(IconName::Maximize2)
-                                            .tooltip("最大化结果区")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.set_results_mode(
-                                                    ResultsPaneMode::Maximized,
-                                                    cx,
-                                                );
-                                            })),
+                                        tool_button(
+                                            "sql-res-max-from-col",
+                                            IconName::Maximize2,
+                                            None,
+                                        )
+                                        .tooltip("最大化结果区")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_results_mode(ResultsPaneMode::Maximized, cx);
+                                        })),
                                     ),
                             ),
                     )
@@ -1392,39 +1462,78 @@ impl Render for SqlWorkspaceView {
                 .overflow_hidden()
                 .child(self.results.clone())
                 .into_any_element(),
-            ResultsPaneMode::Normal => div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .h(px(editor_px))
-                        .w_full()
-                        .flex_shrink_0()
-                        .overflow_hidden()
-                        .child(self.editor.clone()),
-                )
-                .child(PaneResizer::horizontal_state(
-                    "sql-split-resizer",
-                    &tokens,
-                    self.resizing_split,
-                    cx.listener(|this, _, _, cx| {
-                        this.resizing_split = true;
-                        cx.notify();
-                    }),
-                ))
-                .child(
+            ResultsPaneMode::Normal => {
+                let use_compact_empty = !has_results_output && !self.user_resized_empty;
+                if use_compact_empty {
                     div()
                         .flex_1()
                         .min_h_0()
                         .w_full()
+                        .flex()
+                        .flex_col()
                         .overflow_hidden()
-                        .child(self.results.clone()),
-                )
-                .into_any_element(),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_hidden()
+                                .child(self.editor.clone()),
+                        )
+                        .child(PaneResizer::horizontal_state(
+                            "sql-split-resizer",
+                            &tokens,
+                            self.resizing_split,
+                            cx.listener(|this, _, _, cx| {
+                                this.resizing_split = true;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .h(px(EMPTY_RESULTS_HEIGHT))
+                                .w_full()
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .child(self.results.clone()),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h(px(editor_px))
+                                .w_full()
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .child(self.editor.clone()),
+                        )
+                        .child(PaneResizer::horizontal_state(
+                            "sql-split-resizer",
+                            &tokens,
+                            self.resizing_split,
+                            cx.listener(|this, _, _, cx| {
+                                this.resizing_split = true;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_hidden()
+                                .child(self.results.clone()),
+                        )
+                        .into_any_element()
+                }
+            }
         };
 
         // Quiet amber transaction protection banner when a manual transaction is active
@@ -1455,7 +1564,7 @@ impl Render for SqlWorkspaceView {
                         .overflow_hidden()
                         .child(
                             Icon::new(IconName::Lock)
-                                .size(px(ICON_XS))
+                                .size(px(ICON_SM))
                                 .flex_shrink_0()
                                 .text_color(ThemeTokens::color(tokens.warning)),
                         )
@@ -1509,7 +1618,8 @@ impl Render for SqlWorkspaceView {
                 if this.resizing_split {
                     let y: f32 = ev.position.y.into();
                     let rel = (y - top_chrome_h) / available_h;
-                    this.editor_split_ratio = rel.clamp(0.20, 0.80);
+                    this.editor_split_ratio = rel.clamp(0.18, 0.85);
+                    this.user_resized_empty = true;
                     cx.notify();
                 }
             }))
