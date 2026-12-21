@@ -1,28 +1,34 @@
 use crate::style::{
-    MGMT_CONTENT_MAX_W, callout_box, centered_content, field_label, group_header, section_stack,
-    soft_pill, subtle_card,
+    MGMT_CONTENT_MAX_W, callout_box, centered_content, flat_row, form_cell, form_row,
+    form_section, group_header, labeled_field, list_row, neutral_pill, panel_toolbar,
+    section_stack, soft_pill,
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, Window,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window,
     assets::IconName,
     component::{
-        Icon, Sizable as _,
+        ActiveTheme as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
+        checkbox::Checkbox,
         input::{Editor, EditorState, Input, InputState},
+        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
+        switch::Switch,
         tab::{Tab, TabBar},
     },
     div, px,
 };
+use std::sync::Arc;
 use zql_core::McpAccessLevel;
 use zql_ops::AppServices;
 use zql_store::{McpAgentRecord, McpSettings};
 use zql_ui_shell::{
-    AppState, FONT_MD, FONT_SM, ICON_SM, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
-    ThemeTokens, inline_feedback_banner,
+    AppState, CONTROL_MD, FONT_LG, FONT_MD, FONT_MONO, FONT_SM, ICON_LG, ICON_SM, SPACE_2XL,
+    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens, inline_feedback_banner,
+    segmented_text_item, segmented_trough, status_dot,
 };
-use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpClientGuideKind {
@@ -94,6 +100,41 @@ enum McpSubTab {
     Settings,
     Agents,
     Guides,
+}
+
+fn render_empty_block(
+    icon: IconName,
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+    tokens: &ThemeTokens,
+) -> gpui_kit::Div {
+    div()
+        .w_full()
+        .py(px(SPACE_2XL))
+        .px(px(SPACE_LG))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(SPACE_XS))
+        .child(
+            Icon::new(icon)
+                .size(px(ICON_LG))
+                .text_color(ThemeTokens::color(tokens.text_disabled)),
+        )
+        .child(
+            div()
+                .text_size(px(FONT_LG))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(ThemeTokens::color(tokens.text))
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .text_size(px(FONT_SM))
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child(subtitle.into()),
+        )
 }
 
 /// Embedded MCP Server management panel: enable toggle, Allowed Origins, all 15 resource limits,
@@ -181,6 +222,7 @@ impl McpPanelView {
             EditorState::new(window, cx)
                 .language("json")
                 .line_number(true)
+                .soft_wrap(false)
                 .default_value(guide_text)
         });
 
@@ -207,9 +249,13 @@ impl McpPanelView {
             f_session_ttl: num_input(settings.session_ttl_minutes, window, cx),
             settings,
             origins,
-            new_origin_input: cx.new(|cx| InputState::new(window, cx).placeholder("例如 http://localhost:3000")),
+            new_origin_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("例如 http://localhost:3000")
+            }),
             agents,
-            new_agent_id_input: cx.new(|cx| InputState::new(window, cx).placeholder("新 Agent ID，例如 claude-desktop")),
+            new_agent_id_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("例如 claude-desktop 或 cursor-local")
+            }),
             new_agent_allow_prod: false,
             new_agent_allow_conn_mgmt: false,
             revealed_api_key: None,
@@ -237,7 +283,8 @@ impl McpPanelView {
         s.default_query_rows = parse_i32(&self.f_default_rows, s.default_query_rows).max(1);
         s.max_query_rows = parse_i32(&self.f_max_rows, s.max_query_rows).max(1);
         s.max_result_cells = parse_i32(&self.f_max_cells, s.max_result_cells).max(100);
-        s.max_result_text_chars = parse_i32(&self.f_max_text_chars, s.max_result_text_chars).max(1000);
+        s.max_result_text_chars =
+            parse_i32(&self.f_max_text_chars, s.max_result_text_chars).max(1000);
         s.max_cell_text_chars = parse_i32(&self.f_max_cell_chars, s.max_cell_text_chars).max(100);
         s.max_sql_chars = parse_i32(&self.f_max_sql_chars, s.max_sql_chars).max(1000);
         s.query_timeout_seconds = parse_i32(&self.f_query_timeout, s.query_timeout_seconds).max(1);
@@ -268,7 +315,8 @@ impl McpPanelView {
         }
         match self.services.store.add_mcp_allowed_origin(&origin) {
             Ok(_) => {
-                self.new_origin_input.update(cx, |i, cx| i.set_value("", window, cx));
+                self.new_origin_input
+                    .update(cx, |i, cx| i.set_value("", window, cx));
                 self.status_msg = Some((true, format!("已添加允许 Origin：{origin}")));
                 self.reload_all(cx);
             }
@@ -282,7 +330,7 @@ impl McpPanelView {
     fn create_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let agent_id = self.new_agent_id_input.read(cx).value().trim().to_string();
         if agent_id.is_empty() {
-            self.status_msg = Some((false, "Agent ID 不能为空。".into()));
+            self.status_msg = Some((false, "Agent 标识不能为空。".into()));
             cx.notify();
             return;
         }
@@ -294,8 +342,12 @@ impl McpPanelView {
         ) {
             Ok(created) => {
                 self.revealed_api_key = Some((created.agent.agent_id.clone(), created.api_key));
-                self.new_agent_id_input.update(cx, |i, cx| i.set_value("", window, cx));
-                self.status_msg = Some((true, format!("已创建 MCP Agent「{agent_id}」，请立即复制保存 API Key")));
+                self.new_agent_id_input
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+                self.status_msg = Some((
+                    true,
+                    format!("已创建 MCP Agent「{agent_id}」，请立即复制保存一次性密钥"),
+                ));
                 self.update_guide_text(window, cx);
                 self.reload_all(cx);
             }
@@ -361,15 +413,10 @@ impl McpPanelView {
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let field = |label: &'static str, input: &Entity<InputState>| {
-            div()
-                .w(px(208.0))
-                .flex()
-                .flex_col()
-                .gap(px(SPACE_XS))
-                .child(field_label(label, tokens))
-                .child(Input::new(input).small())
+        let num_cell = |label: &'static str, input: &Entity<InputState>| {
+            labeled_field(label, Input::new(input).into_any_element(), None, tokens)
         };
+        let enabled = self.settings.enabled;
 
         div()
             .id("mcp-set-scroll")
@@ -380,129 +427,172 @@ impl McpPanelView {
             .child(
                 centered_content()
                     .child(
-                        div()
-                            .w_full()
-                            .pb(px(SPACE_LG))
+                        panel_toolbar()
+                            .pb(px(SPACE_MD))
                             .border_b_1()
                             .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(SPACE_MD))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap(px(SPACE_MD))
+                                    .min_w_0()
+                                    .flex_wrap()
+                                    .child(status_dot(if enabled {
+                                        tokens.success
+                                    } else {
+                                        tokens.text_disabled
+                                    }))
                                     .child(
-                                        Button::new("mcp-enabled-toggle")
-                                            .when(self.settings.enabled, |b| b.secondary())
-                                            .when(!self.settings.enabled, |b| b.ghost())
-                                            .label(if self.settings.enabled {
-                                                "MCP Server 已启用 (/mcp)"
-                                            } else {
-                                                "MCP Server 已停用"
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.settings.enabled = !this.settings.enabled;
+                                        Switch::new("mcp-enabled-toggle")
+                                            .checked(enabled)
+                                            .label("启用嵌入式 MCP Server (/mcp)")
+                                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                                this.settings.enabled = *checked;
                                                 cx.notify();
                                             })),
                                     )
-                                    .child(soft_pill("20 个标准数据库工具", tokens.primary, tokens)),
+                                    .child(if enabled {
+                                        soft_pill("运行中", tokens.success, tokens)
+                                    } else {
+                                        neutral_pill("已停用", tokens)
+                                    })
+                                    .child(neutral_pill("20 个标准工具", tokens)),
                             )
                             .child(
                                 Button::new("mcp-save-settings")
                                     .primary()
+                                    .small()
                                     .icon(IconName::Save)
                                     .label("保存配置")
                                     .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
                             ),
                     )
                     .child(
-                        section_stack()
-                            .child(group_header("资源限额与超时保护", None, None, tokens))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap(px(SPACE_LG))
-                                    .child(field("默认查询行数 (defaultQueryRows)", &self.f_default_rows))
-                                    .child(field("最大查询行数 (maxQueryRows)", &self.f_max_rows))
-                                    .child(field("最大单元格数 (maxResultCells)", &self.f_max_cells))
-                                    .child(field("最大文本总字符 (maxResultTextChars)", &self.f_max_text_chars))
-                                    .child(field("单格最大字符 (maxCellTextChars)", &self.f_max_cell_chars))
-                                    .child(field("最大 SQL 字符 (maxSqlChars)", &self.f_max_sql_chars))
-                                    .child(field("查询超时秒数 (queryTimeout)", &self.f_query_timeout))
-                                    .child(field("执行超时秒数 (executeTimeout)", &self.f_exec_timeout))
-                                    .child(field("导出上限 KB (exportMaxKb)", &self.f_export_kb))
-                                    .child(field("单连接脚本并发 (1-16)", &self.f_script_conc))
-                                    .child(field("元数据默认分页", &self.f_meta_page))
-                                    .child(field("元数据最大分页", &self.f_max_meta_page))
-                                    .child(field("表浏览默认分页", &self.f_table_page))
-                                    .child(field("表浏览最大分页", &self.f_max_table_page))
-                                    .child(field("会话 TTL (分钟)", &self.f_session_ttl)),
-                            ),
+                        form_section(
+                            "查询与结果集限额",
+                            Some("约束单次 MCP 工具调用返回的行数、单元格数与文本总长度".into()),
+                            tokens,
+                        )
+                        .child(
+                            form_row()
+                                .child(num_cell("默认查询行数 (defaultQueryRows)", &self.f_default_rows))
+                                .child(num_cell("最大查询行数 (maxQueryRows)", &self.f_max_rows)),
+                        )
+                        .child(
+                            form_row()
+                                .child(num_cell("最大单元格数 (maxResultCells)", &self.f_max_cells))
+                                .child(num_cell(
+                                    "最大结果总字符数 (maxResultTextChars)",
+                                    &self.f_max_text_chars,
+                                )),
+                        )
+                        .child(
+                            form_row()
+                                .child(num_cell(
+                                    "单格最大字符数 (maxCellTextChars)",
+                                    &self.f_max_cell_chars,
+                                ))
+                                .child(num_cell("最大 SQL 长度 (maxSqlChars)", &self.f_max_sql_chars)),
+                        ),
                     )
-                    // Allowed Origins
                     .child(
-                        section_stack()
-                            .child(group_header(
-                                format!("允许的 Origin 白名单 ({})", self.origins.len()),
-                                None,
-                                None,
-                                tokens,
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_SM))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(Input::new(&self.new_origin_input).small()),
-                                    )
-                                    .child(
-                                        Button::new("mcp-add-origin")
-                                            .secondary()
-                                            .small()
-                                            .icon(IconName::Plus)
-                                            .label("添加 Origin")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.add_origin(window, cx);
-                                            })),
-                                    ),
-                            )
-                            .child(div().flex().flex_wrap().gap(px(SPACE_SM)).children(
-                                self.origins.iter().enumerate().map(|(i, origin)| {
-                                    let orig_del = origin.clone();
+                        form_section(
+                            "超时、并发与分页配额",
+                            Some("防止外部 Agent 慢查询或大批量拉取占满连接池与会话资源".into()),
+                            tokens,
+                        )
+                        .child(
+                            form_row()
+                                .child(num_cell("只读查询超时（秒）", &self.f_query_timeout))
+                                .child(num_cell("变更执行超时（秒）", &self.f_exec_timeout)),
+                        )
+                        .child(
+                            form_row()
+                                .child(num_cell("单次导出上限 (KB)", &self.f_export_kb))
+                                .child(num_cell("单连接脚本并发上限 (1–16)", &self.f_script_conc)),
+                        )
+                        .child(
+                            form_row()
+                                .child(num_cell("元数据默认分页", &self.f_meta_page))
+                                .child(num_cell("元数据最大分页", &self.f_max_meta_page)),
+                        )
+                        .child(
+                            form_row()
+                                .child(num_cell("表浏览默认分页", &self.f_table_page))
+                                .child(num_cell("表浏览最大分页", &self.f_max_table_page)),
+                        )
+                        .child(
+                            form_row()
+                                .child(num_cell("会话存活时间 TTL（分钟）", &self.f_session_ttl))
+                                .child(form_cell()),
+                        ),
+                    )
+                    .child(
+                        form_section(
+                            format!("允许的 Origin 白名单 ({})", self.origins.len()),
+                            Some(
+                                "限制允许跨域访问 Streamable HTTP 端点的浏览器来源；留空默认仅允许本地无 Origin 客户端"
+                                    .into(),
+                            ),
+                            tokens,
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_MD))
+                                .child(
                                     div()
-                                        .px(px(SPACE_MD))
-                                        .py(px(SPACE_XS))
-                                        .rounded(ThemeTokens::radius_md())
-                                        .bg(ThemeTokens::color(tokens.surface_inset))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_XS))
-                                        .child(
-                                            div()
-                                                .text_size(px(FONT_SM))
-                                                .text_color(ThemeTokens::color(tokens.text))
-                                                .child(origin.clone()),
-                                        )
-                                        .child(
-                                            Button::new(("mcp-del-orig", i))
-                                                .ghost()
-                                                .small()
-                                                .icon(IconName::Trash)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    let _ = this.services.store.remove_mcp_allowed_origin(&orig_del);
-                                                    this.reload_all(cx);
-                                                })),
-                                        )
-                                }),
-                            )),
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&self.new_origin_input)),
+                                )
+                                .child(
+                                    Button::new("mcp-add-origin")
+                                        .secondary()
+                                        .icon(IconName::Plus)
+                                        .label("添加 Origin")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.add_origin(window, cx);
+                                        })),
+                                ),
+                        )
+                        .when(!self.origins.is_empty(), |d| {
+                            d.child(
+                                div().flex().flex_col().children(
+                                    self.origins.iter().enumerate().map(|(i, origin)| {
+                                        let orig_del = origin.clone();
+                                        flat_row(tokens)
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .truncate()
+                                                    .text_size(px(FONT_MD))
+                                                    .text_color(ThemeTokens::color(tokens.text))
+                                                    .child(origin.clone()),
+                                            )
+                                            .child(
+                                                Button::new(("mcp-del-orig", i))
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(IconName::Trash)
+                                                    .label("移除")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let _ = this
+                                                            .services
+                                                            .store
+                                                            .remove_mcp_allowed_origin(&orig_del);
+                                                        this.reload_all(cx);
+                                                    })),
+                                            )
+                                    }),
+                                ),
+                            )
+                        }),
                     ),
             )
     }
@@ -515,6 +605,8 @@ impl McpPanelView {
         let connections = self.app_state.read(cx).connections.clone();
         let agents = self.agents.clone();
         let revealed = self.revealed_api_key.clone();
+        let mono_font = cx.theme().mono_font_family.clone();
+        let entity = cx.entity().clone();
 
         div()
             .id("mcp-agents-scroll")
@@ -524,60 +616,75 @@ impl McpPanelView {
             .overflow_y_scrollbar()
             .child(
                 centered_content()
-                    // Create Agent form
                     .child(
-                        section_stack()
-                            .child(group_header("新建 MCP Agent", None, None, tokens))
+                        panel_toolbar()
+                            .pb(px(SPACE_MD))
+                            .border_b_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(format!(
+                                        "已签发 {} 个 Agent 密钥 · 按连接分配只读 / 读写 / 完全访问级别",
+                                        agents.len()
+                                    )),
+                            )
+                            .child(
+                                Button::new("mcp-create-agent")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .label("创建 Agent 并签发密钥")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.create_agent(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        form_row()
+                            .child(labeled_field(
+                                "新 Agent 标识 *",
+                                Input::new(&self.new_agent_id_input).into_any_element(),
+                                None,
+                                tokens,
+                            ))
+                            .child(labeled_field(
+                                "全局特权开关",
+                                div()
+                                    .h(px(CONTROL_MD))
                                     .flex()
                                     .items_center()
-                                    .gap(px(SPACE_SM))
-                                    .flex_wrap()
+                                    .gap(px(SPACE_LG))
                                     .child(
-                                        div()
-                                            .w(px(220.0))
-                                            .child(Input::new(&self.new_agent_id_input).small()),
-                                    )
-                                    .child(
-                                        Button::new("mcp-new-prod")
-                                            .small()
-                                            .label("允许生产环境")
-                                            .when(self.new_agent_allow_prod, |b| b.danger())
-                                            .when(!self.new_agent_allow_prod, |b| b.ghost())
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.new_agent_allow_prod =
-                                                    !this.new_agent_allow_prod;
+                                        Checkbox::new("mcp-new-prod")
+                                            .checked(self.new_agent_allow_prod)
+                                            .label("允许访问生产连接")
+                                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                                this.new_agent_allow_prod = *checked;
                                                 cx.notify();
                                             })),
                                     )
                                     .child(
-                                        Button::new("mcp-new-cmgmt")
-                                            .small()
+                                        Checkbox::new("mcp-new-cmgmt")
+                                            .checked(self.new_agent_allow_conn_mgmt)
                                             .label("允许连接管理")
-                                            .when(self.new_agent_allow_conn_mgmt, |b| b.warning())
-                                            .when(!self.new_agent_allow_conn_mgmt, |b| b.ghost())
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.new_agent_allow_conn_mgmt =
-                                                    !this.new_agent_allow_conn_mgmt;
+                                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                                this.new_agent_allow_conn_mgmt = *checked;
                                                 cx.notify();
                                             })),
                                     )
-                                    .child(
-                                        Button::new("mcp-create-agent")
-                                            .primary()
-                                            .small()
-                                            .icon(IconName::Plus)
-                                            .label("创建 Agent 并签发 Key")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.create_agent(window, cx);
-                                            })),
-                                    ),
-                            ),
+                                    .into_any_element(),
+                                None,
+                                tokens,
+                            )),
                     )
                     // One-time API Key reveal banner (security-critical highlight)
                     .when_some(revealed, |d, (aid, key)| {
                         let key_copy = key.clone();
+                        let mono = mono_font.clone();
                         d.child(
                             callout_box(tokens.warning).child(
                                 div()
@@ -598,86 +705,195 @@ impl McpPanelView {
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(ThemeTokens::color(tokens.warning))
                                                     .child(format!(
-                                                        "Agent「{aid}」一次性 API Key（关闭后无法再次查看）："
+                                                        "Agent「{aid}」一次性访问密钥（关闭后不可再次查看）："
                                                     )),
                                             )
                                             .child(
                                                 div()
                                                     .truncate()
-                                                    .text_size(px(FONT_MD))
+                                                    .font_family(mono)
+                                                    .text_size(px(FONT_MONO))
                                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                     .text_color(ThemeTokens::color(tokens.text))
                                                     .child(key),
                                             ),
                                     )
                                     .child(
-                                        Button::new("mcp-copy-key")
-                                            .secondary()
-                                            .small()
-                                            .icon(IconName::Copy)
-                                            .label("复制 Key")
-                                            .on_click(move |_, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    key_copy.clone(),
-                                                ));
-                                            }),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_XS))
+                                            .flex_shrink_0()
+                                            .child(
+                                                Button::new("mcp-copy-key")
+                                                    .secondary()
+                                                    .small()
+                                                    .icon(IconName::Copy)
+                                                    .label("复制密钥")
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                key_copy.clone(),
+                                                            ),
+                                                        );
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new("mcp-dismiss-key")
+                                                    .ghost()
+                                                    .small()
+                                                    .label("收起")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.revealed_api_key = None;
+                                                        cx.notify();
+                                                    })),
+                                            ),
                                     ),
                             ),
                         )
                     })
-                    // Agents list + per-connection access level matrix
+                    // Hairline Agent rows (no nested bordered cards)
                     .child(
                         section_stack()
                             .child(group_header(
-                                format!("已签发 Agent ({})", agents.len()),
+                                format!("Agent 与连接授权列表 ({})", agents.len()),
                                 None,
                                 None,
                                 tokens,
                             ))
-                            .children(agents.into_iter().map(|ag| {
-                                let ag_id_row = ag.id as usize;
-                                let aid_rot = ag.agent_id.clone();
-                                let aid_del = ag.agent_id.clone();
-                                let aid_en = ag.agent_id.clone();
-                                let aid_prod = ag.agent_id.clone();
-                                let aid_cm = ag.agent_id.clone();
-                                let en = ag.enabled;
-                                let allow_p = ag.allow_production;
-                                let allow_c = ag.allow_connection_management;
-                                let ag_for_grants = ag.clone();
+                            .child(if agents.is_empty() {
+                                render_empty_block(
+                                    IconName::Key,
+                                    "尚未签发任何 MCP Agent 密钥",
+                                    "在上方输入 Agent 标识并点击「创建 Agent 并签发密钥」后，即可在此配置连接级权限",
+                                    tokens,
+                                )
+                                .into_any_element()
+                            } else {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .children(agents.into_iter().map(|ag| {
+                                        let ag_id_row = ag.id as usize;
+                                        let aid_rot = ag.agent_id.clone();
+                                        let aid_menu = ag.agent_id.clone();
+                                        let en = ag.enabled;
+                                        let allow_p = ag.allow_production;
+                                        let allow_c = ag.allow_connection_management;
+                                        let ag_for_grants = ag.clone();
+                                        let ent_menu = entity.clone();
 
-                                subtle_card(tokens)
-                                    .p(px(SPACE_LG))
-                                    .gap(px(SPACE_MD))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(SPACE_MD))
-                                            .flex_wrap()
+                                        list_row(("mcp-ag-row", ag_id_row), false, tokens)
+                                            .items_start()
                                             .child(
                                                 div()
+                                                    .min_w_0()
+                                                    .flex_1()
                                                     .flex()
-                                                    .items_center()
+                                                    .flex_col()
                                                     .gap(px(SPACE_SM))
                                                     .child(
-                                                        Icon::new(IconName::Key)
-                                                            .size(px(ICON_SM))
-                                                            .text_color(ThemeTokens::color(
-                                                                tokens.primary,
-                                                            )),
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(SPACE_SM))
+                                                            .flex_wrap()
+                                                            .child(
+                                                                Icon::new(IconName::Key)
+                                                                    .size(px(ICON_SM))
+                                                                    .text_color(ThemeTokens::color(
+                                                                        tokens.primary,
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(FONT_MD))
+                                                                    .font_weight(
+                                                                        gpui_kit::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(ThemeTokens::color(
+                                                                        tokens.text,
+                                                                    ))
+                                                                    .child(ag.agent_id.clone()),
+                                                            )
+                                                            .child(if en {
+                                                                soft_pill("已启用", tokens.success, tokens)
+                                                            } else {
+                                                                neutral_pill("已停用", tokens)
+                                                            })
+                                                            .when(allow_p, |d| {
+                                                                d.child(soft_pill(
+                                                                    "生产访问",
+                                                                    tokens.danger,
+                                                                    tokens,
+                                                                ))
+                                                            })
+                                                            .when(allow_c, |d| {
+                                                                d.child(soft_pill(
+                                                                    "连接管理",
+                                                                    tokens.warning,
+                                                                    tokens,
+                                                                ))
+                                                            }),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(px(FONT_MD))
-                                                            .font_weight(
-                                                                gpui_kit::FontWeight::SEMIBOLD,
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(SPACE_XS))
+                                                            .flex_wrap()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(FONT_SM))
+                                                                    .text_color(ThemeTokens::color(
+                                                                        tokens.text_secondary,
+                                                                    ))
+                                                                    .child("连接授权（点击切换）："),
                                                             )
-                                                            .text_color(ThemeTokens::color(
-                                                                tokens.text,
-                                                            ))
-                                                            .child(ag.agent_id.clone()),
+                                                            .children(connections.iter().map(|c| {
+                                                                let cid = c.id;
+                                                                let lvl = ag_for_grants
+                                                                    .connections
+                                                                    .iter()
+                                                                    .find(|g| g.connection_id == cid)
+                                                                    .map(|g| g.access_level);
+                                                                let lvl_str = match lvl {
+                                                                    None => "未授权",
+                                                                    Some(McpAccessLevel::ReadOnly) => {
+                                                                        "只读"
+                                                                    }
+                                                                    Some(McpAccessLevel::DataWrite) => {
+                                                                        "读写"
+                                                                    }
+                                                                    Some(McpAccessLevel::Full) => "完全",
+                                                                };
+                                                                let ag_c = ag_for_grants.clone();
+                                                                Button::new(SharedString::from(format!(
+                                                                    "mcp-gr-{ag_id_row}-{cid}"
+                                                                )))
+                                                                .small()
+                                                                .label(format!("{}: {lvl_str}", c.name))
+                                                                .when(
+                                                                    lvl == Some(McpAccessLevel::Full),
+                                                                    |b| b.danger(),
+                                                                )
+                                                                .when(
+                                                                    lvl == Some(McpAccessLevel::DataWrite),
+                                                                    |b| b.warning(),
+                                                                )
+                                                                .when(
+                                                                    lvl == Some(McpAccessLevel::ReadOnly),
+                                                                    |b| b.secondary(),
+                                                                )
+                                                                .when(lvl.is_none(), |b| b.outline())
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.cycle_agent_connection_grant(
+                                                                            &ag_c, cid, cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                            })),
                                                     ),
                                             )
                                             .child(
@@ -685,88 +901,29 @@ impl McpPanelView {
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(SPACE_XS))
-                                                    .flex_wrap()
-                                                    .child(
-                                                        Button::new(("mcp-ag-en", ag_id_row))
-                                                            .small()
-                                                            .label(if en { "已启用" } else { "已禁用" })
-                                                            .when(en, |b| b.secondary())
-                                                            .when(!en, |b| b.ghost())
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    let _ = this
-                                                                        .services
-                                                                        .store
-                                                                        .update_mcp_agent_flags(
-                                                                            &aid_en, !en, allow_p,
-                                                                            allow_c,
-                                                                        );
-                                                                    this.reload_all(cx);
-                                                                },
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        Button::new(("mcp-ag-prod", ag_id_row))
-                                                            .small()
-                                                            .label("生产权限")
-                                                            .when(allow_p, |b| b.danger())
-                                                            .when(!allow_p, |b| b.ghost())
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    let _ = this
-                                                                        .services
-                                                                        .store
-                                                                        .update_mcp_agent_flags(
-                                                                            &aid_prod, en, !allow_p,
-                                                                            allow_c,
-                                                                        );
-                                                                    this.reload_all(cx);
-                                                                },
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        Button::new(("mcp-ag-cm", ag_id_row))
-                                                            .small()
-                                                            .label("连接管理")
-                                                            .when(allow_c, |b| b.warning())
-                                                            .when(!allow_c, |b| b.ghost())
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    let _ = this
-                                                                        .services
-                                                                        .store
-                                                                        .update_mcp_agent_flags(
-                                                                            &aid_cm, en, allow_p,
-                                                                            !allow_c,
-                                                                        );
-                                                                    this.reload_all(cx);
-                                                                },
-                                                            )),
-                                                    )
+                                                    .flex_shrink_0()
                                                     .child(
                                                         Button::new(("mcp-ag-rot", ag_id_row))
                                                             .secondary()
                                                             .small()
                                                             .icon(IconName::RefreshCw)
-                                                            .label("轮换 Key")
+                                                            .label("轮换密钥")
                                                             .on_click(cx.listener(
                                                                 move |this, _, window, cx| {
                                                                     match this
                                                                         .services
                                                                         .store
-                                                                        .rotate_mcp_agent_key(
-                                                                            &aid_rot,
-                                                                        ) {
+                                                                        .rotate_mcp_agent_key(&aid_rot)
+                                                                    {
                                                                         Ok(new_key) => {
-                                                                            this.revealed_api_key =
-                                                                                Some((
-                                                                                    aid_rot.clone(),
-                                                                                    new_key,
-                                                                                ));
+                                                                            this.revealed_api_key = Some((
+                                                                                aid_rot.clone(),
+                                                                                new_key,
+                                                                            ));
                                                                             this.status_msg = Some((
                                                                                 true,
                                                                                 format!(
-                                                                                    "已轮换「{aid_rot}」API Key"
+                                                                                    "已轮换「{aid_rot}」访问密钥"
                                                                                 ),
                                                                             ));
                                                                             this.update_guide_text(
@@ -775,9 +932,8 @@ impl McpPanelView {
                                                                             cx.notify();
                                                                         }
                                                                         Err(e) => {
-                                                                            this.status_msg = Some((
-                                                                                false, e.message,
-                                                                            ));
+                                                                            this.status_msg =
+                                                                                Some((false, e.message));
                                                                             cx.notify();
                                                                         }
                                                                     }
@@ -785,67 +941,106 @@ impl McpPanelView {
                                                             )),
                                                     )
                                                     .child(
-                                                        Button::new(("mcp-ag-del", ag_id_row))
+                                                        Button::new(("mcp-ag-more", ag_id_row))
                                                             .ghost()
                                                             .small()
-                                                            .icon(IconName::Trash)
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    let _ = this
-                                                                        .services
-                                                                        .store
-                                                                        .delete_mcp_agent(&aid_del);
-                                                                    this.reload_all(cx);
+                                                            .icon(IconName::Ellipsis)
+                                                            .tooltip("更多权限与管理操作")
+                                                            .dropdown_menu(
+                                                                move |menu: PopupMenu, _, _| {
+                                                                    let e1 = ent_menu.clone();
+                                                                    let e2 = ent_menu.clone();
+                                                                    let e3 = ent_menu.clone();
+                                                                    let e4 = ent_menu.clone();
+                                                                    let a1 = aid_menu.clone();
+                                                                    let a2 = aid_menu.clone();
+                                                                    let a3 = aid_menu.clone();
+                                                                    let a4 = aid_menu.clone();
+                                                                    menu.min_w(px(196.0))
+                                                                        .item(
+                                                                            PopupMenuItem::new(if en {
+                                                                                "停用此 Agent"
+                                                                            } else {
+                                                                                "启用此 Agent"
+                                                                            })
+                                                                            .on_click(move |_, _, cx| {
+                                                                                e1.update(cx, |this, cx| {
+                                                                                    let _ = this
+                                                                                        .services
+                                                                                        .store
+                                                                                        .update_mcp_agent_flags(
+                                                                                            &a1, !en, allow_p,
+                                                                                            allow_c,
+                                                                                        );
+                                                                                    this.reload_all(cx);
+                                                                                });
+                                                                            }),
+                                                                        )
+                                                                        .item(
+                                                                            PopupMenuItem::new(
+                                                                                if allow_p {
+                                                                                    "关闭生产环境访问"
+                                                                                } else {
+                                                                                    "允许生产环境访问"
+                                                                                },
+                                                                            )
+                                                                            .on_click(move |_, _, cx| {
+                                                                                e2.update(cx, |this, cx| {
+                                                                                    let _ = this
+                                                                                        .services
+                                                                                        .store
+                                                                                        .update_mcp_agent_flags(
+                                                                                            &a2, en, !allow_p,
+                                                                                            allow_c,
+                                                                                        );
+                                                                                    this.reload_all(cx);
+                                                                                });
+                                                                            }),
+                                                                        )
+                                                                        .item(
+                                                                            PopupMenuItem::new(
+                                                                                if allow_c {
+                                                                                    "关闭连接管理权限"
+                                                                                } else {
+                                                                                    "允许连接管理权限"
+                                                                                },
+                                                                            )
+                                                                            .on_click(move |_, _, cx| {
+                                                                                e3.update(cx, |this, cx| {
+                                                                                    let _ = this
+                                                                                        .services
+                                                                                        .store
+                                                                                        .update_mcp_agent_flags(
+                                                                                            &a3, en, allow_p,
+                                                                                            !allow_c,
+                                                                                        );
+                                                                                    this.reload_all(cx);
+                                                                                });
+                                                                            }),
+                                                                        )
+                                                                        .separator()
+                                                                        .item(
+                                                                            PopupMenuItem::new(
+                                                                                "删除 Agent",
+                                                                            )
+                                                                            .icon(IconName::Trash)
+                                                                            .on_click(move |_, _, cx| {
+                                                                                e4.update(cx, |this, cx| {
+                                                                                    let _ = this
+                                                                                        .services
+                                                                                        .store
+                                                                                        .delete_mcp_agent(&a4);
+                                                                                    this.reload_all(cx);
+                                                                                });
+                                                                            }),
+                                                                        )
                                                                 },
-                                                            )),
+                                                            ),
                                                     ),
-                                            ),
-                                    )
-                                    // Per-connection access level buttons (click to cycle NONE -> READ_ONLY -> DATA_WRITE -> FULL)
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(SPACE_XS))
-                                            .flex_wrap()
-                                            .child(field_label("连接授权（点击切换级别）：", tokens))
-                                            .children(connections.iter().map(|c| {
-                                                let cid = c.id;
-                                                let lvl = ag_for_grants
-                                                    .connections
-                                                    .iter()
-                                                    .find(|g| g.connection_id == cid)
-                                                    .map(|g| g.access_level);
-                                                let lvl_str = match lvl {
-                                                    None => "未授权",
-                                                    Some(McpAccessLevel::ReadOnly) => "READ_ONLY",
-                                                    Some(McpAccessLevel::DataWrite) => "DATA_WRITE",
-                                                    Some(McpAccessLevel::Full) => "FULL",
-                                                };
-                                                let ag_c = ag_for_grants.clone();
-                                                Button::new(gpui_kit::SharedString::from(format!(
-                                                    "mcp-gr-{ag_id_row}-{cid}"
-                                                )))
-                                                .small()
-                                                .label(format!("{}: {lvl_str}", c.name))
-                                                .when(lvl == Some(McpAccessLevel::Full), |b| {
-                                                    b.danger()
-                                                })
-                                                .when(lvl == Some(McpAccessLevel::DataWrite), |b| {
-                                                    b.warning()
-                                                })
-                                                .when(lvl == Some(McpAccessLevel::ReadOnly), |b| {
-                                                    b.secondary()
-                                                })
-                                                .when(lvl.is_none(), |b| b.ghost())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.cycle_agent_connection_grant(
-                                                        &ag_c, cid, cx,
-                                                    );
-                                                }))
-                                            })),
-                                    )
-                            })),
+                                            )
+                                    }))
+                                    .into_any_element()
+                            }),
                     ),
             )
     }
@@ -865,13 +1060,9 @@ impl McpPanelView {
             .flex_col()
             .gap(px(SPACE_LG))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(SPACE_MD))
+                panel_toolbar()
                     .child(
-                        div().flex().gap(px(SPACE_SM)).children(
+                        segmented_trough(tokens).children(
                             [
                                 (McpClientGuideKind::ClaudeDesktop, "Claude Desktop"),
                                 (McpClientGuideKind::Cursor, "Cursor"),
@@ -881,11 +1072,7 @@ impl McpPanelView {
                             .enumerate()
                             .map(|(i, (gk, lbl))| {
                                 let active = self.guide_kind == gk;
-                                Button::new(("mcp-gk", i))
-                                    .small()
-                                    .label(lbl)
-                                    .when(active, |b| b.secondary())
-                                    .when(!active, |b| b.ghost())
+                                segmented_text_item(("mcp-gk", i), lbl, active, false, tokens)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.guide_kind = gk;
                                         this.update_guide_text(window, cx);
@@ -897,7 +1084,6 @@ impl McpPanelView {
                     .child(
                         Button::new("mcp-copy-guide")
                             .primary()
-                            .small()
                             .icon(IconName::Copy)
                             .label("复制配置片段")
                             .on_click(move |_, _, cx| {
@@ -909,7 +1095,7 @@ impl McpPanelView {
                 div()
                     .text_size(px(FONT_SM))
                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child("端点默认监听 http://127.0.0.1:15173/mcp，所有 20 个 MCP 工具遵循严格的 null 保留 JSON 序列化与 [CODE] 错误格式。"),
+                    .child("端点默认监听 http://127.0.0.1:15173/mcp（刚签发或轮换密钥后将自动填入下方 Bearer 令牌；所有 20 个标准工具显式保留 null 字段）。"),
             )
             .child(
                 div()
