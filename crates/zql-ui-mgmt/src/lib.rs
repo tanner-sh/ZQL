@@ -12,6 +12,7 @@ pub mod mcp_panel;
 pub mod migration_panel;
 pub mod ops_panels;
 pub mod runtime;
+mod style;
 
 pub use backup_panel::{BackupPanelView, BackupSubTab};
 pub use connections_panel::{

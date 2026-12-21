@@ -2,6 +2,10 @@ use crate::runtime::{
     delete_backup_history, ensure_production_confirmation, list_restore_jobs, request_confirmation,
     run_on_tokio, update_weak,
 };
+use crate::style::{
+    MGMT_CONTENT_MAX_W, callout_box, centered_content, field_label, flat_row, group_header,
+    inline_field, neutral_pill, section_stack, soft_pill,
+};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, PathPromptOptions, Render, Styled as _, Subscription, Window,
@@ -26,7 +30,8 @@ use zql_store::{
     StorageProfileRequest, StorageProfileSecrets,
 };
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, FONT_MD, FONT_SM, FONT_XS, PanelEmpty, ThemeTokens, pill_badge,
+    AppState, ConfirmationPrompt, FONT_MD, FONT_SM, PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD,
+    SPACE_SM, SPACE_XS, ThemeTokens, inline_feedback_banner,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1185,58 +1190,45 @@ impl BackupPanelView {
         div()
             .id("bk-tasks-scroll")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    // Create task card
+                centered_content()
+                    // Create/edit task section
                     .child(
-                        div()
-                            .p(px(12.0))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
+                        section_stack()
+                            .child(group_header(
+                                if self.editing_task_id.is_some() {
+                                    "编辑备份任务"
+                                } else {
+                                    "新建备份任务"
+                                },
+                                None,
+                                self.editing_task_id.map(|_| {
+                                    Button::new("bk-cancel-edit")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("取消编辑")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.reset_task_form(window, cx);
+                                        }))
+                                        .into_any_element()
+                                }),
+                                tokens,
+                            ))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .justify_between()
+                                    .gap(px(SPACE_MD))
+                                    .flex_wrap()
                                     .child(
                                         div()
-                                            .text_size(px(FONT_SM))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child(if self.editing_task_id.is_some() {
-                                                "编辑备份任务"
-                                            } else {
-                                                "新建备份任务"
-                                            }),
+                                            .flex_1()
+                                            .min_w(px(180.0))
+                                            .child(Input::new(&self.task_name_input).xsmall()),
                                     )
-                                    .when(self.editing_task_id.is_some(), |d| {
-                                        d.child(
-                                            Button::new("bk-cancel-edit")
-                                                .ghost()
-                                                .xsmall()
-                                                .label("取消编辑")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.reset_task_form(window, cx);
-                                                })),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(div().flex_1().child(Input::new(&self.task_name_input).xsmall()))
                                     .children(["FULL", "SCHEMA", "TABLES"].into_iter().enumerate().map(
                                         |(i, sc)| {
                                             let active = self.task_scope == sc;
@@ -1289,41 +1281,38 @@ impl BackupPanelView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
+                                    .flex_wrap()
                                     .child(div().w(px(160.0)).child(Input::new(&self.task_schema_input).xsmall()))
-                                    .child(div().flex_1().child(Input::new(&self.task_tables_input).xsmall()))
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(FONT_XS))
-                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                                    .child("保留份数"),
-                                            )
-                                            .child(div().w(px(72.0)).child(Input::new(&self.task_retention_input).xsmall())),
+                                            .flex_1()
+                                            .min_w(px(140.0))
+                                            .child(Input::new(&self.task_tables_input).xsmall()),
                                     )
-                                    .child(
+                                    .child(inline_field(
+                                        "保留份数",
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(FONT_XS))
-                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                                    .child("保留天数"),
-                                            )
-                                            .child(div().w(px(90.0)).child(Input::new(&self.task_retention_days_input).xsmall())),
-                                    ),
+                                            .w(px(72.0))
+                                            .child(Input::new(&self.task_retention_input).xsmall())
+                                            .into_any_element(),
+                                        tokens,
+                                    ))
+                                    .child(inline_field(
+                                        "保留天数",
+                                        div()
+                                            .w(px(90.0))
+                                            .child(Input::new(&self.task_retention_days_input).xsmall())
+                                            .into_any_element(),
+                                        tokens,
+                                    )),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
+                                    .flex_wrap()
                                     .child(div().w(px(160.0)).child(Input::new(&self.task_cron_input).xsmall()))
                                     .child(div().w(px(150.0)).child(Input::new(&self.task_tz_input).xsmall()))
                                     .child(
@@ -1336,11 +1325,16 @@ impl BackupPanelView {
                                                 this.preview_cron(cx);
                                             })),
                                     )
-                                    .child(div().flex_1().child(Input::new(&self.task_remote_path_input).xsmall()))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(120.0))
+                                            .child(Input::new(&self.task_remote_path_input).xsmall()),
+                                    )
                                     .child(
                                         Button::new("bk-create-btn")
                                             .primary()
-                                            .xsmall()
+                                            .small()
                                             .icon(if self.editing_task_id.is_some() {
                                                 IconName::Save
                                             } else {
@@ -1358,42 +1352,42 @@ impl BackupPanelView {
                             )
                             .when(!storage_profiles.is_empty(), |d| {
                                 d.child(
-                                    div().flex().items_center().gap(px(4.0)).flex_wrap().child(
-                                        div()
-                                            .text_size(px(FONT_XS))
-                                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child("目标存储："),
-                                    )
-                                    .child(
-                                        Button::new("bk-sp-local")
-                                            .xsmall()
-                                            .label("仅本地")
-                                            .when(self.task_storage_id.is_none(), |b| b.secondary())
-                                            .when(self.task_storage_id.is_some(), |b| b.ghost())
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.task_storage_id = None;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .children(storage_profiles.into_iter().map(|sp| {
-                                        let spid = sp.id;
-                                        let active = self.task_storage_id == Some(spid);
-                                        Button::new(("bk-sp", spid as usize))
-                                            .xsmall()
-                                            .label(format!("{} ({})", sp.name, sp.storage_type))
-                                            .when(active, |b| b.secondary())
-                                            .when(!active, |b| b.ghost())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.task_storage_id = Some(spid);
-                                                cx.notify();
-                                            }))
-                                    })),
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(SPACE_XS))
+                                        .flex_wrap()
+                                        .child(field_label("目标存储：", tokens))
+                                        .child(
+                                            Button::new("bk-sp-local")
+                                                .xsmall()
+                                                .label("仅本地")
+                                                .when(self.task_storage_id.is_none(), |b| b.secondary())
+                                                .when(self.task_storage_id.is_some(), |b| b.ghost())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.task_storage_id = None;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .children(storage_profiles.into_iter().map(|sp| {
+                                            let spid = sp.id;
+                                            let active = self.task_storage_id == Some(spid);
+                                            Button::new(("bk-sp", spid as usize))
+                                                .xsmall()
+                                                .label(format!("{} ({})", sp.name, sp.storage_type))
+                                                .when(active, |b| b.secondary())
+                                                .when(!active, |b| b.ghost())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.task_storage_id = Some(spid);
+                                                    cx.notify();
+                                                }))
+                                        })),
                                 )
                             })
                             .when(!self.cron_preview.is_empty(), |d| {
                                 d.child(
                                     div()
-                                        .text_size(px(FONT_XS))
+                                        .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
                                         .child(format!(
                                             "最近计划触发：{}",
@@ -1407,10 +1401,13 @@ impl BackupPanelView {
                         PanelEmpty::render(IconName::Clock, "暂无备份任务", None, tokens)
                             .into_any_element()
                     } else {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
+                        section_stack()
+                            .child(group_header(
+                                format!("备份任务列表 ({})", tasks.len()),
+                                None,
+                                None,
+                                tokens,
+                            ))
                             .children(tasks.into_iter().map(|t| {
                                 let tid = t.id;
                                 let t_edit = t.clone();
@@ -1422,50 +1419,56 @@ impl BackupPanelView {
                                     .get(&tid)
                                     .map(|d| format!(" · 保留 {d} 天"))
                                     .unwrap_or_default();
-                                div()
-                                    .p(px(10.0))
-                                    .rounded(ThemeTokens::radius_md())
-                                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                                    .border_1()
-                                    .border_color(ThemeTokens::color(tokens.border_subtle))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.0))
+                                flat_row(tokens)
                                     .child(
                                         div()
                                             .flex()
                                             .flex_col()
-                                            .gap(px(3.0))
+                                            .gap(px(SPACE_2XS))
+                                            .min_w_0()
+                                            .flex_1()
                                             .child(
                                                 div()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(6.0))
+                                                    .gap(px(SPACE_SM))
+                                                    .flex_wrap()
                                                     .child(
                                                         div()
-                                                            .text_size(px(FONT_SM))
-                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                            .text_color(ThemeTokens::color(tokens.text))
+                                                            .text_size(px(FONT_MD))
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::MEDIUM,
+                                                            )
+                                                            .text_color(ThemeTokens::color(
+                                                                tokens.text,
+                                                            ))
                                                             .child(t.name),
                                                     )
-                                                    .child(pill_badge(
-                                                        if enabled { "已启用" } else { "已停用" },
-                                                        if enabled { tokens.success } else { tokens.text_muted },
-                                                        tokens.surface,
+                                                    .child(if enabled {
+                                                        soft_pill("已启用", tokens.success, tokens)
+                                                    } else {
+                                                        neutral_pill("已停用", tokens)
+                                                    })
+                                                    .child(soft_pill(
+                                                        t.scope,
+                                                        tokens.primary,
+                                                        tokens,
                                                     ))
-                                                    .child(pill_badge(t.scope, tokens.primary, tokens.primary_soft))
-                                                    .child(pill_badge(t.backup_method, tokens.text_secondary, tokens.surface)),
+                                                    .child(neutral_pill(t.backup_method, tokens)),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(FONT_XS))
-                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                    .text_size(px(FONT_SM))
+                                                    .text_color(ThemeTokens::color(
+                                                        tokens.text_secondary,
+                                                    ))
                                                     .child(format!(
                                                         "Cron: {} · 保留 {} 份{days_text} · 上次状态: {}",
                                                         t.cron.as_deref().unwrap_or("手动"),
                                                         t.retention_count.unwrap_or(10),
-                                                        t.last_status.as_deref().unwrap_or("未运行")
+                                                        t.last_status
+                                                            .as_deref()
+                                                            .unwrap_or("未运行")
                                                     )),
                                             ),
                                     )
@@ -1473,15 +1476,20 @@ impl BackupPanelView {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.0))
+                                            .gap(px(SPACE_XS))
+                                            .flex_shrink_0()
                                             .child(
                                                 Button::new(("bk-toggle", tid as usize))
                                                     .ghost()
                                                     .xsmall()
                                                     .label(if enabled { "停用" } else { "启用" })
-                                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                                        this.toggle_task_enabled(&t_toggle, window, cx);
-                                                    })),
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.toggle_task_enabled(
+                                                                &t_toggle, window, cx,
+                                                            );
+                                                        },
+                                                    )),
                                             )
                                             .child(
                                                 Button::new(("bk-edit", tid as usize))
@@ -1489,9 +1497,13 @@ impl BackupPanelView {
                                                     .xsmall()
                                                     .icon(IconName::Pencil)
                                                     .label("编辑")
-                                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                                        this.begin_edit_task(&t_edit, window, cx);
-                                                    })),
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.begin_edit_task(
+                                                                &t_edit, window, cx,
+                                                            );
+                                                        },
+                                                    )),
                                             )
                                             .child(
                                                 Button::new(("bk-prune", tid as usize))
@@ -1499,9 +1511,13 @@ impl BackupPanelView {
                                                     .xsmall()
                                                     .label("清理过期")
                                                     .disabled(self.busy)
-                                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                                        this.prune_task_retention(&t_prune, window, cx);
-                                                    })),
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.prune_task_retention(
+                                                                &t_prune, window, cx,
+                                                            );
+                                                        },
+                                                    )),
                                             )
                                             .child(
                                                 Button::new(("bk-run", tid as usize))
@@ -1510,19 +1526,27 @@ impl BackupPanelView {
                                                     .icon(IconName::Play)
                                                     .label("立即备份")
                                                     .loading(self.busy)
-                                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                                        this.run_backup_now(tid, window, cx);
-                                                    })),
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.run_backup_now(tid, window, cx);
+                                                        },
+                                                    )),
                                             )
                                             .child(
                                                 Button::new(("bk-del", tid as usize))
                                                     .ghost()
                                                     .xsmall()
                                                     .icon(IconName::Trash)
-                                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                                        let _ = this.services.ops.backup.delete_task(tid, "desktop");
-                                                        this.reload_all(window, cx);
-                                                    })),
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            let _ = this
+                                                                .services
+                                                                .ops
+                                                                .backup
+                                                                .delete_task(tid, "desktop");
+                                                            this.reload_all(window, cx);
+                                                        },
+                                                    )),
                                             ),
                                     )
                             }))
@@ -1541,28 +1565,19 @@ impl BackupPanelView {
         div()
             .id("bk-hist-scroll")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
+                centered_content()
                     .when_some(verify, |d, v| {
                         let c = if v.valid { tokens.success } else { tokens.danger };
                         d.child(
-                            div()
-                                .p(px(10.0))
-                                .rounded(ThemeTokens::radius_md())
-                                .bg(ThemeTokens::color_alpha(c, 0.12))
-                                .border_1()
-                                .border_color(ThemeTokens::color_alpha(c, 0.35))
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.0))
+                            callout_box(c)
+                                .gap(px(SPACE_XS))
                                 .child(
                                     div()
-                                        .text_size(px(FONT_SM))
+                                        .text_size(px(FONT_MD))
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(ThemeTokens::color(c))
                                         .child(format!(
@@ -1574,7 +1589,7 @@ impl BackupPanelView {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(FONT_XS))
+                                        .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
                                         .child(format!(
                                             "SHA-256: {} · 大小: {} B（文件级完整性校验，不等同于可恢复性证明）",
@@ -1587,10 +1602,13 @@ impl BackupPanelView {
                         PanelEmpty::render(IconName::FileText, "暂无备份历史记录", None, tokens)
                             .into_any_element()
                     } else {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
+                        section_stack()
+                            .child(group_header(
+                                format!("备份历史记录 ({})", history.len()),
+                                None,
+                                None,
+                                tokens,
+                            ))
                             .children(history.into_iter().map(|h| {
                                 let hid = h.id;
                                 let h_verify = h.clone();
@@ -1599,49 +1617,47 @@ impl BackupPanelView {
                                 let fp = h.file_path.clone().unwrap_or_default();
                                 let fp_copy = fp.clone();
                                 let fp_restore = fp.clone();
-                                div()
-                                    .p(px(10.0))
-                                    .rounded(ThemeTokens::radius_md())
-                                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                                    .border_1()
-                                    .border_color(ThemeTokens::color(tokens.border_subtle))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.0))
+                                flat_row(tokens)
                                     .child(
                                         div()
                                             .flex()
                                             .flex_col()
-                                            .gap(px(2.0))
+                                            .gap(px(SPACE_2XS))
                                             .min_w_0()
                                             .flex_1()
+                                            .overflow_hidden()
                                             .child(
                                                 div()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(6.0))
-                                                    .child(pill_badge(
+                                                    .gap(px(SPACE_SM))
+                                                    .child(soft_pill(
                                                         h.status.clone(),
                                                         if h.status == "SUCCESS" {
                                                             tokens.success
                                                         } else {
                                                             tokens.danger
                                                         },
-                                                        tokens.surface,
+                                                        tokens,
                                                     ))
                                                     .child(
                                                         div()
-                                                            .text_size(px(FONT_SM))
-                                                            .text_color(ThemeTokens::color(tokens.text))
+                                                            .min_w_0()
+                                                            .flex_1()
+                                                            .text_size(px(FONT_MD))
+                                                            .text_color(ThemeTokens::color(
+                                                                tokens.text,
+                                                            ))
                                                             .truncate()
                                                             .child(fp),
                                                     ),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(FONT_XS))
-                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                    .text_size(px(FONT_SM))
+                                                    .text_color(ThemeTokens::color(
+                                                        tokens.text_secondary,
+                                                    ))
                                                     .child(format!(
                                                         "大小: {} B · 时间: {} · SHA256: {}",
                                                         h.file_size.unwrap_or(0),
@@ -1657,7 +1673,8 @@ impl BackupPanelView {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.0))
+                                            .gap(px(SPACE_XS))
+                                            .flex_shrink_0()
                                             .when(is_running, |d| {
                                                 d.child(
                                                     Button::new(("bkh-cancel", hid as usize))
@@ -1665,9 +1682,15 @@ impl BackupPanelView {
                                                         .xsmall()
                                                         .icon(IconName::Square)
                                                         .label("取消任务")
-                                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                                            this.cancel_backup_run(h_cancel.clone(), window, cx);
-                                                        })),
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.cancel_backup_run(
+                                                                    h_cancel.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
                                                 )
                                             })
                                             .child(
@@ -1676,26 +1699,42 @@ impl BackupPanelView {
                                                     .xsmall()
                                                     .icon(IconName::CircleCheck)
                                                     .label("校验 SHA-256")
-                                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                                        this.verify_history(h_verify.clone(), window, cx);
-                                                    })),
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.verify_history(
+                                                                h_verify.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
                                             )
                                             .child(
                                                 Button::new(("bkh-restore", hid as usize))
                                                     .ghost()
                                                     .xsmall()
                                                     .label("用于恢复")
-                                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                                        this.restore_source_kind = "BACKUP_HISTORY".into();
-                                                        this.restore_source_id = hid;
-                                                        this.restore_format_override = None;
-                                                        this.restore_preflight = None;
-                                                        this.restore_file_input.update(cx, |i, cx| {
-                                                            i.set_value(fp_restore.clone(), window, cx);
-                                                        });
-                                                        this.sub_tab = BackupSubTab::Restore;
-                                                        cx.notify();
-                                                    })),
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.restore_source_kind =
+                                                                "BACKUP_HISTORY".into();
+                                                            this.restore_source_id = hid;
+                                                            this.restore_format_override = None;
+                                                            this.restore_preflight = None;
+                                                            this.restore_file_input.update(
+                                                                cx,
+                                                                |i, cx| {
+                                                                    i.set_value(
+                                                                        fp_restore.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            );
+                                                            this.sub_tab = BackupSubTab::Restore;
+                                                            cx.notify();
+                                                        },
+                                                    )),
                                             )
                                             .child(
                                                 Button::new(("bkh-copy", hid as usize))
@@ -1703,9 +1742,11 @@ impl BackupPanelView {
                                                     .xsmall()
                                                     .icon(IconName::Copy)
                                                     .on_click(move |_, _, cx| {
-                                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                                            fp_copy.clone(),
-                                                        ));
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                fp_copy.clone(),
+                                                            ),
+                                                        );
                                                     }),
                                             )
                                             .child(
@@ -1713,10 +1754,15 @@ impl BackupPanelView {
                                                     .ghost()
                                                     .xsmall()
                                                     .icon(IconName::Trash)
-                                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                                        let _ = delete_backup_history(&this.services.store, hid);
-                                                        this.reload_all(window, cx);
-                                                    })),
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            let _ = delete_backup_history(
+                                                                &this.services.store,
+                                                                hid,
+                                                            );
+                                                            this.reload_all(window, cx);
+                                                        },
+                                                    )),
                                             ),
                                     )
                             }))
@@ -1739,51 +1785,35 @@ impl BackupPanelView {
         div()
             .id("bk-restore-scroll")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
+                centered_content()
                     .child(
-                        div()
-                            .p(px(12.0))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_SM))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child("恢复中心 — 本地备份文件或历史备份恢复"),
-                                    )
-                                    .child(pill_badge(
+                        section_stack()
+                            .child(group_header(
+                                "恢复中心 — 本地备份文件或历史备份恢复",
+                                None,
+                                Some(
+                                    soft_pill(
                                         format!("格式：{detected_fmt}"),
                                         if is_binary_native {
                                             tokens.warning
                                         } else {
                                             tokens.primary
                                         },
-                                        tokens.surface,
-                                    )),
-                            )
+                                        tokens,
+                                    )
+                                    .into_any_element(),
+                                ),
+                                tokens,
+                            ))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(SPACE_SM))
                                     .child(div().flex_1().min_w_0().child(Input::new(&self.restore_file_input).small()))
                                     .child(
                                         Button::new("rst-browse-file")
@@ -1825,14 +1855,9 @@ impl BackupPanelView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(SPACE_SM))
                                     .flex_wrap()
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_XS))
-                                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child("文件格式："),
-                                    )
+                                    .child(field_label("文件格式：", tokens))
                                     .children(
                                         [
                                             (None, "自动检测 (.sql/.dump/.dmp)"),
@@ -1879,15 +1904,10 @@ impl BackupPanelView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
                                     .flex_wrap()
                                     .child(div().flex_1().min_w(px(180.0)).child(Input::new(&self.restore_ns_map_input).xsmall()))
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_XS))
-                                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child("冲突策略："),
-                                    )
+                                    .child(field_label("冲突策略：", tokens))
                                     .children(
                                         [
                                             (RestoreConflictMode::Safe, "SAFE 安全"),
@@ -1919,10 +1939,11 @@ impl BackupPanelView {
                             )
                             .child(
                                 div()
+                                    .pt(px(SPACE_XS))
                                     .flex()
                                     .items_center()
                                     .justify_end()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
                                     .child(
                                         Button::new("rst-preflight-btn")
                                             .secondary()
@@ -1986,25 +2007,17 @@ impl BackupPanelView {
                             p.conflicting_tables.join("、")
                         };
                         d.child(
-                            div()
-                                .p(px(10.0))
-                                .rounded(ThemeTokens::radius_md())
-                                .bg(ThemeTokens::color_alpha(banner_color, 0.10))
-                                .border_1()
-                                .border_color(ThemeTokens::color_alpha(banner_color, 0.35))
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
+                            callout_box(banner_color)
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .gap(px(8.0))
+                                        .gap(px(SPACE_MD))
                                         .flex_wrap()
                                         .child(
                                             div()
-                                                .text_size(px(FONT_SM))
+                                                .text_size(px(FONT_MD))
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .text_color(ThemeTokens::color(tokens.text))
                                                 .child(format!(
@@ -2016,20 +2029,20 @@ impl BackupPanelView {
                                                 )),
                                         )
                                         .when(p.requires_native_tool, |d2| {
-                                            d2.child(pill_badge(
+                                            d2.child(soft_pill(
                                                 format!(
                                                     "需原生工具: {}",
                                                     p.native_tool.as_deref().unwrap_or("CLI")
                                                 ),
                                                 tokens.warning,
-                                                tokens.surface,
+                                                tokens,
                                             ))
                                         }),
                                 )
                                 .when(!p.target_tables.is_empty(), |d2| {
                                     d2.child(
                                         div()
-                                            .text_size(px(FONT_XS))
+                                            .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(tokens.text_secondary))
                                             .child(format!(
                                                 "检测到的目标表 ({})：{}",
@@ -2041,10 +2054,11 @@ impl BackupPanelView {
                                 .when(has_conflicts, |d2| {
                                     d2.child(
                                         div()
-                                            .p(px(6.0))
-                                            .rounded(ThemeTokens::radius_sm())
+                                            .px(px(SPACE_MD))
+                                            .py(px(SPACE_SM))
+                                            .rounded(ThemeTokens::radius_md())
                                             .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
-                                            .text_size(px(FONT_XS))
+                                            .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(tokens.danger))
                                             .child(format!(
                                                 "⚠ 冲突表清单 ({})：{}",
@@ -2056,55 +2070,56 @@ impl BackupPanelView {
                                 .when(p.ddl_commits_implicitly, |d2| {
                                     d2.child(
                                         div()
-                                            .text_size(px(FONT_XS))
+                                            .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(tokens.warning))
                                             .child("⚠ 目标数据库方言中 DDL 会触发隐式事务提交，失败后可能无法完全回滚！"),
                                     )
                                 })
                                 .children(p.warnings.into_iter().map(|w| {
                                     div()
-                                        .text_size(px(FONT_XS))
+                                        .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
                                         .child(format!("• {w}"))
                                 })),
                         )
                     })
                     .child(
-                        div()
-                            .text_size(px(FONT_SM))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(ThemeTokens::color(tokens.text))
-                            .child(format!("恢复任务历史 ({})", jobs.len())),
-                    )
-                    .children(jobs.into_iter().map(|j| {
-                        div()
-                            .p(px(8.0))
-                            .rounded(ThemeTokens::radius_sm())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(FONT_XS))
-                                    .text_color(ThemeTokens::color(tokens.text))
-                                    .child(format!(
-                                        "#{} {} → {} ({}/{})",
-                                        j.id, j.source_name, j.target_db_type, j.progress_current, j.progress_total
-                                    )),
-                            )
-                            .child(pill_badge(
-                                j.status.clone(),
-                                if j.status == "SUCCESS" {
-                                    tokens.success
-                                } else {
-                                    tokens.warning
-                                },
-                                tokens.surface,
+                        section_stack()
+                            .child(group_header(
+                                format!("恢复任务历史 ({})", jobs.len()),
+                                None,
+                                None,
+                                tokens,
                             ))
-                    })),
+                            .children(jobs.into_iter().map(|j| {
+                                flat_row(tokens)
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_size(px(FONT_SM))
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child(format!(
+                                                "#{} {} → {} ({}/{})",
+                                                j.id,
+                                                j.source_name,
+                                                j.target_db_type,
+                                                j.progress_current,
+                                                j.progress_total
+                                            )),
+                                    )
+                                    .child(soft_pill(
+                                        j.status.clone(),
+                                        if j.status == "SUCCESS" {
+                                            tokens.success
+                                        } else {
+                                            tokens.warning
+                                        },
+                                        tokens,
+                                    ))
+                            })),
+                    ),
             )
     }
 
@@ -2117,69 +2132,64 @@ impl BackupPanelView {
         div()
             .id("bk-sp-scroll")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
+                centered_content()
                     .child(
-                        div()
-                            .p(px(12.0))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
+                        section_stack()
+                            .child(group_header(
+                                if self.editing_sp_id.is_some() {
+                                    "编辑文件服务配置"
+                                } else {
+                                    "添加远程文件服务"
+                                },
+                                None,
+                                self.editing_sp_id.map(|_| {
+                                    Button::new("sp-cancel-edit")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("取消编辑")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.reset_storage_form(window, cx);
+                                        }))
+                                        .into_any_element()
+                                }),
+                                tokens,
+                            ))
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .children(["SFTP", "FTP", "SMB", "NFS"].into_iter().enumerate().map(
-                                                |(i, st)| {
-                                                    let active = self.sp_type == st;
-                                                    Button::new(("sp-type", i))
-                                                        .xsmall()
-                                                        .label(st)
-                                                        .when(active, |b| b.secondary())
-                                                        .when(!active, |b| b.ghost())
-                                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                                            if this.sp_type == st { return; }
-                                                            this.sp_type = st.into();
-                                                            this.sp_port_input.update(cx, |i, cx| i.set_value("", window, cx));
-                                                            this.sp_pass_input.update(cx, |i, cx| i.set_value("", window, cx));
-                                                            cx.notify();
-                                                        }))
-                                                },
-                                            )),
-                                    )
-                                    .when(self.editing_sp_id.is_some(), |d| {
-                                        d.child(
-                                            Button::new("sp-cancel-edit")
-                                                .ghost()
+                                div().flex().items_center().gap(px(SPACE_XS)).children(
+                                    ["SFTP", "FTP", "SMB", "NFS"].into_iter().enumerate().map(
+                                        |(i, st)| {
+                                            let active = self.sp_type == st;
+                                            Button::new(("sp-type", i))
                                                 .xsmall()
-                                                .label("取消编辑")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.reset_storage_form(window, cx);
-                                                })),
-                                        )
-                                    }),
+                                                .label(st)
+                                                .when(active, |b| b.secondary())
+                                                .when(!active, |b| b.ghost())
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    if this.sp_type == st {
+                                                        return;
+                                                    }
+                                                    this.sp_type = st.into();
+                                                    this.sp_port_input.update(cx, |i, cx| {
+                                                        i.set_value("", window, cx)
+                                                    });
+                                                    this.sp_pass_input.update(cx, |i, cx| {
+                                                        i.set_value("", window, cx)
+                                                    });
+                                                    cx.notify();
+                                                }))
+                                        },
+                                    ),
+                                ),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
                                     .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(&self.sp_name_input).xsmall()))
                                     .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(&self.sp_host_input).xsmall()))
                                     .child(div().w(px(80.0)).child(Input::new(&self.sp_port_input).xsmall())),
@@ -2188,7 +2198,7 @@ impl BackupPanelView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
                                     .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(&self.sp_base_path_input).xsmall()))
                                     .when(self.sp_type == "NFS", |row| row
                                         .child(div().w(px(120.0)).child(Input::new(&self.sp_uid).xsmall()))
@@ -2205,14 +2215,9 @@ impl BackupPanelView {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .gap(px(SPACE_SM))
                                         .flex_wrap()
-                                        .child(
-                                            div()
-                                                .text_size(px(FONT_XS))
-                                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                                .child("SFTP 认证："),
-                                        )
+                                        .child(field_label("SFTP 认证：", tokens))
                                         .children([("PASSWORD", "密码"), ("PRIVATE_KEY", "私钥 + 密语")].into_iter().enumerate().map(|(i, (mode, lbl))| {
                                             let active = self.sp_sftp_auth_mode == mode;
                                             Button::new(("sp-sftp-auth", i))
@@ -2243,7 +2248,7 @@ impl BackupPanelView {
                                         div()
                                             .flex()
                                             .flex_col()
-                                            .gap(px(6.0))
+                                            .gap(px(SPACE_SM))
                                             .child(Textarea::new(&self.sp_private_key_input).h(px(72.0)))
                                             .child(div().w(px(240.0)).child(Input::new(&self.sp_passphrase_input).xsmall())),
                                     )
@@ -2254,14 +2259,9 @@ impl BackupPanelView {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .gap(px(SPACE_SM))
                                         .flex_wrap()
-                                        .child(
-                                            div()
-                                                .text_size(px(FONT_XS))
-                                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                                .child("FTPS TLS 模式："),
-                                        )
+                                        .child(field_label("FTPS TLS 模式：", tokens))
                                         .children([("NONE", "明文 FTP"), ("EXPLICIT", "显式 FTPS"), ("IMPLICIT", "隐式 FTPS")].into_iter().enumerate().map(|(i, (mode, lbl))| {
                                             let active = self.sp_ftp_tls_mode == mode;
                                             Button::new(("sp-ftp-tls", i))
@@ -2291,7 +2291,7 @@ impl BackupPanelView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
                                     .when(self.sp_type == "SMB", |row| row
                                         .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(&self.sp_share).xsmall()))
                                         .child(div().w(px(140.0)).child(Input::new(&self.sp_domain).xsmall())))
@@ -2300,7 +2300,7 @@ impl BackupPanelView {
                                     .child(
                                         Button::new("sp-test-draft-btn")
                                             .secondary()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::Plug)
                                             .label("保存前测试连接")
                                             .loading(self.busy)
@@ -2311,7 +2311,7 @@ impl BackupPanelView {
                                     .child(
                                         Button::new("sp-add-btn")
                                             .primary()
-                                            .xsmall()
+                                            .small()
                                             .icon(if self.editing_sp_id.is_some() { IconName::Save } else { IconName::Plus })
                                             .label(if self.editing_sp_id.is_some() {
                                                 "更新文件服务"
@@ -2329,78 +2329,101 @@ impl BackupPanelView {
                                 } else {
                                     "NFSv3 默认端口 2049。填写导出路径后，基础路径指导出内目录。导出路径留空时仅访问本机挂载目录。"
                                 };
-                                form.child(div().text_size(px(FONT_SM)).text_color(ThemeTokens::color(tokens.text_secondary)).child(hint))
+                                form.child(
+                                    div()
+                                        .text_size(px(FONT_SM))
+                                        .text_color(ThemeTokens::color(tokens.text_muted))
+                                        .child(hint),
+                                )
                             }),
                     )
-                    .children(profiles.into_iter().map(|sp| {
-                        let spid = sp.id;
-                        let sp_edit = sp.clone();
-                        div()
-                            .p(px(10.0))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(pill_badge(sp.storage_type, tokens.primary, tokens.primary_soft))
+                    .child(
+                        section_stack()
+                            .child(group_header(
+                                format!("已配置文件服务 ({})", profiles.len()),
+                                None,
+                                None,
+                                tokens,
+                            ))
+                            .children(profiles.into_iter().map(|sp| {
+                                let spid = sp.id;
+                                let sp_edit = sp.clone();
+                                flat_row(tokens)
                                     .child(
                                         div()
-                                            .text_size(px(FONT_SM))
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child(format!(
-                                                "{} ({}:{})",
-                                                sp.name,
-                                                sp.host,
-                                                sp.port.unwrap_or(22)
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(
-                                        Button::new(("sp-edit", spid as usize))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::Pencil)
-                                            .label("编辑")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.begin_edit_storage_profile(&sp_edit, window, cx);
-                                            })),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_MD))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(soft_pill(sp.storage_type, tokens.primary, tokens))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(FONT_MD))
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(ThemeTokens::color(tokens.text))
+                                                    .child(format!(
+                                                        "{} ({}:{})",
+                                                        sp.name,
+                                                        sp.host,
+                                                        sp.port.unwrap_or(22)
+                                                    )),
+                                            ),
                                     )
                                     .child(
-                                        Button::new(("sp-test", spid as usize))
-                                            .secondary()
-                                            .xsmall()
-                                            .icon(IconName::Plug)
-                                            .label("测试连接")
-                                            .loading(self.busy)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.test_storage_profile(spid, window, cx);
-                                            })),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_XS))
+                                            .flex_shrink_0()
+                                            .child(
+                                                Button::new(("sp-edit", spid as usize))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Pencil)
+                                                    .label("编辑")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.begin_edit_storage_profile(
+                                                                &sp_edit, window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new(("sp-test", spid as usize))
+                                                    .secondary()
+                                                    .xsmall()
+                                                    .icon(IconName::Plug)
+                                                    .label("测试连接")
+                                                    .loading(self.busy)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.test_storage_profile(
+                                                                spid, window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new(("sp-del", spid as usize))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Trash)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            let _ = this
+                                                                .services
+                                                                .store
+                                                                .delete_storage_profile(spid);
+                                                            this.reload_all(window, cx);
+                                                        },
+                                                    )),
+                                            ),
                                     )
-                                    .child(
-                                        Button::new(("sp-del", spid as usize))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::Trash)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                let _ = this.services.store.delete_storage_profile(spid);
-                                                this.reload_all(window, cx);
-                                            })),
-                                    ),
-                            )
-                    })),
+                            })),
+                    ),
             )
     }
 
@@ -2417,26 +2440,16 @@ impl BackupPanelView {
         div()
             .id("bk-tools-scroll")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(FONT_MD))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(ThemeTokens::color(tokens.text))
-                                    .child("本地原生备份/恢复 CLI 工具探测"),
-                            )
-                            .child(
+                centered_content().child(
+                    section_stack()
+                        .child(group_header(
+                            "本地原生备份/恢复 CLI 工具探测",
+                            None,
+                            Some(
                                 Button::new("bk-redetect")
                                     .ghost()
                                     .xsmall()
@@ -2444,49 +2457,48 @@ impl BackupPanelView {
                                     .label("重新探测")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.detect_native_tools(window, cx);
-                                    })),
+                                    }))
+                                    .into_any_element(),
                             ),
-                    )
-                    .children(tools.into_iter().map(|t| {
-                        div()
-                            .p(px(10.0))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_SM))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child(t.display_name),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_XS))
-                                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child(format!(
-                                                "路径: {} · 版本: {}",
-                                                t.resolved_path.as_deref().unwrap_or("未找到"),
-                                                t.version.as_deref().unwrap_or("-")
-                                            )),
-                                    ),
-                            )
-                            .child(pill_badge(
-                                if t.available { "可用" } else { "未安装" },
-                                if t.available { tokens.success } else { tokens.text_secondary },
-                                tokens.surface,
-                            ))
-                    })),
+                            tokens,
+                        ))
+                        .children(tools.into_iter().map(|t| {
+                            flat_row(tokens)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(SPACE_2XS))
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_MD))
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(ThemeTokens::color(tokens.text))
+                                                .child(t.display_name),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(FONT_SM))
+                                                .text_color(ThemeTokens::color(
+                                                    tokens.text_secondary,
+                                                ))
+                                                .child(format!(
+                                                    "路径: {} · 版本: {}",
+                                                    t.resolved_path.as_deref().unwrap_or("未找到"),
+                                                    t.version.as_deref().unwrap_or("-")
+                                                )),
+                                        ),
+                                )
+                                .child(if t.available {
+                                    soft_pill("可用", tokens.success, tokens)
+                                } else {
+                                    neutral_pill("未安装", tokens)
+                                })
+                        })),
+                ),
             )
     }
 }
@@ -2535,20 +2547,23 @@ impl Render for BackupPanelView {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .child(div().flex_shrink_0().child(sub_bar))
+            .gap(px(SPACE_LG))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(MGMT_CONTENT_MAX_W))
+                    .mx_auto()
+                    .flex_shrink_0()
+                    .child(sub_bar),
+            )
             .when_some(self.status_msg.clone(), |d, (ok, msg)| {
-                let c = if ok { tokens.success } else { tokens.danger };
                 d.child(
                     div()
+                        .w_full()
+                        .max_w(px(MGMT_CONTENT_MAX_W))
+                        .mx_auto()
                         .flex_shrink_0()
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(ThemeTokens::radius_sm())
-                        .bg(ThemeTokens::color_alpha(c, 0.12))
-                        .text_size(px(FONT_SM))
-                        .text_color(ThemeTokens::color(c))
-                        .child(msg),
+                        .child(inline_feedback_banner(ok, msg, &tokens)),
                 )
             })
             .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().child(content))

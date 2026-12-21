@@ -3,6 +3,10 @@ use crate::runtime::{
     ensure_production_confirmation, list_scheduled_queries, list_scheduled_query_runs,
     list_snapshot_targets, request_confirmation, run_on_tokio, update_weak,
 };
+use crate::style::{
+    callout_box, callout_row, centered_content, field_label, flat_row, full_width_content,
+    group_header, inline_field, list_row, neutral_pill, section_stack, soft_pill, subtle_card,
+};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Styled as _, Subscription, Window,
@@ -30,8 +34,9 @@ use zql_store::{
     SchemaSnapshotTargetRecord, SqlFileExecutionRecord,
 };
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, FONT_MD, FONT_SM, FONT_XS, PanelEmpty, ThemeTokens,
-    WorkbenchEvent, pill_badge,
+    AppState, ConfirmationPrompt, FONT_MD, FONT_SM, FONT_XS, ICON_SM, PanelEmpty, ROW_MENU,
+    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WorkbenchEvent,
+    inline_feedback_banner,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -68,14 +73,9 @@ fn conn_picker_row<V: 'static>(
     div()
         .flex()
         .items_center()
-        .gap(px(4.0))
+        .gap(px(SPACE_XS))
         .flex_wrap()
-        .child(
-            div()
-                .text_size(px(FONT_XS))
-                .text_color(ThemeTokens::color(tokens.text_secondary))
-                .child(label),
-        )
+        .child(field_label(label, tokens))
         .children(connections.iter().map(|c| {
             let cid = c.id;
             let active = selected_id == Some(cid);
@@ -227,39 +227,30 @@ impl Render for SchemaDiffPanelView {
         div()
             .id("sd-scroll")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
+                centered_content()
                     .child(
-                        div()
-                            .p(px(12.0))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
+                        section_stack()
+                            .child(group_header("结构对比配置", None, None, &tokens))
                             .child(src_picker)
                             .child(dst_picker)
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
-                                    .child(div().flex_1().child(Input::new(&self.source_schema_input).xsmall()))
-                                    .child(div().flex_1().child(Input::new(&self.target_schema_input).xsmall())),
+                                    .gap(px(SPACE_MD))
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.source_schema_input).xsmall()))
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.target_schema_input).xsmall())),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
                                     .flex_wrap()
                                     .child(
                                         Button::new("sd-include-drops")
@@ -291,15 +282,7 @@ impl Render for SchemaDiffPanelView {
                             ),
                     )
                     .when_some(self.error.clone(), |d, e| {
-                        d.child(
-                            div()
-                                .p(px(8.0))
-                                .rounded(ThemeTokens::radius_sm())
-                                .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
-                                .text_size(px(FONT_SM))
-                                .text_color(ThemeTokens::color(tokens.danger))
-                                .child(e),
-                        )
+                        d.child(inline_feedback_banner(false, e, &tokens))
                     })
                     .when_some(self.result.clone(), |d, res| {
                         let script = res.migration_script.clone();
@@ -309,15 +292,17 @@ impl Render for SchemaDiffPanelView {
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(SPACE_MD))
+                                .flex_wrap()
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
-                                        .child(pill_badge(format!("新增 {}", res.added_tables), tokens.success, tokens.surface_subtle))
-                                        .child(pill_badge(format!("修改 {}", res.modified_tables), tokens.warning, tokens.surface_subtle))
-                                        .child(pill_badge(format!("删除 {}", res.removed_tables), tokens.danger, tokens.surface_subtle))
-                                        .child(pill_badge(format!("一致 {}", res.identical_tables), tokens.text_secondary, tokens.surface_subtle)),
+                                        .gap(px(SPACE_SM))
+                                        .child(soft_pill(format!("新增 {}", res.added_tables), tokens.success, &tokens))
+                                        .child(soft_pill(format!("修改 {}", res.modified_tables), tokens.warning, &tokens))
+                                        .child(soft_pill(format!("删除 {}", res.removed_tables), tokens.danger, &tokens))
+                                        .child(neutral_pill(format!("一致 {}", res.identical_tables), &tokens)),
                                 )
                                 .when(!script.trim().is_empty(), |d2| {
                                     d2.child(
@@ -345,28 +330,21 @@ impl Render for SchemaDiffPanelView {
                         )
                         .when(!res.warnings.is_empty(), |d2| {
                             d2.child(
-                                div()
-                                    .p(px(8.0))
-                                    .rounded(ThemeTokens::radius_sm())
-                                    .bg(ThemeTokens::color_alpha(tokens.warning, 0.12))
-                                    .border_1()
-                                    .border_color(ThemeTokens::color_alpha(tokens.warning, 0.35))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
+                                callout_box(tokens.warning)
+                                    .gap(px(SPACE_XS))
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.0))
+                                            .gap(px(SPACE_SM))
                                             .child(
                                                 Icon::new(IconName::TriangleAlert)
-                                                    .size(px(14.0))
+                                                    .size(px(ICON_SM))
                                                     .text_color(ThemeTokens::color(tokens.warning)),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(FONT_XS))
+                                                    .text_size(px(FONT_SM))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(ThemeTokens::color(tokens.warning))
                                                     .child(format!(
@@ -377,7 +355,7 @@ impl Render for SchemaDiffPanelView {
                                     )
                                     .children(res.warnings.iter().map(|w| {
                                         div()
-                                            .text_size(px(FONT_XS))
+                                            .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(tokens.text_secondary))
                                             .child(format!("• {w}"))
                                     })),
@@ -406,39 +384,25 @@ impl Render for SchemaDiffPanelView {
                                         ),
                                     };
                                     div()
-                                        .relative()
-                                        .p(px(8.0))
-                                        .pl(px(11.0))
+                                        .px(px(SPACE_LG))
+                                        .py(px(SPACE_MD))
                                         .rounded(ThemeTokens::radius_md())
                                         .bg(ThemeTokens::color(row_bg))
                                         .border_1()
                                         .border_color(ThemeTokens::color_alpha(rail_color, 0.28))
-                                        .overflow_hidden()
+                                        .border_l_2()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(4.0))
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .left_0()
-                                                .top_0()
-                                                .bottom_0()
-                                                .w(px(2.5))
-                                                .bg(ThemeTokens::color(rail_color)),
-                                        )
+                                        .gap(px(SPACE_XS))
                                         .child(
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(6.0))
-                                                .child(pill_badge(
-                                                    item.status,
-                                                    badge_fg,
-                                                    tokens.surface,
-                                                ))
+                                                .gap(px(SPACE_SM))
+                                                .child(soft_pill(item.status, badge_fg, &tokens))
                                                 .child(
                                                     div()
-                                                        .text_size(px(FONT_SM))
+                                                        .text_size(px(FONT_MD))
                                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                         .text_color(ThemeTokens::color(tokens.text))
                                                         .child(item.table_name),
@@ -446,7 +410,7 @@ impl Render for SchemaDiffPanelView {
                                         )
                                         .children(item.column_diffs.into_iter().chain(item.index_diffs).map(|diff| {
                                             div()
-                                                .text_size(px(FONT_XS))
+                                                .text_size(px(FONT_SM))
                                                 .text_color(ThemeTokens::color(tokens.text_secondary))
                                                 .child(format!("• {diff}"))
                                         }))
@@ -772,30 +736,21 @@ impl Render for SchemaSnapshotsPanelView {
         div()
             .id("snap-scroll")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
+                centered_content()
                     .child(
-                        div()
-                            .p(px(12.0))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
+                        section_stack()
+                            .child(group_header("捕获快照与定时基线", None, None, &tokens))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
                                     .child(div().w(px(150.0)).child(Input::new(&self.schema_input).xsmall()))
-                                    .child(div().flex_1().child(Input::new(&self.label_input).xsmall()))
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.label_input).xsmall()))
                                     .child(
                                         Button::new("snap-capture-btn")
                                             .primary()
@@ -812,22 +767,18 @@ impl Render for SchemaSnapshotsPanelView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
+                                    .flex_wrap()
                                     .child(div().w(px(140.0)).child(Input::new(&self.cron_input).xsmall()))
                                     .child(div().w(px(140.0)).child(Input::new(&self.tz_input).xsmall()))
-                                    .child(
+                                    .child(inline_field(
+                                        "保留份数",
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(FONT_XS))
-                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                                    .child("保留份数"),
-                                            )
-                                            .child(div().w(px(72.0)).child(Input::new(&self.keep_input).xsmall())),
-                                    )
+                                            .w(px(72.0))
+                                            .child(Input::new(&self.keep_input).xsmall())
+                                            .into_any_element(),
+                                        &tokens,
+                                    ))
                                     .child(
                                         Button::new("snap-save-target")
                                             .secondary()
@@ -841,42 +792,31 @@ impl Render for SchemaSnapshotsPanelView {
                             ),
                     )
                     .when_some(self.status_msg.clone(), |d, (ok, msg)| {
-                        let c = if ok { tokens.success } else { tokens.danger };
-                        d.child(
-                            div()
-                                .p(px(8.0))
-                                .rounded(ThemeTokens::radius_sm())
-                                .bg(ThemeTokens::color_alpha(c, 0.12))
-                                .text_size(px(FONT_SM))
-                                .text_color(ThemeTokens::color(c))
-                                .child(msg),
-                        )
+                        d.child(inline_feedback_banner(ok, msg, &tokens))
                     })
                     .when(!self.targets.is_empty(), |d| {
                         d.child(
-                            div().flex().flex_wrap().gap(px(6.0)).children(self.targets.iter().map(|t| {
+                            div().flex().flex_wrap().gap(px(SPACE_SM)).children(self.targets.iter().map(|t| {
                                 let tid = t.id;
                                 let t_edit = t.clone();
                                 let t_toggle = t.clone();
                                 let enabled = t.enabled;
                                 div()
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .rounded(ThemeTokens::radius_sm())
-                                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                                    .border_1()
-                                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                                    .px(px(SPACE_MD))
+                                    .py(px(SPACE_XS))
+                                    .rounded(ThemeTokens::radius_md())
+                                    .bg(ThemeTokens::color(tokens.surface_inset))
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
-                                    .child(pill_badge(
-                                        if enabled { "启用" } else { "停用" },
-                                        if enabled { tokens.success } else { tokens.text_muted },
-                                        tokens.surface,
-                                    ))
+                                    .gap(px(SPACE_SM))
+                                    .child(if enabled {
+                                        soft_pill("启用", tokens.success, &tokens)
+                                    } else {
+                                        neutral_pill("停用", &tokens)
+                                    })
                                     .child(
                                         div()
-                                            .text_size(px(FONT_XS))
+                                            .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(tokens.text))
                                             .child(format!(
                                                 "定时: {} ({} · {}) 保留{}",
@@ -940,18 +880,10 @@ impl Render for SchemaSnapshotsPanelView {
                             .cloned()
                             .collect();
                         d.child(
-                            div()
-                                .p(px(10.0))
-                                .rounded(ThemeTokens::radius_md())
-                                .bg(ThemeTokens::color_alpha(tokens.primary, 0.08))
-                                .border_1()
-                                .border_color(ThemeTokens::color_alpha(tokens.primary, 0.35))
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
+                            callout_box(tokens.primary)
                                 .child(
                                     div()
-                                        .text_size(px(FONT_SM))
+                                        .text_size(px(FONT_MD))
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(ThemeTokens::color(tokens.text))
                                         .child(cmp_title),
@@ -963,17 +895,17 @@ impl Render for SchemaSnapshotsPanelView {
                                         _ => (tokens.warning, tokens.row_update_bg),
                                     };
                                     div()
-                                        .px(px(8.0))
-                                        .py(px(4.0))
+                                        .px(px(SPACE_MD))
+                                        .py(px(SPACE_XS))
                                         .rounded(ThemeTokens::radius_sm())
                                         .bg(ThemeTokens::color(row_bg))
                                         .border_l_2()
                                         .border_color(ThemeTokens::color(c))
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
-                                        .text_size(px(FONT_XS))
-                                        .child(pill_badge(t.status, c, tokens.surface))
+                                        .gap(px(SPACE_SM))
+                                        .text_size(px(FONT_SM))
+                                        .child(soft_pill(t.status, c, &tokens))
                                         .child(
                                             div()
                                                 .text_color(ThemeTokens::color(tokens.text))
@@ -982,181 +914,206 @@ impl Render for SchemaSnapshotsPanelView {
                                 }))
                                 .child(
                                     div()
-                                        .text_size(px(FONT_XS))
+                                        .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
                                         .child(dr.audit_notice),
                                 )
                                 .children(dr.audit_events.into_iter().take(5).map(|ev| {
                                     div()
-                                        .text_size(px(FONT_XS))
+                                        .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text))
                                         .child(format!("[{}] {} — {}", ev.created_at, ev.action, ev.actor))
                                 })),
                         )
                     })
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_SM))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(ThemeTokens::color(tokens.text))
-                                    .child(format!("去重快照时间线 ({})", self.snapshots.len())),
-                            )
-                            .when(self.compare_baseline_id.is_some() || self.compare_target_id.is_some(), |d| {
-                                let a = self.compare_baseline_id;
-                                let b = self.compare_target_id;
-                                let ready = a.is_some() && b.is_some() && a != b;
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(FONT_XS))
-                                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                                .child(format!(
-                                                    "基线 A: {} · 目标 B: {}",
-                                                    a.map(|id| format!("#{id}")).unwrap_or_else(|| "未选".into()),
-                                                    b.map(|id| format!("#{id}")).unwrap_or_else(|| "未选".into()),
-                                                )),
-                                        )
-                                        .when(ready, |d2| {
-                                            let a_id = a.unwrap();
-                                            let b_id = b.unwrap();
-                                            d2.child(
-                                                Button::new("snap-compare-ab")
-                                                    .primary()
-                                                    .xsmall()
-                                                    .label("对比快照 A ↔ B")
-                                                    .loading(self.busy)
-                                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                                        this.compare_drift(a_id, Some(b_id), window, cx);
-                                                    })),
-                                            )
-                                        }),
-                                )
-                            }),
-                    )
-                    .children(self.snapshots.iter().map(|s| {
-                        let sid = s.id;
-                        let is_a = self.compare_baseline_id == Some(sid);
-                        let is_b = self.compare_target_id == Some(sid);
-                        div()
-                            .p(px(10.0))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
-                            .border_color(ThemeTokens::color(if is_a || is_b {
-                                tokens.primary
-                            } else {
-                                tokens.border_subtle
-                            }))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
+                        section_stack()
+                            .child(group_header(
+                                format!("去重快照时间线 ({})", self.snapshots.len()),
+                                None,
+                                (self.compare_baseline_id.is_some() || self.compare_target_id.is_some())
+                                    .then(|| {
+                                        let a = self.compare_baseline_id;
+                                        let b = self.compare_target_id;
+                                        let ready = a.is_some() && b.is_some() && a != b;
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.0))
-                                            .child(pill_badge(format!("#{sid}"), tokens.primary, tokens.primary_soft))
+                                            .gap(px(SPACE_SM))
                                             .child(
                                                 div()
                                                     .text_size(px(FONT_SM))
-                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                    .text_color(ThemeTokens::color(tokens.text))
+                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
                                                     .child(format!(
-                                                        "{} · {} 张表 {}",
-                                                        s.schema_name,
-                                                        s.table_count,
-                                                        s.label.as_deref().unwrap_or("")
+                                                        "基线 A: {} · 目标 B: {}",
+                                                        a.map(|id| format!("#{id}"))
+                                                            .unwrap_or_else(|| "未选".into()),
+                                                        b.map(|id| format!("#{id}"))
+                                                            .unwrap_or_else(|| "未选".into()),
+                                                    )),
+                                            )
+                                            .when(ready, |d2| {
+                                                let a_id = a.unwrap();
+                                                let b_id = b.unwrap();
+                                                d2.child(
+                                                    Button::new("snap-compare-ab")
+                                                        .primary()
+                                                        .xsmall()
+                                                        .label("对比快照 A ↔ B")
+                                                        .loading(self.busy)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.compare_drift(
+                                                                    a_id,
+                                                                    Some(b_id),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                            })
+                                            .into_any_element()
+                                    }),
+                                &tokens,
+                            ))
+                            .children(self.snapshots.iter().map(|s| {
+                                let sid = s.id;
+                                let is_a = self.compare_baseline_id == Some(sid);
+                                let is_b = self.compare_target_id == Some(sid);
+                                list_row(("snap-row", sid as usize), is_a || is_b, &tokens)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(SPACE_2XS))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(SPACE_SM))
+                                                    .child(soft_pill(
+                                                        format!("#{sid}"),
+                                                        tokens.primary,
+                                                        &tokens,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(FONT_MD))
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::MEDIUM,
+                                                            )
+                                                            .text_color(ThemeTokens::color(
+                                                                tokens.text,
+                                                            ))
+                                                            .child(format!(
+                                                                "{} · {} 张表 {}",
+                                                                s.schema_name,
+                                                                s.table_count,
+                                                                s.label.as_deref().unwrap_or("")
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_SM))
+                                                    .text_color(ThemeTokens::color(
+                                                        tokens.text_secondary,
+                                                    ))
+                                                    .child(format!(
+                                                        "首次捕获: {} · 最近观测: {} · SHA256: {}",
+                                                        s.captured_at,
+                                                        s.last_seen_at,
+                                                        &s.checksum_sha256
+                                                            [..s.checksum_sha256.len().min(12)]
                                                     )),
                                             ),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(FONT_XS))
-                                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child(format!(
-                                                "首次捕获: {} · 最近观测: {} · SHA256: {}",
-                                                s.captured_at,
-                                                s.last_seen_at,
-                                                &s.checksum_sha256[..s.checksum_sha256.len().min(12)]
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(
-                                        Button::new(("snap-set-a", sid as usize))
-                                            .xsmall()
-                                            .label("基线 A")
-                                            .when(is_a, |b| b.primary())
-                                            .when(!is_a, |b| b.ghost())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.compare_baseline_id = if is_a { None } else { Some(sid) };
-                                                cx.notify();
-                                            })),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_XS))
+                                            .flex_shrink_0()
+                                            .child(
+                                                Button::new(("snap-set-a", sid as usize))
+                                                    .xsmall()
+                                                    .label("基线 A")
+                                                    .when(is_a, |b| b.secondary())
+                                                    .when(!is_a, |b| b.ghost())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.compare_baseline_id =
+                                                            if is_a { None } else { Some(sid) };
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new(("snap-set-b", sid as usize))
+                                                    .xsmall()
+                                                    .label("目标 B")
+                                                    .when(is_b, |b| b.secondary())
+                                                    .when(!is_b, |b| b.ghost())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.compare_target_id =
+                                                            if is_b { None } else { Some(sid) };
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new(("snap-drift", sid as usize))
+                                                    .secondary()
+                                                    .xsmall()
+                                                    .label("与当前漂移")
+                                                    .loading(self.busy)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.compare_drift(
+                                                                sid, None, window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new(("snap-del", sid as usize))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Trash)
+                                                    .tooltip("删除此历史快照")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            if let Err(e) = delete_schema_snapshot(
+                                                                &this.services.store,
+                                                                sid,
+                                                            ) {
+                                                                this.status_msg =
+                                                                    Some((false, e.message));
+                                                            } else {
+                                                                if this.compare_baseline_id
+                                                                    == Some(sid)
+                                                                {
+                                                                    this.compare_baseline_id = None;
+                                                                }
+                                                                if this.compare_target_id
+                                                                    == Some(sid)
+                                                                {
+                                                                    this.compare_target_id = None;
+                                                                }
+                                                                this.status_msg = Some((
+                                                                    true,
+                                                                    format!(
+                                                                        "已删除历史快照 #{sid}"
+                                                                    ),
+                                                                ));
+                                                            }
+                                                            this.reload(cx);
+                                                        },
+                                                    )),
+                                            ),
                                     )
-                                    .child(
-                                        Button::new(("snap-set-b", sid as usize))
-                                            .xsmall()
-                                            .label("目标 B")
-                                            .when(is_b, |b| b.primary())
-                                            .when(!is_b, |b| b.ghost())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.compare_target_id = if is_b { None } else { Some(sid) };
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(("snap-drift", sid as usize))
-                                            .secondary()
-                                            .xsmall()
-                                            .label("与当前漂移")
-                                            .loading(self.busy)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.compare_drift(sid, None, window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(("snap-del", sid as usize))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::Trash)
-                                            .tooltip("删除此历史快照")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Err(e) = delete_schema_snapshot(&this.services.store, sid) {
-                                                    this.status_msg = Some((false, e.message));
-                                                } else {
-                                                    if this.compare_baseline_id == Some(sid) {
-                                                        this.compare_baseline_id = None;
-                                                    }
-                                                    if this.compare_target_id == Some(sid) {
-                                                        this.compare_target_id = None;
-                                                    }
-                                                    this.status_msg = Some((true, format!("已删除历史快照 #{sid}")));
-                                                }
-                                                this.reload(cx);
-                                            })),
-                                    ),
-                            )
-                    })),
+                            })),
+                    ),
             )
     }
 }
@@ -1306,40 +1263,33 @@ impl Render for DataDiffPanelView {
         div()
             .id("dd-scroll")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
+                full_width_content()
                     .child(
-                        div()
-                            .p(px(12.0))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
+                        section_stack()
+                            .child(group_header("主键哈希数据对比配置", None, None, &tokens))
                             .child(src_picker)
                             .child(dst_picker)
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
                                     .child(div().w(px(120.0)).child(Input::new(&self.src_schema).xsmall()))
-                                    .child(div().flex_1().child(Input::new(&self.src_table).xsmall()))
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.src_table).xsmall()))
                                     .child(div().w(px(120.0)).child(Input::new(&self.dst_schema).xsmall()))
-                                    .child(div().flex_1().child(Input::new(&self.dst_table).xsmall())),
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.dst_table).xsmall())),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(SPACE_MD))
+                                    .flex_wrap()
                                     .child(
                                         Button::new("dd-inc-del")
                                             .ghost()
@@ -1369,15 +1319,7 @@ impl Render for DataDiffPanelView {
                             ),
                     )
                     .when_some(self.error.clone(), |d, e| {
-                        d.child(
-                            div()
-                                .p(px(8.0))
-                                .rounded(ThemeTokens::radius_sm())
-                                .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
-                                .text_size(px(FONT_SM))
-                                .text_color(ThemeTokens::color(tokens.danger))
-                                .child(e),
-                        )
+                        d.child(inline_feedback_banner(false, e, &tokens))
                     })
                     .when_some(self.result.clone(), |d, res| {
                         let script = res.sync_script.clone();
@@ -1411,7 +1353,7 @@ impl Render for DataDiffPanelView {
                             Button::new(("dd-flt", ix))
                                 .xsmall()
                                 .label(lbl)
-                                .when(active, |b| b.primary())
+                                .when(active, |b| b.secondary())
                                 .when(!active, |b| b.ghost())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.kind_filter = f_val;
@@ -1425,18 +1367,17 @@ impl Render for DataDiffPanelView {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(8.0))
+                                .gap(px(SPACE_MD))
                                 .flex_wrap()
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.0))
+                                        .gap(px(SPACE_XS))
                                         .children(filter_pills)
-                                        .child(pill_badge(
+                                        .child(neutral_pill(
                                             format!("一致 {}", res.identical_count),
-                                            tokens.text_secondary,
-                                            tokens.surface_subtle,
+                                            &tokens,
                                         )),
                                 )
                                 .when(!script.trim().is_empty(), |d2| {
@@ -1460,84 +1401,56 @@ impl Render for DataDiffPanelView {
                                 }),
                         )
                         .when(res.truncated, |d2| {
-                            d2.child(
-                                div()
-                                    .p(px(10.0))
-                                    .rounded(ThemeTokens::radius_sm())
-                                    .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
-                                    .border_1()
-                                    .border_color(ThemeTokens::color_alpha(tokens.warning, 0.45))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        Icon::new(IconName::TriangleAlert)
-                                            .size(px(15.0))
-                                            .text_color(ThemeTokens::color(tokens.warning)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_SM))
-                                            .text_color(ThemeTokens::color(tokens.warning))
-                                            .child(format!(
-                                                "差异结果已截断 (truncated=true)：仅展示前 {} 条明细与同步语句，上方汇总计数仍为全量统计。",
-                                                res.changes.len()
-                                            )),
-                                    ),
-                            )
+                            d2.child(callout_row(
+                                IconName::TriangleAlert,
+                                tokens.warning,
+                                format!(
+                                    "差异结果已截断 (truncated=true)：仅展示前 {} 条明细与同步语句，上方汇总计数仍为全量统计。",
+                                    res.changes.len()
+                                ),
+                            ))
                         })
                         .when(!res.warnings.is_empty(), |d2| {
                             d2.child(
-                                div()
-                                    .p(px(8.0))
-                                    .rounded(ThemeTokens::radius_sm())
-                                    .bg(ThemeTokens::color_alpha(tokens.warning, 0.10))
-                                    .border_1()
-                                    .border_color(ThemeTokens::color_alpha(tokens.warning, 0.30))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.0))
+                                callout_box(tokens.warning)
+                                    .gap(px(SPACE_XS))
                                     .children(res.warnings.iter().map(|w| {
                                         div()
-                                            .text_size(px(FONT_XS))
+                                            .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(tokens.warning))
                                             .child(format!("• {w}"))
                                     })),
                             )
                         })
                         .when(!res.skipped_columns.is_empty(), |d2| {
-                            d2.child(
-                                div()
-                                    .p(px(8.0))
-                                    .rounded(ThemeTokens::radius_sm())
-                                    .bg(ThemeTokens::color_alpha(tokens.warning, 0.12))
-                                    .text_size(px(FONT_XS))
-                                    .text_color(ThemeTokens::color(tokens.warning))
-                                    .child(format!("已跳过二进制/LOB 列：{}", res.skipped_columns.join(", "))),
-                            )
+                            d2.child(callout_row(
+                                IconName::Info,
+                                tokens.warning,
+                                format!("已跳过二进制/LOB 列：{}", res.skipped_columns.join(", ")),
+                            ))
                         })
                         .child(
                             // Row-by-row diff table
                             div()
-                                .rounded(ThemeTokens::radius_md())
+                                .rounded(ThemeTokens::radius_lg())
                                 .border_1()
-                                .border_color(ThemeTokens::color(tokens.border))
+                                .border_color(ThemeTokens::color(tokens.border_subtle))
                                 .bg(ThemeTokens::color(tokens.surface))
                                 .overflow_hidden()
                                 .flex()
                                 .flex_col()
                                 .child(
                                     div()
-                                        .h(px(28.0))
-                                        .px(px(10.0))
+                                        .h(px(ROW_MENU))
+                                        .px(px(SPACE_LG))
                                         .bg(ThemeTokens::color(tokens.surface_subtle))
                                         .border_b_1()
                                         .border_color(ThemeTokens::color(tokens.border))
                                         .flex()
                                         .items_center()
-                                        .gap(px(10.0))
-                                        .text_size(px(FONT_XS))
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .gap(px(SPACE_LG))
+                                        .text_size(px(FONT_SM))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
                                         .child(div().w(px(96.0)).flex_shrink_0().child("差异状态"))
                                         .child(
@@ -1551,7 +1464,7 @@ impl Render for DataDiffPanelView {
                                 )
                                 .child(if shown_changes.is_empty() {
                                     div()
-                                        .p(px(14.0))
+                                        .p(px(SPACE_XL))
                                         .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_muted))
                                         .child("当前筛选条件下无差异行")
@@ -1590,28 +1503,29 @@ impl Render for DataDiffPanelView {
                                                     };
 
                                                     div()
-                                                        .px(px(10.0))
-                                                        .py(px(6.0))
+                                                        .px(px(SPACE_LG))
+                                                        .py(px(SPACE_SM))
                                                         .border_b_1()
                                                         .border_color(ThemeTokens::color(tokens.border_subtle))
+                                                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_hover)))
                                                         .flex()
                                                         .items_start()
-                                                        .gap(px(10.0))
+                                                        .gap(px(SPACE_LG))
                                                         .child(
                                                             div()
                                                                 .w(px(96.0))
                                                                 .flex_shrink_0()
-                                                                .child(pill_badge(
+                                                                .child(soft_pill(
                                                                     badge_txt,
                                                                     badge_color,
-                                                                    tokens.surface_subtle,
+                                                                    &tokens,
                                                                 )),
                                                         )
                                                         .child(
                                                             div()
                                                                 .w(px(180.0))
                                                                 .flex_shrink_0()
-                                                                .text_size(px(FONT_XS))
+                                                                .text_size(px(FONT_SM))
                                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                                 .text_color(ThemeTokens::color(tokens.text))
                                                                 .truncate()
@@ -1623,7 +1537,7 @@ impl Render for DataDiffPanelView {
                                                                 .min_w_0()
                                                                 .flex()
                                                                 .flex_wrap()
-                                                                .gap(px(6.0))
+                                                                .gap(px(SPACE_SM))
                                                                 .children(display_cols.into_iter().map(|col| {
                                                                     let is_changed = changed_set.contains(&col.to_ascii_lowercase());
                                                                     let src_v = ch
@@ -1644,19 +1558,13 @@ impl Render for DataDiffPanelView {
                                                                         (None, None) => format!("{col}: NULL"),
                                                                     };
                                                                     div()
-                                                                        .px(px(6.0))
-                                                                        .py(px(2.0))
+                                                                        .px(px(SPACE_SM))
+                                                                        .py(px(SPACE_2XS))
                                                                         .rounded(ThemeTokens::radius_xs())
                                                                         .bg(if is_changed {
-                                                                            ThemeTokens::color_alpha(tokens.warning, 0.16)
+                                                                            ThemeTokens::color_alpha(tokens.warning, 0.14)
                                                                         } else {
-                                                                            ThemeTokens::color(tokens.surface_subtle)
-                                                                        })
-                                                                        .border_1()
-                                                                        .border_color(if is_changed {
-                                                                            ThemeTokens::color_alpha(tokens.warning, 0.45)
-                                                                        } else {
-                                                                            ThemeTokens::color(tokens.border_subtle)
+                                                                            ThemeTokens::color(tokens.surface_inset)
                                                                         })
                                                                         .text_size(px(FONT_XS))
                                                                         .text_color(ThemeTokens::color(if is_changed {
@@ -1674,7 +1582,7 @@ impl Render for DataDiffPanelView {
                                 .when(total_filtered > self.visible_limit, |d2| {
                                     d2.child(
                                         div()
-                                            .p(px(6.0))
+                                            .p(px(SPACE_SM))
                                             .border_t_1()
                                             .border_color(ThemeTokens::color(tokens.border_subtle))
                                             .flex()
@@ -1854,18 +1762,16 @@ impl Render for SchemaExportPanelView {
         div()
             .id("se-scroll")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
+                centered_content()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(SPACE_MD))
                             .child(div().w(px(180.0)).child(Input::new(&self.schema_input).xsmall()))
                             .child(
                                 Button::new("se-load-cands")
@@ -1919,27 +1825,22 @@ impl Render for SchemaExportPanelView {
                         let sel_count = self.selected.len();
 
                         d.child(
-                            div()
-                                .p(px(10.0))
-                                .rounded(ThemeTokens::radius_md())
-                                .bg(ThemeTokens::color(tokens.surface_subtle))
-                                .border_1()
-                                .border_color(ThemeTokens::color(tokens.border_subtle))
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.0))
+                            subtle_card(&tokens)
+                                .p(px(SPACE_LG))
+                                .gap(px(SPACE_MD))
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .gap(px(8.0))
+                                        .gap(px(SPACE_MD))
                                         .flex_wrap()
                                         .child(
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(6.0))
+                                                .gap(px(SPACE_SM))
+                                                .flex_wrap()
                                                 .child(div().w(px(180.0)).child(Input::new(&self.search_input).xsmall().cleanable(true)))
                                                 .child(
                                                     Button::new("se-ty-all")
@@ -1970,10 +1871,10 @@ impl Render for SchemaExportPanelView {
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(4.0))
+                                                .gap(px(SPACE_XS))
                                                 .child(
                                                     div()
-                                                        .text_size(px(FONT_XS))
+                                                        .text_size(px(FONT_SM))
                                                         .text_color(ThemeTokens::color(tokens.text_secondary))
                                                         .child(format!("已选 {sel_count} / 匹配 {filtered_count}")),
                                                 )
@@ -2006,7 +1907,7 @@ impl Render for SchemaExportPanelView {
                                         .id("se-candidates-scroll")
                                         .max_h(px(180.0))
                                         .overflow_y_scrollbar()
-                                        .child(div().flex().flex_wrap().gap(px(4.0)).children(
+                                        .child(div().flex().flex_wrap().gap(px(SPACE_XS)).children(
                                             filtered.into_iter().enumerate().map(|(i, (name, ty))| {
                                                 let nm = name.clone();
                                                 let sel = self.selected.contains(&name);
@@ -2027,16 +1928,7 @@ impl Render for SchemaExportPanelView {
                         )
                     })
                     .when_some(self.status_msg.clone(), |d, (ok, msg)| {
-                        let c = if ok { tokens.success } else { tokens.danger };
-                        d.child(
-                            div()
-                                .p(px(8.0))
-                                .rounded(ThemeTokens::radius_sm())
-                                .bg(ThemeTokens::color_alpha(c, 0.12))
-                                .text_size(px(FONT_SM))
-                                .text_color(ThemeTokens::color(c))
-                                .child(msg),
-                        )
+                        d.child(inline_feedback_banner(ok, msg, &tokens))
                     })
                     .when_some(self.result.clone(), |d, res| {
                         let script = res.script.clone();
@@ -2046,7 +1938,7 @@ impl Render for SchemaExportPanelView {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(SPACE_SM))
                                 .child(
                                     Button::new("se-open-sql")
                                         .secondary()
@@ -2418,29 +2310,38 @@ impl Render for ScheduledExportsPanelView {
         div()
             .id("sq-scroll")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
+                centered_content()
                     .child(
-                        div()
-                            .p(px(12.0))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
+                        section_stack()
+                            .child(group_header(
+                                if self.editing_task_id.is_some() {
+                                    "编辑定时查询导出"
+                                } else {
+                                    "新建定时查询导出"
+                                },
+                                None,
+                                self.editing_task_id.map(|_| {
+                                    Button::new("sq-cancel-edit")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("取消编辑")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.reset_form(window, cx);
+                                        }))
+                                        .into_any_element()
+                                }),
+                                &tokens,
+                            ))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
-                                    .child(div().flex_1().child(Input::new(&self.name_input).xsmall()))
+                                    .gap(px(SPACE_MD))
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.name_input).xsmall()))
                                     .child(div().w(px(130.0)).child(Input::new(&self.cron_input).xsmall()))
                                     .child(div().w(px(140.0)).child(Input::new(&self.tz_input).xsmall()))
                                     .child(
@@ -2458,14 +2359,9 @@ impl Render for ScheduledExportsPanelView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(SPACE_XS))
                                     .flex_wrap()
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_XS))
-                                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child("常用时区："),
-                                    )
+                                    .child(field_label("常用时区：", &tokens))
                                     .children(
                                         ["Asia/Shanghai", "UTC", "Asia/Tokyo", "America/New_York", "Europe/London"]
                                             .into_iter()
@@ -2490,7 +2386,7 @@ impl Render for ScheduledExportsPanelView {
                             .when(!self.cron_preview.is_empty(), |d| {
                                 d.child(
                                     div()
-                                        .text_size(px(FONT_XS))
+                                        .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
                                         .child(format!("最近触发：{}", self.cron_preview.join("  |  "))),
                                 )
@@ -2500,7 +2396,9 @@ impl Render for ScheduledExportsPanelView {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .child(div().flex().gap(px(4.0)).children(fmts.into_iter().enumerate().map(
+                                    .gap(px(SPACE_MD))
+                                    .flex_wrap()
+                                    .child(div().flex().gap(px(SPACE_XS)).children(fmts.into_iter().enumerate().map(
                                         |(i, f)| {
                                             let active = self.format == f;
                                             Button::new(("sq-fmt", i))
@@ -2515,255 +2413,232 @@ impl Render for ScheduledExportsPanelView {
                                         },
                                     )))
                                     .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .when(self.editing_task_id.is_some(), |d| {
-                                                d.child(
-                                                    Button::new("sq-cancel-edit")
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .label("取消编辑")
-                                                        .on_click(cx.listener(|this, _, window, cx| {
-                                                            this.reset_form(window, cx);
-                                                        })),
-                                                )
+                                        Button::new("sq-create")
+                                            .primary()
+                                            .small()
+                                            .icon(if self.editing_task_id.is_some() {
+                                                IconName::Save
+                                            } else {
+                                                IconName::Plus
                                             })
-                                            .child(
-                                                Button::new("sq-create")
-                                                    .primary()
-                                                    .xsmall()
-                                                    .icon(if self.editing_task_id.is_some() {
-                                                        IconName::Save
-                                                    } else {
-                                                        IconName::Plus
-                                                    })
-                                                    .label(if self.editing_task_id.is_some() {
-                                                        "更新定时导出"
-                                                    } else {
-                                                        "创建定时导出"
-                                                    })
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.save_task(window, cx);
-                                                    })),
-                                            ),
+                                            .label(if self.editing_task_id.is_some() {
+                                                "更新定时导出"
+                                            } else {
+                                                "创建定时导出"
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.save_task(window, cx);
+                                            })),
                                     ),
                             )
                             .child(div().h(px(90.0)).child(Editor::new(&self.sql_editor).h_full().bordered(true))),
                     )
                     .when_some(self.status_msg.clone(), |d, (ok, msg)| {
-                        let c = if ok { tokens.success } else { tokens.danger };
-                        d.child(
-                            div()
-                                .p(px(8.0))
-                                .rounded(ThemeTokens::radius_sm())
-                                .bg(ThemeTokens::color_alpha(c, 0.12))
-                                .text_size(px(FONT_SM))
-                                .text_color(ThemeTokens::color(c))
-                                .child(msg),
-                        )
+                        d.child(inline_feedback_banner(ok, msg, &tokens))
                     })
-                    .children(self.tasks.iter().map(|t| {
-                        let tid = t.id;
-                        let task_run = t.clone();
-                        let task_edit = t.clone();
-                        let task_toggle = t.clone();
-                        let enabled = t.enabled;
-                        div()
-                            .p(px(10.0))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
+                    .child(
+                        section_stack()
+                            .child(group_header(
+                                format!("定时导出任务 ({})", self.tasks.len()),
+                                None,
+                                None,
+                                &tokens,
+                            ))
+                            .children(self.tasks.iter().map(|t| {
+                                let tid = t.id;
+                                let task_run = t.clone();
+                                let task_edit = t.clone();
+                                let task_toggle = t.clone();
+                                let enabled = t.enabled;
+                                flat_row(&tokens)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(SPACE_2XS))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(SPACE_SM))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(FONT_MD))
+                                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                            .text_color(ThemeTokens::color(tokens.text))
+                                                            .child(t.name.clone()),
+                                                    )
+                                                    .child(if enabled {
+                                                        soft_pill("已启用", tokens.success, &tokens)
+                                                    } else {
+                                                        neutral_pill("已停用", &tokens)
+                                                    })
+                                                    .child(soft_pill(
+                                                        t.export_format.to_uppercase(),
+                                                        tokens.primary,
+                                                        &tokens,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_SM))
+                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                    .child(format!(
+                                                        "Cron: {} ({}) · 上次: {}",
+                                                        t.cron,
+                                                        t.schedule_zone,
+                                                        t.last_status.as_deref().unwrap_or("未运行")
+                                                    )),
+                                            ),
+                                    )
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.0))
+                                            .gap(px(SPACE_XS))
+                                            .flex_shrink_0()
                                             .child(
-                                                div()
-                                                    .text_size(px(FONT_SM))
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .text_color(ThemeTokens::color(tokens.text))
-                                                    .child(t.name.clone()),
-                                            )
-                                            .child(pill_badge(
-                                                if enabled { "已启用" } else { "已停用" },
-                                                if enabled { tokens.success } else { tokens.text_muted },
-                                                tokens.surface,
-                                            ))
-                                            .child(pill_badge(t.export_format.to_uppercase(), tokens.primary, tokens.primary_soft)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_XS))
-                                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child(format!(
-                                                "Cron: {} ({}) · 上次: {}",
-                                                t.cron,
-                                                t.schedule_zone,
-                                                t.last_status.as_deref().unwrap_or("未运行")
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(
-                                        Button::new(("sq-toggle", tid as usize))
-                                            .ghost()
-                                            .xsmall()
-                                            .label(if enabled { "停用" } else { "启用" })
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.toggle_task_enabled(task_toggle.clone(), window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(("sq-edit", tid as usize))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::Pencil)
-                                            .label("编辑")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.begin_edit_task(&task_edit, window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(("sq-run", tid as usize))
-                                            .secondary()
-                                            .xsmall()
-                                            .icon(IconName::Play)
-                                            .label("立即执行")
-                                            .loading(self.busy)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.run_now(task_run.clone(), window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(("sq-del", tid as usize))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::Trash)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let _ = delete_scheduled_query(&this.services.store, tid);
-                                                this.reload(cx);
-                                            })),
-                                    ),
-                            )
-                    }))
-                    .when(!self.runs.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .text_size(px(FONT_SM))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(ThemeTokens::color(tokens.text))
-                                .child(format!("最近导出记录 ({}，单任务自动保留最近 30 份)", self.runs.len())),
-                        )
-                        .children(self.runs.iter().take(15).map(|r| {
-                            let fp = r.file_path.clone().unwrap_or_default();
-                            let has_file = !fp.is_empty();
-                            let fp_copy = fp.clone();
-                            let fp_open = fp.clone();
-                            let fp_save = fp.clone();
-                            let fname_save = r
-                                .file_name
-                                .clone()
-                                .unwrap_or_else(|| "scheduled-export.dat".into());
-                            div()
-                                .p(px(8.0))
-                                .rounded(ThemeTokens::radius_sm())
-                                .bg(ThemeTokens::color(tokens.surface_subtle))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .truncate()
-                                        .text_size(px(FONT_XS))
-                                        .text_color(ThemeTokens::color(tokens.text))
-                                        .child(format!(
-                                            "{} · {} · {} B · {}",
-                                            r.task_name,
-                                            r.status,
-                                            r.file_size.unwrap_or(0),
-                                            fp
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .flex_shrink_0()
-                                        .when(has_file, |d2| {
-                                            d2.child(
-                                                Button::new(("sqr-open", r.id as usize))
-                                                    .secondary()
-                                                    .xsmall()
-                                                    .icon(IconName::ExternalLink)
-                                                    .label("打开文件")
-                                                    .on_click(move |_, _, cx| {
-                                                        cx.open_with_system(&PathBuf::from(&fp_open));
-                                                    }),
-                                            )
-                                            .child(
-                                                Button::new(("sqr-save", r.id as usize))
+                                                Button::new(("sq-toggle", tid as usize))
                                                     .ghost()
                                                     .xsmall()
-                                                    .icon(IconName::Download)
-                                                    .label("下载另存")
-                                                    .on_click(cx.listener(move |_this, _, window, cx| {
-                                                        let src = PathBuf::from(&fp_save);
-                                                        let default_dir = std::env::var("HOME")
-                                                            .map(|h| PathBuf::from(h).join("Downloads"))
-                                                            .unwrap_or_else(|_| std::env::temp_dir());
-                                                        let rx = cx.prompt_for_new_path(&default_dir, Some(&fname_save));
-                                                        let weak = cx.entity().downgrade();
-                                                        cx.spawn_in(window, async move |_, cx| {
-                                                            let Ok(Ok(Some(dst))) = rx.await else {
-                                                                return;
-                                                            };
-                                                            let res = run_on_tokio(async move {
-                                                                tokio::fs::copy(&src, &dst).await.map(|_| dst)
-                                                            })
-                                                            .await;
-                                                            update_weak(&weak, cx, |this, _, cx| {
-                                                                match res {
-                                                                    Ok(p) => this.status_msg = Some((true, format!("已下载保存至 {}", p.display()))),
-                                                                    Err(e) => this.status_msg = Some((false, format!("保存失败：{e}"))),
-                                                                }
-                                                                cx.notify();
-                                                            });
-                                                        })
-                                                        .detach();
+                                                    .label(if enabled { "停用" } else { "启用" })
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.toggle_task_enabled(task_toggle.clone(), window, cx);
                                                     })),
                                             )
-                                        })
+                                            .child(
+                                                Button::new(("sq-edit", tid as usize))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Pencil)
+                                                    .label("编辑")
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.begin_edit_task(&task_edit, window, cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new(("sq-run", tid as usize))
+                                                    .secondary()
+                                                    .xsmall()
+                                                    .icon(IconName::Play)
+                                                    .label("立即执行")
+                                                    .loading(self.busy)
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.run_now(task_run.clone(), window, cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new(("sq-del", tid as usize))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Trash)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let _ = delete_scheduled_query(&this.services.store, tid);
+                                                        this.reload(cx);
+                                                    })),
+                                            ),
+                                    )
+                            })),
+                    )
+                    .when(!self.runs.is_empty(), |d| {
+                        d.child(
+                            section_stack()
+                                .child(group_header(
+                                    format!("最近导出记录 ({}，单任务自动保留最近 30 份)", self.runs.len()),
+                                    None,
+                                    None,
+                                    &tokens,
+                                ))
+                                .children(self.runs.iter().take(15).map(|r| {
+                                    let fp = r.file_path.clone().unwrap_or_default();
+                                    let has_file = !fp.is_empty();
+                                    let fp_copy = fp.clone();
+                                    let fp_open = fp.clone();
+                                    let fp_save = fp.clone();
+                                    let fname_save = r
+                                        .file_name
+                                        .clone()
+                                        .unwrap_or_else(|| "scheduled-export.dat".into());
+                                    flat_row(&tokens)
                                         .child(
-                                            Button::new(("sqr-cp", r.id as usize))
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(IconName::Copy)
-                                                .on_click(move |_, _, cx| {
-                                                    cx.write_to_clipboard(ClipboardItem::new_string(fp_copy.clone()));
-                                                }),
-                                        ),
-                                )
-                        }))
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .truncate()
+                                                .text_size(px(FONT_SM))
+                                                .text_color(ThemeTokens::color(tokens.text))
+                                                .child(format!(
+                                                    "{} · {} · {} B · {}",
+                                                    r.task_name,
+                                                    r.status,
+                                                    r.file_size.unwrap_or(0),
+                                                    fp
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(SPACE_XS))
+                                                .flex_shrink_0()
+                                                .when(has_file, |d2| {
+                                                    d2.child(
+                                                        Button::new(("sqr-open", r.id as usize))
+                                                            .secondary()
+                                                            .xsmall()
+                                                            .icon(IconName::ExternalLink)
+                                                            .label("打开文件")
+                                                            .on_click(move |_, _, cx| {
+                                                                cx.open_with_system(&PathBuf::from(&fp_open));
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new(("sqr-save", r.id as usize))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(IconName::Download)
+                                                            .label("下载另存")
+                                                            .on_click(cx.listener(move |_this, _, window, cx| {
+                                                                let src = PathBuf::from(&fp_save);
+                                                                let default_dir = std::env::var("HOME")
+                                                                    .map(|h| PathBuf::from(h).join("Downloads"))
+                                                                    .unwrap_or_else(|_| std::env::temp_dir());
+                                                                let rx = cx.prompt_for_new_path(&default_dir, Some(&fname_save));
+                                                                let weak = cx.entity().downgrade();
+                                                                cx.spawn_in(window, async move |_, cx| {
+                                                                    let Ok(Ok(Some(dst))) = rx.await else {
+                                                                        return;
+                                                                    };
+                                                                    let res = run_on_tokio(async move {
+                                                                        tokio::fs::copy(&src, &dst).await.map(|_| dst)
+                                                                    })
+                                                                    .await;
+                                                                    update_weak(&weak, cx, |this, _, cx| {
+                                                                        match res {
+                                                                            Ok(p) => this.status_msg = Some((true, format!("已下载保存至 {}", p.display()))),
+                                                                            Err(e) => this.status_msg = Some((false, format!("保存失败：{e}"))),
+                                                                        }
+                                                                        cx.notify();
+                                                                    });
+                                                                })
+                                                                .detach();
+                                                            })),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new(("sqr-cp", r.id as usize))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::Copy)
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.write_to_clipboard(ClipboardItem::new_string(fp_copy.clone()));
+                                                        }),
+                                                ),
+                                        )
+                                })),
+                        )
                     }),
             )
     }
@@ -3314,29 +3189,20 @@ impl Render for DataTransferPanelView {
         div()
             .id("dt-scroll")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
+                centered_content()
                     .child(
-                        div()
-                            .p(px(12.0))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
+                        section_stack()
+                            .child(group_header("跨连接数据传输配置", None, None, &tokens))
                             .child(src_picker)
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(SPACE_SM))
                                     .child(
                                         Button::new("dt-mode-tbl")
                                             .xsmall()
@@ -3365,7 +3231,7 @@ impl Render for DataTransferPanelView {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .gap(px(SPACE_SM))
                                         .child(div().w(px(120.0)).child(Input::new(&self.src_schema).xsmall()))
                                         .child(
                                             Button::new("dt-src-sc-pick")
@@ -3394,7 +3260,7 @@ impl Render for DataTransferPanelView {
                                                     menu
                                                 }),
                                         )
-                                        .child(div().flex_1().child(Input::new(&self.src_table).xsmall()))
+                                        .child(div().flex_1().min_w_0().child(Input::new(&self.src_table).xsmall()))
                                         .child(
                                             Button::new("dt-src-tbl-pick")
                                                 .secondary()
@@ -3429,7 +3295,7 @@ impl Render for DataTransferPanelView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(SPACE_SM))
                                     .flex_wrap()
                                     .child(div().w(px(120.0)).child(Input::new(&self.dst_schema).xsmall()))
                                     .child(
@@ -3536,35 +3402,29 @@ impl Render for DataTransferPanelView {
                             .is_some_and(|r| r.id == prep.execution.id);
                         let path_copy = prep.file_path.clone();
                         d.child(
-                            div()
-                                .p(px(10.0))
-                                .rounded(ThemeTokens::radius_md())
-                                .bg(ThemeTokens::color(tokens.surface_subtle))
-                                .border_1()
-                                .border_color(ThemeTokens::color_alpha(tokens.primary, 0.40))
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
+                            subtle_card(&tokens)
+                                .p(px(SPACE_LG))
+                                .gap(px(SPACE_SM))
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .gap(px(8.0))
+                                        .gap(px(SPACE_MD))
                                         .flex_wrap()
                                         .child(
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(6.0))
-                                                .child(pill_badge(
+                                                .gap(px(SPACE_SM))
+                                                .child(soft_pill(
                                                     format!("任务 #{}", prep.execution.id),
                                                     tokens.primary,
-                                                    tokens.primary_soft,
+                                                    &tokens,
                                                 ))
                                                 .child(
                                                     div()
-                                                        .text_size(px(FONT_SM))
+                                                        .text_size(px(FONT_MD))
                                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                         .text_color(ThemeTokens::color(tokens.text))
                                                         .child(format!(
@@ -3579,7 +3439,7 @@ impl Render for DataTransferPanelView {
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(6.0))
+                                                .gap(px(SPACE_SM))
                                                 .child(
                                                     Button::new("dt-copy-script-path")
                                                         .ghost()
@@ -3616,14 +3476,14 @@ impl Render for DataTransferPanelView {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(FONT_XS))
+                                        .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
                                         .truncate()
                                         .child(format!("脚本文件：{}", prep.file_path)),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(FONT_XS))
+                                        .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
                                         .child(format!(
                                             "匹配列：{} · 跳过列：{}",
@@ -3639,26 +3499,21 @@ impl Render for DataTransferPanelView {
                     })
                     .when_some(self.execution_result.clone(), |d, rec| {
                         let ok = rec.status == "SUCCESS";
-                        let color = if ok { tokens.success } else { tokens.warning };
-                        d.child(
-                            div()
-                                .p(px(10.0))
-                                .rounded(ThemeTokens::radius_md())
-                                .bg(ThemeTokens::color_alpha(color, 0.12))
-                                .text_size(px(FONT_SM))
-                                .text_color(ThemeTokens::color(color))
-                                .child(format!(
-                                    "后台传输任务 #{} 结束（{}）：已执行 {} 条语句（{}）{}",
-                                    rec.id,
-                                    rec.status,
-                                    rec.statement_done,
-                                    rec.file_name,
-                                    rec.message
-                                        .as_deref()
-                                        .map(|e| format!(" · {e}"))
-                                        .unwrap_or_default()
-                                )),
-                        )
+                        d.child(inline_feedback_banner(
+                            ok,
+                            format!(
+                                "后台传输任务 #{} 结束（{}）：已执行 {} 条语句（{}）{}",
+                                rec.id,
+                                rec.status,
+                                rec.statement_done,
+                                rec.file_name,
+                                rec.message
+                                    .as_deref()
+                                    .map(|e| format!(" · {e}"))
+                                    .unwrap_or_default()
+                            ),
+                            &tokens,
+                        ))
                     })
                     .when_some(active_transfer, |d, op| {
                         let pct = op.progress_pct.unwrap_or(15) as f32;
@@ -3668,15 +3523,7 @@ impl Render for DataTransferPanelView {
                             .unwrap_or_else(|| "传输中".into());
                         let tid = op.task_id.clone();
                         d.child(
-                            div()
-                                .p(px(10.0))
-                                .rounded(ThemeTokens::radius_md())
-                                .bg(ThemeTokens::color(tokens.primary_soft))
-                                .border_1()
-                                .border_color(ThemeTokens::color_alpha(tokens.primary, 0.35))
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
+                            callout_box(tokens.primary)
                                 .child(
                                     div()
                                         .flex()
@@ -3706,7 +3553,7 @@ impl Render for DataTransferPanelView {
                                     div()
                                         .w_full()
                                         .h(px(6.0))
-                                        .rounded(px(3.0))
+                                        .rounded(ThemeTokens::radius_xs())
                                         .bg(ThemeTokens::color(tokens.border))
                                         .overflow_hidden()
                                         .child(
@@ -3719,36 +3566,24 @@ impl Render for DataTransferPanelView {
                         )
                     })
                     .when_some(self.error.clone(), |d, e| {
-                        d.child(
-                            div()
-                                .p(px(8.0))
-                                .rounded(ThemeTokens::radius_sm())
-                                .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
-                                .text_size(px(FONT_SM))
-                                .text_color(ThemeTokens::color(tokens.danger))
-                                .child(e),
-                        )
+                        d.child(inline_feedback_banner(false, e, &tokens))
                     })
                     .when_some(self.result.clone(), |d, r| {
-                        d.child(
-                            div()
-                                .p(px(10.0))
-                                .rounded(ThemeTokens::radius_md())
-                                .bg(ThemeTokens::color_alpha(tokens.success, 0.12))
-                                .text_size(px(FONT_SM))
-                                .text_color(ThemeTokens::color(tokens.success))
-                                .child(format!(
-                                    "传输完成：共写入 {} 行（耗时 {} ms）· 匹配列: {} · 跳过列: {}",
-                                    r.rows_transferred,
-                                    r.elapsed_ms,
-                                    r.matched_columns.join(", "),
-                                    if r.skipped_source_columns.is_empty() {
-                                        "无".into()
-                                    } else {
-                                        r.skipped_source_columns.join(", ")
-                                    }
-                                )),
-                        )
+                        d.child(inline_feedback_banner(
+                            true,
+                            format!(
+                                "传输完成：共写入 {} 行（耗时 {} ms）· 匹配列: {} · 跳过列: {}",
+                                r.rows_transferred,
+                                r.elapsed_ms,
+                                r.matched_columns.join(", "),
+                                if r.skipped_source_columns.is_empty() {
+                                    "无".into()
+                                } else {
+                                    r.skipped_source_columns.join(", ")
+                                }
+                            ),
+                            &tokens,
+                        ))
                     }),
             )
     }
@@ -3870,72 +3705,42 @@ impl Render for TableRelationsPanelView {
         div()
             .id("tr-scroll")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(FONT_MD))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(ThemeTokens::color(tokens.text))
-                                    .child(format!(
-                                        "智能 JOIN 表关系（扫描 {} 条历史 SQL）",
-                                        data.scanned_statements
-                                    )),
-                            )
-                            .child(
-                                Button::new("tr-refresh")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::RefreshCw)
-                                    .label("重新挖掘")
-                                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
-                            ),
-                    )
+                centered_content()
+                    .child(group_header(
+                        format!("智能 JOIN 表关系（扫描 {} 条历史 SQL）", data.scanned_statements),
+                        None,
+                        Some(
+                            Button::new("tr-refresh")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::RefreshCw)
+                                .label("重新挖掘")
+                                .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
+                                .into_any_element(),
+                        ),
+                        &tokens,
+                    ))
                     .when_some(self.status_msg.clone(), |d, (ok, msg)| {
-                        let c = if ok { tokens.success } else { tokens.danger };
-                        d.child(
-                            div()
-                                .p(px(8.0))
-                                .rounded(ThemeTokens::radius_sm())
-                                .bg(ThemeTokens::color_alpha(c, 0.12))
-                                .text_size(px(FONT_SM))
-                                .text_color(ThemeTokens::color(c))
-                                .child(msg),
-                        )
+                        d.child(inline_feedback_banner(ok, msg, &tokens))
                     })
                     .child(
-                        div()
-                            .p(px(10.0))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_SM))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(ThemeTokens::color(tokens.text))
-                                    .child("手动新增自定义表关系（立即生效于 SQL 智能 JOIN 补全）"),
-                            )
+                        section_stack()
+                            .child(group_header(
+                                "手动新增自定义表关系",
+                                Some("保存后立即生效于 SQL 智能 JOIN 补全".into()),
+                                None,
+                                &tokens,
+                            ))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
-                                    .child(div().flex_1().child(Input::new(&self.left_table_input).xsmall()))
+                                    .gap(px(SPACE_SM))
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.left_table_input).xsmall()))
                                     .child(div().w(px(120.0)).child(Input::new(&self.left_col_input).xsmall()))
                                     .child(
                                         div()
@@ -3943,7 +3748,7 @@ impl Render for TableRelationsPanelView {
                                             .text_color(ThemeTokens::color(tokens.text_muted))
                                             .child("="),
                                     )
-                                    .child(div().flex_1().child(Input::new(&self.right_table_input).xsmall()))
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.right_table_input).xsmall()))
                                     .child(div().w(px(120.0)).child(Input::new(&self.right_col_input).xsmall()))
                                     .child(
                                         Button::new("tr-add-custom")
@@ -3958,123 +3763,122 @@ impl Render for TableRelationsPanelView {
                             ),
                     )
                     .child(
-                        div()
-                            .text_size(px(FONT_SM))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(ThemeTokens::color(tokens.text))
-                            .child(format!("已决策关系 ({})", data.decided.len())),
-                    )
-                    .children(data.decided.into_iter().map(|r| {
-                        let rid = r.id;
-                        let cid = r.connection_id;
-                        div()
-                            .p(px(8.0))
-                            .rounded(ThemeTokens::radius_sm())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(pill_badge(
-                                        r.status.clone(),
-                                        if r.status == "CONFIRMED" {
-                                            tokens.success
-                                        } else {
-                                            tokens.danger
-                                        },
-                                        tokens.surface,
-                                    ))
+                        section_stack()
+                            .child(group_header(
+                                format!("已决策关系 ({})", data.decided.len()),
+                                None,
+                                None,
+                                &tokens,
+                            ))
+                            .children(data.decided.into_iter().map(|r| {
+                                let rid = r.id;
+                                let cid = r.connection_id;
+                                flat_row(&tokens)
                                     .child(
                                         div()
-                                            .text_size(px(FONT_SM))
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child(format!(
-                                                "{}.{}  =  {}.{}",
-                                                r.left_table, r.left_column, r.right_table, r.right_column
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                Button::new(("tr-rm", rid as usize))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Trash)
-                                    .label("移除")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let _ = this.services.engine.remove_table_relation(cid, rid, "desktop");
-                                        this.broadcast_relations_changed(cid, cx);
-                                        this.reload(cx);
-                                    })),
-                            )
-                    }))
-                    .child(
-                        div()
-                            .text_size(px(FONT_SM))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(ThemeTokens::color(tokens.text))
-                            .child(format!("从 SQL 历史挖掘的候选 JOIN ({})", data.mined.len())),
-                    )
-                    .children(data.mined.into_iter().enumerate().map(|(i, m)| {
-                        let (lt, lc, rt, rc) = (
-                            m.left_table.clone(),
-                            m.left_column.clone(),
-                            m.right_table.clone(),
-                            m.right_column.clone(),
-                        );
-                        let (lt2, lc2, rt2, rc2) = (lt.clone(), lc.clone(), rt.clone(), rc.clone());
-                        div()
-                            .p(px(8.0))
-                            .rounded(ThemeTokens::radius_sm())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(pill_badge(format!("命中 {} 次", m.hits), tokens.primary, tokens.primary_soft))
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_SM))
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child(format!("{lt}.{lc}  =  {rt}.{rc}")),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(
-                                        Button::new(("tr-conf", i))
-                                            .secondary()
-                                            .xsmall()
-                                            .label("确认")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.decide(&lt, &lc, &rt, &rc, "CONFIRMED", cx);
-                                            })),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_SM))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(soft_pill(
+                                                r.status.clone(),
+                                                if r.status == "CONFIRMED" {
+                                                    tokens.success
+                                                } else {
+                                                    tokens.danger
+                                                },
+                                                &tokens,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(FONT_MD))
+                                                    .text_color(ThemeTokens::color(tokens.text))
+                                                    .child(format!(
+                                                        "{}.{}  =  {}.{}",
+                                                        r.left_table, r.left_column, r.right_table, r.right_column
+                                                    )),
+                                            ),
                                     )
                                     .child(
-                                        Button::new(("tr-rej", i))
-                                            .danger()
+                                        Button::new(("tr-rm", rid as usize))
+                                            .ghost()
                                             .xsmall()
-                                            .label("拒绝")
+                                            .icon(IconName::Trash)
+                                            .label("移除")
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.decide(&lt2, &lc2, &rt2, &rc2, "REJECTED", cx);
+                                                let _ = this.services.engine.remove_table_relation(cid, rid, "desktop");
+                                                this.broadcast_relations_changed(cid, cx);
+                                                this.reload(cx);
                                             })),
-                                    ),
-                            )
-                    })),
+                                    )
+                            })),
+                    )
+                    .child(
+                        section_stack()
+                            .child(group_header(
+                                format!("从 SQL 历史挖掘的候选 JOIN ({})", data.mined.len()),
+                                None,
+                                None,
+                                &tokens,
+                            ))
+                            .children(data.mined.into_iter().enumerate().map(|(i, m)| {
+                                let (lt, lc, rt, rc) = (
+                                    m.left_table.clone(),
+                                    m.left_column.clone(),
+                                    m.right_table.clone(),
+                                    m.right_column.clone(),
+                                );
+                                let (lt2, lc2, rt2, rc2) = (lt.clone(), lc.clone(), rt.clone(), rc.clone());
+                                flat_row(&tokens)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_SM))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(soft_pill(
+                                                format!("命中 {} 次", m.hits),
+                                                tokens.primary,
+                                                &tokens,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(FONT_MD))
+                                                    .text_color(ThemeTokens::color(tokens.text))
+                                                    .child(format!("{lt}.{lc}  =  {rt}.{rc}")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_XS))
+                                            .flex_shrink_0()
+                                            .child(
+                                                Button::new(("tr-conf", i))
+                                                    .secondary()
+                                                    .xsmall()
+                                                    .label("确认")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.decide(&lt, &lc, &rt, &rc, "CONFIRMED", cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new(("tr-rej", i))
+                                                    .danger()
+                                                    .xsmall()
+                                                    .label("拒绝")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.decide(&lt2, &lc2, &rt2, &rc2, "REJECTED", cx);
+                                                    })),
+                                            ),
+                                    )
+                            })),
+                    ),
             )
             .into_any_element()
     }
@@ -4226,29 +4030,20 @@ impl Render for DataSearchPanelView {
         div()
             .id("ds-scroll")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
+                centered_content()
                     .child(
-                        div()
-                            .p(px(12.0))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
+                        section_stack()
+                            .child(group_header("全库数据检索条件", None, None, &tokens))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
-                                    .child(div().flex_1().child(Input::new(&self.keyword_input).small()))
+                                    .gap(px(SPACE_MD))
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.keyword_input).small()))
                                     .child(div().w(px(140.0)).child(Input::new(&self.schema_input).small()))
                                     .child(
                                         Button::new("ds-go")
@@ -4266,135 +4061,104 @@ impl Render for DataSearchPanelView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
+                                    .flex_wrap()
                                     .child(div().w(px(110.0)).child(Input::new(&self.max_tables_input).xsmall()))
                                     .child(div().w(px(110.0)).child(Input::new(&self.max_rows_input).xsmall()))
                                     .child(div().w(px(110.0)).child(Input::new(&self.time_budget_input).xsmall()))
                                     .child(
                                         div()
-                                            .text_size(px(FONT_XS))
-                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .text_size(px(FONT_SM))
+                                            .text_color(ThemeTokens::color(tokens.text_muted))
                                             .child("（表数上限 / 每表采样行数 / 时间预算秒数；自动跳过视图与二进制列）"),
                                     ),
                             ),
                     )
                     .when_some(self.error.clone(), |d, e| {
-                        d.child(
-                            div()
-                                .p(px(8.0))
-                                .rounded(ThemeTokens::radius_sm())
-                                .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
-                                .text_size(px(FONT_SM))
-                                .text_color(ThemeTokens::color(tokens.danger))
-                                .child(e),
-                        )
+                        d.child(inline_feedback_banner(false, e, &tokens))
                     })
                     .when_some(self.response.clone(), |d, resp| {
                         d.when(!resp.complete, |d2| {
-                            d2.child(
-                                div()
-                                    .p(px(10.0))
-                                    .rounded(ThemeTokens::radius_md())
-                                    .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
-                                    .border_1()
-                                    .border_color(ThemeTokens::color_alpha(tokens.warning, 0.45))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        Icon::new(IconName::TriangleAlert)
-                                            .size(px(15.0))
-                                            .text_color(ThemeTokens::color(tokens.warning)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_SM))
-                                            .text_color(ThemeTokens::color(tokens.warning))
-                                            .child(format!(
-                                                "检索未覆盖全部数据 (complete=false)：{}",
-                                                resp.stop_reason
-                                                    .as_deref()
-                                                    .unwrap_or("已达到保护阈值上限")
-                                            )),
-                                    ),
-                            )
+                            d2.child(callout_row(
+                                IconName::TriangleAlert,
+                                tokens.warning,
+                                format!(
+                                    "检索未覆盖全部数据 (complete=false)：{}",
+                                    resp.stop_reason
+                                        .as_deref()
+                                        .unwrap_or("已达到保护阈值上限")
+                                ),
+                            ))
                         })
                         .child(
-                            div()
-                                .text_size(px(FONT_SM))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(ThemeTokens::color(tokens.text))
-                                .child(format!(
-                                    "命中 {} 张表（已扫描 {}/{} 张表，{} ms）",
-                                    resp.hits.len(),
-                                    resp.scanned_tables,
-                                    resp.total_tables,
-                                    resp.elapsed_ms
-                                )),
-                        )
-                        .children(resp.hits.into_iter().enumerate().map(|(i, hit)| {
-                            let sql = hit.drill_down_sql.clone();
-                            let tbl_title = format!("检索命中: {}", hit.table_name);
-                            div()
-                                .p(px(10.0))
-                                .rounded(ThemeTokens::radius_md())
-                                .bg(ThemeTokens::color(tokens.surface_subtle))
-                                .border_1()
-                                .border_color(ThemeTokens::color(tokens.border_subtle))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(3.0))
-                                        .min_w_0()
-                                        .flex_1()
+                            section_stack()
+                                .child(group_header(
+                                    format!(
+                                        "命中 {} 张表（已扫描 {}/{} 张表，{} ms）",
+                                        resp.hits.len(),
+                                        resp.scanned_tables,
+                                        resp.total_tables,
+                                        resp.elapsed_ms
+                                    ),
+                                    None,
+                                    None,
+                                    &tokens,
+                                ))
+                                .children(resp.hits.into_iter().enumerate().map(|(i, hit)| {
+                                    let sql = hit.drill_down_sql.clone();
+                                    let tbl_title = format!("检索命中: {}", hit.table_name);
+                                    flat_row(&tokens)
                                         .child(
                                             div()
                                                 .flex()
-                                                .items_center()
-                                                .gap(px(6.0))
+                                                .flex_col()
+                                                .gap(px(SPACE_2XS))
+                                                .min_w_0()
+                                                .flex_1()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(SPACE_SM))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(FONT_MD))
+                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                .text_color(ThemeTokens::color(tokens.text))
+                                                                .child(hit.table_name),
+                                                        )
+                                                        .child(soft_pill(
+                                                            format!("{} 样本行", hit.sample_rows.len()),
+                                                            tokens.primary,
+                                                            &tokens,
+                                                        )),
+                                                )
                                                 .child(
                                                     div()
                                                         .text_size(px(FONT_SM))
-                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                        .text_color(ThemeTokens::color(tokens.text))
-                                                        .child(hit.table_name),
-                                                )
-                                                .child(pill_badge(
-                                                    format!("{} 样本行", hit.sample_rows.len()),
-                                                    tokens.primary,
-                                                    tokens.primary_soft,
-                                                )),
+                                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                        .child(format!("命中列：{}", hit.matched_columns.join(", "))),
+                                                ),
                                         )
                                         .child(
-                                            div()
-                                                .text_size(px(FONT_XS))
-                                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                                .child(format!("命中列：{}", hit.matched_columns.join(", "))),
-                                        ),
-                                )
-                                .child(
-                                    Button::new(("ds-open-sql", i))
-                                        .secondary()
-                                        .xsmall()
-                                        .icon(IconName::FileCode)
-                                        .label("打开查询")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            send_sql_to_workbench(
-                                                &this.app_state,
-                                                cid,
-                                                None,
-                                                tbl_title.clone(),
-                                                sql.clone(),
-                                                cx,
-                                            );
-                                        })),
-                                )
-                        }))
+                                            Button::new(("ds-open-sql", i))
+                                                .secondary()
+                                                .xsmall()
+                                                .icon(IconName::FileCode)
+                                                .label("打开查询")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    send_sql_to_workbench(
+                                                        &this.app_state,
+                                                        cid,
+                                                        None,
+                                                        tbl_title.clone(),
+                                                        sql.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                })),
+                        )
                     }),
             )
     }

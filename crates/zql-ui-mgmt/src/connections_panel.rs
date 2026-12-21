@@ -1,4 +1,8 @@
 use crate::runtime::{request_confirmation, run_on_tokio, update_weak};
+use crate::style::{
+    centered_content, field_label, flat_row, group_header, list_row, neutral_pill, section_stack,
+    soft_pill, subtle_card,
+};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
     MouseButton, ParentElement as _, Render, Styled as _, Subscription, Window,
@@ -24,9 +28,9 @@ use zql_ops::{
 };
 use zql_store::{ConfigArchiveImportSummary, EncryptedConfigArchive};
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, FONT_MD, FONT_SM, FONT_XS, PanelEmpty, ThemeTokens,
-    db_type_badge, env_badge, inline_feedback_banner, matched_text, pill_badge, readonly_badge,
-    status_dot,
+    AppState, ConfirmationPrompt, FONT_MD, FONT_SM, PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD,
+    SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, connection_avatar, db_type_badge, env_badge,
+    inline_feedback_banner, matched_text, readonly_badge,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -860,51 +864,20 @@ impl ConnectionsPanelView {
             let c_clone = conn.clone();
             let c_del_name = conn.name.clone();
 
-            div()
-                .relative()
-                .p(px(12.0))
-                .pl(if is_active { px(15.0) } else { px(12.0) })
-                .rounded(ThemeTokens::radius_md())
-                .bg(ThemeTokens::color(if is_active {
-                    tokens.primary_soft
-                } else {
-                    tokens.surface
-                }))
-                .border_1()
-                .border_color(ThemeTokens::color(if is_active {
-                    tokens.primary
-                } else {
-                    tokens.border_subtle
-                }))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                // 3px primary left accent indicator on active/selected connection card
-                .when(is_active, |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top(px(8.0))
-                            .bottom(px(8.0))
-                            .w(px(3.0))
-                            .rounded_r(px(2.0))
-                            .bg(ThemeTokens::color(tokens.primary)),
-                    )
-                })
+            list_row(("conn-row", cid as usize), is_active, tokens)
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(SPACE_XS))
                         .min_w_0()
                         .flex_1()
+                        .overflow_hidden()
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(SPACE_SM))
                                 .flex_wrap()
                                 .child(
                                     Button::new(("conn-fav", cid as usize))
@@ -918,6 +891,12 @@ impl ConnectionsPanelView {
                                             });
                                         })),
                                 )
+                                .child(connection_avatar(
+                                    Some(conn.db_type),
+                                    Some(conn.environment),
+                                    20.0,
+                                    tokens,
+                                ))
                                 .child(
                                     div()
                                         .text_size(px(FONT_MD))
@@ -925,37 +904,39 @@ impl ConnectionsPanelView {
                                         .text_color(ThemeTokens::color(tokens.text))
                                         .child(conn.name.clone()),
                                 )
+                                .when(is_active, |d| {
+                                    d.child(soft_pill("当前", tokens.primary, tokens))
+                                })
                                 .child(db_type_badge(conn.db_type, tokens))
                                 .when(conn.driver_mode != DriverMode::Auto, |d| {
-                                    d.child(pill_badge(
+                                    d.child(soft_pill(
                                         conn.driver_mode.label(),
                                         tokens.primary,
-                                        tokens.surface_subtle,
+                                        tokens,
                                     ))
                                 })
                                 .when(
                                     conn.driver_mode == DriverMode::Auto
                                         && conn.db_type.default_driver_tier() != DriverTier::Native,
                                     |d| {
-                                        d.child(pill_badge(
+                                        d.child(neutral_pill(
                                             conn.db_type.default_driver_tier().short_badge(),
-                                            tokens.text_secondary,
-                                            tokens.surface_subtle,
+                                            tokens,
                                         ))
                                     },
                                 )
                                 .child(env_badge(conn.environment, tokens))
                                 .when(conn.readonly, |d| d.child(readonly_badge(tokens)))
                                 .when(conn.ssh.enabled, |d| {
-                                    d.child(pill_badge("SSH 隧道", tokens.primary, tokens.surface))
+                                    d.child(soft_pill("SSH 隧道", tokens.primary, tokens))
                                 })
                                 .when_some(conn.group_name.clone(), |d, g| {
-                                    d.child(pill_badge(g, tokens.text_secondary, tokens.surface))
+                                    d.child(neutral_pill(g, tokens))
                                 }),
                         )
                         .child(
                             div()
-                                .text_size(px(FONT_XS))
+                                .text_size(px(FONT_SM))
                                 .text_color(ThemeTokens::color(tokens.text_secondary))
                                 .truncate()
                                 .child(format_connection_subtitle(&conn.jdbc_url, &conn.username)),
@@ -965,7 +946,8 @@ impl ConnectionsPanelView {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap(px(SPACE_XS))
+                        .flex_shrink_0()
                         .child(
                             Button::new(("conn-use", cid as usize))
                                 .ghost()
@@ -1026,7 +1008,7 @@ impl ConnectionsPanelView {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(SPACE_LG))
             // Single-row 5-column filter bar matching original ConnectionList.tsx
             .child(
                 div()
@@ -1035,7 +1017,7 @@ impl ConnectionsPanelView {
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(SPACE_SM))
                     .child(
                         div()
                             .flex_1()
@@ -1116,7 +1098,7 @@ impl ConnectionsPanelView {
                     .min_w_0()
                     .min_h_0()
                     .overflow_y_scrollbar()
-                    .child(div().flex().flex_col().gap(px(8.0)).children(cards))
+                    .child(div().flex().flex_col().gap(px(SPACE_2XS)).children(cards))
                     .into_any_element()
             })
     }
@@ -1130,85 +1112,72 @@ impl ConnectionsPanelView {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .text_size(px(FONT_XS))
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(label),
-                )
+                .gap(px(SPACE_XS))
+                .child(field_label(label, tokens))
                 .child(Input::new(input).small())
         };
 
         div()
             .id("conn-form-scroll")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
             .child(
                 div()
+                    .w_full()
+                    .max_w(px(880.0))
+                    .mx_auto()
                     .flex()
                     .flex_col()
-                    .gap(px(12.0))
-                    .pb(px(16.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(FONT_MD))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(ThemeTokens::color(tokens.text))
-                                    .child(if self.editing_id.is_some() {
-                                        "编辑数据库连接"
-                                    } else {
-                                        "新建数据库连接"
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        Button::new("cf-test-draft")
-                                            .secondary()
-                                            .small()
-                                            .icon(IconName::Plug)
-                                            .label("测试连接")
-                                            .loading(self.busy)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.test_draft(window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("cf-save")
-                                            .primary()
-                                            .small()
-                                            .icon(IconName::Save)
-                                            .label("保存连接")
-                                            .loading(self.busy)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.save_form(window, cx);
-                                            })),
-                                    ),
-                            ),
-                    )
+                    .gap(px(SPACE_XL))
+                    .pb(px(SPACE_XL))
+                    .child(group_header(
+                        if self.editing_id.is_some() {
+                            "编辑数据库连接"
+                        } else {
+                            "新建数据库连接"
+                        },
+                        None,
+                        Some(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_SM))
+                                .child(
+                                    Button::new("cf-test-draft")
+                                        .secondary()
+                                        .small()
+                                        .icon(IconName::Plug)
+                                        .label("测试连接")
+                                        .loading(self.busy)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.test_draft(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("cf-save")
+                                        .primary()
+                                        .small()
+                                        .icon(IconName::Save)
+                                        .label("保存连接")
+                                        .loading(self.busy)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.save_form(window, cx);
+                                        })),
+                                )
+                                .into_any_element(),
+                        ),
+                        tokens,
+                    ))
                     // 11 DB types selector
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_XS))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("数据库类型（支持全部 11 种方言）："),
-                            )
-                            .child(div().flex().flex_wrap().gap(px(4.0)).children(
+                            .gap(px(SPACE_SM))
+                            .child(field_label("数据库类型（支持全部 11 种方言）", tokens))
+                            .child(div().flex().flex_wrap().gap(px(SPACE_XS)).children(
                                 DbType::ALL.iter().enumerate().map(|(i, &dt)| {
                                     let active = self.db_type == dt;
                                     Button::new(("cf-dbtype", i))
@@ -1259,27 +1228,19 @@ impl ConnectionsPanelView {
                             ),
                         };
 
-                        div()
-                            .p(px(10.0))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
+                        subtle_card(tokens)
+                            .p(px(SPACE_LG))
+                            .gap(px(SPACE_SM))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_XS))
-                                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child("驱动执行模式（按数据库成熟度分级路由）："),
-                                    )
+                                    .gap(px(SPACE_MD))
+                                    .child(field_label(
+                                        "驱动执行模式（按数据库成熟度分级路由）",
+                                        tokens,
+                                    ))
                                     .child(
                                         Button::new("cf-open-driver-runtime")
                                             .ghost()
@@ -1293,7 +1254,7 @@ impl ConnectionsPanelView {
                                             })),
                                     ),
                             )
-                            .child(div().flex().flex_wrap().gap(px(4.0)).children(
+                            .child(div().flex().flex_wrap().gap(px(SPACE_XS)).children(
                                 DriverMode::ALL.iter().enumerate().map(|(i, &mode)| {
                                     let active = self.driver_mode == mode;
                                     Button::new(("cf-drv-mode", i))
@@ -1309,14 +1270,14 @@ impl ConnectionsPanelView {
                             ))
                             .child(
                                 div()
-                                    .text_size(px(FONT_XS))
+                                    .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(status_color))
                                     .child(status_text),
                             )
                             .when_some(hint_text, |d, hint| {
                                 d.child(
                                     div()
-                                        .text_size(px(FONT_XS))
+                                        .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
                                         .child(hint),
                                 )
@@ -1325,23 +1286,16 @@ impl ConnectionsPanelView {
                     .child(field("连接名称 *", &self.name_input))
                     // Structured host/port/db builder -> raw URL
                     .child(
-                        div()
-                            .p(px(10.0))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
+                        section_stack()
+                            .child(group_header("连接地址与 URL", None, None, tokens))
                             .child(
                                 div()
                                     .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(div().flex_1().child(field("主机 Host", &self.host_input)))
+                                    .items_end()
+                                    .gap(px(SPACE_MD))
+                                    .child(div().flex_1().min_w_0().child(field("主机 Host", &self.host_input)))
                                     .child(div().w(px(100.0)).child(field("端口 Port", &self.port_input)))
-                                    .child(div().flex_1().child(field("数据库 / 文件路径", &self.db_name_input)))
+                                    .child(div().flex_1().min_w_0().child(field("数据库 / 文件路径", &self.db_name_input)))
                                     .child(
                                         Button::new("cf-build-url")
                                             .secondary()
@@ -1358,9 +1312,9 @@ impl ConnectionsPanelView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
-                            .child(div().flex_1().child(field("用户名", &self.username_input)))
-                            .child(div().flex_1().child(field("密码", &self.password_input))),
+                            .gap(px(SPACE_MD))
+                            .child(div().flex_1().min_w_0().child(field("用户名", &self.username_input)))
+                            .child(div().flex_1().min_w_0().child(field("密码", &self.password_input))),
                     )
                     // Environment & Readonly
                     .child(
@@ -1368,9 +1322,10 @@ impl ConnectionsPanelView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(SPACE_MD))
+                            .flex_wrap()
                             .child(
-                                div().flex().items_center().gap(px(4.0)).children(
+                                div().flex().items_center().gap(px(SPACE_XS)).children(
                                     [
                                         (Environment::Dev, "开发 (dev)"),
                                         (Environment::Test, "测试 (test)"),
@@ -1410,75 +1365,62 @@ impl ConnectionsPanelView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
-                            .child(div().flex_1().child(field("分组", &self.group_input)))
-                            .child(div().flex_1().child(field("标签", &self.tags_input)))
-                            .child(div().flex_1().child(field("默认 Schema", &self.default_schema_input))),
+                            .gap(px(SPACE_MD))
+                            .child(div().flex_1().min_w_0().child(field("分组", &self.group_input)))
+                            .child(div().flex_1().min_w_0().child(field("标签", &self.tags_input)))
+                            .child(div().flex_1().min_w_0().child(field("默认 Schema", &self.default_schema_input))),
                     )
                     .child(field("备注描述", &self.desc_input))
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_XS))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("初始化 SQL (initSql — 新建物理连接时自动执行)"),
-                            )
+                            .gap(px(SPACE_XS))
+                            .child(field_label(
+                                "初始化 SQL (initSql — 新建物理连接时自动执行)",
+                                tokens,
+                            ))
                             .child(div().h(px(72.0)).child(Editor::new(&self.init_sql_editor).h_full().bordered(true))),
                     )
                     // SSH Tunnel section
                     .child(
-                        div()
-                            .p(px(12.0))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_SM))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child("SSH 隧道配置"),
-                                    )
-                                    .child(
-                                        Button::new("cf-ssh-toggle")
-                                            .xsmall()
-                                            .label(if self.ssh_enabled { "已启用 SSH 隧道" } else { "启用 SSH 隧道" })
-                                            .when(self.ssh_enabled, |b| b.secondary())
-                                            .when(!self.ssh_enabled, |b| b.ghost())
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.ssh_enabled = !this.ssh_enabled;
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
+                        section_stack()
+                            .child(group_header(
+                                "SSH 隧道配置",
+                                None,
+                                Some(
+                                    Button::new("cf-ssh-toggle")
+                                        .xsmall()
+                                        .label(if self.ssh_enabled {
+                                            "已启用 SSH 隧道"
+                                        } else {
+                                            "启用 SSH 隧道"
+                                        })
+                                        .when(self.ssh_enabled, |b| b.secondary())
+                                        .when(!self.ssh_enabled, |b| b.ghost())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.ssh_enabled = !this.ssh_enabled;
+                                            cx.notify();
+                                        }))
+                                        .into_any_element(),
+                                ),
+                                tokens,
+                            ))
                             .when(self.ssh_enabled, |d| {
                                 d.child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(8.0))
-                                        .child(div().flex_1().child(field("SSH 主机", &self.ssh_host_input)))
+                                        .gap(px(SPACE_MD))
+                                        .child(div().flex_1().min_w_0().child(field("SSH 主机", &self.ssh_host_input)))
                                         .child(div().w(px(90.0)).child(field("SSH 端口", &self.ssh_port_input)))
-                                        .child(div().flex_1().child(field("SSH 用户名", &self.ssh_user_input))),
+                                        .child(div().flex_1().min_w_0().child(field("SSH 用户名", &self.ssh_user_input))),
                                 )
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .gap(px(SPACE_SM))
                                         .child(
                                             Button::new("cf-ssh-auth-pwd")
                                                 .xsmall()
@@ -1521,13 +1463,8 @@ impl ConnectionsPanelView {
                                         div()
                                             .flex()
                                             .flex_col()
-                                            .gap(px(4.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(FONT_XS))
-                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                                    .child("PEM / OpenSSH 私钥内容"),
-                                            )
+                                            .gap(px(SPACE_XS))
+                                            .child(field_label("PEM / OpenSSH 私钥内容", tokens))
                                             .child(div().h(px(76.0)).child(Editor::new(&self.ssh_key_editor).h_full().bordered(true))),
                                     )
                                     .child(field("私钥口令 (Passphrase)", &self.ssh_passphrase_input))
@@ -1547,36 +1484,28 @@ impl ConnectionsPanelView {
         div()
             .id("conn-archive-scroll")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.0))
+                centered_content()
                     .child(
-                        div()
-                            .p(px(12.0))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child("使用 PBKDF2-HMAC-SHA256 (210,000 次迭代) + AES-256-GCM 加密导出/导入连接配置（含数据库密码与 SSH 凭证）。口令至少 12 位字符。"),
+                        subtle_card(tokens)
+                            .p(px(SPACE_LG))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child("使用 PBKDF2-HMAC-SHA256 (210,000 次迭代) + AES-256-GCM 加密导出/导入连接配置（含数据库密码与 SSH 凭证）。口令至少 12 位字符。"),
+                            ),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_XS))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("选择要导出的连接（留空则导出全部）："),
-                            )
-                            .child(div().flex().flex_wrap().gap(px(6.0)).children(
+                            .gap(px(SPACE_SM))
+                            .child(field_label("选择要导出的连接（留空则导出全部）", tokens))
+                            .child(div().flex().flex_wrap().gap(px(SPACE_SM)).children(
                                 connections.into_iter().map(|c| {
                                     let cid = c.id;
                                     let sel = self.archive_selected_ids.contains(&cid);
@@ -1598,74 +1527,43 @@ impl ConnectionsPanelView {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_XS))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("加密 / 解密口令（至少 12 位）"),
-                            )
+                            .gap(px(SPACE_XS))
+                            .child(field_label("加密 / 解密口令（至少 12 位）", tokens))
                             .child(Input::new(&self.archive_passphrase_input).small()),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_XS))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("归档文件路径 (.json)"),
-                            )
+                            .gap(px(SPACE_XS))
+                            .child(field_label("归档文件路径 (.json)", tokens))
                             .child(Input::new(&self.archive_path_input).small()),
                     )
                     .child(
-                        div()
-                            .p(px(10.0))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
+                        section_stack()
+                            .child(group_header("归档选项与冲突策略", None, None, tokens))
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.0))
-                                    .flex_wrap()
-                                    .child(
-                                        Button::new("arch-include-mcp")
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(if self.archive_include_mcp {
-                                                IconName::CircleCheck
-                                            } else {
-                                                IconName::Square
-                                            })
-                                            .label("包含 MCP 设置与 Agent 配置 (include_mcp)")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.archive_include_mcp =
-                                                    !this.archive_include_mcp;
-                                                cx.notify();
-                                            })),
-                                    ),
+                                Button::new("arch-include-mcp")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(if self.archive_include_mcp {
+                                        IconName::CircleCheck
+                                    } else {
+                                        IconName::Square
+                                    })
+                                    .label("包含 MCP 设置与 Agent 配置 (include_mcp)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.archive_include_mcp = !this.archive_include_mcp;
+                                        cx.notify();
+                                    })),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(SPACE_SM))
                                     .flex_wrap()
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_XS))
-                                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child("导入同名连接冲突策略："),
-                                    )
+                                    .child(field_label("导入同名连接冲突策略：", tokens))
                                     .children(
                                         [
                                             (ConfigArchiveConflictStrategy::Skip, "跳过 Skip"),
@@ -1708,7 +1606,7 @@ impl ConnectionsPanelView {
                             .flex()
                             .items_center()
                             .justify_end()
-                            .gap(px(8.0))
+                            .gap(px(SPACE_MD))
                             .child(
                                 Button::new("arch-export-btn")
                                     .primary()
@@ -1768,57 +1666,45 @@ impl ConnectionsPanelView {
                 DriverTier::JdbcAgent => tokens.text_secondary,
             };
 
-            div()
-                .p(px(10.0))
-                .rounded(ThemeTokens::radius_md())
-                .bg(ThemeTokens::color(tokens.surface))
-                .border_1()
-                .border_color(ThemeTokens::color(tokens.border_subtle))
-                .flex()
+            flat_row(tokens)
+                .items_start()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(SPACE_XS))
                 .child(
                     div()
+                        .w_full()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.0))
+                        .gap(px(SPACE_MD))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(SPACE_SM))
                                 .min_w_0()
                                 .flex_1()
                                 .child(
                                     div()
-                                        .text_size(px(FONT_SM))
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_size(px(FONT_MD))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(ThemeTokens::color(tokens.text))
                                         .child(entry.label.clone()),
                                 )
-                                .child(pill_badge(
-                                    entry.tier.short_badge(),
-                                    tier_color,
-                                    tokens.surface_subtle,
-                                )),
+                                .child(soft_pill(entry.tier.short_badge(), tier_color, tokens)),
                         )
-                        .child(pill_badge(
-                            entry.status.label(),
-                            status_color,
-                            tokens.surface_subtle,
-                        )),
+                        .child(soft_pill(entry.status.label(), status_color, tokens)),
                 )
                 .child(
                     div()
-                        .text_size(px(FONT_XS))
+                        .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(entry.summary.clone()),
                 )
                 .when_some(entry.action_hint.clone(), |d, hint| {
                     d.child(
                         div()
-                            .text_size(px(FONT_XS))
+                            .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(status_color))
                             .child(hint),
                     )
@@ -1832,35 +1718,26 @@ impl ConnectionsPanelView {
             .min_h_0()
             .overflow_y_scrollbar()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .pb(px(16.0))
+                centered_content()
                     // Runtime environment summary card
                     .child(
-                        div()
-                            .p(px(12.0))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
+                        subtle_card(tokens)
+                            .p(px(SPACE_LG))
+                            .gap(px(SPACE_MD))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(SPACE_MD))
                                     .child(
                                         div()
-                                            .text_size(px(FONT_SM))
+                                            .text_size(px(FONT_MD))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(ThemeTokens::color(tokens.text))
                                             .child("外置驱动代理运行时（主程序保持纯 Rust 零外部编译依赖）"),
                                     )
-                                    .child(pill_badge(
+                                    .child(soft_pill(
                                         if ov.jdbc_agent_ready {
                                             "JDBC 代理可用"
                                         } else {
@@ -1871,18 +1748,18 @@ impl ConnectionsPanelView {
                                         } else {
                                             tokens.warning
                                         },
-                                        tokens.surface_subtle,
+                                        tokens,
                                     )),
                             )
                             .child(
                                 div()
-                                    .text_size(px(FONT_XS))
+                                    .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .child(format!("Java 运行时：{java_label}")),
                             )
                             .child(
                                 div()
-                                    .text_size(px(FONT_XS))
+                                    .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .truncate()
                                     .child(format!("通用 JDBC 代理包：{agent_label}")),
@@ -1892,12 +1769,12 @@ impl ConnectionsPanelView {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_size(px(FONT_XS))
+                                            .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(tokens.text_secondary))
                                             .truncate()
                                             .child(format!(
@@ -1927,12 +1804,12 @@ impl ConnectionsPanelView {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_size(px(FONT_XS))
+                                            .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(tokens.text_secondary))
                                             .truncate()
                                             .child(format!(
@@ -1960,7 +1837,11 @@ impl ConnectionsPanelView {
                                     ),
                             ),
                     )
-                    .child(div().flex().flex_col().gap(px(6.0)).children(entry_cards)),
+                    .child(
+                        section_stack()
+                            .child(group_header("11 种数据库驱动状态", None, None, tokens))
+                            .children(entry_cards),
+                    ),
             )
     }
     fn render_master_detail(
@@ -2001,7 +1882,7 @@ impl ConnectionsPanelView {
             Some(Environment::Prod) => "PROD",
         };
 
-        let mut list_items = div().flex().flex_col().gap(px(4.0)).p(px(6.0));
+        let mut list_items = div().flex().flex_col().gap(px(SPACE_2XS)).p(px(SPACE_SM));
         for conn in filtered {
             let cid = conn.id;
             let is_editing = self.editing_id == Some(cid);
@@ -2010,34 +1891,22 @@ impl ConnectionsPanelView {
             let c_select = conn.clone();
             let c_clone = conn.clone();
             let c_del_name = conn.name.clone();
-            let dot_hex = match conn.environment {
-                Environment::Prod => tokens.danger,
-                Environment::Test => tokens.warning,
-                Environment::Dev => tokens.success,
-            };
             let hover_bg = if is_editing {
                 ThemeTokens::color(tokens.surface_active)
             } else {
                 ThemeTokens::color(tokens.surface_hover)
             };
 
-            let mut card = div()
+            let card = div()
                 .id(("conn-md-row", cid as usize))
-                .relative()
-                .px(px(10.0))
-                .py(px(7.0))
+                .px(px(SPACE_MD))
+                .py(px(SPACE_SM))
                 .rounded(ThemeTokens::radius_md())
                 .bg(if is_editing {
                     ThemeTokens::color(tokens.surface_active)
                 } else {
-                    ThemeTokens::color(tokens.surface)
+                    ThemeTokens::transparent()
                 })
-                .border_1()
-                .border_color(ThemeTokens::color(if is_editing {
-                    tokens.border_strong
-                } else {
-                    tokens.border_subtle
-                }))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
                 .on_mouse_down(
@@ -2048,27 +1917,32 @@ impl ConnectionsPanelView {
                 )
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(SPACE_XS))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(6.0))
+                        .gap(px(SPACE_SM))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(SPACE_SM))
                                 .min_w_0()
                                 .flex_1()
-                                .child(status_dot(dot_hex))
+                                .child(connection_avatar(
+                                    Some(conn.db_type),
+                                    Some(conn.environment),
+                                    20.0,
+                                    tokens,
+                                ))
                                 .child(matched_text(
                                     &conn.name,
                                     &kw,
                                     tokens.text,
                                     tokens,
-                                    FONT_SM,
+                                    FONT_MD,
                                     true,
                                 )),
                         )
@@ -2076,10 +1950,10 @@ impl ConnectionsPanelView {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(3.0))
+                                .gap(px(SPACE_XS))
                                 .flex_shrink_0()
                                 .when(is_active, |d| {
-                                    d.child(pill_badge("当前", tokens.primary, tokens.primary_soft))
+                                    d.child(soft_pill("当前", tokens.primary, tokens))
                                 })
                                 .child(env_badge(conn.environment, tokens))
                                 .when(conn.readonly, |d| d.child(readonly_badge(tokens))),
@@ -2090,13 +1964,13 @@ impl ConnectionsPanelView {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(6.0))
+                        .gap(px(SPACE_SM))
                         .child(
                             div()
                                 .min_w_0()
                                 .flex_1()
                                 .truncate()
-                                .text_size(px(FONT_XS))
+                                .text_size(px(FONT_SM))
                                 .text_color(ThemeTokens::color(tokens.text_muted))
                                 .child(format!(
                                     "{} · {}",
@@ -2108,7 +1982,7 @@ impl ConnectionsPanelView {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(1.0))
+                                .gap(px(SPACE_2XS))
                                 .flex_shrink_0()
                                 .child(
                                     Button::new(("conn-md-fav", cid as usize))
@@ -2188,17 +2062,6 @@ impl ConnectionsPanelView {
                                 ),
                         ),
                 );
-            if is_editing {
-                card = card.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top(px(5.0))
-                        .bottom(px(5.0))
-                        .w(px(2.0))
-                        .bg(ThemeTokens::color(tokens.primary)),
-                );
-            }
             list_items = list_items.child(card);
         }
 
@@ -2206,27 +2069,27 @@ impl ConnectionsPanelView {
             .w(px(336.0))
             .h_full()
             .flex_shrink_0()
-            .rounded(ThemeTokens::radius_md())
-            .bg(ThemeTokens::color(tokens.surface_subtle))
+            .rounded(ThemeTokens::radius_lg())
+            .bg(ThemeTokens::color(tokens.surface))
             .border_1()
-            .border_color(ThemeTokens::color(tokens.border))
+            .border_color(ThemeTokens::color(tokens.border_subtle))
             .overflow_hidden()
             .flex()
             .flex_col()
             .child(
                 div()
-                    .p(px(8.0))
+                    .p(px(SPACE_MD))
                     .border_b_1()
                     .border_color(ThemeTokens::color(tokens.border_subtle))
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(SPACE_SM))
                     .child(Input::new(&self.search_input).xsmall().cleanable(true))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(px(SPACE_XS))
                             .child(
                                 Button::new("conn-md-env-filter")
                                     .outline()
@@ -2265,9 +2128,7 @@ impl ConnectionsPanelView {
                                         cx.notify();
                                     })),
                             )
-                            .child(
-                                div().flex_1(),
-                            )
+                            .child(div().flex_1())
                             .child(
                                 Button::new("conn-md-refresh")
                                     .ghost()
@@ -2308,29 +2169,29 @@ impl ConnectionsPanelView {
             .flex_1()
             .min_w_0()
             .h_full()
-            .rounded(ThemeTokens::radius_md())
+            .rounded(ThemeTokens::radius_lg())
             .bg(ThemeTokens::color(tokens.surface))
             .border_1()
-            .border_color(ThemeTokens::color(tokens.border))
+            .border_color(ThemeTokens::color(tokens.border_subtle))
             .overflow_hidden()
             .flex()
             .flex_col()
             .child(
                 div()
-                    .h(px(34.0))
+                    .h(px(36.0))
                     .flex_shrink_0()
-                    .px(px(12.0))
-                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                    .px(px(SPACE_XL))
+                    .bg(ThemeTokens::color(tokens.surface))
                     .border_b_1()
                     .border_color(ThemeTokens::color(tokens.border_subtle))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_MD))
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(FONT_SM))
+                            .text_size(px(FONT_MD))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(ThemeTokens::color(tokens.text))
                             .child(right_header_title),
@@ -2339,7 +2200,7 @@ impl ConnectionsPanelView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(px(SPACE_XS))
                             .flex_shrink_0()
                             .when_some(self.editing_id, |d, eid| {
                                 d.child(
@@ -2359,8 +2220,9 @@ impl ConnectionsPanelView {
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
-                    .p(px(12.0))
+                    .p(px(SPACE_XL))
                     .child(self.render_form(tokens, cx)),
             );
 
@@ -2370,7 +2232,7 @@ impl ConnectionsPanelView {
             .min_h_0()
             .flex()
             .flex_row()
-            .gap(px(12.0))
+            .gap(px(SPACE_LG))
             .overflow_hidden()
             .child(left_pane)
             .child(right_pane)
@@ -2391,18 +2253,18 @@ impl Render for ConnectionsPanelView {
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(SPACE_MD))
                 .child(
                     div()
-                        .text_size(px(FONT_XS))
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .text_size(px(FONT_SM))
+                        .text_color(ThemeTokens::color(tokens.text_muted))
                         .child("点击左侧连接即可在右侧编辑或测试，修改立即生效"),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(SPACE_SM))
                         .child(
                             Button::new("conn-open-drivers")
                                 .ghost()
@@ -2445,7 +2307,7 @@ impl Render for ConnectionsPanelView {
                 .flex()
                 .items_center()
                 .justify_end()
-                .gap(px(6.0))
+                .gap(px(SPACE_SM))
                 .child(
                     Button::new("conn-open-drivers")
                         .ghost()
@@ -2487,12 +2349,12 @@ impl Render for ConnectionsPanelView {
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(SPACE_MD))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(SPACE_SM))
                         .child(
                             Button::new("conn-back-list-form")
                                 .ghost()
@@ -2522,12 +2384,12 @@ impl Render for ConnectionsPanelView {
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(SPACE_MD))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(SPACE_SM))
                         .child(
                             Button::new("conn-back-list-arch")
                                 .ghost()
@@ -2553,12 +2415,12 @@ impl Render for ConnectionsPanelView {
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(SPACE_MD))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(SPACE_SM))
                         .child(
                             Button::new("conn-back-list-drv")
                                 .ghost()
@@ -2609,7 +2471,7 @@ impl Render for ConnectionsPanelView {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(SPACE_LG))
             .child(action_bar)
             .when_some(self.status_msg.clone(), |d, (ok, msg)| {
                 d.child(inline_feedback_banner(ok, msg, &tokens))

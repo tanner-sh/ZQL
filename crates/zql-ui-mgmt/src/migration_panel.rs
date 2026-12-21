@@ -1,4 +1,8 @@
 use crate::runtime::{ensure_production_confirmation, run_on_tokio, update_weak};
+use crate::style::{
+    MGMT_CONTENT_MAX_W, centered_content, field_label, flat_row, group_header, inline_field,
+    list_row, neutral_pill, section_stack, soft_pill,
+};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Styled as _, Subscription, Window,
@@ -18,7 +22,10 @@ use zql_ops::{
     MigrationOptions, MigrationVerificationReport, VerificationLevel,
 };
 use zql_store::{MigrationArtifactRecord, MigrationItemRecord, MigrationJobRecord};
-use zql_ui_shell::{AppState, FONT_SM, FONT_XS, PanelEmpty, ThemeTokens, pill_badge};
+use zql_ui_shell::{
+    AppState, FONT_MD, FONT_SM, PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
+    ThemeTokens, inline_feedback_banner,
+};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -483,21 +490,25 @@ impl MigrationPanelView {
         div()
             .id("mig-wizard-scroll")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
+                centered_content()
                     // Mode selector + 11 dialects pill strip
                     .child(
                         div()
+                            .w_full()
+                            .pb(px(SPACE_MD))
+                            .border_b_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(SPACE_MD))
+                            .flex_wrap()
                             .child(
-                                div().flex().gap(px(6.0)).children(
+                                div().flex().gap(px(SPACE_SM)).children(
                                     [
                                         (MigrationWizardMode::DirectOnline, "在线直迁 (Direct)"),
                                         (MigrationWizardMode::ExportArtifact, "导出迁移包 (.zqlpkg)"),
@@ -520,113 +531,116 @@ impl MigrationPanelView {
                                     }),
                                 ),
                             )
-                            .child(pill_badge(
+                            .child(neutral_pill(
                                 format!("支持 {} 种数据库方言", supported.len()),
-                                tokens.text_secondary,
-                                tokens.surface_subtle,
+                                tokens,
                             )),
                     )
-                    // Source & Target selection card
+                    // Source & Target selection section
                     .child(
-                        div()
-                            .p(px(12.0))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
+                        section_stack()
+                            .child(group_header("迁移源、目标与策略配置", None, None, tokens))
                             .when(self.mode != MigrationWizardMode::ImportArtifact, |d| {
                                 d.child(
-                                    div().flex().items_center().gap(px(4.0)).flex_wrap().child(
-                                        div()
-                                            .text_size(px(FONT_XS))
-                                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child("源连接："),
-                                    )
-                                    .children(connections.iter().map(|c| {
-                                        let cid = c.id;
-                                        let active = self.source_conn_id == Some(cid);
-                                        Button::new(("mig-src", cid as usize))
-                                            .xsmall()
-                                            .label(c.name.clone())
-                                            .when(active, |b| b.secondary())
-                                            .when(!active, |b| b.ghost())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.source_conn_id = Some(cid);
-                                                cx.notify();
-                                            }))
-                                    })),
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(SPACE_XS))
+                                        .flex_wrap()
+                                        .child(field_label("源连接：", tokens))
+                                        .children(connections.iter().map(|c| {
+                                            let cid = c.id;
+                                            let active = self.source_conn_id == Some(cid);
+                                            Button::new(("mig-src", cid as usize))
+                                                .xsmall()
+                                                .label(c.name.clone())
+                                                .when(active, |b| b.secondary())
+                                                .when(!active, |b| b.ghost())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.source_conn_id = Some(cid);
+                                                    cx.notify();
+                                                }))
+                                        })),
                                 )
                             })
                             .when(self.mode == MigrationWizardMode::ImportArtifact, |d| {
                                 d.child(
-                                    div().flex().items_center().gap(px(4.0)).flex_wrap().child(
-                                        div()
-                                            .text_size(px(FONT_XS))
-                                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child("选择 .zqlpkg 迁移包："),
-                                    )
-                                    .children(self.artifacts.iter().map(|a| {
-                                        let aid = a.id;
-                                        let active = self.selected_artifact_id == Some(aid);
-                                        Button::new(("mig-art", aid as usize))
-                                            .xsmall()
-                                            .label(format!("#{aid} {} ({} 表)", a.name, a.table_count))
-                                            .when(active, |b| b.secondary())
-                                            .when(!active, |b| b.ghost())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.selected_artifact_id = Some(aid);
-                                                cx.notify();
-                                            }))
-                                    })),
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(SPACE_XS))
+                                        .flex_wrap()
+                                        .child(field_label("选择 .zqlpkg 迁移包：", tokens))
+                                        .children(self.artifacts.iter().map(|a| {
+                                            let aid = a.id;
+                                            let active = self.selected_artifact_id == Some(aid);
+                                            Button::new(("mig-art", aid as usize))
+                                                .xsmall()
+                                                .label(format!(
+                                                    "#{aid} {} ({} 表)",
+                                                    a.name, a.table_count
+                                                ))
+                                                .when(active, |b| b.secondary())
+                                                .when(!active, |b| b.ghost())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.selected_artifact_id = Some(aid);
+                                                    cx.notify();
+                                                }))
+                                        })),
                                 )
                             })
                             .when(self.mode != MigrationWizardMode::ExportArtifact, |d| {
                                 d.child(
-                                    div().flex().items_center().gap(px(4.0)).flex_wrap().child(
-                                        div()
-                                            .text_size(px(FONT_XS))
-                                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child("目标连接："),
-                                    )
-                                    .children(connections.iter().map(|c| {
-                                        let cid = c.id;
-                                        let active = self.target_conn_id == Some(cid);
-                                        Button::new(("mig-dst", cid as usize))
-                                            .xsmall()
-                                            .label(c.name.clone())
-                                            .when(active, |b| b.secondary())
-                                            .when(!active, |b| b.ghost())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.target_conn_id = Some(cid);
-                                                cx.notify();
-                                            }))
-                                    })),
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(SPACE_XS))
+                                        .flex_wrap()
+                                        .child(field_label("目标连接：", tokens))
+                                        .children(connections.iter().map(|c| {
+                                            let cid = c.id;
+                                            let active = self.target_conn_id == Some(cid);
+                                            Button::new(("mig-dst", cid as usize))
+                                                .xsmall()
+                                                .label(c.name.clone())
+                                                .when(active, |b| b.secondary())
+                                                .when(!active, |b| b.ghost())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.target_conn_id = Some(cid);
+                                                    cx.notify();
+                                                }))
+                                        })),
                                 )
                             })
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
-                                    .child(div().w(px(140.0)).child(Input::new(&self.src_schema_input).xsmall()))
-                                    .child(div().w(px(140.0)).child(Input::new(&self.dst_schema_input).xsmall()))
-                                    .child(div().flex_1().child(Input::new(&self.tables_input).xsmall()))
+                                    .gap(px(SPACE_MD))
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(FONT_XS))
-                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                                    .child("并发数"),
-                                            )
-                                            .child(div().w(px(64.0)).child(Input::new(&self.concurrency_input).xsmall())),
-                                    ),
+                                            .w(px(140.0))
+                                            .child(Input::new(&self.src_schema_input).xsmall()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(140.0))
+                                            .child(Input::new(&self.dst_schema_input).xsmall()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&self.tables_input).xsmall()),
+                                    )
+                                    .child(inline_field(
+                                        "并发数",
+                                        div()
+                                            .w(px(64.0))
+                                            .child(Input::new(&self.concurrency_input).xsmall())
+                                            .into_any_element(),
+                                        tokens,
+                                    )),
                             )
                             .when(self.mode == MigrationWizardMode::ExportArtifact, |d| {
                                 d.child(Input::new(&self.artifact_name_input).xsmall())
@@ -636,10 +650,10 @@ impl MigrationPanelView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(10.0))
+                                    .gap(px(SPACE_LG))
                                     .flex_wrap()
                                     .child(
-                                        div().flex().gap(px(3.0)).children(
+                                        div().flex().gap(px(SPACE_XS)).children(
                                             [
                                                 (MigrationConflictMode::Fail, "冲突失败"),
                                                 (MigrationConflictMode::Skip, "跳过已存在"),
@@ -663,7 +677,7 @@ impl MigrationPanelView {
                                         ),
                                     )
                                     .child(
-                                        div().flex().gap(px(3.0)).children(
+                                        div().flex().gap(px(SPACE_XS)).children(
                                             [
                                                 (IdentifierCasePolicy::Preserve, "保留大小写"),
                                                 (IdentifierCasePolicy::Lower, "全小写"),
@@ -686,7 +700,7 @@ impl MigrationPanelView {
                                         ),
                                     )
                                     .child(
-                                        div().flex().gap(px(3.0)).children(
+                                        div().flex().gap(px(SPACE_XS)).children(
                                             [
                                                 (VerificationLevel::L1Count, "L1 行数"),
                                                 (VerificationLevel::L2Sampled, "L2 采样"),
@@ -713,21 +727,26 @@ impl MigrationPanelView {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(4.0))
+                                    .gap(px(SPACE_XS))
+                                    .child(field_label(
+                                        "列类型映射覆盖（每行一条：table.column=TARGET_TYPE，可选）",
+                                        tokens,
+                                    ))
                                     .child(
-                                        div()
-                                            .text_size(px(FONT_XS))
-                                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child("列类型映射覆盖（每行一条：table.column=TARGET_TYPE，可选）："),
-                                    )
-                                    .child(div().h(px(64.0)).child(Editor::new(&self.overrides_editor).h_full().bordered(true))),
+                                        div().h(px(64.0)).child(
+                                            Editor::new(&self.overrides_editor)
+                                                .h_full()
+                                                .bordered(true),
+                                        ),
+                                    ),
                             )
                             .child(
                                 div()
+                                    .pt(px(SPACE_XS))
                                     .flex()
                                     .items_center()
                                     .justify_end()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
                                     .child(
                                         Button::new("mig-assess-btn")
                                             .secondary()
@@ -755,65 +774,70 @@ impl MigrationPanelView {
                     // Assessment Preview
                     .when_some(self.assessment.clone(), |d, a| {
                         d.child(
-                            div()
-                                .p(px(12.0))
-                                .rounded(ThemeTokens::radius_md())
-                                .bg(ThemeTokens::color(tokens.surface_subtle))
-                                .border_1()
-                                .border_color(ThemeTokens::color(tokens.border_subtle))
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .text_size(px(FONT_SM))
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(ThemeTokens::color(tokens.text))
-                                        .child(format!(
-                                            "评估结果：拓扑执行序 ({}) → {}",
-                                            a.execution_order.len(),
-                                            a.execution_order.join(" → ")
-                                        )),
+                            section_stack()
+                                .child(group_header(
+                                    format!(
+                                        "评估结果：拓扑执行序 ({}) → {}",
+                                        a.execution_order.len(),
+                                        a.execution_order.join(" → ")
+                                    ),
+                                    None,
+                                    None,
+                                    tokens,
+                                ))
+                                .children(
+                                    a.policy_warnings
+                                        .into_iter()
+                                        .chain(a.program_object_warnings)
+                                        .map(|w| {
+                                            div()
+                                                .text_size(px(FONT_SM))
+                                                .text_color(ThemeTokens::color(tokens.warning))
+                                                .child(format!("⚠ {w}"))
+                                        }),
                                 )
-                                .children(a.policy_warnings.into_iter().chain(a.program_object_warnings).map(|w| {
-                                    div()
-                                        .text_size(px(FONT_XS))
-                                        .text_color(ThemeTokens::color(tokens.warning))
-                                        .child(format!("⚠ {w}"))
-                                }))
                                 .children(a.tables.into_iter().take(20).map(|t| {
                                     let mapping_preview = t
                                         .column_mappings
                                         .iter()
                                         .take(6)
-                                        .map(|m| format!("{}: {}→{}", m.source_column, m.source_type, m.target_type))
+                                        .map(|m| {
+                                            format!(
+                                                "{}: {}→{}",
+                                                m.source_column, m.source_type, m.target_type
+                                            )
+                                        })
                                         .collect::<Vec<_>>()
                                         .join(" · ");
                                     div()
-                                        .p(px(8.0))
-                                        .rounded(ThemeTokens::radius_sm())
-                                        .bg(ThemeTokens::color(tokens.surface))
-                                        .border_1()
+                                        .py(px(SPACE_MD))
+                                        .px(px(SPACE_MD))
+                                        .border_b_1()
                                         .border_color(ThemeTokens::color(tokens.border_subtle))
                                         .flex()
                                         .flex_col()
-                                        .gap(px(3.0))
+                                        .gap(px(SPACE_2XS))
                                         .child(
                                             div()
-                                                .text_size(px(FONT_XS))
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_size(px(FONT_MD))
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(ThemeTokens::color(tokens.text))
-                                                .child(format!("{} → {}", t.source_name, t.target_name)),
+                                                .child(format!(
+                                                    "{} → {}",
+                                                    t.source_name, t.target_name
+                                                )),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(FONT_XS))
-                                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                .text_size(px(FONT_SM))
+                                                .text_color(ThemeTokens::color(
+                                                    tokens.text_secondary,
+                                                ))
                                                 .child(mapping_preview),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(FONT_XS))
+                                                .text_size(px(FONT_SM))
                                                 .text_color(ThemeTokens::color(tokens.code_keyword))
                                                 .truncate()
                                                 .child(t.target_create_ddl),
@@ -836,34 +860,25 @@ impl MigrationPanelView {
         div()
             .id("mig-jobs-scroll")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(FONT_SM))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(ThemeTokens::color(tokens.text))
-                                    .child(format!("迁移任务列表 ({})", jobs.len())),
-                            )
-                            .child(
-                                Button::new("mig-refresh-jobs")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::RefreshCw)
-                                    .label("刷新")
-                                    .on_click(cx.listener(|this, _, _, cx| this.reload_records(cx))),
-                            ),
-                    )
+                centered_content()
+                    .child(group_header(
+                        format!("迁移任务列表 ({})", jobs.len()),
+                        None,
+                        Some(
+                            Button::new("mig-refresh-jobs")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::RefreshCw)
+                                .label("刷新")
+                                .on_click(cx.listener(|this, _, _, cx| this.reload_records(cx)))
+                                .into_any_element(),
+                        ),
+                        tokens,
+                    ))
                     .child(if jobs.is_empty() {
                         PanelEmpty::render(IconName::Layers, "暂无迁移任务", None, tokens)
                             .into_any_element()
@@ -871,37 +886,30 @@ impl MigrationPanelView {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_2XS))
                             .children(jobs.into_iter().map(|j| {
                                 let jid = j.id;
                                 let is_sel = self.selected_job_id == Some(jid);
                                 let has_failed = j.failed_items > 0;
-                                div()
-                                    .p(px(10.0))
-                                    .rounded(ThemeTokens::radius_md())
-                                    .bg(ThemeTokens::color(if is_sel {
-                                        tokens.primary_soft
-                                    } else {
-                                        tokens.surface_subtle
-                                    }))
-                                    .border_1()
-                                    .border_color(ThemeTokens::color(tokens.border_subtle))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.0))
+                                list_row(("mig-job-row", jid as usize), is_sel, tokens)
                                     .child(
                                         div()
                                             .flex()
                                             .flex_col()
-                                            .gap(px(2.0))
+                                            .gap(px(SPACE_2XS))
+                                            .min_w_0()
+                                            .flex_1()
                                             .child(
                                                 div()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(6.0))
-                                                    .child(pill_badge(format!("#{jid} {}", j.mode), tokens.primary, tokens.surface))
-                                                    .child(pill_badge(
+                                                    .gap(px(SPACE_SM))
+                                                    .child(soft_pill(
+                                                        format!("#{jid} {}", j.mode),
+                                                        tokens.primary,
+                                                        tokens,
+                                                    ))
+                                                    .child(soft_pill(
                                                         j.status.clone(),
                                                         if matches!(
                                                             j.status.as_str(),
@@ -911,26 +919,38 @@ impl MigrationPanelView {
                                                         } else {
                                                             tokens.warning
                                                         },
-                                                        tokens.surface,
+                                                        tokens,
                                                     ))
                                                     .child(
                                                         div()
-                                                            .text_size(px(FONT_SM))
-                                                            .text_color(ThemeTokens::color(tokens.text))
-                                                            .child(format!("{} → {}", j.source_db_type, j.target_db_type)),
+                                                            .text_size(px(FONT_MD))
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::MEDIUM,
+                                                            )
+                                                            .text_color(ThemeTokens::color(
+                                                                tokens.text,
+                                                            ))
+                                                            .child(format!(
+                                                                "{} → {}",
+                                                                j.source_db_type, j.target_db_type
+                                                            )),
                                                     ),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(FONT_XS))
-                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                    .text_size(px(FONT_SM))
+                                                    .text_color(ThemeTokens::color(
+                                                        tokens.text_secondary,
+                                                    ))
                                                     .child(format!(
                                                         "完成 {}/{} 表 · 失败 {} · 迁移 {} 行 · 校验: {}",
                                                         j.completed_items,
                                                         j.total_items,
                                                         j.failed_items,
                                                         j.migrated_rows,
-                                                        j.verify_status.as_deref().unwrap_or("未校验")
+                                                        j.verify_status
+                                                            .as_deref()
+                                                            .unwrap_or("未校验")
                                                     )),
                                             ),
                                     )
@@ -938,16 +958,19 @@ impl MigrationPanelView {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.0))
+                                            .gap(px(SPACE_XS))
+                                            .flex_shrink_0()
                                             .child(
                                                 Button::new(("mig-items", jid as usize))
                                                     .ghost()
                                                     .xsmall()
                                                     .label("表详情")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.selected_job_id = Some(jid);
-                                                        this.reload_records(cx);
-                                                    })),
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.selected_job_id = Some(jid);
+                                                            this.reload_records(cx);
+                                                        },
+                                                    )),
                                             )
                                             .when(has_failed, |d| {
                                                 d.child(
@@ -957,9 +980,11 @@ impl MigrationPanelView {
                                                         .icon(IconName::RefreshCw)
                                                         .label("重试失败项")
                                                         .loading(self.busy)
-                                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                                            this.retry_failed(jid, window, cx);
-                                                        })),
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.retry_failed(jid, window, cx);
+                                                            },
+                                                        )),
                                                 )
                                             })
                                             .child(
@@ -969,9 +994,16 @@ impl MigrationPanelView {
                                                     .icon(IconName::CircleCheck)
                                                     .label("L3 校验 & 报告")
                                                     .loading(self.busy)
-                                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                                        this.verify_job(jid, VerificationLevel::L3FullHash, window, cx);
-                                                    })),
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.verify_job(
+                                                                jid,
+                                                                VerificationLevel::L3FullHash,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
                                             ),
                                     )
                             }))
@@ -979,102 +1011,127 @@ impl MigrationPanelView {
                     })
                     .when(!items.is_empty(), |d| {
                         d.child(
-                            div()
-                                .text_size(px(FONT_SM))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(ThemeTokens::color(tokens.text))
-                                .child(format!("表迁移明细 ({})", items.len())),
+                            section_stack()
+                                .child(group_header(
+                                    format!("表迁移明细 ({})", items.len()),
+                                    None,
+                                    None,
+                                    tokens,
+                                ))
+                                .children(items.into_iter().map(|it| {
+                                    flat_row(tokens)
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .truncate()
+                                                .text_size(px(FONT_SM))
+                                                .text_color(ThemeTokens::color(tokens.text))
+                                                .child(format!(
+                                                    "{} → {} · {}/{} 行 {}",
+                                                    it.source_name,
+                                                    it.target_name,
+                                                    it.migrated_rows,
+                                                    it.source_rows,
+                                                    it.error_message.as_deref().unwrap_or("")
+                                                )),
+                                        )
+                                        .child(soft_pill(it.status, tokens.primary, tokens))
+                                })),
                         )
-                        .children(items.into_iter().map(|it| {
-                            div()
-                                .p(px(8.0))
-                                .rounded(ThemeTokens::radius_sm())
-                                .bg(ThemeTokens::color(tokens.surface_subtle))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(px(FONT_XS))
-                                        .text_color(ThemeTokens::color(tokens.text))
-                                        .child(format!(
-                                            "{} → {} · {}/{} 行 {}",
-                                            it.source_name,
-                                            it.target_name,
-                                            it.migrated_rows,
-                                            it.source_rows,
-                                            it.error_message.as_deref().unwrap_or("")
-                                        )),
-                                )
-                                .child(pill_badge(it.status, tokens.primary, tokens.surface))
-                        }))
                     })
                     .when_some(self.report_editor.clone(), |d, ed| {
                         let md_copy = md_text.clone().unwrap_or_default();
                         let md_save = md_copy.clone();
                         d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
+                            section_stack()
+                                .child(group_header(
+                                    "迁移校验报告 (Markdown)",
+                                    None,
+                                    Some(
+                                        div()
+                                            .flex()
+                                            .gap(px(SPACE_XS))
+                                            .child(
+                                                Button::new("mig-copy-md")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Copy)
+                                                    .label("复制报告")
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                md_copy.clone(),
+                                                            ),
+                                                        );
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new("mig-save-md")
+                                                    .secondary()
+                                                    .xsmall()
+                                                    .icon(IconName::Download)
+                                                    .label("下载 .md")
+                                                    .on_click(cx.listener(
+                                                        move |_this, _, window, cx| {
+                                                            let data = md_save.clone();
+                                                            let weak = cx.entity().downgrade();
+                                                            cx.spawn_in(window, async move |_, cx| {
+                                                                let dir = std::env::var("HOME")
+                                                                    .map(|h| {
+                                                                        PathBuf::from(h)
+                                                                            .join("Downloads")
+                                                                    })
+                                                                    .unwrap_or_else(|_| {
+                                                                        std::env::temp_dir()
+                                                                    });
+                                                                let path = dir.join(
+                                                                    "migration-report.md",
+                                                                );
+                                                                let res =
+                                                                    run_on_tokio(async move {
+                                                                        let _ = tokio::fs::create_dir_all(
+                                                                            &dir,
+                                                                        )
+                                                                        .await;
+                                                                        tokio::fs::write(
+                                                                            &path, data,
+                                                                        )
+                                                                        .await
+                                                                        .map(|_| path)
+                                                                    })
+                                                                    .await;
+                                                                update_weak(
+                                                                    &weak,
+                                                                    cx,
+                                                                    |this, _, cx| {
+                                                                        if let Ok(p) = res {
+                                                                            this.status_msg = Some((
+                                                                                true,
+                                                                                format!(
+                                                                                    "报告已保存至 {}",
+                                                                                    p.display()
+                                                                                ),
+                                                                            ));
+                                                                            cx.notify();
+                                                                        }
+                                                                    },
+                                                                );
+                                                            })
+                                                            .detach();
+                                                        },
+                                                    )),
+                                            )
+                                            .into_any_element(),
+                                    ),
+                                    tokens,
+                                ))
                                 .child(
-                                    div()
-                                        .text_size(px(FONT_SM))
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(ThemeTokens::color(tokens.text))
-                                        .child("迁移校验报告 (Markdown)"),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap(px(4.0))
-                                        .child(
-                                            Button::new("mig-copy-md")
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(IconName::Copy)
-                                                .label("复制报告")
-                                                .on_click(move |_, _, cx| {
-                                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                                        md_copy.clone(),
-                                                    ));
-                                                }),
-                                        )
-                                        .child(
-                                            Button::new("mig-save-md")
-                                                .secondary()
-                                                .xsmall()
-                                                .icon(IconName::Download)
-                                                .label("下载 .md")
-                                                .on_click(cx.listener(move |_this, _, window, cx| {
-                                                    let data = md_save.clone();
-                                                    let weak = cx.entity().downgrade();
-                                                    cx.spawn_in(window, async move |_, cx| {
-                                                        let dir = std::env::var("HOME")
-                                                            .map(|h| PathBuf::from(h).join("Downloads"))
-                                                            .unwrap_or_else(|_| std::env::temp_dir());
-                                                        let path = dir.join("migration-report.md");
-                                                        let res = run_on_tokio(async move {
-                                                            let _ = tokio::fs::create_dir_all(&dir).await;
-                                                            tokio::fs::write(&path, data).await.map(|_| path)
-                                                        })
-                                                        .await;
-                                                        update_weak(&weak, cx, |this, _, cx| {
-                                                            if let Ok(p) = res {
-                                                                this.status_msg = Some((
-                                                                    true,
-                                                                    format!("报告已保存至 {}", p.display()),
-                                                                ));
-                                                                cx.notify();
-                                                            }
-                                                        });
-                                                    })
-                                                    .detach();
-                                                })),
-                                        ),
+                                    div().h(px(200.0)).child(
+                                        Editor::new(&ed).h_full().bordered(true).readonly(true),
+                                    ),
                                 ),
                         )
-                        .child(div().h(px(200.0)).child(Editor::new(&ed).h_full().bordered(true).readonly(true)))
                     }),
             )
     }
@@ -1092,54 +1149,65 @@ impl MigrationPanelView {
         div()
             .id("mig-arts-scroll")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
-            .child(div().flex().flex_col().gap(px(6.0)).children(arts.into_iter().map(|a| {
-                let aid = a.id;
-                div()
-                    .p(px(10.0))
-                    .rounded(ThemeTokens::radius_md())
-                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                    .border_1()
-                    .border_color(ThemeTokens::color(tokens.border_subtle))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_SM))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(ThemeTokens::color(tokens.text))
-                                    .child(format!("#{aid} {}", a.name)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(FONT_XS))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(format!(
-                                        "来源 {} · {} 表 · {} 行 · {} B · 路径 {}",
-                                        a.source_db_type, a.table_count, a.total_rows, a.file_size, a.file_path
-                                    )),
-                            ),
-                    )
-                    .child(
-                        Button::new(("mig-use-art", aid as usize))
-                            .secondary()
-                            .xsmall()
-                            .label("用于导入")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.selected_artifact_id = Some(aid);
-                                this.mode = MigrationWizardMode::ImportArtifact;
-                                this.sub_tab = MigrationSubTab::Wizard;
-                                cx.notify();
-                            })),
-                    )
-            })))
+            .child(
+                centered_content().child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(SPACE_2XS))
+                        .children(arts.into_iter().map(|a| {
+                            let aid = a.id;
+                            flat_row(tokens)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(SPACE_2XS))
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(FONT_MD))
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(ThemeTokens::color(tokens.text))
+                                                .child(format!("#{aid} {}", a.name)),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(FONT_SM))
+                                                .text_color(ThemeTokens::color(
+                                                    tokens.text_secondary,
+                                                ))
+                                                .child(format!(
+                                                    "来源 {} · {} 表 · {} 行 · {} B · 路径 {}",
+                                                    a.source_db_type,
+                                                    a.table_count,
+                                                    a.total_rows,
+                                                    a.file_size,
+                                                    a.file_path
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    Button::new(("mig-use-art", aid as usize))
+                                        .secondary()
+                                        .xsmall()
+                                        .label("用于导入")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.selected_artifact_id = Some(aid);
+                                            this.mode = MigrationWizardMode::ImportArtifact;
+                                            this.sub_tab = MigrationSubTab::Wizard;
+                                            cx.notify();
+                                        })),
+                                )
+                        })),
+                ),
+            )
             .into_any_element()
     }
 }
@@ -1180,20 +1248,23 @@ impl Render for MigrationPanelView {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .child(div().flex_shrink_0().child(sub_bar))
+            .gap(px(SPACE_LG))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(MGMT_CONTENT_MAX_W))
+                    .mx_auto()
+                    .flex_shrink_0()
+                    .child(sub_bar),
+            )
             .when_some(self.status_msg.clone(), |d, (ok, msg)| {
-                let c = if ok { tokens.success } else { tokens.danger };
                 d.child(
                     div()
+                        .w_full()
+                        .max_w(px(MGMT_CONTENT_MAX_W))
+                        .mx_auto()
                         .flex_shrink_0()
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(ThemeTokens::radius_sm())
-                        .bg(ThemeTokens::color_alpha(c, 0.12))
-                        .text_size(px(FONT_SM))
-                        .text_color(ThemeTokens::color(c))
-                        .child(msg),
+                        .child(inline_feedback_banner(ok, msg, &tokens)),
                 )
             })
             .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().child(content))

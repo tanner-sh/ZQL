@@ -1,0 +1,263 @@
+//! Shared Winc minimalist layout & surface primitives for `zql-ui-mgmt` panels.
+
+use gpui_kit::{
+    AnyElement, Div, ElementId, InteractiveElement as _, ParentElement as _, SharedString,
+    Stateful, Styled as _,
+    assets::IconName,
+    component::Icon,
+    div, px,
+};
+use zql_ui_shell::{
+    FONT_MD, FONT_SM, FONT_XS, ICON_SM, ROW_LIST, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD,
+    SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
+};
+
+/// Maximum readable width for form/detail management panels (Winc §4.10).
+pub const MGMT_CONTENT_MAX_W: f32 = 880.0;
+
+/// Centered column container for form/detail management content (`max-w: 880px`).
+pub fn centered_content() -> Div {
+    div()
+        .w_full()
+        .max_w(px(MGMT_CONTENT_MAX_W))
+        .mx_auto()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_XL))
+        .pb(px(SPACE_2XL))
+}
+
+/// Full-width column container for table/list/master-detail management content.
+pub fn full_width_content() -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_LG))
+        .pb(px(SPACE_2XL))
+}
+
+/// Winc section header with bottom hairline divider (replaces heavy boxed cards).
+pub fn group_header(
+    title: impl Into<SharedString>,
+    subtitle: Option<SharedString>,
+    trailing: Option<AnyElement>,
+    tokens: &ThemeTokens,
+) -> Div {
+    let mut left = div()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_2XS))
+        .min_w_0()
+        .flex_1()
+        .child(
+            div()
+                .text_size(px(FONT_MD))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(ThemeTokens::color(tokens.text))
+                .truncate()
+                .child(title.into()),
+        );
+    if let Some(sub) = subtitle {
+        left = left.child(
+            div()
+                .text_size(px(FONT_SM))
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child(sub),
+        );
+    }
+    let mut row = div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .pb(px(SPACE_MD))
+        .border_b_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(SPACE_MD))
+        .child(left);
+    if let Some(el) = trailing {
+        row = row.child(div().flex_shrink_0().child(el));
+    }
+    row
+}
+
+/// Necessary card frame: `radius_lg` (8px), `border_subtle` 1px hairline, no shadow.
+pub fn subtle_card(tokens: &ThemeTokens) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .p(px(SPACE_XL))
+        .rounded(ThemeTokens::radius_lg())
+        .bg(ThemeTokens::color(tokens.surface))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_LG))
+}
+
+/// Clean section block without card box — just vertical stack with spacing.
+pub fn section_stack() -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_MD))
+}
+
+/// Hairline-separated list row container (`min_h = ROW_LIST`, neutral hover, 6px rounded).
+pub fn list_row(
+    id: impl Into<ElementId>,
+    selected: bool,
+    tokens: &ThemeTokens,
+) -> Stateful<Div> {
+    let hover_bg = if selected {
+        ThemeTokens::color(tokens.surface_active)
+    } else {
+        ThemeTokens::color(tokens.surface_hover)
+    };
+    div()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .min_h(px(ROW_LIST))
+        .px(px(SPACE_LG))
+        .py(px(SPACE_MD))
+        .rounded(ThemeTokens::radius_md())
+        .bg(if selected {
+            ThemeTokens::color(tokens.surface_active)
+        } else {
+            ThemeTokens::transparent()
+        })
+        .border_b_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .hover(move |s| s.bg(hover_bg))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(SPACE_LG))
+}
+
+/// Non-interactive list item row with hairline bottom separator (`min_h = ROW_LIST`).
+pub fn flat_row(tokens: &ThemeTokens) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .min_h(px(ROW_LIST))
+        .px(px(SPACE_MD))
+        .py(px(SPACE_MD))
+        .rounded(ThemeTokens::radius_md())
+        .border_b_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_hover)))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(SPACE_LG))
+}
+
+/// Label-over-control form field group (`FONT_SM` `text_secondary` label).
+pub fn field_label(label: impl Into<SharedString>, tokens: &ThemeTokens) -> Div {
+    div()
+        .text_size(px(FONT_SM))
+        .text_color(ThemeTokens::color(tokens.text_secondary))
+        .child(label.into())
+}
+
+/// Borderless soft-tinted semantic status pill (`radius_xs`, `FONT_XS`).
+pub fn soft_pill(label: impl Into<SharedString>, fg: u32, tokens: &ThemeTokens) -> Div {
+    let _ = tokens;
+    div()
+        .px(px(SPACE_SM))
+        .py(px(1.0))
+        .rounded(ThemeTokens::radius_xs())
+        .bg(ThemeTokens::color_alpha(fg, 0.12))
+        .text_color(ThemeTokens::color(fg))
+        .text_size(px(FONT_XS))
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .line_height(px(14.0))
+        .flex_shrink_0()
+        .child(label.into())
+}
+
+/// Neutral inset pill for non-semantic metadata tags (`radius_xs`, `FONT_XS`).
+pub fn neutral_pill(label: impl Into<SharedString>, tokens: &ThemeTokens) -> Div {
+    div()
+        .px(px(SPACE_SM))
+        .py(px(1.0))
+        .rounded(ThemeTokens::radius_xs())
+        .bg(ThemeTokens::color(tokens.surface_inset))
+        .text_color(ThemeTokens::color(tokens.text_secondary))
+        .text_size(px(FONT_XS))
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .line_height(px(14.0))
+        .flex_shrink_0()
+        .child(label.into())
+}
+
+/// Soft-tinted semantic callout box (for warnings, security notices, one-time key reveals).
+pub fn callout_box(color: u32) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .p(px(SPACE_LG))
+        .rounded(ThemeTokens::radius_lg())
+        .bg(ThemeTokens::color_alpha(color, 0.08))
+        .border_1()
+        .border_color(ThemeTokens::color_alpha(color, 0.30))
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_SM))
+}
+
+/// Inline alert row with icon + message inside a soft-tinted rounded box.
+pub fn callout_row(icon: IconName, color: u32, message: impl Into<SharedString>) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .px(px(SPACE_LG))
+        .py(px(SPACE_MD))
+        .rounded(ThemeTokens::radius_lg())
+        .bg(ThemeTokens::color_alpha(color, 0.10))
+        .border_1()
+        .border_color(ThemeTokens::color_alpha(color, 0.32))
+        .flex()
+        .items_center()
+        .gap(px(SPACE_MD))
+        .child(
+            Icon::new(icon)
+                .size(px(ICON_SM))
+                .flex_shrink_0()
+                .text_color(ThemeTokens::color(color)),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .text_size(px(FONT_SM))
+                .text_color(ThemeTokens::color(color))
+                .child(message.into()),
+        )
+}
+
+/// Compact inline label + control wrapper for horizontal filter/parameter bars.
+pub fn inline_field(label: impl Into<SharedString>, control: AnyElement, tokens: &ThemeTokens) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(SPACE_XS))
+        .flex_shrink_0()
+        .child(
+            div()
+                .text_size(px(FONT_SM))
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child(label.into()),
+        )
+        .child(control)
+}

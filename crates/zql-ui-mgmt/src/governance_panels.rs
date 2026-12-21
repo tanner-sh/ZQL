@@ -3,6 +3,10 @@ use crate::runtime::{
     list_connection_access_grants, reset_local_user_password, run_on_tokio,
     update_user_role_and_enabled, update_weak,
 };
+use crate::style::{
+    callout_box, centered_content, field_label, flat_row, full_width_content, group_header,
+    inline_field, list_row, neutral_pill, section_stack, soft_pill, subtle_card,
+};
 use chrono::{Duration, NaiveDate, Utc};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
@@ -25,8 +29,9 @@ use zql_store::{
     ConnectionAccessGrantRecord, ConnectionAccessPolicyRecord,
 };
 use zql_ui_shell::{
-    AppState, FONT_LG, FONT_MD, FONT_SM, FONT_XS, MODAL_FORM_WIDTH, PanelEmpty, ThemeTokens,
-    pill_badge, shortcuts::CloseModal,
+    AppState, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_MD, MODAL_FORM_WIDTH, PanelEmpty,
+    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
+    inline_feedback_banner, shortcuts::CloseModal,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -292,36 +297,39 @@ impl AuditLogPanelView {
 impl Render for AuditLogPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
+        let selected_id = self.selected_entry.as_ref().map(|e| e.id);
         div()
             .id("audit-scroll")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    // Filter bar
+                full_width_content()
+                    // Filter bar (hairline separated, no heavy boxed card)
                     .child(
                         div()
-                            .p(px(10.0))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
+                            .w_full()
+                            .pb(px(SPACE_LG))
+                            .border_b_1()
                             .border_color(ThemeTokens::color(tokens.border_subtle))
                             .flex()
                             .flex_col()
-                            .gap(px(8.0))
+                            .gap(px(SPACE_MD))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(SPACE_SM))
                                     .child(div().w(px(110.0)).child(Input::new(&self.actor_input).xsmall()))
                                     .child(div().w(px(140.0)).child(Input::new(&self.action_input).xsmall()))
                                     .child(div().w(px(80.0)).child(Input::new(&self.conn_id_input).xsmall()))
-                                    .child(div().flex_1().child(Input::new(&self.keyword_input).xsmall()))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&self.keyword_input).xsmall()),
+                                    )
                                     .child(div().w(px(120.0)).child(Input::new(&self.from_date_input).xsmall()))
                                     .child(div().w(px(120.0)).child(Input::new(&self.to_date_input).xsmall())),
                             )
@@ -330,12 +338,13 @@ impl Render for AuditLogPanelView {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(6.0))
+                                    .gap(px(SPACE_SM))
+                                    .flex_wrap()
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.0))
+                                            .gap(px(SPACE_SM))
                                             .child(
                                                 Button::new("audit-search")
                                                     .primary()
@@ -370,7 +379,7 @@ impl Render for AuditLogPanelView {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.0))
+                                            .gap(px(SPACE_XS))
                                             .child(div().w(px(190.0)).child(Input::new(&self.webhook_url_input).xsmall()))
                                             .child(div().w(px(110.0)).child(Input::new(&self.webhook_secret_input).xsmall()))
                                             .child(
@@ -394,64 +403,41 @@ impl Render for AuditLogPanelView {
                             AuditChainStatus::Invalid => ("INVALID（检测到篡改或断链）", tokens.danger),
                         };
                         d.child(
-                            div()
-                                .p(px(10.0))
-                                .rounded(ThemeTokens::radius_md())
-                                .bg(ThemeTokens::color_alpha(color, 0.12))
-                                .border_1()
-                                .border_color(ThemeTokens::color_alpha(color, 0.40))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(pill_badge(label, color, tokens.surface))
-                                        .child(
-                                            div()
-                                                .text_size(px(FONT_XS))
-                                                .text_color(ThemeTokens::color(tokens.text))
-                                                .child(format!(
-                                                    "已校验 {} 条 · 未入链 {} 条 · firstInvalidId={}",
-                                                    v.checked_count,
-                                                    v.unchained_count,
-                                                    v.first_invalid_id
-                                                        .map(|i| i.to_string())
-                                                        .unwrap_or_else(|| "无".into())
-                                                )),
-                                        ),
-                                ),
+                            callout_box(color).child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_MD))
+                                    .flex_wrap()
+                                    .child(soft_pill(label, color, &tokens))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child(format!(
+                                                "已校验 {} 条 · 未入链 {} 条 · firstInvalidId={}",
+                                                v.checked_count,
+                                                v.unchained_count,
+                                                v.first_invalid_id
+                                                    .map(|i| i.to_string())
+                                                    .unwrap_or_else(|| "无".into())
+                                            )),
+                                    ),
+                            ),
                         )
                     })
                     .when_some(self.status_msg.clone(), |d, (ok, msg)| {
-                        let c = if ok { tokens.success } else { tokens.danger };
-                        d.child(
-                            div()
-                                .p(px(8.0))
-                                .rounded(ThemeTokens::radius_sm())
-                                .bg(ThemeTokens::color_alpha(c, 0.12))
-                                .text_size(px(FONT_SM))
-                                .text_color(ThemeTokens::color(c))
-                                .child(msg),
-                        )
+                        d.child(inline_feedback_banner(ok, msg, &tokens))
                     })
-                    // Selected detail card
+                    // Selected detail card (neutral border_subtle radius_lg, no blue wash)
                     .when_some(self.selected_entry.clone(), |d, sel| {
                         d.child(
-                            div()
-                                .p(px(10.0))
-                                .rounded(ThemeTokens::radius_md())
-                                .bg(ThemeTokens::color(tokens.primary_soft))
-                                .border_1()
-                                .border_color(ThemeTokens::color_alpha(tokens.primary, 0.35))
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
+                            subtle_card(&tokens)
+                                .p(px(SPACE_LG))
+                                .gap(px(SPACE_XS))
                                 .child(
                                     div()
-                                        .text_size(px(FONT_SM))
+                                        .text_size(px(FONT_MD))
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(ThemeTokens::color(tokens.text))
                                         .child(format!(
@@ -461,7 +447,7 @@ impl Render for AuditLogPanelView {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(FONT_XS))
+                                        .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
                                         .child(format!(
                                             "目标: {} · 详情: {} · eventHash: {}",
@@ -473,62 +459,63 @@ impl Render for AuditLogPanelView {
                         )
                     })
                     // Audit list
-                    .children(self.entries.iter().map(|e| {
-                        let e_sel = e.clone();
+                    .child(
                         div()
-                            .id(("audit-row", e.id as usize))
-                            .p(px(8.0))
-                            .rounded(ThemeTokens::radius_sm())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_hover)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.selected_entry = Some(e_sel.clone());
-                                    cx.notify();
-                                }),
-                            )
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(pill_badge(e.action.clone(), tokens.primary, tokens.primary_soft))
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_XS))
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child(e.actor.clone()),
+                            .flex_col()
+                            .gap(px(SPACE_2XS))
+                            .children(self.entries.iter().map(|e| {
+                                let e_sel = e.clone();
+                                let is_selected = selected_id == Some(e.id);
+                                list_row(("audit-row", e.id as usize), is_selected, &tokens)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.selected_entry = Some(e_sel.clone());
+                                            cx.notify();
+                                        }),
                                     )
                                     .child(
                                         div()
-                                            .truncate()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_SM))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .child(soft_pill(e.action.clone(), tokens.primary, &tokens))
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(px(FONT_SM))
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(ThemeTokens::color(tokens.text))
+                                                    .child(e.actor.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .truncate()
+                                                    .text_size(px(FONT_SM))
+                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                    .child(format!(
+                                                        "{} {}",
+                                                        e.target.as_deref().unwrap_or(""),
+                                                        e.detail.as_deref().unwrap_or("")
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
                                             .text_size(px(FONT_XS))
-                                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child(format!(
-                                                "{} {}",
-                                                e.target.as_deref().unwrap_or(""),
-                                                e.detail.as_deref().unwrap_or("")
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(FONT_XS))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(e.created_at.clone()),
-                            )
-                    })),
+                                            .text_color(ThemeTokens::color(tokens.text_muted))
+                                            .child(e.created_at.clone()),
+                                    )
+                            })),
+                    ),
             )
     }
 }
@@ -610,31 +597,28 @@ impl Render for UserManagementPanelView {
         div()
             .id("users-scroll")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
+                centered_content()
                     .child(
-                        div()
-                            .p(px(12.0))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
+                        section_stack()
+                            .child(group_header("新建本地用户", None, None, &tokens))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(SPACE_SM))
+                                    .flex_wrap()
                                     .child(div().w(px(140.0)).child(Input::new(&self.username_input).xsmall()))
                                     .child(div().w(px(140.0)).child(Input::new(&self.display_name_input).xsmall()))
-                                    .child(div().flex_1().child(Input::new(&self.password_input).xsmall()))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(140.0))
+                                            .child(Input::new(&self.password_input).xsmall()),
+                                    )
                                     .children(ALL_USER_ROLES.iter().copied().enumerate().map(|(i, r)| {
                                         let active = self.new_role == r;
                                         Button::new(("usr-role", i))
@@ -658,40 +642,34 @@ impl Render for UserManagementPanelView {
                                             })),
                                     ),
                             )
-                            .child(
+                            .child(inline_field(
+                                "重置密码缓冲区：",
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_XS))
-                                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child("重置密码缓冲区："),
-                                    )
-                                    .child(div().w(px(220.0)).child(Input::new(&self.reset_pass_input).xsmall())),
-                            ),
+                                    .w(px(220.0))
+                                    .child(Input::new(&self.reset_pass_input).xsmall())
+                                    .into_any_element(),
+                                &tokens,
+                            )),
                     )
                     .when_some(self.status_msg.clone(), |d, (ok, msg)| {
-                        let c = if ok { tokens.success } else { tokens.danger };
-                        d.child(
-                            div()
-                                .p(px(8.0))
-                                .rounded(ThemeTokens::radius_sm())
-                                .bg(ThemeTokens::color_alpha(c, 0.12))
-                                .text_size(px(FONT_SM))
-                                .text_color(ThemeTokens::color(c))
-                                .child(msg),
-                        )
+                        d.child(inline_feedback_banner(ok, msg, &tokens))
                     })
                     .child(if self.users.is_empty() {
-                        PanelEmpty::render(IconName::Settings, "暂无系统用户记录（Desktop 模式默认免登录）", None, &tokens)
-                            .into_any_element()
+                        PanelEmpty::render(
+                            IconName::Settings,
+                            "暂无系统用户记录（Desktop 模式默认免登录）",
+                            None,
+                            &tokens,
+                        )
+                        .into_any_element()
                     } else {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
+                        section_stack()
+                            .child(group_header(
+                                format!("用户列表 ({})", self.users.len()),
+                                None,
+                                None,
+                                &tokens,
+                            ))
                             .children(self.users.iter().map(|u| {
                                 let uid = u.id;
                                 let enabled = u.enabled;
@@ -703,39 +681,34 @@ impl Render for UserManagementPanelView {
                                     "OPERATOR" => tokens.primary,
                                     _ => tokens.text_secondary,
                                 };
-                                div()
-                                    .p(px(10.0))
-                                    .rounded(ThemeTokens::radius_md())
-                                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                                    .border_1()
-                                    .border_color(ThemeTokens::color(tokens.border_subtle))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
+                                flat_row(&tokens)
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.0))
-                                            .child(pill_badge(u.provider.clone(), tokens.text_secondary, tokens.surface))
-                                            .child(pill_badge(
-                                                u.role.clone(),
-                                                role_color,
-                                                tokens.surface,
-                                            ))
+                                            .gap(px(SPACE_SM))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(neutral_pill(u.provider.clone(), &tokens))
+                                            .child(soft_pill(u.role.clone(), role_color, &tokens))
                                             .child(
                                                 div()
-                                                    .text_size(px(FONT_SM))
+                                                    .truncate()
+                                                    .text_size(px(FONT_MD))
                                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                     .text_color(ThemeTokens::color(tokens.text))
-                                                    .child(format!("{} ({})", u.display_name, u.username)),
+                                                    .child(format!(
+                                                        "{} ({})",
+                                                        u.display_name, u.username
+                                                    )),
                                             ),
                                     )
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.0))
+                                            .gap(px(SPACE_XS))
+                                            .flex_shrink_0()
                                             .children(ALL_USER_ROLES.iter().copied().map(|target_role| {
                                                 let is_cur = role == target_role;
                                                 Button::new(gpui_kit::SharedString::from(format!(
@@ -765,7 +738,10 @@ impl Render for UserManagementPanelView {
                                                     .when(!enabled, |b| b.secondary())
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         let _ = update_user_role_and_enabled(
-                                                            &this.services.store, uid, &role_en, !enabled,
+                                                            &this.services.store,
+                                                            uid,
+                                                            &role_en,
+                                                            !enabled,
                                                         );
                                                         this.reload(cx);
                                                     })),
@@ -777,17 +753,38 @@ impl Render for UserManagementPanelView {
                                                         .xsmall()
                                                         .icon(IconName::Key)
                                                         .label("重置密码")
-                                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                                            let np = this.reset_pass_input.read(cx).value().to_string();
-                                                            match reset_local_user_password(&this.services.store, uid, &np) {
-                                                                Ok(_) => {
-                                                                    this.status_msg = Some((true, format!("已重置用户 #{uid} 密码")));
-                                                                    this.reset_pass_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                let np = this
+                                                                    .reset_pass_input
+                                                                    .read(cx)
+                                                                    .value()
+                                                                    .to_string();
+                                                                match reset_local_user_password(
+                                                                    &this.services.store,
+                                                                    uid,
+                                                                    &np,
+                                                                ) {
+                                                                    Ok(_) => {
+                                                                        this.status_msg = Some((
+                                                                            true,
+                                                                            format!("已重置用户 #{uid} 密码"),
+                                                                        ));
+                                                                        this.reset_pass_input
+                                                                            .update(cx, |i, cx| {
+                                                                                i.set_value(
+                                                                                    "", window, cx,
+                                                                                )
+                                                                            });
+                                                                    }
+                                                                    Err(e) => {
+                                                                        this.status_msg =
+                                                                            Some((false, e.message))
+                                                                    }
                                                                 }
-                                                                Err(e) => this.status_msg = Some((false, e.message)),
-                                                            }
-                                                            cx.notify();
-                                                        })),
+                                                                cx.notify();
+                                                            },
+                                                        )),
                                                 )
                                             }),
                                     )
@@ -946,7 +943,7 @@ impl Render for AccessTokenModal {
                     this.close(cx);
                 }
             }))
-            .bg(ThemeTokens::color_alpha(0x000000, 0.45))
+            .bg(tokens.overlay_scrim())
             .flex()
             .items_center()
             .justify_center()
@@ -963,14 +960,14 @@ impl Render for AccessTokenModal {
                     .bg(ThemeTokens::color(tokens.surface_raised))
                     .border_1()
                     .border_color(ThemeTokens::color(tokens.border))
-                    .shadow_lg()
+                    .shadow(tokens.popover_shadow())
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .px(px(16.0))
-                            .py(px(12.0))
+                            .px(px(SPACE_XL))
+                            .py(px(SPACE_LG))
                             .border_b_1()
                             .border_color(ThemeTokens::color(tokens.border_subtle))
                             .flex()
@@ -980,10 +977,10 @@ impl Render for AccessTokenModal {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
                                     .child(
                                         Icon::new(IconName::Key)
-                                            .size(px(16.0))
+                                            .size(px(ICON_MD))
                                             .text_color(ThemeTokens::color(tokens.primary)),
                                     )
                                     .child(
@@ -1008,56 +1005,60 @@ impl Render for AccessTokenModal {
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scrollbar()
-                            .p(px(16.0))
+                            .p(px(SPACE_XL))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(10.0))
+                                    .gap(px(SPACE_LG))
                                     .child(
-                                        div().flex().items_center().gap(px(4.0)).flex_wrap().child(
-                                            div()
-                                                .text_size(px(FONT_XS))
-                                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                                .child("归属用户："),
-                                        )
-                                        .children(self.users.iter().map(|u| {
-                                            let uid = u.id;
-                                            let active = self.selected_user_id == Some(uid);
-                                            Button::new(("pat-usr", uid as usize))
-                                                .xsmall()
-                                                .label(u.username.clone())
-                                                .when(active, |b| b.secondary())
-                                                .when(!active, |b| b.ghost())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.selected_user_id = Some(uid);
-                                                    cx.notify();
-                                                }))
-                                        })),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_XS))
+                                            .flex_wrap()
+                                            .child(field_label("归属用户：", &tokens))
+                                            .children(self.users.iter().map(|u| {
+                                                let uid = u.id;
+                                                let active = self.selected_user_id == Some(uid);
+                                                Button::new(("pat-usr", uid as usize))
+                                                    .xsmall()
+                                                    .label(u.username.clone())
+                                                    .when(active, |b| b.secondary())
+                                                    .when(!active, |b| b.ghost())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.selected_user_id = Some(uid);
+                                                        cx.notify();
+                                                    }))
+                                            })),
                                     )
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.0))
-                                            .child(div().flex_1().child(Input::new(&self.token_name_input).xsmall()))
+                                            .gap(px(SPACE_SM))
                                             .child(
                                                 div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(4.0))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(FONT_XS))
-                                                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                                                            .child("有效天数"),
-                                                    )
-                                                    .child(div().w(px(76.0)).child(Input::new(&self.expiry_days_input).xsmall())),
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(Input::new(&self.token_name_input).xsmall()),
                                             )
+                                            .child(inline_field(
+                                                "有效天数",
+                                                div()
+                                                    .w(px(76.0))
+                                                    .child(Input::new(&self.expiry_days_input).xsmall())
+                                                    .into_any_element(),
+                                                &tokens,
+                                            ))
                                             .child(
                                                 Button::new("pat-scope-toggle")
                                                     .xsmall()
-                                                    .label(if self.scope_selected { "指定连接" } else { "全部连接" })
+                                                    .label(if self.scope_selected {
+                                                        "指定连接"
+                                                    } else {
+                                                        "全部连接"
+                                                    })
                                                     .when(self.scope_selected, |b| b.secondary())
                                                     .when(!self.scope_selected, |b| b.ghost())
                                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1077,7 +1078,7 @@ impl Render for AccessTokenModal {
                                             ),
                                     )
                                     .when(self.scope_selected, |d| {
-                                        d.child(div().flex().flex_wrap().gap(px(4.0)).children(
+                                        d.child(div().flex().flex_wrap().gap(px(SPACE_XS)).children(
                                             connections.into_iter().map(|c| {
                                                 let cid = c.id;
                                                 let sel = self.scoped_conn_ids.contains(&cid);
@@ -1098,89 +1099,99 @@ impl Render for AccessTokenModal {
                                     .when_some(revealed, |d, plain| {
                                         let copy = plain.clone();
                                         d.child(
-                                            div()
-                                                .p(px(10.0))
-                                                .rounded(ThemeTokens::radius_md())
-                                                .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
-                                                .border_1()
-                                                .border_color(ThemeTokens::color(tokens.warning))
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(px(8.0))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(FONT_XS))
-                                                        .text_color(ThemeTokens::color(tokens.text))
-                                                        .truncate()
-                                                        .child(plain),
-                                                )
-                                                .child(
-                                                    Button::new("pat-copy")
-                                                        .secondary()
-                                                        .xsmall()
-                                                        .icon(IconName::Copy)
-                                                        .label("复制")
-                                                        .on_click(move |_, _, cx| {
-                                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                                copy.clone(),
-                                                            ));
-                                                        }),
-                                                ),
-                                        )
-                                    })
-                                    .when_some(self.status_msg.clone(), |d, (ok, msg)| {
-                                        let c = if ok { tokens.success } else { tokens.danger };
-                                        d.child(
-                                            div()
-                                                .p(px(6.0))
-                                                .rounded(ThemeTokens::radius_sm())
-                                                .bg(ThemeTokens::color_alpha(c, 0.12))
-                                                .text_size(px(FONT_XS))
-                                                .text_color(ThemeTokens::color(c))
-                                                .child(msg),
-                                        )
-                                    })
-                                    .children(self.tokens_list.iter().enumerate().map(|(i, t)| {
-                                        let tid = t.id.clone();
-                                        let revoked = t.revoked_at.is_some();
-                                        div()
-                                            .p(px(8.0))
-                                            .rounded(ThemeTokens::radius_sm())
-                                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                                            .border_1()
-                                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
+                                            callout_box(tokens.warning).child(
                                                 div()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(6.0))
+                                                    .justify_between()
+                                                    .gap(px(SPACE_MD))
                                                     .child(
                                                         div()
+                                                            .min_w_0()
+                                                            .flex_1()
                                                             .text_size(px(FONT_SM))
-                                                            .text_color(ThemeTokens::color(tokens.text))
-                                                            .child(t.name.clone()),
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::MEDIUM,
+                                                            )
+                                                            .text_color(ThemeTokens::color(
+                                                                tokens.text,
+                                                            ))
+                                                            .truncate()
+                                                            .child(plain),
                                                     )
-                                                    .child(pill_badge(t.connection_scope.clone(), tokens.primary, tokens.primary_soft))
-                                                    .when(revoked, |d| {
-                                                        d.child(pill_badge("已吊销", tokens.danger, tokens.surface))
-                                                    }),
-                                            )
-                                            .child(
-                                                Button::new(("pat-rev", i))
-                                                    .danger()
-                                                    .xsmall()
-                                                    .label("吊销")
-                                                    .disabled(revoked)
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let _ = this.services.store.revoke_access_token(&tid);
-                                                        this.reload(cx);
-                                                    })),
-                                            )
-                                    })),
+                                                    .child(
+                                                        Button::new("pat-copy")
+                                                            .secondary()
+                                                            .xsmall()
+                                                            .icon(IconName::Copy)
+                                                            .label("复制")
+                                                            .on_click(move |_, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        copy.clone(),
+                                                                    ),
+                                                                );
+                                                            }),
+                                                    ),
+                                            ),
+                                        )
+                                    })
+                                    .when_some(self.status_msg.clone(), |d, (ok, msg)| {
+                                        d.child(inline_feedback_banner(ok, msg, &tokens))
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(SPACE_2XS))
+                                            .children(self.tokens_list.iter().enumerate().map(|(i, t)| {
+                                                let tid = t.id.clone();
+                                                let revoked = t.revoked_at.is_some();
+                                                flat_row(&tokens)
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(SPACE_SM))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(FONT_MD))
+                                                                    .text_color(ThemeTokens::color(
+                                                                        tokens.text,
+                                                                    ))
+                                                                    .child(t.name.clone()),
+                                                            )
+                                                            .child(soft_pill(
+                                                                t.connection_scope.clone(),
+                                                                tokens.primary,
+                                                                &tokens,
+                                                            ))
+                                                            .when(revoked, |d| {
+                                                                d.child(soft_pill(
+                                                                    "已吊销",
+                                                                    tokens.danger,
+                                                                    &tokens,
+                                                                ))
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new(("pat-rev", i))
+                                                            .danger()
+                                                            .xsmall()
+                                                            .label("吊销")
+                                                            .disabled(revoked)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let _ = this
+                                                                        .services
+                                                                        .store
+                                                                        .revoke_access_token(&tid);
+                                                                    this.reload(cx);
+                                                                },
+                                                            )),
+                                                    )
+                                            })),
+                                    ),
                             ),
                     ),
             )
@@ -1308,73 +1319,51 @@ impl Render for AccessManagementPanelView {
                 div()
                     .id("access-scroll")
                     .size_full()
+                    .min_w_0()
                     .min_h_0()
                     .overflow_y_scrollbar()
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(12.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_MD))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child("用户组、连接访问策略与个人访问令牌 (PAT)"),
-                                    )
-                                    .child(
-                                        Button::new("acc-open-pat")
-                                            .secondary()
-                                            .xsmall()
-                                            .icon(IconName::Key)
-                                            .label("管理个人访问令牌 (PAT)")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.pat_modal.update(cx, |m, cx| m.open(cx));
-                                            })),
-                                    ),
-                            )
+                        centered_content()
+                            .child(group_header(
+                                "用户组、连接访问策略与个人访问令牌 (PAT)",
+                                None,
+                                Some(
+                                    Button::new("acc-open-pat")
+                                        .secondary()
+                                        .xsmall()
+                                        .icon(IconName::Key)
+                                        .label("管理个人访问令牌 (PAT)")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pat_modal.update(cx, |m, cx| m.open(cx));
+                                        }))
+                                        .into_any_element(),
+                                ),
+                                &tokens,
+                            ))
                             .when_some(self.status_msg.clone(), |d, (ok, msg)| {
-                                let c = if ok { tokens.success } else { tokens.danger };
-                                d.child(
-                                    div()
-                                        .p(px(8.0))
-                                        .rounded(ThemeTokens::radius_sm())
-                                        .bg(ThemeTokens::color_alpha(c, 0.12))
-                                        .text_size(px(FONT_SM))
-                                        .text_color(ThemeTokens::color(c))
-                                        .child(msg),
-                                )
+                                d.child(inline_feedback_banner(ok, msg, &tokens))
                             })
                             // User groups CRUD
                             .child(
-                                div()
-                                    .p(px(12.0))
-                                    .rounded(ThemeTokens::radius_md())
-                                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                                    .border_1()
-                                    .border_color(ThemeTokens::color(tokens.border_subtle))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_SM))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child(format!("用户组管理 ({})", self.groups.len())),
-                                    )
+                                section_stack()
+                                    .child(group_header(
+                                        format!("用户组管理 ({})", self.groups.len()),
+                                        None,
+                                        None,
+                                        &tokens,
+                                    ))
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.0))
+                                            .gap(px(SPACE_SM))
                                             .child(div().w(px(180.0)).child(Input::new(&self.group_name_input).xsmall()))
-                                            .child(div().flex_1().child(Input::new(&self.group_desc_input).xsmall()))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(Input::new(&self.group_desc_input).xsmall()),
+                                            )
                                             .child(
                                                 Button::new("grp-create")
                                                     .primary()
@@ -1405,15 +1394,9 @@ impl Render for AccessManagementPanelView {
                                         let gid = g.id;
                                         let members: HashSet<i64> =
                                             g.member_user_ids.iter().copied().collect();
-                                        div()
-                                            .p(px(8.0))
-                                            .rounded(ThemeTokens::radius_sm())
-                                            .bg(ThemeTokens::color(tokens.surface))
-                                            .border_1()
-                                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(6.0))
+                                        subtle_card(&tokens)
+                                            .p(px(SPACE_LG))
+                                            .gap(px(SPACE_SM))
                                             .child(
                                                 div()
                                                     .flex()
@@ -1421,7 +1404,7 @@ impl Render for AccessManagementPanelView {
                                                     .justify_between()
                                                     .child(
                                                         div()
-                                                            .text_size(px(FONT_SM))
+                                                            .text_size(px(FONT_MD))
                                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                             .text_color(ThemeTokens::color(tokens.text))
                                                             .child(format!(
@@ -1441,7 +1424,7 @@ impl Render for AccessManagementPanelView {
                                                             })),
                                                     ),
                                             )
-                                            .child(div().flex().flex_wrap().gap(px(4.0)).children(
+                                            .child(div().flex().flex_wrap().gap(px(SPACE_XS)).children(
                                                 self.users.iter().map(|u| {
                                                     let uid = u.id;
                                                     let is_mem = members.contains(&uid);
@@ -1464,24 +1447,15 @@ impl Render for AccessManagementPanelView {
                             )
                             // Per-connection access policy & 7-permission grant matrix
                             .child(
-                                div()
-                                    .p(px(12.0))
-                                    .rounded(ThemeTokens::radius_md())
-                                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                                    .border_1()
-                                    .border_color(ThemeTokens::color(tokens.border_subtle))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(8.0))
+                                section_stack()
+                                    .child(group_header(
+                                        "连接级访问策略与 7 项细粒度权限矩阵",
+                                        None,
+                                        None,
+                                        &tokens,
+                                    ))
                                     .child(
-                                        div()
-                                            .text_size(px(FONT_SM))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child("连接级访问策略与 7 项细粒度权限矩阵"),
-                                    )
-                                    .child(
-                                        div().flex().items_center().gap(px(4.0)).flex_wrap().children(
+                                        div().flex().items_center().gap(px(SPACE_XS)).flex_wrap().children(
                                             connections.into_iter().map(|c| {
                                                 let cid = c.id;
                                                 let active = self.selected_conn_id == Some(cid);
@@ -1502,13 +1476,8 @@ impl Render for AccessManagementPanelView {
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(6.0))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(FONT_XS))
-                                                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                                                        .child("访问模式："),
-                                                )
+                                                .gap(px(SPACE_SM))
+                                                .child(field_label("访问模式：", &tokens))
                                                 .child(
                                                     Button::new("acc-mode-open")
                                                         .xsmall()
@@ -1536,7 +1505,7 @@ impl Render for AccessManagementPanelView {
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(6.0))
+                                                .gap(px(SPACE_SM))
                                                 .flex_wrap()
                                                 .child(
                                                     Button::new("acc-gt-user")
@@ -1592,13 +1561,8 @@ impl Render for AccessManagementPanelView {
                                                 div()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(4.0))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(FONT_XS))
-                                                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                                                            .child("权限模板预设："),
-                                                    )
+                                                    .gap(px(SPACE_XS))
+                                                    .child(field_label("权限模板预设：", &tokens))
                                                     .child(
                                                         Button::new("acc-tpl-ro")
                                                             .ghost()
@@ -1627,7 +1591,7 @@ impl Render for AccessManagementPanelView {
                                                             })),
                                                     ),
                                             )
-                                            .child(div().flex().flex_wrap().gap(px(6.0)).children(
+                                            .child(div().flex().flex_wrap().gap(px(SPACE_SM)).children(
                                                 ALL_CONNECTION_PERMISSIONS.iter().enumerate().map(
                                                     |(i, &(perm, lbl))| {
                                                         let granted = self.grants.iter().any(|g| {

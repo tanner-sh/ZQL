@@ -1,12 +1,16 @@
 use crate::runtime::{
     ensure_production_confirmation, request_confirmation, run_on_tokio, update_weak,
 };
+use crate::style::{
+    callout_row, centered_content, flat_row, full_width_content, group_header, inline_field,
+    neutral_pill, section_stack, soft_pill, subtle_card,
+};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        Icon, Sizable as _,
+        Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputState},
         scroll::ScrollableElement as _,
@@ -19,8 +23,9 @@ use zql_core::blocking_chain::{
 use zql_engine::{CapabilityReport, ConnectionPoolOverview, SessionOverview};
 use zql_ops::AppServices;
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, ErrorBanner, FONT_MD, FONT_SM, FONT_XS, PanelEmpty, PanelLoading,
-    ThemeTokens, pill_badge,
+    AppState, ConfirmationPrompt, ErrorBanner, FONT_MD, FONT_SM, PanelEmpty, PanelLoading,
+    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
+    inline_feedback_banner,
 };
 use std::sync::Arc;
 
@@ -170,50 +175,52 @@ impl SessionsPanelView {
         div()
             .flex()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(SPACE_XS))
             .child(
                 div()
-                    .pl(px(indent + 8.0))
-                    .pr(px(8.0))
-                    .py(px(6.0))
-                    .rounded(ThemeTokens::radius_sm())
-                    .bg(ThemeTokens::color(if is_root {
-                        tokens.surface
+                    .pl(px(indent + SPACE_MD))
+                    .pr(px(SPACE_MD))
+                    .py(px(SPACE_SM))
+                    .rounded(ThemeTokens::radius_md())
+                    .bg(if is_root {
+                        ThemeTokens::color_alpha(tokens.danger, 0.08)
                     } else {
-                        tokens.surface_subtle
-                    }))
+                        ThemeTokens::color(tokens.surface_subtle)
+                    })
                     .border_1()
-                    .border_color(ThemeTokens::color(if is_root {
-                        tokens.danger
+                    .border_color(if is_root {
+                        ThemeTokens::color_alpha(tokens.danger, 0.35)
                     } else {
-                        tokens.border_subtle
-                    }))
+                        ThemeTokens::color(tokens.border_subtle)
+                    })
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_MD))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_SM))
                             .min_w_0()
                             .flex_1()
-                            .child(pill_badge(
+                            .overflow_hidden()
+                            .child(soft_pill(
                                 format!("SID {}", node.session_id),
                                 if is_root { tokens.danger } else { tokens.warning },
-                                tokens.surface_subtle,
+                                tokens,
                             ))
                             .when(is_root, |d| {
-                                d.child(pill_badge(
+                                d.child(soft_pill(
                                     format!("阻塞下游 {} 个会话", node.blocked_count),
                                     tokens.danger,
-                                    tokens.surface_subtle,
+                                    tokens,
                                 ))
                             })
                             .child(
                                 div()
-                                    .text_size(px(FONT_XS))
+                                    .flex_shrink_0()
+                                    .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .child(format!(
                                         "用户: {user_txt} · 等待: {}s · 对象: {}",
@@ -224,8 +231,10 @@ impl SessionsPanelView {
                             .when(!sql_txt.is_empty(), |d| {
                                 d.child(
                                     div()
+                                        .min_w_0()
+                                        .flex_1()
                                         .truncate()
-                                        .text_size(px(FONT_XS))
+                                        .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text))
                                         .child(sql_txt),
                                 )
@@ -240,25 +249,20 @@ impl SessionsPanelView {
 impl Render for SessionsPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
-        let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .text_size(px(FONT_MD))
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(ThemeTokens::color(tokens.text))
-                    .child("活动会话与锁阻塞链分析"),
-            )
-            .child(
+        let header = group_header(
+            "活动会话与锁阻塞链分析",
+            None,
+            Some(
                 Button::new("sess-refresh")
                     .ghost()
                     .xsmall()
                     .icon(IconName::RefreshCw)
                     .label("刷新会话")
-                    .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
-            );
+                    .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx)))
+                    .into_any_element(),
+            ),
+            &tokens,
+        );
 
         let body = if self.loading {
             PanelLoading::render("正在采集活动会话与锁等待图...", &tokens).into_any_element()
@@ -291,74 +295,39 @@ impl Render for SessionsPanelView {
                 div()
                     .id("sess-scroll")
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .overflow_y_scrollbar()
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(12.0))
+                        full_width_content()
                             // Deadlock cycle alert
                             .when(!blocking.cycle_session_ids.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .p(px(10.0))
-                                        .rounded(ThemeTokens::radius_md())
-                                        .bg(ThemeTokens::color_alpha(tokens.danger, 0.14))
-                                        .border_1()
-                                        .border_color(ThemeTokens::color(tokens.danger))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(
-                                            Icon::new(IconName::TriangleAlert)
-                                                .size(px(16.0))
-                                                .text_color(ThemeTokens::color(tokens.danger)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(FONT_SM))
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .text_color(ThemeTokens::color(tokens.danger))
-                                                .child(format!(
-                                                    "检测到相互等待死锁环（涉及会话：{}）",
-                                                    blocking.cycle_session_ids.join(", ")
-                                                )),
-                                        ),
-                                )
+                                d.child(callout_row(
+                                    IconName::TriangleAlert,
+                                    tokens.danger,
+                                    format!(
+                                        "检测到相互等待死锁环（涉及会话：{}）",
+                                        blocking.cycle_session_ids.join(", ")
+                                    ),
+                                ))
                             })
-                            // Blocking chain tree
+                            // Blocking chain section
                             .child(
-                                div()
-                                    .p(px(10.0))
-                                    .rounded(ThemeTokens::radius_md())
-                                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                                    .border_1()
-                                    .border_color(ThemeTokens::color(tokens.border_subtle))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .text_size(px(FONT_SM))
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .text_color(ThemeTokens::color(tokens.text))
-                                                    .child(format!(
-                                                        "锁阻塞链（根节点 {} · 被阻塞会话 {}）",
-                                                        blocking.trees.len(),
-                                                        blocking.blocked_sessions
-                                                    )),
-                                            ),
-                                    )
+                                section_stack()
+                                    .child(group_header(
+                                        format!(
+                                            "锁阻塞链（根节点 {} · 被阻塞会话 {}）",
+                                            blocking.trees.len(),
+                                            blocking.blocked_sessions
+                                        ),
+                                        None,
+                                        None,
+                                        &tokens,
+                                    ))
                                     .when_some(blocking_msg, |d, m| {
                                         d.child(
                                             div()
-                                                .text_size(px(FONT_XS))
+                                                .text_size(px(FONT_SM))
                                                 .text_color(ThemeTokens::color(tokens.warning))
                                                 .child(m),
                                         )
@@ -366,8 +335,8 @@ impl Render for SessionsPanelView {
                                     .when(blocking.trees.is_empty(), |d| {
                                         d.child(
                                             div()
-                                                .text_size(px(FONT_XS))
-                                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                .text_size(px(FONT_SM))
+                                                .text_color(ThemeTokens::color(tokens.text_muted))
                                                 .child("当前未检测到锁阻塞链。"),
                                         )
                                     })
@@ -380,83 +349,91 @@ impl Render for SessionsPanelView {
                             )
                             // Active sessions table
                             .child(
-                                div()
-                                    .text_size(px(FONT_SM))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(ThemeTokens::color(tokens.text))
-                                    .child(format!("活动会话列表 ({})", ordered.len())),
-                            )
-                            .children(ordered.into_iter().enumerate().map(|(i, s)| {
-                                let sid = s.session_id.clone().unwrap_or_default();
-                                let sid_kill = sid.clone();
-                                let long_run = is_long_running(&s);
-                                let dur = session_duration_label(&s);
-                                div()
-                                    .p(px(8.0))
-                                    .rounded(ThemeTokens::radius_sm())
-                                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                                    .border_1()
-                                    .border_color(ThemeTokens::color(if long_run {
-                                        tokens.warning
-                                    } else {
-                                        tokens.border_subtle
-                                    }))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.0))
-                                            .min_w_0()
-                                            .flex_1()
+                                section_stack()
+                                    .child(group_header(
+                                        format!("活动会话列表 ({})", ordered.len()),
+                                        None,
+                                        None,
+                                        &tokens,
+                                    ))
+                                    .children(ordered.into_iter().enumerate().map(|(i, s)| {
+                                        let sid = s.session_id.clone().unwrap_or_default();
+                                        let sid_kill = sid.clone();
+                                        let long_run = is_long_running(&s);
+                                        let dur = session_duration_label(&s);
+                                        flat_row(&tokens)
                                             .child(
                                                 div()
                                                     .flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .child(pill_badge(
-                                                        format!("#{sid}"),
-                                                        tokens.primary,
-                                                        tokens.primary_soft,
-                                                    ))
+                                                    .flex_col()
+                                                    .gap(px(SPACE_2XS))
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .overflow_hidden()
                                                     .child(
                                                         div()
-                                                            .text_size(px(FONT_XS))
-                                                            .text_color(ThemeTokens::color(tokens.text))
-                                                            .child(format!(
-                                                                "{}@{} · {} · {}",
-                                                                s.user.as_deref().unwrap_or("-"),
-                                                                s.host.as_deref().unwrap_or("-"),
-                                                                s.state.as_deref().unwrap_or("-"),
-                                                                dur
-                                                            )),
-                                                    ),
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(SPACE_SM))
+                                                            .child(soft_pill(
+                                                                format!("#{sid}"),
+                                                                tokens.primary,
+                                                                &tokens,
+                                                            ))
+                                                            .when(long_run, |d| {
+                                                                d.child(soft_pill(
+                                                                    "长耗时",
+                                                                    tokens.warning,
+                                                                    &tokens,
+                                                                ))
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .text_size(px(FONT_SM))
+                                                                    .text_color(ThemeTokens::color(tokens.text))
+                                                                    .child(format!(
+                                                                        "{}@{} · {} · {}",
+                                                                        s.user.as_deref().unwrap_or("-"),
+                                                                        s.host.as_deref().unwrap_or("-"),
+                                                                        s.state.as_deref().unwrap_or("-"),
+                                                                        dur
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .when_some(s.sql.clone(), |d, sql| {
+                                                        d.child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .text_size(px(FONT_SM))
+                                                                .text_color(ThemeTokens::color(
+                                                                    tokens.text_secondary,
+                                                                ))
+                                                                .child(sql),
+                                                        )
+                                                    }),
                                             )
-                                            .when_some(s.sql.clone(), |d, sql| {
+                                            .when(can_kill && !sid.is_empty(), |d| {
                                                 d.child(
-                                                    div()
-                                                        .truncate()
-                                                        .text_size(px(FONT_XS))
-                                                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                                                        .child(sql),
+                                                    Button::new(("sess-kill", i))
+                                                        .danger()
+                                                        .xsmall()
+                                                        .label("终止")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.kill_session(
+                                                                    sid_kill.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
                                                 )
-                                            }),
-                                    )
-                                    .when(can_kill && !sid.is_empty(), |d| {
-                                        d.child(
-                                            Button::new(("sess-kill", i))
-                                                .danger()
-                                                .xsmall()
-                                                .label("终止")
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.kill_session(sid_kill.clone(), window, cx);
-                                                })),
-                                        )
-                                    })
-                            })),
+                                            })
+                                    })),
+                            ),
                     )
                     .into_any_element()
             }
@@ -472,23 +449,21 @@ impl Render for SessionsPanelView {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(SPACE_LG))
             .child(header)
             .when_some(self.status_msg.clone(), |d, (ok, msg)| {
-                let c = if ok { tokens.success } else { tokens.danger };
-                d.child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(ThemeTokens::radius_sm())
-                        .bg(ThemeTokens::color_alpha(c, 0.12))
-                        .text_size(px(FONT_SM))
-                        .text_color(ThemeTokens::color(c))
-                        .child(msg),
-                )
+                d.child(inline_feedback_banner(ok, msg, &tokens))
             })
-            .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().flex().flex_col().child(body))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(body),
+            )
     }
 }
 
@@ -569,43 +544,34 @@ impl Render for ServerInfoPanelView {
             let si = rep.server_info.as_ref();
             let caps = &rep.capabilities;
             let bool_pill = |label: &'static str, ok: bool| {
-                pill_badge(
-                    format!("{label}: {}", if ok { "支持" } else { "不支持" }),
-                    if ok { tokens.success } else { tokens.text_secondary },
-                    tokens.surface_subtle,
-                )
+                if ok {
+                    soft_pill(format!("{label}: 支持"), tokens.success, &tokens)
+                } else {
+                    neutral_pill(format!("{label}: 不支持"), &tokens)
+                }
             };
 
             div()
                 .id("si-scroll")
                 .flex_1()
+                .min_w_0()
                 .min_h_0()
                 .overflow_y_scrollbar()
                 .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.0))
+                    centered_content()
                         .child(
-                            div()
-                                .p(px(12.0))
-                                .rounded(ThemeTokens::radius_md())
-                                .bg(ThemeTokens::color(tokens.surface_subtle))
-                                .border_1()
-                                .border_color(ThemeTokens::color(tokens.border_subtle))
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
+                            subtle_card(&tokens)
+                                .gap(px(SPACE_SM))
                                 .child(
                                     div()
-                                        .text_size(px(FONT_SM))
+                                        .text_size(px(FONT_MD))
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(ThemeTokens::color(tokens.text))
                                         .child(format!("数据库方言：{}", rep.db_type.label())),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(FONT_XS))
+                                        .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
                                         .child(format!(
                                             "产品名称：{} · 版本：{} · 驱动：{}",
@@ -613,49 +579,44 @@ impl Render for ServerInfoPanelView {
                                             si.map(|s| s.product_version.as_str()).unwrap_or("-"),
                                             si.map(|s| s.driver_name.as_str()).unwrap_or("-"),
                                         )),
+                                )
+                                .child(
+                                    div()
+                                        .pt(px(SPACE_XS))
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(SPACE_SM))
+                                        .child(bool_pill("表浏览", caps.table_browse))
+                                        .child(bool_pill("行内编辑", caps.table_edit))
+                                        .child(bool_pill("表设计器", caps.table_design))
+                                        .child(bool_pill("EXPLAIN 计划", caps.explain)),
                                 ),
                         )
                         .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(6.0))
-                                .child(bool_pill("表浏览", caps.table_browse))
-                                .child(bool_pill("行内编辑", caps.table_edit))
-                                .child(bool_pill("表设计器", caps.table_design))
-                                .child(bool_pill("EXPLAIN 计划", caps.explain)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(FONT_SM))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(ThemeTokens::color(tokens.text))
-                                .child(format!("可编程对象能力矩阵 ({})", caps.schema_objects.len())),
-                        )
-                        .children(caps.schema_objects.iter().map(|so| {
-                            let ops = so
-                                .operations
-                                .iter()
-                                .map(|o| format!("{o:?}"))
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            div()
-                                .p(px(8.0))
-                                .rounded(ThemeTokens::radius_sm())
-                                .bg(ThemeTokens::color(tokens.surface_subtle))
-                                .border_1()
-                                .border_color(ThemeTokens::color(tokens.border_subtle))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(pill_badge(so.kind.label(), tokens.primary, tokens.primary_soft))
-                                .child(
-                                    div()
-                                        .text_size(px(FONT_XS))
-                                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child(ops),
-                                )
-                        })),
+                            section_stack()
+                                .child(group_header(
+                                    format!("可编程对象能力矩阵 ({})", caps.schema_objects.len()),
+                                    None,
+                                    None,
+                                    &tokens,
+                                ))
+                                .children(caps.schema_objects.iter().map(|so| {
+                                    let ops = so
+                                        .operations
+                                        .iter()
+                                        .map(|o| format!("{o:?}"))
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    flat_row(&tokens)
+                                        .child(soft_pill(so.kind.label(), tokens.primary, &tokens))
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_SM))
+                                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                .child(ops),
+                                        )
+                                })),
+                        ),
                 )
                 .into_any_element()
         } else {
@@ -670,30 +631,35 @@ impl Render for ServerInfoPanelView {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(SPACE_LG))
+            .child(
+                div().w_full().max_w(px(880.0)).mx_auto().flex_shrink_0().child(
+                    group_header(
+                        "数据库服务器信息与能力报告",
+                        None,
+                        Some(
+                            Button::new("si-refresh")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::RefreshCw)
+                                .label("刷新")
+                                .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx)))
+                                .into_any_element(),
+                        ),
+                        &tokens,
+                    ),
+                ),
+            )
             .child(
                 div()
-                    .flex_shrink_0()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(FONT_MD))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(ThemeTokens::color(tokens.text))
-                            .child("数据库服务器信息与能力报告"),
-                    )
-                    .child(
-                        Button::new("si-refresh")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::RefreshCw)
-                            .label("刷新")
-                            .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
-                    ),
+                    .flex_col()
+                    .child(body),
             )
-            .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().flex().flex_col().child(body))
     }
 }
 
@@ -815,151 +781,171 @@ impl Render for PoolPanelView {
 
         div()
             .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
-            .gap(px(12.0))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_MD))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(ThemeTokens::color(tokens.text))
-                                    .child("远程连接池状态监控"),
-                            )
-                            .child(pill_badge(
-                                format!("活跃池 {active_pools} / {max_pools}"),
-                                tokens.primary,
-                                tokens.primary_soft,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_XS))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("单池上限："),
-                            )
-                            .child(div().w(px(72.0)).child(Input::new(&self.max_pool_input).xsmall()))
-                            .child(
-                                Button::new("pool-save-max")
-                                    .primary()
-                                    .xsmall()
-                                    .label("保存")
-                                    .loading(self.busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.save_pool_settings(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("pool-refresh")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::RefreshCw)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.reload(window, cx);
-                                    })),
-                            ),
-                    ),
-            )
-            .when_some(self.status_msg.clone(), |d, (ok, msg)| {
-                let c = if ok { tokens.success } else { tokens.danger };
-                d.child(
-                    div()
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(ThemeTokens::radius_sm())
-                        .bg(ThemeTokens::color_alpha(c, 0.12))
-                        .text_size(px(FONT_SM))
-                        .text_color(ThemeTokens::color(c))
-                        .child(msg),
-                )
-            })
-            .child(if entries.is_empty() {
-                PanelEmpty::render(IconName::Database, "当前没有已建立的活跃连接池", None, &tokens)
-                    .into_any_element()
-            } else {
                 div()
                     .id("pool-list-scroll")
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .overflow_y_scrollbar()
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .children(entries.into_iter().map(|p| {
-                                let cid = p.connection_id;
+                        centered_content()
+                            .child(
                                 div()
-                                    .p(px(10.0))
-                                    .rounded(ThemeTokens::radius_md())
-                                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                                    .border_1()
+                                    .w_full()
+                                    .min_w_0()
+                                    .pb(px(SPACE_MD))
+                                    .border_b_1()
                                     .border_color(ThemeTokens::color(tokens.border_subtle))
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(SPACE_MD))
+                                    .flex_wrap()
                                     .child(
                                         div()
                                             .flex()
-                                            .flex_col()
-                                            .gap(px(3.0))
+                                            .items_center()
+                                            .gap(px(SPACE_MD))
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_MD))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(ThemeTokens::color(tokens.text))
+                                                    .child("远程连接池状态监控"),
+                                            )
+                                            .child(soft_pill(
+                                                format!("活跃池 {active_pools} / {max_pools}"),
+                                                tokens.primary,
+                                                &tokens,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_SM))
+                                            .child(inline_field(
+                                                "单池上限：",
+                                                div()
+                                                    .w(px(72.0))
+                                                    .child(Input::new(&self.max_pool_input).xsmall())
+                                                    .into_any_element(),
+                                                &tokens,
+                                            ))
+                                            .child(
+                                                Button::new("pool-save-max")
+                                                    .primary()
+                                                    .xsmall()
+                                                    .label("保存")
+                                                    .loading(self.busy)
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.save_pool_settings(window, cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("pool-refresh")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::RefreshCw)
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.reload(window, cx);
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .when_some(self.status_msg.clone(), |d, (ok, msg)| {
+                                d.child(inline_feedback_banner(ok, msg, &tokens))
+                            })
+                            .child(if entries.is_empty() {
+                                div()
+                                    .py(px(SPACE_XL))
+                                    .child(PanelEmpty::render(
+                                        IconName::Database,
+                                        "当前没有已建立的活跃连接池",
+                                        None,
+                                        &tokens,
+                                    ))
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(SPACE_2XS))
+                                    .children(entries.into_iter().map(|p| {
+                                        let cid = p.connection_id;
+                                        flat_row(&tokens)
                                             .child(
                                                 div()
                                                     .flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
+                                                    .flex_col()
+                                                    .gap(px(SPACE_2XS))
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(SPACE_SM))
+                                                            .child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .text_size(px(FONT_MD))
+                                                                    .font_weight(
+                                                                        gpui_kit::FontWeight::MEDIUM,
+                                                                    )
+                                                                    .text_color(ThemeTokens::color(
+                                                                        tokens.text,
+                                                                    ))
+                                                                    .child(p.connection_name),
+                                                            )
+                                                            .when(p.ssh_active, |d| {
+                                                                d.child(soft_pill(
+                                                                    "SSH 隧道活跃",
+                                                                    tokens.success,
+                                                                    &tokens,
+                                                                ))
+                                                            }),
+                                                    )
                                                     .child(
                                                         div()
                                                             .text_size(px(FONT_SM))
-                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                            .text_color(ThemeTokens::color(tokens.text))
-                                                            .child(p.connection_name),
-                                                    )
-                                                    .when(p.ssh_active, |d| {
-                                                        d.child(pill_badge(
-                                                            "SSH 隧道活跃",
-                                                            tokens.success,
-                                                            tokens.surface,
-                                                        ))
-                                                    }),
+                                                            .text_color(ThemeTokens::color(
+                                                                tokens.text_secondary,
+                                                            ))
+                                                            .child(format!(
+                                                                "活跃 {} · 空闲 {} · 等待 {} · 总计 {}/{} · 最近使用 {}",
+                                                                p.active,
+                                                                p.idle,
+                                                                p.waiting,
+                                                                p.total,
+                                                                p.max_pool_size,
+                                                                p.last_used_at
+                                                            )),
+                                                    ),
                                             )
                                             .child(
-                                                div()
-                                                    .text_size(px(FONT_XS))
-                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                                    .child(format!(
-                                                        "活跃 {} · 空闲 {} · 等待 {} · 总计 {}/{} · 最近使用 {}",
-                                                        p.active, p.idle, p.waiting, p.total, p.max_pool_size, p.last_used_at
+                                                Button::new(("pool-evict", cid as usize))
+                                                    .danger()
+                                                    .xsmall()
+                                                    .label("关闭连接池")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.evict_pool(cid, window, cx);
+                                                        },
                                                     )),
-                                            ),
-                                    )
-                                    .child(
-                                        Button::new(("pool-evict", cid as usize))
-                                            .danger()
-                                            .xsmall()
-                                            .label("关闭连接池")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.evict_pool(cid, window, cx);
-                                            })),
-                                    )
-                            })),
-                    )
-                    .into_any_element()
-            })
+                                            )
+                                    }))
+                                    .into_any_element()
+                            }),
+                    ),
+            )
     }
 }
 
