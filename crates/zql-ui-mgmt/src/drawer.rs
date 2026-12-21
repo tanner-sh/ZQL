@@ -25,10 +25,16 @@ use gpui_kit::{
 use zql_core::ManagementSection;
 use zql_ops::AppServices;
 use zql_ui_shell::{
-    AppState, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_SM, PanelEmpty, ROW_MENU, SPACE_2XS,
-    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, connection_avatar, env_badge,
-    readonly_badge,
+    AppState, FONT_MD, FONT_SM, FONT_XL, ICON_LG, ICON_SM, PAGE_HEADER_HEIGHT, PanelEmpty, ROW_MENU,
+    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, connection_avatar,
+    env_badge, readonly_badge,
 };
+
+/// Width of the management workspace left navigation rail (`docs/agents/gpui.md` §1).
+pub const MGMT_NAV_WIDTH: f32 = 184.0;
+
+/// Width cap of the active-connection name shown in connection-scoped page headers.
+const MGMT_HEADER_CONN_MAX_W: f32 = 200.0;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
@@ -195,6 +201,15 @@ pub fn section_requires_active_connection(section: ManagementSection) -> bool {
             | ManagementSection::ScheduledExports
             | ManagementSection::TableRelations
             | ManagementSection::DataSearch
+    )
+}
+
+/// Sections whose panel renders edge-to-edge (own toolbar/sub-tab/pane padding, sticky action bars),
+/// so the workspace body must not add its own padding around them.
+fn section_manages_own_padding(section: ManagementSection) -> bool {
+    matches!(
+        section,
+        ManagementSection::Connections | ManagementSection::Backups
     )
 }
 
@@ -446,10 +461,10 @@ impl Render for ManagementDrawerView {
 
         let has_active_conn = active_conn.is_some();
 
-        // Winc 168px left navigation rail (same panel tone, hairline divider, 6px neutral active pill)
+        // Winc 184px left navigation rail (same panel tone, hairline divider, 6px neutral active pill)
         let left_rail = div()
             .id("mgmt-nav-rail")
-            .w(px(168.0))
+            .w(px(MGMT_NAV_WIDTH))
             .h_full()
             .flex_shrink_0()
             .bg(ThemeTokens::color(tokens.panel))
@@ -473,7 +488,7 @@ impl Render for ManagementDrawerView {
                                 div()
                                     .px(px(SPACE_MD))
                                     .py(px(SPACE_XS))
-                                    .text_size(px(FONT_XS))
+                                    .text_size(px(FONT_SM))
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .text_color(ThemeTokens::color(tokens.text_muted))
                                     .child(group.label),
@@ -560,13 +575,20 @@ impl Render for ManagementDrawerView {
                     })),
             );
 
-        // Neutral capsule sub-tabs when entry groups multiple sections
+        // Neutral capsule sub-tabs (below the single-row page header) when an entry merges sections
         let sub_tabs_bar = merged_sub_tabs.map(|secs| {
             div()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .px(px(SPACE_XL))
+                .pb(px(SPACE_MD))
+                .bg(ThemeTokens::color(tokens.surface))
+                .border_b_1()
+                .border_color(ThemeTokens::color(tokens.border))
                 .flex()
                 .items_center()
                 .gap(px(SPACE_XS))
-                .pt(px(SPACE_MD))
                 .children(secs.iter().enumerate().map(|(i, &sec)| {
                     let is_active = sec == section;
                     let disabled =
@@ -583,7 +605,7 @@ impl Render for ManagementDrawerView {
                         })
                         .flex()
                         .items_center()
-                        .text_size(px(FONT_SM))
+                        .text_size(px(FONT_MD))
                         .font_weight(if is_active {
                             gpui_kit::FontWeight::MEDIUM
                         } else {
@@ -646,80 +668,93 @@ impl Render for ManagementDrawerView {
             self.render_active_panel(section, window, cx)
         };
 
-        // Winc page header: FONT_LG semibold title + FONT_SM text_muted subtitle + trailing connection badge, hairline bottom
-        let section_bar = div()
+        // Single-row Winc page header (`PAGE_HEADER_HEIGHT`): FONT_XL title + same-line FONT_SM muted
+        // subtitle (truncated), and — only for connection-scoped sections — the active connection.
+        let show_conn_badge = section_requires_active_connection(section);
+        let has_sub_tabs = sub_tabs_bar.is_some();
+        let mut section_bar = div()
             .w_full()
             .min_w_0()
             .flex_shrink_0()
+            .h(px(PAGE_HEADER_HEIGHT))
             .px(px(SPACE_XL))
-            .py(px(SPACE_LG))
             .bg(ThemeTokens::color(tokens.surface))
-            .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border))
             .flex()
-            .flex_col()
+            .items_center()
+            .justify_between()
+            .gap(px(SPACE_LG))
             .child(
                 div()
-                    .w_full()
                     .min_w_0()
+                    .flex_1()
+                    .overflow_hidden()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(SPACE_LG))
+                    .items_baseline()
+                    .gap(px(SPACE_MD))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(FONT_XL))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(ThemeTokens::color(tokens.text))
+                            .child(section_label(section)),
+                    )
                     .child(
                         div()
                             .min_w_0()
                             .flex_1()
                             .overflow_hidden()
-                            .flex()
-                            .flex_col()
-                            .gap(px(SPACE_2XS))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_LG))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(ThemeTokens::color(tokens.text))
-                                    .truncate()
-                                    .child(section_label(section)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.text_muted))
-                                    .truncate()
-                                    .child(section_subtitle(section)),
-                            ),
-                    )
-                    .when_some(active_conn, |d, conn| {
-                        d.child(
-                            div()
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(SPACE_SM))
-                                .child(connection_avatar(
-                                    Some(conn.db_type),
-                                    Some(conn.environment),
-                                    20.0,
-                                    &tokens,
-                                ))
-                                .child(
-                                    div()
-                                        .max_w(px(200.0))
-                                        .truncate()
-                                        .text_size(px(FONT_SM))
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(ThemeTokens::color(tokens.text))
-                                        .child(conn.name),
-                                )
-                                .child(env_badge(conn.environment, &tokens))
-                                .when_some(conn.readonly.then_some(()), |d2, _| {
-                                    d2.child(readonly_badge(&tokens))
-                                }),
-                        )
-                    }),
+                            .truncate()
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child(section_subtitle(section)),
+                    ),
             )
-            .when_some(sub_tabs_bar, |d, bar| d.child(bar));
+            .when_some(active_conn.filter(|_| show_conn_badge), |d, conn| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_SM))
+                        .child(connection_avatar(
+                            Some(conn.db_type),
+                            Some(conn.environment),
+                            ICON_LG,
+                            &tokens,
+                        ))
+                        .child(
+                            div()
+                                .max_w(px(MGMT_HEADER_CONN_MAX_W))
+                                .overflow_hidden()
+                                .truncate()
+                                .text_size(px(FONT_SM))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text))
+                                .child(conn.name),
+                        )
+                        .child(env_badge(conn.environment, &tokens))
+                        .when_some(conn.readonly.then_some(()), |d2, _| {
+                            d2.child(readonly_badge(&tokens))
+                        }),
+                )
+            });
+        let panel_renders_sub_tabs = section == ManagementSection::Backups && !needs_conn;
+        if !has_sub_tabs && !panel_renders_sub_tabs {
+            section_bar = section_bar
+                .border_b_1()
+                .border_color(ThemeTokens::color(tokens.border));
+        }
+
+        let own_padding = section_manages_own_padding(section) && !needs_conn;
+        let mut body = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden();
+        if !own_padding {
+            body = body.px(px(SPACE_XL)).py(px(SPACE_LG));
+        }
 
         div()
             .id("mgmt-workspace-root")
@@ -742,16 +777,8 @@ impl Render for ManagementDrawerView {
                     .flex()
                     .flex_col()
                     .child(section_bar)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .overflow_hidden()
-                            .px(px(SPACE_XL))
-                            .py(px(SPACE_LG))
-                            .child(panel_body),
-                    ),
+                    .when_some(sub_tabs_bar, |d, bar| d.child(bar))
+                    .child(body.child(panel_body)),
             )
             .into_any_element()
     }
