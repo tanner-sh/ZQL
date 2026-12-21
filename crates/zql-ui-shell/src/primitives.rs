@@ -732,8 +732,8 @@ pub fn connection_avatar(
     tokens: &ThemeTokens,
 ) -> Div {
     let (bg, fg) = match env {
-        Some(Environment::Prod) => (tokens.danger, 0xffffff),
-        Some(Environment::Test) => (tokens.warning, 0xffffff),
+        Some(Environment::Prod) => (tokens.danger, tokens.danger_foreground()),
+        Some(Environment::Test) => (tokens.warning, tokens.primary_foreground()),
         Some(Environment::Dev) => (tokens.text_secondary, tokens.surface),
         None => (tokens.surface_active, tokens.text_muted),
     };

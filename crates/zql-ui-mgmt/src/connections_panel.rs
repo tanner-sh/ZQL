@@ -1106,6 +1106,7 @@ impl ConnectionsPanelView {
     fn render_form(
         &self,
         tokens: &ThemeTokens,
+        show_header: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let field = |label: &'static str, input: &Entity<InputState>| {
@@ -1132,44 +1133,46 @@ impl ConnectionsPanelView {
                     .flex_col()
                     .gap(px(SPACE_XL))
                     .pb(px(SPACE_XL))
-                    .child(group_header(
-                        if self.editing_id.is_some() {
-                            "编辑数据库连接"
-                        } else {
-                            "新建数据库连接"
-                        },
-                        None,
-                        Some(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(SPACE_SM))
-                                .child(
-                                    Button::new("cf-test-draft")
-                                        .secondary()
-                                        .small()
-                                        .icon(IconName::Plug)
-                                        .label("测试连接")
-                                        .loading(self.busy)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.test_draft(window, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("cf-save")
-                                        .primary()
-                                        .small()
-                                        .icon(IconName::Save)
-                                        .label("保存连接")
-                                        .loading(self.busy)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.save_form(window, cx);
-                                        })),
-                                )
-                                .into_any_element(),
-                        ),
-                        tokens,
-                    ))
+                    .when(show_header, |d| {
+                        d.child(group_header(
+                            if self.editing_id.is_some() {
+                                "编辑数据库连接"
+                            } else {
+                                "新建数据库连接"
+                            },
+                            None,
+                            Some(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_SM))
+                                    .child(
+                                        Button::new("cf-test-draft")
+                                            .secondary()
+                                            .small()
+                                            .icon(IconName::Plug)
+                                            .label("测试连接")
+                                            .loading(self.busy)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.test_draft(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("cf-save")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::Save)
+                                            .label("保存连接")
+                                            .loading(self.busy)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.save_form(window, cx);
+                                            })),
+                                    )
+                                    .into_any_element(),
+                            ),
+                            tokens,
+                        ))
+                    })
                     // 11 DB types selector
                     .child(
                         div()
@@ -2214,7 +2217,29 @@ impl ConnectionsPanelView {
                                                 .update(cx, |s, cx| s.select_connection(eid, cx));
                                         })),
                                 )
-                            }),
+                            })
+                            .child(
+                                Button::new("cf-md-test-draft")
+                                    .secondary()
+                                    .xsmall()
+                                    .icon(IconName::Plug)
+                                    .label("测试连接")
+                                    .loading(self.busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.test_draft(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("cf-md-save")
+                                    .primary()
+                                    .xsmall()
+                                    .icon(IconName::Save)
+                                    .label("保存连接")
+                                    .loading(self.busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_form(window, cx);
+                                    })),
+                            ),
                     ),
             )
             .child(
@@ -2223,7 +2248,7 @@ impl ConnectionsPanelView {
                     .min_w_0()
                     .min_h_0()
                     .p(px(SPACE_XL))
-                    .child(self.render_form(tokens, cx)),
+                    .child(self.render_form(tokens, false, cx)),
             );
 
         div()
@@ -2459,7 +2484,7 @@ impl Render for ConnectionsPanelView {
                 self.render_master_detail(&tokens, cx).into_any_element()
             }
             ConnPanelTab::List => self.render_list(&tokens, cx).into_any_element(),
-            ConnPanelTab::Form => self.render_form(&tokens, cx).into_any_element(),
+            ConnPanelTab::Form => self.render_form(&tokens, true, cx).into_any_element(),
             ConnPanelTab::Archive => self.render_archive(&tokens, cx).into_any_element(),
             ConnPanelTab::Drivers => self.render_drivers(&tokens, cx).into_any_element(),
         };

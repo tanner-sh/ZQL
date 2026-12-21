@@ -52,10 +52,10 @@ pub const SHELL_INSET: f32 = 6.0;
 pub const SIDEBAR_HEAD_HEIGHT: f32 = 38.0;
 pub const SIDEBAR_CONN_ROW_HEIGHT: f32 = 32.0;
 /// Left safe area reserved for macOS traffic lights inside the first panel row.
-pub const TRAFFIC_LIGHT_SAFE_WIDTH: f32 = 72.0;
+pub const TRAFFIC_LIGHT_SAFE_WIDTH: f32 = 82.0;
 /// macOS traffic-light origin (window coordinates), vertically centred in `SIDEBAR_HEAD_HEIGHT`.
 pub const TRAFFIC_LIGHT_X: f32 = SHELL_INSET + 12.0;
-pub const TRAFFIC_LIGHT_Y: f32 = SHELL_INSET + 12.0;
+pub const TRAFFIC_LIGHT_Y: f32 = SHELL_INSET + 13.0;
 /// Equal to `SIDEBAR_HEAD_HEIGHT` so the tab row aligns with the traffic lights when the sidebar is hidden.
 pub const TAB_STRIP_HEIGHT: f32 = SIDEBAR_HEAD_HEIGHT;
 pub const STATUS_BAR_HEIGHT: f32 = 26.0;
@@ -64,9 +64,6 @@ pub const BREADCRUMB_HEIGHT: f32 = 26.0;
 pub const WIDE_DOCK_BREAKPOINT: f32 = 1200.0;
 /// Vertical chrome outside the main panel content: top inset + tab strip + status bar.
 pub const SHELL_VERTICAL_CHROME: f32 = SHELL_INSET + TAB_STRIP_HEIGHT + STATUS_BAR_HEIGHT;
-/// Legacy aliases kept only so in-flight call sites compile; removed after the shell rewrite.
-pub const HEADER_HEIGHT: f32 = 0.0;
-pub const ACTIVITY_RAIL_WIDTH: f32 = SHELL_INSET;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -575,6 +572,16 @@ pub fn sync_gpui_theme(mode: ThemeMode, cx: &mut App) {
         theme.colors.link = ThemeTokens::color(tokens.primary);
         theme.colors.link_hover = primary_hover;
         theme.colors.link_active = primary_active;
+
+        // Align the SQL code editor's highlight surface with the floating panel surface
+        let mut ht = (*theme.highlight_theme).clone();
+        ht.style.editor_background = Some(surface);
+        ht.style.editor_gutter_background = Some(surface);
+        ht.style.editor_foreground = Some(text);
+        ht.style.editor_active_line = Some(ThemeTokens::color_alpha(tokens.surface_hover, 0.55));
+        ht.style.editor_line_number = Some(ThemeTokens::color(tokens.text_disabled));
+        ht.style.editor_active_line_number = Some(text_secondary);
+        theme.highlight_theme = std::sync::Arc::new(ht);
         let _ = text_muted;
     });
 }

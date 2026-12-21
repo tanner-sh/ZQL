@@ -1,14 +1,16 @@
 use crate::{
-    primitives::{connection_avatar, env_badge, hairline_v, readonly_badge},
+    primitives::{connection_avatar, hairline_v},
     state::{AppState, WorkbenchEvent},
-    theme::{FONT_MD, FONT_SM, FONT_XS, SPACE_SM, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT},
+    theme::{
+        FONT_MD, FONT_SM, FONT_XS, ICON_XS, SPACE_SM, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT,
+    },
 };
 use gpui_kit::{
     App, Context, Entity, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
     Subscription, Window,
     assets::IconName,
     component::{
-        Disableable as _, Sizable as _,
+        Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     },
@@ -437,7 +439,7 @@ pub fn connection_switcher(
     let mut trigger = div()
         .flex()
         .items_center()
-        .gap(px(SPACE_SM + 2.0))
+        .gap(px(SPACE_SM))
         .min_w_0()
         .child(connection_avatar(
             active_conn.as_ref().map(|c| c.db_type),
@@ -458,18 +460,19 @@ pub fn connection_switcher(
                 }))
                 .child(conn_label),
         );
-    if let Some(ref c) = active_conn {
-        if c.environment == Environment::Prod {
-            trigger = trigger.child(env_badge(c.environment, tokens));
-        }
-        if c.readonly {
-            trigger = trigger.child(readonly_badge(tokens));
-        }
+    if active_conn.as_ref().is_some_and(|c| c.readonly) {
+        trigger = trigger.child(
+            Icon::new(IconName::Lock)
+                .size(px(ICON_XS))
+                .flex_shrink_0()
+                .text_color(ThemeTokens::color(tokens.warning)),
+        );
     }
 
     Button::new(id)
         .ghost()
-        .small()
+        .xsmall()
+        .compact()
         .dropdown_caret(true)
         .child(trigger)
             .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
