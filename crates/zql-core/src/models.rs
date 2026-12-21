@@ -129,6 +129,37 @@ pub struct DriverRuntimeOverview {
     pub entries: Vec<DriverMatrixEntry>,
 }
 
+/// Signed registry entry describing one downloadable or importable component.
+/// `manifest_signature` is retained for the signed-registry rollout. The current
+/// local installer always requires and verifies `sha256`, and must not treat an
+/// unsigned remote manifest as trusted.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DriverComponentSpec {
+    pub component_id: String,
+    pub version: String,
+    pub kind: DriverComponentKind,
+    pub url: Option<String>,
+    pub sha256: String,
+    pub license: Option<String>,
+    pub db_types: Vec<DbType>,
+    #[serde(default)]
+    pub manifest_signature: Option<String>,
+}
+
+/// Local state of an installed component.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DriverComponentState {
+    pub component_id: String,
+    pub version: Option<String>,
+    pub kind: DriverComponentKind,
+    pub status: DriverComponentStatus,
+    pub path: Option<String>,
+    pub sha256: Option<String>,
+    pub detail: Option<String>,
+}
+
 /// Typed cell value that distinguishes `NULL` from empty string `""`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(untagged)]
@@ -714,13 +745,14 @@ mod tests {
         assert_eq!(multi_from_legacy.total_result_set_count(), 1);
 
         // 带 extraResultSets 的 MultiSqlResult 也可被旧客户端按 SqlResult 反序列化
-        let multi = MultiSqlResult::from(base.clone()).with_extra_result_sets(vec![ExtraResultSet {
-            name: Some("cursor_1".into()),
-            columns: base.columns.clone(),
-            rows: vec![vec![CellValue::Int(2)]],
-            affected_rows: 0,
-            has_more: false,
-        }]);
+        let multi =
+            MultiSqlResult::from(base.clone()).with_extra_result_sets(vec![ExtraResultSet {
+                name: Some("cursor_1".into()),
+                columns: base.columns.clone(),
+                rows: vec![vec![CellValue::Int(2)]],
+                affected_rows: 0,
+                has_more: false,
+            }]);
         assert_eq!(multi.total_result_set_count(), 2);
         let multi_json = serde_json::to_string(&multi).unwrap();
         assert!(multi_json.contains("\"extraResultSets\""));

@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod clickhouse;
+pub mod components;
 pub mod mssql;
 pub mod mysql;
 pub mod postgres;

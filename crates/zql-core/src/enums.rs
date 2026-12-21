@@ -232,6 +232,36 @@ pub enum DriverRuntimeStatus {
     MissingDriverJar,
 }
 
+/// Kind of an installable external driver component.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "kebab-case")]
+pub enum DriverComponentKind {
+    JdbcAgent,
+    ManagedJre,
+    JdbcDriver,
+    NativeAgent,
+}
+
+impl DriverComponentKind {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::JdbcAgent => "jdbc-agent",
+            Self::ManagedJre => "managed-jre",
+            Self::JdbcDriver => "jdbc-driver",
+            Self::NativeAgent => "native-agent",
+        }
+    }
+}
+
+/// Installation state of a managed component in the current ZQL home.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "kebab-case")]
+pub enum DriverComponentStatus {
+    Ready,
+    Missing,
+    Invalid,
+}
+
 impl DriverRuntimeStatus {
     pub fn label(&self) -> &'static str {
         match self {
@@ -434,7 +464,13 @@ pub enum RoutineParameterMode {
     In,
     #[serde(alias = "out", alias = "Out")]
     Out,
-    #[serde(alias = "inout", alias = "in_out", alias = "IN_OUT", alias = "IN/OUT", alias = "InOut")]
+    #[serde(
+        alias = "inout",
+        alias = "in_out",
+        alias = "IN_OUT",
+        alias = "IN/OUT",
+        alias = "InOut"
+    )]
     InOut,
     #[serde(alias = "return", alias = "Return")]
     Return,
@@ -617,7 +653,9 @@ pub enum ConnectionPermission {
     ConnectionAdmin,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(
+    Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default,
+)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum McpAccessLevel {
     #[default]
@@ -746,24 +784,168 @@ pub struct ManagementSectionMeta {
 }
 
 pub const MANAGEMENT_SECTIONS: &[ManagementSectionMeta] = &[
-    ManagementSectionMeta { key: ManagementSection::Connections, label: "连接管理", group: ManagementGroup::Operations, requires_connection: false, requires_admin: false, requires_authentication: false, requires_permission: None },
-    ManagementSectionMeta { key: ManagementSection::Backups, label: "备份与恢复", group: ManagementGroup::Operations, requires_connection: true, requires_admin: false, requires_authentication: false, requires_permission: Some(ConnectionPermission::BackupRestore) },
-    ManagementSectionMeta { key: ManagementSection::Sessions, label: "活动会话", group: ManagementGroup::Operations, requires_connection: true, requires_admin: false, requires_authentication: false, requires_permission: Some(ConnectionPermission::ViewMetadata) },
-    ManagementSectionMeta { key: ManagementSection::ServerInfo, label: "服务端信息", group: ManagementGroup::Operations, requires_connection: true, requires_admin: false, requires_authentication: false, requires_permission: Some(ConnectionPermission::Query) },
-    ManagementSectionMeta { key: ManagementSection::Pool, label: "连接池", group: ManagementGroup::Operations, requires_connection: false, requires_admin: false, requires_authentication: false, requires_permission: None },
-    ManagementSectionMeta { key: ManagementSection::SchemaDiff, label: "结构对比", group: ManagementGroup::Data, requires_connection: false, requires_admin: false, requires_authentication: false, requires_permission: None },
-    ManagementSectionMeta { key: ManagementSection::SchemaSnapshots, label: "结构快照", group: ManagementGroup::Data, requires_connection: false, requires_admin: false, requires_authentication: false, requires_permission: Some(ConnectionPermission::ViewMetadata) },
-    ManagementSectionMeta { key: ManagementSection::DataDiff, label: "数据对比", group: ManagementGroup::Data, requires_connection: false, requires_admin: false, requires_authentication: false, requires_permission: Some(ConnectionPermission::Query) },
-    ManagementSectionMeta { key: ManagementSection::SchemaExport, label: "对象导出", group: ManagementGroup::Data, requires_connection: false, requires_admin: false, requires_authentication: false, requires_permission: Some(ConnectionPermission::ViewMetadata) },
-    ManagementSectionMeta { key: ManagementSection::ScheduledExports, label: "定时导出", group: ManagementGroup::Data, requires_connection: false, requires_admin: false, requires_authentication: false, requires_permission: Some(ConnectionPermission::Export) },
-    ManagementSectionMeta { key: ManagementSection::DataTransfer, label: "数据传输", group: ManagementGroup::Data, requires_connection: false, requires_admin: false, requires_authentication: false, requires_permission: Some(ConnectionPermission::Export) },
-    ManagementSectionMeta { key: ManagementSection::DatabaseMigration, label: "数据库转换", group: ManagementGroup::Data, requires_connection: false, requires_admin: false, requires_authentication: false, requires_permission: Some(ConnectionPermission::Export) },
-    ManagementSectionMeta { key: ManagementSection::TableRelations, label: "表关系", group: ManagementGroup::Data, requires_connection: false, requires_admin: false, requires_authentication: false, requires_permission: Some(ConnectionPermission::Query) },
-    ManagementSectionMeta { key: ManagementSection::DataSearch, label: "数据检索", group: ManagementGroup::Data, requires_connection: false, requires_admin: false, requires_authentication: false, requires_permission: Some(ConnectionPermission::Query) },
-    ManagementSectionMeta { key: ManagementSection::Mcp, label: "MCP Server", group: ManagementGroup::Integrations, requires_connection: false, requires_admin: true, requires_authentication: false, requires_permission: None },
-    ManagementSectionMeta { key: ManagementSection::Audit, label: "审计日志", group: ManagementGroup::Governance, requires_connection: false, requires_admin: true, requires_authentication: false, requires_permission: None },
-    ManagementSectionMeta { key: ManagementSection::Users, label: "用户管理", group: ManagementGroup::Governance, requires_connection: false, requires_admin: true, requires_authentication: true, requires_permission: None },
-    ManagementSectionMeta { key: ManagementSection::Access, label: "访问控制", group: ManagementGroup::Governance, requires_connection: false, requires_admin: true, requires_authentication: true, requires_permission: None },
+    ManagementSectionMeta {
+        key: ManagementSection::Connections,
+        label: "连接管理",
+        group: ManagementGroup::Operations,
+        requires_connection: false,
+        requires_admin: false,
+        requires_authentication: false,
+        requires_permission: None,
+    },
+    ManagementSectionMeta {
+        key: ManagementSection::Backups,
+        label: "备份与恢复",
+        group: ManagementGroup::Operations,
+        requires_connection: true,
+        requires_admin: false,
+        requires_authentication: false,
+        requires_permission: Some(ConnectionPermission::BackupRestore),
+    },
+    ManagementSectionMeta {
+        key: ManagementSection::Sessions,
+        label: "活动会话",
+        group: ManagementGroup::Operations,
+        requires_connection: true,
+        requires_admin: false,
+        requires_authentication: false,
+        requires_permission: Some(ConnectionPermission::ViewMetadata),
+    },
+    ManagementSectionMeta {
+        key: ManagementSection::ServerInfo,
+        label: "服务端信息",
+        group: ManagementGroup::Operations,
+        requires_connection: true,
+        requires_admin: false,
+        requires_authentication: false,
+        requires_permission: Some(ConnectionPermission::Query),
+    },
+    ManagementSectionMeta {
+        key: ManagementSection::Pool,
+        label: "连接池",
+        group: ManagementGroup::Operations,
+        requires_connection: false,
+        requires_admin: false,
+        requires_authentication: false,
+        requires_permission: None,
+    },
+    ManagementSectionMeta {
+        key: ManagementSection::SchemaDiff,
+        label: "结构对比",
+        group: ManagementGroup::Data,
+        requires_connection: false,
+        requires_admin: false,
+        requires_authentication: false,
+        requires_permission: None,
+    },
+    ManagementSectionMeta {
+        key: ManagementSection::SchemaSnapshots,
+        label: "结构快照",
+        group: ManagementGroup::Data,
+        requires_connection: false,
+        requires_admin: false,
+        requires_authentication: false,
+        requires_permission: Some(ConnectionPermission::ViewMetadata),
+    },
+    ManagementSectionMeta {
+        key: ManagementSection::DataDiff,
+        label: "数据对比",
+        group: ManagementGroup::Data,
+        requires_connection: false,
+        requires_admin: false,
+        requires_authentication: false,
+        requires_permission: Some(ConnectionPermission::Query),
+    },
+    ManagementSectionMeta {
+        key: ManagementSection::SchemaExport,
+        label: "对象导出",
+        group: ManagementGroup::Data,
+        requires_connection: false,
+        requires_admin: false,
+        requires_authentication: false,
+        requires_permission: Some(ConnectionPermission::ViewMetadata),
+    },
+    ManagementSectionMeta {
+        key: ManagementSection::ScheduledExports,
+        label: "定时导出",
+        group: ManagementGroup::Data,
+        requires_connection: false,
+        requires_admin: false,
+        requires_authentication: false,
+        requires_permission: Some(ConnectionPermission::Export),
+    },
+    ManagementSectionMeta {
+        key: ManagementSection::DataTransfer,
+        label: "数据传输",
+        group: ManagementGroup::Data,
+        requires_connection: false,
+        requires_admin: false,
+        requires_authentication: false,
+        requires_permission: Some(ConnectionPermission::Export),
+    },
+    ManagementSectionMeta {
+        key: ManagementSection::DatabaseMigration,
+        label: "数据库转换",
+        group: ManagementGroup::Data,
+        requires_connection: false,
+        requires_admin: false,
+        requires_authentication: false,
+        requires_permission: Some(ConnectionPermission::Export),
+    },
+    ManagementSectionMeta {
+        key: ManagementSection::TableRelations,
+        label: "表关系",
+        group: ManagementGroup::Data,
+        requires_connection: false,
+        requires_admin: false,
+        requires_authentication: false,
+        requires_permission: Some(ConnectionPermission::Query),
+    },
+    ManagementSectionMeta {
+        key: ManagementSection::DataSearch,
+        label: "数据检索",
+        group: ManagementGroup::Data,
+        requires_connection: false,
+        requires_admin: false,
+        requires_authentication: false,
+        requires_permission: Some(ConnectionPermission::Query),
+    },
+    ManagementSectionMeta {
+        key: ManagementSection::Mcp,
+        label: "MCP Server",
+        group: ManagementGroup::Integrations,
+        requires_connection: false,
+        requires_admin: true,
+        requires_authentication: false,
+        requires_permission: None,
+    },
+    ManagementSectionMeta {
+        key: ManagementSection::Audit,
+        label: "审计日志",
+        group: ManagementGroup::Governance,
+        requires_connection: false,
+        requires_admin: true,
+        requires_authentication: false,
+        requires_permission: None,
+    },
+    ManagementSectionMeta {
+        key: ManagementSection::Users,
+        label: "用户管理",
+        group: ManagementGroup::Governance,
+        requires_connection: false,
+        requires_admin: true,
+        requires_authentication: true,
+        requires_permission: None,
+    },
+    ManagementSectionMeta {
+        key: ManagementSection::Access,
+        label: "访问控制",
+        group: ManagementGroup::Governance,
+        requires_connection: false,
+        requires_admin: true,
+        requires_authentication: true,
+        requires_permission: None,
+    },
 ];
 
 impl ManagementSection {
@@ -805,7 +987,13 @@ pub struct AuditActionMeta {
 /// Maps ZQL audit action codes to Chinese labels, categories, and risk flags.
 pub fn audit_action_meta(action: &str) -> Option<AuditActionMeta> {
     use AuditCategory::*;
-    let m = |label, category, dangerous| Some(AuditActionMeta { label, category, dangerous });
+    let m = |label, category, dangerous| {
+        Some(AuditActionMeta {
+            label,
+            category,
+            dangerous,
+        })
+    };
     match action {
         "SQL_EXECUTE" => m("执行 SQL", Sql, false),
         "SQL_QUERY" => m("只读 SQL 查询", Sql, false),
@@ -949,10 +1137,19 @@ mod tests {
         assert!(DbType::OceanBaseMySql.is_mysql_compatible());
         assert!(!DbType::PostgreSql.is_mysql_compatible());
         assert_eq!(DbType::PostgreSql.default_driver_tier(), DriverTier::Native);
-        assert_eq!(DbType::Oracle.default_driver_tier(), DriverTier::SidecarNative);
+        assert_eq!(
+            DbType::Oracle.default_driver_tier(),
+            DriverTier::SidecarNative
+        );
         assert_eq!(DbType::Dameng.default_driver_tier(), DriverTier::JdbcAgent);
-        assert_eq!("jdbc-agent".parse::<DriverMode>().unwrap(), DriverMode::JdbcAgent);
-        assert_eq!("sidecar".parse::<DriverMode>().unwrap(), DriverMode::ExternalAgent);
+        assert_eq!(
+            "jdbc-agent".parse::<DriverMode>().unwrap(),
+            DriverMode::JdbcAgent
+        );
+        assert_eq!(
+            "sidecar".parse::<DriverMode>().unwrap(),
+            DriverMode::ExternalAgent
+        );
         assert_eq!(DriverMode::default(), DriverMode::Auto);
     }
 
@@ -977,7 +1174,10 @@ mod tests {
     #[test]
     fn conflict_modes_and_routine_param_mode_roundtrip() {
         assert_eq!(ArchiveConflictMode::default(), ArchiveConflictMode::Skip);
-        assert_eq!("rename".parse::<ArchiveConflictMode>().unwrap(), ArchiveConflictMode::Rename);
+        assert_eq!(
+            "rename".parse::<ArchiveConflictMode>().unwrap(),
+            ArchiveConflictMode::Rename
+        );
         assert_eq!(
             serde_json::from_str::<ArchiveConflictMode>("\"OVERWRITE\"").unwrap(),
             ArchiveConflictMode::Overwrite
@@ -988,7 +1188,10 @@ mod tests {
         );
 
         assert_eq!(RestoreConflictMode::default(), RestoreConflictMode::Safe);
-        assert_eq!("append".parse::<RestoreConflictMode>().unwrap(), RestoreConflictMode::Append);
+        assert_eq!(
+            "append".parse::<RestoreConflictMode>().unwrap(),
+            RestoreConflictMode::Append
+        );
         assert_eq!(
             serde_json::from_str::<RestoreConflictMode>("\"overwrite\"").unwrap(),
             RestoreConflictMode::Overwrite
@@ -998,11 +1201,23 @@ mod tests {
             "\"SAFE\""
         );
 
-        assert_eq!(MigrationConflictMode::default(), MigrationConflictMode::Fail);
-        assert_eq!("truncate".parse::<MigrationConflictMode>().unwrap(), MigrationConflictMode::Truncate);
+        assert_eq!(
+            MigrationConflictMode::default(),
+            MigrationConflictMode::Fail
+        );
+        assert_eq!(
+            "truncate".parse::<MigrationConflictMode>().unwrap(),
+            MigrationConflictMode::Truncate
+        );
 
-        assert_eq!("IN/OUT".parse::<RoutineParameterMode>().unwrap(), RoutineParameterMode::InOut);
-        assert_eq!("RETURN".parse::<RoutineParameterMode>().unwrap(), RoutineParameterMode::Return);
+        assert_eq!(
+            "IN/OUT".parse::<RoutineParameterMode>().unwrap(),
+            RoutineParameterMode::InOut
+        );
+        assert_eq!(
+            "RETURN".parse::<RoutineParameterMode>().unwrap(),
+            RoutineParameterMode::Return
+        );
         assert_eq!(RoutineParameterMode::Out.as_str(), "OUT");
     }
 }
