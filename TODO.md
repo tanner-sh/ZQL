@@ -15,7 +15,7 @@
 
 - [ ] **SMB / NFS 跨平台联调**。本机隔离服务已通过直连读写回归，继续验证 Windows、Linux、实体 NAS、域控及独立 rpcbind/mountd。
 
-- [ ] **Winc 极简 UI 跨平台与全分区深度实机复核**。macOS arm64 真实 GPUI 窗口已完成首轮隔离复核（无连接空态、宽屏 `1360×840` 浅/深双主题 SQL 工作区、窄屏 `1020×740` 行内工具栏回退、`PROD`+`RO` 警示体系及连接管理主从分栏）；待补齐其余 15 个管理分区、表编辑冲突弹窗、ER 图拖拽及 Windows/Linux 平台窗口控制按钮适配的逐屏复核。[GPUI 验收规范](docs/agents/gpui.md#3-视觉与交互验收清单)
+- [ ] **Winc 极简 UI 跨平台与异构真库深度实机复核**。macOS arm64 真实 GPUI 窗口已在隔离模拟 SQLite 环境下完成全套视觉刻度升级（`REM_BASE = 16px`、`FONT_MD = 14px`、`xsmall` 淘汰守卫）与全页面宽/窄屏、浅/深双主题实机复核（壳层侧栏/Dock/状态栏、SQL 工作区与各抽屉弹窗、表数据/设计器/生命周期/可编程对象/ER 图及全部 16 个管理分区）；待补齐异构外部真库专有子面板（如 MySQL 表属性实库写回、Oracle 表空间/分区、实时会话阻塞树）与 Windows/Linux 平台窗口控制按钮适配实测。[GPUI 验收规范](docs/agents/gpui.md#3-视觉与交互验收清单)
 - [ ] **多数据库真库端到端联调**。在隔离测试实例上分别实测 PostgreSQL、MySQL/MariaDB、SQL Server、ClickHouse 及 SSH 隧道下的元数据浏览、表编辑冲突、备份/恢复与 `.zqlpkg` 异构迁移（当前自动化测试以 SQLite 与本地模拟为主，尚不能替代真库验收）。[验证矩阵](docs/agents/verification.md#2-按改动选择验证范围)
 - [ ] **外部 MCP 客户端真机联调**。使用主流 MCP 客户端（如 Claude Code / Codex / Cursor）对接 `http://127.0.0.1:15173/mcp`，核对初始化握手、20 个工具 Schema、Origin 白名单、`ExecutionGuard` 拒绝提示与会话过期续接。
 

@@ -1,7 +1,5 @@
 //! Shared Winc minimalist layout & surface primitives for `zql-ui-mgmt` panels.
 
-#![allow(dead_code)]
-
 use gpui_kit::{
     AnyElement, Div, ElementId, InteractiveElement as _, ParentElement as _, SharedString,
     Stateful, Styled as _,
