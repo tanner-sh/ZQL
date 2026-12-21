@@ -1,8 +1,12 @@
-use crate::theme::{FONT_MD, FONT_SM, FONT_XS, FOOTER_BAR_HEIGHT, ThemeTokens};
+use crate::theme::{
+    CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, FOOTER_BAR_HEIGHT, ICON_LG, ICON_MD, ICON_SM, SPACE_2XL,
+    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens,
+};
+use std::{cell::Cell, rc::Rc};
 use gpui_kit::{
     AnyElement, App, ClickEvent, CursorStyle, Div, ElementId, InteractiveElement as _,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement as _, SharedString, Styled as _,
-    Window,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Stateful, Styled as _, Window, WindowControlArea,
     assets::IconName,
     component::{
         Icon, Sizable as _,
@@ -16,7 +20,7 @@ use zql_core::{DbType, Environment};
 /// Compact precision tag with crisp 2px corner radius.
 pub fn pill_badge(label: impl Into<SharedString>, fg: u32, bg: u32) -> Div {
     div()
-        .px(px(5.0))
+        .px(px(SPACE_SM))
         .py(px(1.0))
         .rounded(ThemeTokens::radius_xs())
         .bg(ThemeTokens::color(bg))
@@ -32,12 +36,10 @@ pub fn pill_badge(label: impl Into<SharedString>, fg: u32, bg: u32) -> Div {
 pub fn env_badge(env: Environment, tokens: &ThemeTokens) -> Div {
     match env {
         Environment::Prod => div()
-            .px(px(5.0))
+            .px(px(SPACE_SM))
             .py(px(1.0))
             .rounded(ThemeTokens::radius_xs())
             .bg(ThemeTokens::color_alpha(tokens.danger, 0.16))
-            .border_1()
-            .border_color(ThemeTokens::color_alpha(tokens.danger, 0.45))
             .text_color(ThemeTokens::color(tokens.danger))
             .text_size(px(FONT_XS))
             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
@@ -45,12 +47,10 @@ pub fn env_badge(env: Environment, tokens: &ThemeTokens) -> Div {
             .flex_shrink_0()
             .child("PROD"),
         Environment::Test => div()
-            .px(px(5.0))
+            .px(px(SPACE_SM))
             .py(px(1.0))
             .rounded(ThemeTokens::radius_xs())
             .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
-            .border_1()
-            .border_color(ThemeTokens::color_alpha(tokens.warning, 0.30))
             .text_color(ThemeTokens::color(tokens.warning))
             .text_size(px(FONT_XS))
             .font_weight(gpui_kit::FontWeight::MEDIUM)
@@ -58,10 +58,10 @@ pub fn env_badge(env: Environment, tokens: &ThemeTokens) -> Div {
             .flex_shrink_0()
             .child("TEST"),
         Environment::Dev => div()
-            .px(px(5.0))
+            .px(px(SPACE_SM))
             .py(px(1.0))
             .rounded(ThemeTokens::radius_xs())
-            .bg(ThemeTokens::color(tokens.surface_active))
+            .bg(ThemeTokens::color(tokens.surface_inset))
             .text_color(ThemeTokens::color(tokens.text_secondary))
             .text_size(px(FONT_XS))
             .font_weight(gpui_kit::FontWeight::MEDIUM)
@@ -74,12 +74,10 @@ pub fn env_badge(env: Environment, tokens: &ThemeTokens) -> Div {
 /// Amber `RO` / `只读` badge for read-only connections.
 pub fn readonly_badge(tokens: &ThemeTokens) -> Div {
     div()
-        .px(px(5.0))
+        .px(px(SPACE_SM))
         .py(px(1.0))
         .rounded(ThemeTokens::radius_xs())
         .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
-        .border_1()
-        .border_color(ThemeTokens::color_alpha(tokens.warning, 0.35))
         .text_color(ThemeTokens::color(tokens.warning))
         .text_size(px(FONT_XS))
         .font_weight(gpui_kit::FontWeight::MEDIUM)
@@ -91,12 +89,10 @@ pub fn readonly_badge(tokens: &ThemeTokens) -> Div {
 /// Database type tag (`PostgreSQL`, `MySQL`, `SQLite`, etc.).
 pub fn db_type_badge(db_type: DbType, tokens: &ThemeTokens) -> Div {
     div()
-        .px(px(5.0))
+        .px(px(SPACE_SM))
         .py(px(1.0))
         .rounded(ThemeTokens::radius_xs())
-        .bg(ThemeTokens::color(tokens.surface_subtle))
-        .border_1()
-        .border_color(ThemeTokens::color(tokens.border))
+        .bg(ThemeTokens::color(tokens.surface_inset))
         .text_color(ThemeTokens::color(tokens.text_secondary))
         .text_size(px(FONT_XS))
         .line_height(px(14.0))
@@ -104,17 +100,19 @@ pub fn db_type_badge(db_type: DbType, tokens: &ThemeTokens) -> Div {
         .child(db_type.label())
 }
 
-/// Precision monochrome keyboard shortcut cap (`⌘K`, `⌘↵`, `Esc`) with tactile bottom edge.
+/// Borderless Winc keycap (`⌘K`, `⌘↵`, `Esc`): flat `kbd_bg` fill, 4px corners.
 pub fn kbd_chip(label: impl Into<SharedString>, tokens: &ThemeTokens) -> Div {
     div()
-        .px(px(4.5))
-        .py(px(1.0))
-        .rounded(ThemeTokens::radius_xs())
-        .bg(ThemeTokens::color(tokens.surface_inset))
-        .border_1()
-        .border_color(ThemeTokens::color(tokens.border_strong))
+        .h(px(18.0))
+        .min_w(px(18.0))
+        .px(px(SPACE_XS + 1.0))
+        .rounded(ThemeTokens::radius_sm())
+        .bg(ThemeTokens::color(tokens.kbd_bg))
+        .flex()
+        .items_center()
+        .justify_center()
         .text_size(px(FONT_XS))
-        .line_height(px(13.0))
+        .line_height(px(14.0))
         .text_color(ThemeTokens::color(tokens.text_secondary))
         .flex_shrink_0()
         .child(label.into())
@@ -130,18 +128,17 @@ pub fn null_pill(edited: bool, tokens: &ThemeTokens) -> Div {
         )
     } else {
         (
-            ThemeTokens::color(tokens.surface_subtle),
+            ThemeTokens::color(tokens.surface_inset),
             ThemeTokens::color(tokens.border_subtle),
             ThemeTokens::color(tokens.text_muted),
         )
     };
+    let _ = border;
     div()
-        .px(px(4.5))
-        .py(px(0.5))
+        .px(px(SPACE_XS))
+        .py(px(1.0))
         .rounded(ThemeTokens::radius_xs())
         .bg(bg)
-        .border_1()
-        .border_color(border)
         .italic()
         .text_size(px(FONT_XS))
         .line_height(px(13.0))
@@ -165,16 +162,15 @@ pub fn key_badge(kind: &str, tokens: &ThemeTokens) -> Div {
         ),
         _ => (
             ThemeTokens::color(tokens.text_muted),
-            ThemeTokens::color(tokens.surface_subtle),
+            ThemeTokens::color(tokens.surface_inset),
             ThemeTokens::color(tokens.border_subtle),
         ),
     };
+    let _ = border;
     div()
-        .px(px(3.5))
+        .px(px(SPACE_XS))
         .rounded(ThemeTokens::radius_xs())
         .bg(bg)
-        .border_1()
-        .border_color(border)
         .text_size(px(FONT_XS))
         .line_height(px(13.0))
         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
@@ -186,11 +182,9 @@ pub fn key_badge(kind: &str, tokens: &ThemeTokens) -> Div {
 /// Compact subtle data-type label (`int8`, `varchar`, etc.).
 pub fn type_chip(label: impl Into<SharedString>, tokens: &ThemeTokens) -> Div {
     div()
-        .px(px(4.0))
+        .px(px(SPACE_XS))
         .rounded(ThemeTokens::radius_xs())
-        .bg(ThemeTokens::color(tokens.surface_subtle))
-        .border_1()
-        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .bg(ThemeTokens::color(tokens.surface_inset))
         .text_size(px(FONT_XS))
         .line_height(px(13.0))
         .text_color(ThemeTokens::color(tokens.text_muted))
@@ -263,11 +257,8 @@ pub fn matched_text(
     row = row.child(
         div()
             .flex_shrink_0()
-            .px(px(1.5))
-            .rounded(ThemeTokens::radius_xs())
-            .bg(ThemeTokens::color_alpha(tokens.primary, 0.22))
-            .text_color(ThemeTokens::color(tokens.primary))
-            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+            .text_color(ThemeTokens::color(tokens.text))
+            .font_weight(gpui_kit::FontWeight::BOLD)
             .child(hit.to_string()),
     );
     if !suffix.is_empty() {
@@ -288,23 +279,20 @@ pub fn inline_feedback_banner(
         .min_w_0()
         .overflow_hidden()
         .flex_shrink_0()
-        .px(px(10.0))
-        .py(px(6.0))
+        .px(px(SPACE_LG))
+        .py(px(SPACE_SM))
         .rounded(ThemeTokens::radius_md())
-        .bg(ThemeTokens::color_alpha(color, 0.10))
-        .border_1()
-        .border_color(ThemeTokens::color_alpha(color, 0.32))
-        .border_l_2()
+        .bg(ThemeTokens::color_alpha(color, 0.08))
         .flex()
         .items_center()
-        .gap(px(7.0))
+        .gap(px(SPACE_MD))
         .child(
             Icon::new(if ok {
                 IconName::CircleCheck
             } else {
                 IconName::CircleAlert
             })
-            .size(px(13.5))
+            .size(px(ICON_SM))
             .flex_shrink_0()
             .text_color(ThemeTokens::color(color)),
         )
@@ -332,14 +320,14 @@ pub fn workspace_footer_bar(
         .h(px(FOOTER_BAR_HEIGHT))
         .flex_shrink_0()
         .overflow_hidden()
-        .px(px(10.0))
-        .bg(ThemeTokens::color(tokens.surface_subtle))
+        .px(px(SPACE_LG))
+        .bg(ThemeTokens::color(tokens.surface))
         .border_t_1()
         .border_color(ThemeTokens::color(tokens.border))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
+        .gap(px(SPACE_MD))
         .child(left)
         .child(right)
 }
@@ -379,12 +367,12 @@ impl PanelEmpty {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(6.0))
-            .p(px(20.0))
+            .gap(px(SPACE_SM))
+            .p(px(SPACE_2XL))
             .child(
                 Icon::new(icon)
-                    .size(px(22.0))
-                    .text_color(ThemeTokens::color(tokens.text_muted)),
+                    .size(px(ICON_LG))
+                    .text_color(ThemeTokens::color(tokens.text_disabled)),
             )
             .child(
                 div()
@@ -397,7 +385,7 @@ impl PanelEmpty {
             root = root.child(
                 div()
                     .text_size(px(FONT_SM))
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .text_color(ThemeTokens::color(tokens.text_muted))
                     .child(sub),
             );
         }
@@ -416,8 +404,8 @@ impl PanelLoading {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(8.0))
-            .p(px(20.0))
+            .gap(px(SPACE_MD))
+            .p(px(SPACE_2XL))
             .child(Spinner::new().small())
             .child(
                 div()
@@ -442,28 +430,25 @@ impl ErrorBanner {
             .w_full()
             .min_w_0()
             .overflow_hidden()
-            .px(px(10.0))
-            .py(px(6.0))
+            .px(px(SPACE_LG))
+            .py(px(SPACE_SM))
             .rounded(ThemeTokens::radius_md())
             .bg(ThemeTokens::color_alpha(tokens.danger, 0.08))
-            .border_1()
-            .border_color(ThemeTokens::color_alpha(tokens.danger, 0.30))
-            .border_l_2()
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(SPACE_MD))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(7.0))
+                    .gap(px(SPACE_MD))
                     .min_w_0()
                     .flex_1()
                     .overflow_hidden()
                     .child(
                         Icon::new(IconName::CircleAlert)
-                            .size(px(14.0))
+                            .size(px(ICON_SM))
                             .flex_shrink_0()
                             .text_color(ThemeTokens::color(tokens.danger)),
                     )
@@ -504,7 +489,7 @@ impl SectionHeader {
         trailing: Option<AnyElement>,
         tokens: &ThemeTokens,
     ) -> Div {
-        let mut left = div().flex().items_center().gap(px(8.0)).child(
+        let mut left = div().flex().items_center().gap(px(SPACE_MD)).child(
             div()
                 .text_size(px(FONT_MD))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
@@ -514,15 +499,15 @@ impl SectionHeader {
         if let Some(sub) = subtitle {
             left = left.child(
                 div()
-                    .text_size(px(FONT_XS))
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .text_size(px(FONT_SM))
+                    .text_color(ThemeTokens::color(tokens.text_muted))
                     .child(sub),
             );
         }
         let mut row = div()
             .w_full()
-            .px(px(12.0))
-            .py(px(7.0))
+            .px(px(SPACE_LG))
+            .py(px(SPACE_MD))
             .border_b_1()
             .border_color(ThemeTokens::color(tokens.border))
             .flex()
@@ -536,7 +521,7 @@ impl SectionHeader {
     }
 }
 
-/// Hairline 1px split-pane divider with generous 5px transparent hit target (Zed × Winc style).
+/// Hairline 1px split-pane divider with generous 5px transparent hit target (Winc style).
 /// Uses `group` + `group_hover` so hovering anywhere inside the 5px hit zone lights up the 2px accent bar,
 /// and stays locked on `primary` while actively dragging.
 pub struct PaneResizer;
@@ -625,4 +610,143 @@ impl PaneResizer {
                     .group_hover("pane-resizer-h", move |s| s.h(px(2.0)).bg(hover_line)),
             )
     }
+}
+
+/// App-owned window drag region (the window uses `app_owns_titlebar_drag`).
+///
+/// A left press that no child control claimed (`prevent_default`) followed by motion starts a native
+/// window move; a double click zooms/minimizes per the macOS titlebar preference. The `armed` cell must
+/// live on the owning view so the state survives frames.
+pub fn window_drag_area(id: impl Into<ElementId>, armed: Rc<Cell<bool>>) -> Stateful<Div> {
+    let down = armed.clone();
+    let up = armed.clone();
+    let mv = armed;
+    div()
+        .id(id)
+        .window_control_area(WindowControlArea::Drag)
+        .on_mouse_down(MouseButton::Left, move |_, window, _| {
+            down.set(!window.default_prevented());
+        })
+        .on_mouse_up(MouseButton::Left, move |_, _, _| up.set(false))
+        .on_mouse_move(move |ev: &MouseMoveEvent, window, cx| {
+            if ev.pressed_button != Some(MouseButton::Left) {
+                mv.set(false);
+                return;
+            }
+            if mv.get() {
+                mv.set(false);
+                cx.stop_active_drag(window);
+                window.start_window_move();
+            }
+        })
+        .on_click(|ev, window, _| {
+            if ev.click_count() >= 2 {
+                window.titlebar_double_click();
+            }
+        })
+}
+
+/// Winc segmented-control trough (`surface_inset`, 6px corners, 2px inner padding).
+pub fn segmented_trough(tokens: &ThemeTokens) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(SPACE_2XS))
+        .p(px(SPACE_2XS))
+        .rounded(ThemeTokens::radius_md())
+        .bg(ThemeTokens::color(tokens.surface_inset))
+        .flex_shrink_0()
+}
+
+/// One icon segment inside [`segmented_trough`]; the selected segment gets a raised thumb.
+pub fn segmented_icon_item(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    selected: bool,
+    tokens: &ThemeTokens,
+) -> Stateful<Div> {
+    let hover_fg = ThemeTokens::color(tokens.text);
+    let mut item = div()
+        .id(id)
+        .w(px(CONTROL_SM + SPACE_SM))
+        .h(px(CONTROL_SM - SPACE_XS))
+        .rounded(ThemeTokens::radius_sm())
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_color(ThemeTokens::color(if selected {
+            tokens.text
+        } else {
+            tokens.text_muted
+        }))
+        .hover(move |s| s.text_color(hover_fg))
+        .child(Icon::new(icon).size(px(ICON_SM)));
+    if selected {
+        item = item
+            .bg(ThemeTokens::color(tokens.surface_raised))
+            .shadow(tokens.thumb_shadow());
+    }
+    item
+}
+
+/// Square ghost icon button (`CONTROL_SM`, `ICON_MD`) used across the floating shell chrome.
+pub fn icon_button(id: impl Into<ElementId>, icon: IconName, tokens: &ThemeTokens) -> Stateful<Div> {
+    let hover_bg = ThemeTokens::color(tokens.surface_hover);
+    let hover_fg = ThemeTokens::color(tokens.text);
+    div()
+        .id(id)
+        .size(px(CONTROL_SM))
+        .flex_shrink_0()
+        .rounded(ThemeTokens::radius_md())
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_color(ThemeTokens::color(tokens.text_secondary))
+        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+        .child(Icon::new(icon).size(px(ICON_MD)))
+}
+
+/// Short database-type monogram for connection avatars (`PG`, `MY`, `SL` …).
+pub fn db_type_monogram(db_type: DbType) -> &'static str {
+    match db_type {
+        DbType::H2 => "H2",
+        DbType::MySql => "MY",
+        DbType::MariaDb => "MA",
+        DbType::PostgreSql => "PG",
+        DbType::Oracle => "OR",
+        DbType::Dameng => "DM",
+        DbType::OceanBaseMySql | DbType::OceanBaseOracle => "OB",
+        DbType::SqlServer => "MS",
+        DbType::Sqlite => "SL",
+        DbType::ClickHouse => "CH",
+    }
+}
+
+/// Winc-style rounded monogram avatar for the active connection (env-tinted fill).
+pub fn connection_avatar(
+    db_type: Option<DbType>,
+    env: Option<Environment>,
+    size: f32,
+    tokens: &ThemeTokens,
+) -> Div {
+    let (bg, fg) = match env {
+        Some(Environment::Prod) => (tokens.danger, 0xffffff),
+        Some(Environment::Test) => (tokens.warning, 0xffffff),
+        Some(Environment::Dev) => (tokens.text_secondary, tokens.surface),
+        None => (tokens.surface_active, tokens.text_muted),
+    };
+    div()
+        .size(px(size))
+        .flex_shrink_0()
+        .rounded(ThemeTokens::radius_sm())
+        .bg(ThemeTokens::color(bg))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(FONT_XS))
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .text_color(ThemeTokens::color(fg))
+        .child(db_type.map(db_type_monogram).unwrap_or("—"))
 }

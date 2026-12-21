@@ -29,9 +29,10 @@ pub use palettes::{
     default_workbench_commands,
 };
 pub use primitives::{
-    ErrorBanner, PaneResizer, PanelEmpty, PanelLoading, SectionHeader, db_type_badge, env_badge,
-    hairline_v, inline_feedback_banner, kbd_chip, key_badge, matched_text, null_pill, pill_badge,
-    readonly_badge, status_dot, type_chip, workspace_footer_bar,
+    ErrorBanner, PaneResizer, PanelEmpty, PanelLoading, SectionHeader, connection_avatar,
+    db_type_badge, db_type_monogram, env_badge, hairline_v, icon_button, inline_feedback_banner,
+    kbd_chip, key_badge, matched_text, null_pill, pill_badge, readonly_badge, segmented_icon_item,
+    segmented_trough, status_dot, type_chip, window_drag_area, workspace_footer_bar,
 };
 pub use shortcuts::register_keybindings;
 pub use state::{
@@ -44,10 +45,14 @@ pub use state::{
 pub use status_bar::{BackgroundTasksPopoverView, WorkspaceStatusBarView};
 pub use tab_strip::DocumentTabStripView;
 pub use theme::{
-    ACTIVITY_RAIL_WIDTH, BREADCRUMB_HEIGHT, DRAWER_BROWSE_WIDTH, DRAWER_FORM_WIDTH,
-    DRAWER_WORKSPACE_WIDTH, FONT_LG, FONT_MD, FONT_SM, FONT_XL, FONT_XS, FOOTER_BAR_HEIGHT,
-    HEADER_HEIGHT, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, STATUS_BAR_HEIGHT, TAB_STRIP_HEIGHT,
-    ThemeMode, ThemeTokens, WIDE_DOCK_BREAKPOINT, sync_gpui_theme,
+    ACTIVITY_RAIL_WIDTH, BREADCRUMB_HEIGHT, CONTROL_MD, CONTROL_SM, DRAWER_BROWSE_WIDTH,
+    DRAWER_FORM_WIDTH, DRAWER_WORKSPACE_WIDTH, FONT_LG, FONT_MD, FONT_SM, FONT_XL, FONT_XS,
+    FOOTER_BAR_HEIGHT, HEADER_HEIGHT, ICON_LG, ICON_MD, ICON_SM, ICON_XS, MODAL_FORM_WIDTH,
+    MODAL_WIDE_WIDTH, ROW_LIST, ROW_MENU, ROW_TREE, SHELL_INSET, SHELL_VERTICAL_CHROME,
+    SIDEBAR_CONN_ROW_HEIGHT, SIDEBAR_HEAD_HEIGHT, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD,
+    SPACE_SM, SPACE_XL, SPACE_XS, STATUS_BAR_HEIGHT, TAB_STRIP_HEIGHT, TRAFFIC_LIGHT_SAFE_WIDTH,
+    TRAFFIC_LIGHT_X, TRAFFIC_LIGHT_Y, ThemeMode, ThemeTokens, WIDE_DOCK_BREAKPOINT,
+    sync_gpui_theme,
 };
 
 #[cfg(test)]
@@ -80,8 +85,9 @@ mod tests {
     #[test]
     fn theme_tokens_match_precision_monochrome_and_8_slot_palette() {
         let light = ThemeTokens::light();
-        assert_eq!(light.app_bg, 0xf3f4f6);
-        assert_eq!(light.surface, 0xffffff);
+        assert_eq!(light.app_bg, 0xe9eaed);
+        assert_eq!(light.surface, 0xfafafc);
+        assert_eq!(light.panel, light.surface);
         assert_eq!(light.primary, 0x2563eb);
         assert_eq!(light.danger, 0xdc2626);
         assert_eq!(
@@ -90,15 +96,18 @@ mod tests {
         );
 
         let dark = ThemeTokens::dark();
-        assert_eq!(dark.app_bg, 0x0f1114);
-        assert_eq!(dark.surface, 0x14161a);
+        assert_eq!(dark.app_bg, 0x111113);
+        assert_eq!(dark.surface, 0x1a1a1d);
+        assert_eq!(dark.panel, dark.surface);
         assert_eq!(dark.primary, 0x5b9bf8);
         assert_eq!(dark.danger, 0xe85d68);
         assert_eq!(
             dark.chart_series,
             [0x3987e5, 0xd95926, 0x199e70, 0xc98500, 0xd55181, 0x008300, 0x9085e9, 0xe66767]
         );
-        assert_eq!(ThemeMode::default(), ThemeMode::Dark);
+        assert_eq!(ThemeMode::default(), ThemeMode::Light);
+        assert_eq!(ThemeMode::from_pref("unknown"), ThemeMode::Light);
+        assert_eq!(ThemeMode::from_pref("dark"), ThemeMode::Dark);
         assert_eq!(ThemeMode::Light.toggle(), ThemeMode::Dark);
         assert_eq!(ThemeMode::Dark.toggle(), ThemeMode::Light);
     }

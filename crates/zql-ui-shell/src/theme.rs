@@ -1,16 +1,41 @@
 use gpui_kit::{
-    App, Hsla, Pixels, WindowAppearance,
+    App, BoxShadow, Hsla, Pixels, WindowAppearance,
     component::{Theme, ThemeMode as GpuiThemeMode},
-    px, rgb,
+    point, px, rgb,
 };
 use serde::{Deserialize, Serialize};
 
 /// Typography scale (never < 11px for CJK legibility).
+/// `FONT_XS` is reserved for badges, keycaps and grid meta; body text uses `FONT_MD`.
 pub const FONT_XS: f32 = 11.0;
 pub const FONT_SM: f32 = 12.0;
 pub const FONT_MD: f32 = 13.0;
 pub const FONT_LG: f32 = 14.0;
 pub const FONT_XL: f32 = 16.0;
+
+/// Spacing scale (px): 2 / 4 / 6 / 8 / 12 / 16 / 24.
+pub const SPACE_2XS: f32 = 2.0;
+pub const SPACE_XS: f32 = 4.0;
+pub const SPACE_SM: f32 = 6.0;
+pub const SPACE_MD: f32 = 8.0;
+pub const SPACE_LG: f32 = 12.0;
+pub const SPACE_XL: f32 = 16.0;
+pub const SPACE_2XL: f32 = 24.0;
+
+/// Icon scale (px): inline mark / tree & menu & button / toolbar & status bar / empty state.
+pub const ICON_XS: f32 = 12.0;
+pub const ICON_SM: f32 = 14.0;
+pub const ICON_MD: f32 = 16.0;
+pub const ICON_LG: f32 = 20.0;
+
+/// Row heights (px): object tree / menu items / command & list rows.
+pub const ROW_TREE: f32 = 22.0;
+pub const ROW_MENU: f32 = 28.0;
+pub const ROW_LIST: f32 = 32.0;
+
+/// Control heights (px): icon buttons & segmented control / inputs & form buttons.
+pub const CONTROL_SM: f32 = 22.0;
+pub const CONTROL_MD: f32 = 28.0;
 
 /// Drawer / panel width tiers (px).
 pub const DRAWER_FORM_WIDTH: f32 = 460.0;
@@ -21,20 +46,32 @@ pub const DRAWER_WORKSPACE_WIDTH: f32 = 1100.0;
 pub const MODAL_FORM_WIDTH: f32 = 600.0;
 pub const MODAL_WIDE_WIDTH: f32 = 860.0;
 
-/// Zed × Winc precision workbench layout dimensions (px).
-pub const HEADER_HEIGHT: f32 = 38.0;
-pub const TAB_STRIP_HEIGHT: f32 = 32.0;
-pub const STATUS_BAR_HEIGHT: f32 = 24.0;
+/// Winc floating-panel shell dimensions (px).
+/// `app_bg` base plate + `SHELL_INSET` gutters + two rounded panels (sidebar / main) + transparent status bar.
+pub const SHELL_INSET: f32 = 6.0;
+pub const SIDEBAR_HEAD_HEIGHT: f32 = 40.0;
+pub const SIDEBAR_CONN_ROW_HEIGHT: f32 = 32.0;
+/// Left safe area reserved for macOS traffic lights inside the first panel row.
+pub const TRAFFIC_LIGHT_SAFE_WIDTH: f32 = 72.0;
+/// macOS traffic-light origin (window coordinates), vertically centred in `SIDEBAR_HEAD_HEIGHT`.
+pub const TRAFFIC_LIGHT_X: f32 = SHELL_INSET + 12.0;
+pub const TRAFFIC_LIGHT_Y: f32 = SHELL_INSET + 13.0;
+pub const TAB_STRIP_HEIGHT: f32 = 34.0;
+pub const STATUS_BAR_HEIGHT: f32 = 26.0;
 pub const FOOTER_BAR_HEIGHT: f32 = 28.0;
-pub const ACTIVITY_RAIL_WIDTH: f32 = 36.0;
 pub const BREADCRUMB_HEIGHT: f32 = 26.0;
 pub const WIDE_DOCK_BREAKPOINT: f32 = 1200.0;
+/// Vertical chrome outside the main panel content: top inset + tab strip + status bar.
+pub const SHELL_VERTICAL_CHROME: f32 = SHELL_INSET + TAB_STRIP_HEIGHT + STATUS_BAR_HEIGHT;
+/// Legacy aliases kept only so in-flight call sites compile; removed after the shell rewrite.
+pub const HEADER_HEIGHT: f32 = 0.0;
+pub const ACTIVITY_RAIL_WIDTH: f32 = SHELL_INSET;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
-    Light,
     #[default]
+    Light,
     Dark,
 }
 
@@ -59,33 +96,37 @@ impl ThemeMode {
 
     pub fn from_pref(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "light" => Self::Light,
-            _ => Self::Dark,
+            "dark" => Self::Dark,
+            _ => Self::Light,
         }
     }
 }
 
-/// Precision Monochrome Light & Dark design tokens (Zed × Winc minimalist hardcore aesthetic).
+/// Winc minimalist Light & Dark design tokens (floating-panel shell, neutral grayscale, restrained accent).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThemeTokens {
     pub mode: ThemeMode,
-    /// Outer workbench chrome (titlebar, activity rail, tab trough, status bar).
+    /// Base plate behind the floating panels (window background, gutters, transparent status bar).
     pub app_bg: u32,
-    /// Main workspace canvas (SQL editor, data grid, active tab surface).
+    /// Main panel canvas (SQL editor, data grid, workspaces).
     pub surface: u32,
-    /// Elevated popovers, command palette, modals, dropdown menus.
+    /// Sidebar panel canvas (same tone as `surface`; hierarchy comes from the gutter, not tone).
+    pub panel: u32,
+    /// Elevated popovers, command palette, modals, dropdown menus, segmented-control thumb.
     pub surface_raised: u32,
-    /// Secondary panels (left dock, table header, sub-toolbars).
+    /// Secondary strips inside panels (table header, sub-toolbars).
     pub surface_subtle: u32,
-    /// Recessed input/search well surface for crisp tonal depth.
+    /// Recessed wells (segmented-control trough, inputs).
     pub surface_inset: u32,
-    /// Crisp neutral hover state (no blue wash).
+    /// Neutral hover state (no blue wash).
     pub surface_hover: u32,
-    /// Crisp neutral selected/active row state.
+    /// Neutral selected/active state.
     pub surface_active: u32,
     /// Subtle alternating zebra row tint for high-density data grids.
     pub table_stripe: u32,
-    /// Primary 1px hairline pane separator.
+    /// Borderless keycap fill.
+    pub kbd_bg: u32,
+    /// Primary 1px hairline separator inside panels.
     pub border: u32,
     /// Emphasized hairline for interactive control frames & focused containers.
     pub border_strong: u32,
@@ -99,10 +140,12 @@ pub struct ThemeTokens {
     pub diff_del_bg: u32,
     /// Primary text and identifiers.
     pub text: u32,
-    /// Secondary labels, default icons, metadata types.
+    /// Secondary labels, command names, default icons.
     pub text_secondary: u32,
-    /// Muted hints, NULL markers, line numbers, keycaps.
+    /// Muted hints, NULL markers, metadata.
     pub text_muted: u32,
+    /// Disabled items, system schemas, line numbers.
+    pub text_disabled: u32,
     /// Single restrained brand/focus accent.
     pub primary: u32,
     /// Soft tint reserved for small badges/focus highlights only.
@@ -110,6 +153,12 @@ pub struct ThemeTokens {
     pub success: u32,
     pub warning: u32,
     pub danger: u32,
+    /// Object-type icon accents (used sparingly as small icon tints only).
+    pub object_view: u32,
+    pub object_matview: u32,
+    pub object_routine: u32,
+    pub object_trigger: u32,
+    pub object_sequence: u32,
     pub code_keyword: u32,
     pub code_string: u32,
     pub code_number: u32,
@@ -125,30 +174,38 @@ impl ThemeTokens {
     pub const fn light() -> Self {
         Self {
             mode: ThemeMode::Light,
-            app_bg: 0xf3f4f6,
-            surface: 0xffffff,
+            app_bg: 0xe9eaed,
+            surface: 0xfafafc,
+            panel: 0xfafafc,
             surface_raised: 0xffffff,
-            surface_subtle: 0xf7f8fa,
-            surface_inset: 0xeeeff2,
-            surface_hover: 0xeceff3,
-            surface_active: 0xe3e7ee,
-            table_stripe: 0xf9fafb,
-            border: 0xdcdfe4,
-            border_strong: 0xc5cad3,
-            border_subtle: 0xeaecef,
+            surface_subtle: 0xf4f4f7,
+            surface_inset: 0xefeff1,
+            surface_hover: 0xf0f0f3,
+            surface_active: 0xe8e8ec,
+            table_stripe: 0xf5f5f8,
+            kbd_bg: 0xe8e8ea,
+            border: 0xe4e4e7,
+            border_strong: 0xd4d4d8,
+            border_subtle: 0xececef,
             row_insert_bg: 0xecfdf3,
             row_update_bg: 0xfffbeb,
             row_delete_bg: 0xfef2f2,
             diff_add_bg: 0xeafbf0,
             diff_del_bg: 0xfdeeee,
-            text: 0x14171c,
-            text_secondary: 0x525b69,
-            text_muted: 0x8a93a2,
+            text: 0x1b1c1f,
+            text_secondary: 0x4a4b53,
+            text_muted: 0x8b8d90,
+            text_disabled: 0xa8aab0,
             primary: 0x2563eb,
-            primary_soft: 0xebf2ff,
+            primary_soft: 0xe9effc,
             success: 0x15803d,
             warning: 0xb45309,
             danger: 0xdc2626,
+            object_view: 0x2f6fde,
+            object_matview: 0x0e8a9c,
+            object_routine: 0x7c4fd6,
+            object_trigger: 0xd9731a,
+            object_sequence: 0x2f9461,
             code_keyword: 0x1d4ed8,
             code_string: 0x15803d,
             code_number: 0xc2410c,
@@ -165,34 +222,42 @@ impl ThemeTokens {
     pub const fn dark() -> Self {
         Self {
             mode: ThemeMode::Dark,
-            app_bg: 0x0f1114,
-            surface: 0x14161a,
-            surface_raised: 0x1a1d23,
-            surface_subtle: 0x111317,
-            surface_inset: 0x0c0e11,
-            surface_hover: 0x20242c,
-            surface_active: 0x262b35,
-            table_stripe: 0x171a20,
-            border: 0x252a33,
-            border_strong: 0x343b48,
-            border_subtle: 0x1c2027,
+            app_bg: 0x111113,
+            surface: 0x1a1a1d,
+            panel: 0x1a1a1d,
+            surface_raised: 0x232327,
+            surface_subtle: 0x1f1f23,
+            surface_inset: 0x141416,
+            surface_hover: 0x26262b,
+            surface_active: 0x2e2e34,
+            table_stripe: 0x1d1d21,
+            kbd_bg: 0x2a2a2f,
+            border: 0x2a2a2f,
+            border_strong: 0x3a3a41,
+            border_subtle: 0x222226,
             row_insert_bg: 0x13241c,
             row_update_bg: 0x261e12,
             row_delete_bg: 0x281518,
             diff_add_bg: 0x12261e,
             diff_del_bg: 0x2b1519,
-            text: 0xe4e7ec,
-            text_secondary: 0x8f98a8,
-            text_muted: 0x5d6575,
+            text: 0xe6e6e9,
+            text_secondary: 0xb4b5bb,
+            text_muted: 0x7c7d84,
+            text_disabled: 0x56575d,
             primary: 0x5b9bf8,
-            primary_soft: 0x182436,
+            primary_soft: 0x1c2636,
             success: 0x3fb97c,
             warning: 0xe3a042,
             danger: 0xe85d68,
+            object_view: 0x6aa1f5,
+            object_matview: 0x3fb8c8,
+            object_routine: 0xa78bfa,
+            object_trigger: 0xf0a050,
+            object_sequence: 0x5cc08a,
             code_keyword: 0x7aa2f7,
             code_string: 0x9ece6a,
             code_number: 0xff9e64,
-            code_comment: 0x565f89,
+            code_comment: 0x6b7089,
             code_operator: 0x89ddff,
             code_function: 0xbb9af7,
             code_type: 0xe0af68,
@@ -278,21 +343,90 @@ impl ThemeTokens {
         c
     }
 
-    /// Precision 4-step corner scale: 2 / 3 / 4 / 6 px (panes & dividers use 0px).
+    /// Corner scale: badges 3 / keycaps & small buttons 4 / inputs, buttons & menu items 6 /
+    /// popovers & modals 8 / shell panels 10.
     pub fn radius_xs() -> Pixels {
-        px(2.0)
-    }
-
-    pub fn radius_sm() -> Pixels {
         px(3.0)
     }
 
-    pub fn radius_md() -> Pixels {
+    pub fn radius_sm() -> Pixels {
         px(4.0)
     }
 
-    pub fn radius_lg() -> Pixels {
+    pub fn radius_md() -> Pixels {
         px(6.0)
+    }
+
+    pub fn radius_lg() -> Pixels {
+        px(8.0)
+    }
+
+    pub fn radius_panel() -> Pixels {
+        px(10.0)
+    }
+
+    /// Modal / palette backdrop scrim.
+    pub fn overlay_scrim(&self) -> Hsla {
+        Self::color_alpha(0x000000, if self.mode.is_dark() { 0.45 } else { 0.18 })
+    }
+
+    /// Fully transparent color (used for hover/scrim fade states).
+    pub fn transparent() -> Hsla {
+        Self::color_alpha(0x000000, 0.0)
+    }
+
+    /// Floating shell panel elevation: hairline ring + 1px soft drop.
+    pub fn panel_shadow(&self) -> Vec<BoxShadow> {
+        let dark = self.mode.is_dark();
+        vec![
+            BoxShadow {
+                color: Self::color_alpha(if dark { 0xffffff } else { 0x000000 }, if dark { 0.05 } else { 0.045 }),
+                offset: point(px(0.0), px(0.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(1.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: Self::color_alpha(0x000000, if dark { 0.30 } else { 0.04 }),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(2.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+        ]
+    }
+
+    /// Popover / palette / modal elevation (single tier, replaces `shadow_lg`).
+    pub fn popover_shadow(&self) -> Vec<BoxShadow> {
+        let dark = self.mode.is_dark();
+        vec![
+            BoxShadow {
+                color: Self::color_alpha(if dark { 0xffffff } else { 0x000000 }, if dark { 0.07 } else { 0.06 }),
+                offset: point(px(0.0), px(0.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(1.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: Self::color_alpha(0x000000, if dark { 0.45 } else { 0.10 }),
+                offset: point(px(0.0), px(8.0)),
+                blur_radius: px(24.0),
+                spread_radius: px(-4.0),
+                inset: false,
+            },
+        ]
+    }
+
+    /// Segmented-control thumb elevation.
+    pub fn thumb_shadow(&self) -> Vec<BoxShadow> {
+        let dark = self.mode.is_dark();
+        vec![BoxShadow {
+            color: Self::color_alpha(0x000000, if dark { 0.35 } else { 0.08 }),
+            offset: point(px(0.0), px(1.0)),
+            blur_radius: px(2.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }]
     }
 }
 
@@ -349,20 +483,20 @@ pub fn sync_gpui_theme(mode: ThemeMode, cx: &mut App) {
         theme.colors.selection = ThemeTokens::color_alpha(tokens.primary, 0.24);
         theme.colors.caret = ThemeTokens::color(tokens.primary);
         theme.colors.ring = ThemeTokens::color(tokens.primary);
-        theme.colors.overlay = ThemeTokens::color_alpha(0x000000, if mode.is_dark() { 0.52 } else { 0.28 });
+        theme.colors.overlay = tokens.overlay_scrim();
 
         // Chrome bars & sidebar
         theme.colors.title_bar = app_bg;
         theme.colors.title_bar_border = border;
         theme.colors.status_bar = app_bg;
         theme.colors.status_bar_border = border;
-        theme.colors.sidebar = surface_subtle;
+        theme.colors.sidebar = ThemeTokens::color(tokens.panel);
         theme.colors.sidebar_border = border;
         theme.colors.sidebar_foreground = text;
         theme.colors.sidebar_accent = surface_active;
         theme.colors.sidebar_accent_foreground = text;
-        theme.colors.tab_bar = app_bg;
-        theme.colors.tab = app_bg;
+        theme.colors.tab_bar = surface;
+        theme.colors.tab = surface;
         theme.colors.tab_foreground = text_secondary;
         theme.colors.tab_active = surface;
         theme.colors.tab_active_foreground = text;
@@ -372,7 +506,7 @@ pub fn sync_gpui_theme(mode: ThemeMode, cx: &mut App) {
         theme.colors.primary_hover = primary_hover;
         theme.colors.primary_active = primary_active;
         theme.colors.primary_foreground = primary_fg;
-        theme.colors.button = surface_subtle;
+        theme.colors.button = ThemeTokens::color(tokens.surface_inset);
         theme.colors.button_hover = surface_hover;
         theme.colors.button_active = surface_active;
         theme.colors.button_foreground = text;
@@ -412,7 +546,7 @@ pub fn sync_gpui_theme(mode: ThemeMode, cx: &mut App) {
         theme.colors.popover_foreground = text;
 
         // Lists & DataTables (precision neutral rows, hairline borders)
-        theme.colors.list = surface;
+        theme.colors.list = surface_raised;
         theme.colors.list_hover = surface_hover;
         theme.colors.list_active = surface_active;
         theme.colors.list_active_border = ThemeTokens::color(tokens.primary);

@@ -7,7 +7,7 @@ use gpui_kit::{
 };
 use zql_store::PreferencesStore;
 use zql_ui_shell::{
-    AppState, ThemeMode, register_keybindings,
+    AppState, TRAFFIC_LIGHT_X, TRAFFIC_LIGHT_Y, ThemeMode, register_keybindings,
     shortcuts::{
         ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
         ActivateTab7, ActivateTab8, ActivateTab9, CloseActiveTab, CloseModal, NewSqlTab,
@@ -219,7 +219,7 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
                 titlebar: Some(TitlebarOptions {
                     title: Some("ZQL".into()),
                     appears_transparent: true,
-                    traffic_light_position: Some(point(px(12.0), px(12.0))),
+                    traffic_light_position: Some(point(px(TRAFFIC_LIGHT_X), px(TRAFFIC_LIGHT_Y))),
                 }),
                 ..TitleBar::window_options()
             };

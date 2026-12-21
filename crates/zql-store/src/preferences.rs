@@ -64,7 +64,7 @@ fn default_version() -> u32 {
     3
 }
 fn default_theme() -> String {
-    "dark".to_string()
+    "light".to_string()
 }
 fn default_explorer_width() -> f32 {
     252.0
