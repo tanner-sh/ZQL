@@ -4,38 +4,42 @@ use crate::runtime::{
     update_user_role_and_enabled, update_weak,
 };
 use crate::style::{
-    callout_box, centered_content, field_label, flat_row, full_width_content, group_header,
-    inline_field, list_row, neutral_pill, section_stack, soft_pill, subtle_card,
+    action_bar, callout_box, centered_content, field_label, flat_row, form_cell, form_row,
+    form_section, group_header, labeled_field, list_row, neutral_pill, panel_toolbar,
+    section_stack, soft_pill, subtle_card,
 };
 use chrono::{Duration, NaiveDate, Utc};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, Styled as _, Subscription,
-    Window,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
         button::{Button, ButtonVariants as _},
+        checkbox::Checkbox,
         input::{Input, InputState},
+        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
     },
     div, px,
 };
-use zql_core::{AuditLogEntry, ConnectionPermission};
-use zql_ops::AppServices;
-use zql_store::{
-    AppAccessTokenRecord, AppUserGroupRecord, AppUserRecord, AuditChainStatus,
-    AuditChainVerification, AuditLogQuery, AuditWebhookService,
-    ConnectionAccessGrantRecord, ConnectionAccessPolicyRecord,
-};
-use zql_ui_shell::{
-    AppState, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_MD, MODAL_FORM_WIDTH, PanelEmpty,
-    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
-    inline_feedback_banner, shortcuts::CloseModal,
-};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use zql_core::{AuditLogEntry, ConnectionPermission, Environment};
+use zql_ops::AppServices;
+use zql_store::{
+    AppAccessTokenRecord, AppUserGroupRecord, AppUserRecord, AuditChainStatus,
+    AuditChainVerification, AuditLogQuery, AuditWebhookService, ConnectionAccessGrantRecord,
+    ConnectionAccessPolicyRecord,
+};
+use zql_ui_shell::{
+    AppState, FONT_LG, FONT_MD, FONT_MONO, FONT_SM, ICON_LG, ICON_MD, MODAL_FORM_WIDTH,
+    ROW_LIST_TWO_LINE, SPACE_2XL, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
+    ThemeTokens, connection_avatar, env_badge, inline_feedback_banner, readonly_badge,
+    segmented_text_item, segmented_trough, shortcuts::CloseModal,
+};
 
 pub const ALL_USER_ROLES: &[&str] = &["VIEWER", "OPERATOR", "ADMIN"];
 
@@ -81,6 +85,66 @@ fn parse_date_to_ms(date_str: &str, end_of_day: bool) -> Option<i64> {
     Some(dt.and_utc().timestamp_millis())
 }
 
+fn audit_action_color(action: &str, tokens: &ThemeTokens) -> u32 {
+    let up = action.to_ascii_uppercase();
+    if up.contains("DELETE")
+        || up.contains("DROP")
+        || up.contains("REVOKE")
+        || up.contains("FAIL")
+        || up.contains("DENIED")
+        || up.contains("REJECT")
+    {
+        tokens.danger
+    } else if up.contains("UPDATE")
+        || up.contains("WRITE")
+        || up.contains("ALTER")
+        || up.contains("PROD")
+        || up.contains("RESTORE")
+        || up.contains("MIGRAT")
+    {
+        tokens.warning
+    } else if up.contains("VERIFY") || up.contains("BACKUP") || up.contains("CREATE") {
+        tokens.success
+    } else {
+        tokens.primary
+    }
+}
+
+fn gov_empty_block(
+    icon: IconName,
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+    tokens: &ThemeTokens,
+) -> gpui_kit::Div {
+    div()
+        .w_full()
+        .py(px(SPACE_2XL))
+        .px(px(SPACE_LG))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(SPACE_XS))
+        .child(
+            Icon::new(icon)
+                .size(px(ICON_LG))
+                .text_color(ThemeTokens::color(tokens.text_disabled)),
+        )
+        .child(
+            div()
+                .text_size(px(FONT_LG))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(ThemeTokens::color(tokens.text))
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .text_size(px(FONT_SM))
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child(subtitle.into()),
+        )
+}
+
 // ---------------------------------------------------------------------------
 // 1. Audit Log & SHA-256 Hash Chain Panel (`ManagementSection::Audit`)
 // ---------------------------------------------------------------------------
@@ -96,6 +160,7 @@ pub struct AuditLogPanelView {
     to_date_input: Entity<InputState>,
 
     // Webhook config & ping
+    webhook_open: bool,
     webhook_url_input: Entity<InputState>,
     webhook_secret_input: Entity<InputState>,
 
@@ -118,14 +183,23 @@ impl AuditLogPanelView {
         let mut view = Self {
             services,
             app_state,
-            actor_input: cx.new(|cx| InputState::new(window, cx).placeholder("操作人 actor")),
-            action_input: cx.new(|cx| InputState::new(window, cx).placeholder("动作码 action")),
+            actor_input: cx.new(|cx| InputState::new(window, cx).placeholder("操作人")),
+            action_input: cx.new(|cx| InputState::new(window, cx).placeholder("动作码")),
             conn_id_input: cx.new(|cx| InputState::new(window, cx).placeholder("连接 ID")),
             keyword_input: cx.new(|cx| InputState::new(window, cx).placeholder("关键字检索...")),
-            from_date_input: cx.new(|cx| InputState::new(window, cx).placeholder("开始 YYYY-MM-DD")),
-            to_date_input: cx.new(|cx| InputState::new(window, cx).placeholder("结束 YYYY-MM-DD")),
-            webhook_url_input: cx.new(|cx| InputState::new(window, cx).placeholder("告警 Webhook URL（可选）")),
-            webhook_secret_input: cx.new(|cx| InputState::new(window, cx).placeholder("HMAC Secret（可选）").masked(true)),
+            from_date_input: cx
+                .new(|cx| InputState::new(window, cx).placeholder("起始 YYYY-MM-DD")),
+            to_date_input: cx
+                .new(|cx| InputState::new(window, cx).placeholder("截止 YYYY-MM-DD")),
+            webhook_open: false,
+            webhook_url_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("https://hooks.example.com/zql-audit")
+            }),
+            webhook_secret_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("HMAC 签名密钥（可选）")
+                    .masked(true)
+            }),
             entries: Vec::new(),
             selected_entry: None,
             verification: None,
@@ -237,12 +311,15 @@ impl AuditLogPanelView {
                     .body(body)
                     .send()
                     .await
-                    .map_err(|e| format!("Webhook POST 请求失败：{}",e.without_url()))?;
+                    .map_err(|e| format!("Webhook POST 请求失败：{}", e.without_url()))?;
                 let status = resp.status();
                 if status.is_success() {
                     Ok(format!("Webhook 测试 Ping 成功（HTTP {}）", status.as_u16()))
                 } else {
-                    Err(format!("Webhook 返回非成功状态码（HTTP {}）", status.as_u16()))
+                    Err(format!(
+                        "Webhook 返回非成功状态码（HTTP {}）",
+                        status.as_u16()
+                    ))
                 }
             })
             .await;
@@ -297,177 +374,331 @@ impl AuditLogPanelView {
 impl Render for AuditLogPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
+        let mono_font = cx.theme().mono_font_family.clone();
         let selected_id = self.selected_entry.as_ref().map(|e| e.id);
+        let entry_count = self.entries.len();
+
         div()
-            .id("audit-scroll")
             .size_full()
             .min_w_0()
             .min_h_0()
-            .overflow_y_scrollbar()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_MD))
+            // Row 1: Panel toolbar (chain verification + status on left, actions + single primary on right)
             .child(
-                full_width_content()
-                    // Filter bar (hairline separated, no heavy boxed card)
+                panel_toolbar()
                     .child(
                         div()
-                            .w_full()
-                            .pb(px(SPACE_LG))
-                            .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
                             .flex()
-                            .flex_col()
-                            .gap(px(SPACE_MD))
+                            .items_center()
+                            .gap(px(SPACE_SM))
+                            .min_w_0()
+                            .flex_wrap()
+                            .child(neutral_pill(format!("共 {entry_count} 条记录"), &tokens))
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_SM))
-                                    .child(div().w(px(110.0)).child(Input::new(&self.actor_input).small()))
-                                    .child(div().w(px(140.0)).child(Input::new(&self.action_input).small()))
-                                    .child(div().w(px(80.0)).child(Input::new(&self.conn_id_input).small()))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(Input::new(&self.keyword_input).small()),
-                                    )
-                                    .child(div().w(px(120.0)).child(Input::new(&self.from_date_input).small()))
-                                    .child(div().w(px(120.0)).child(Input::new(&self.to_date_input).small())),
+                                Button::new("audit-verify-chain")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::CircleCheck)
+                                    .label("SHA-256 哈希链校验")
+                                    .loading(self.busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.verify_chain(window, cx);
+                                    })),
                             )
+                            .when_some(self.verification.as_ref(), |d, v| {
+                                let (lbl, color) = match v.status {
+                                    AuditChainStatus::Valid => ("哈希链完整", tokens.success),
+                                    AuditChainStatus::Partial => ("含未入链历史", tokens.warning),
+                                    AuditChainStatus::Invalid => ("检测到篡改或断链", tokens.danger),
+                                };
+                                d.child(soft_pill(lbl, color, &tokens))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_SM))
+                            .flex_shrink_0()
+                            .child(
+                                Button::new("audit-webhook-toggle")
+                                    .small()
+                                    .when(self.webhook_open, |b| b.secondary())
+                                    .when(!self.webhook_open, |b| b.ghost())
+                                    .label("告警 Webhook 测试")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.webhook_open = !this.webhook_open;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("audit-export-csv")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::Download)
+                                    .label("导出 CSV")
+                                    .tooltip("按当前筛选条件导出 CSV（单次上限 10,000 行）")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.export_csv(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("audit-search")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Search)
+                                    .label("查询日志")
+                                    .on_click(cx.listener(|this, _, _, cx| this.query(cx))),
+                            ),
+                    ),
+            )
+            // Row 2: Uniform-height (.small() = CONTROL_SM) filter strip, wraps cleanly in narrow panes
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .pb(px(SPACE_MD))
+                    .border_b_1()
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(SPACE_SM))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .child(Input::new(&self.keyword_input).small().cleanable(true)),
+                    )
+                    .child(
+                        div()
+                            .w(px(108.0))
+                            .flex_shrink_0()
+                            .child(Input::new(&self.actor_input).small().cleanable(true)),
+                    )
+                    .child(
+                        div()
+                            .w(px(124.0))
+                            .flex_shrink_0()
+                            .child(Input::new(&self.action_input).small().cleanable(true)),
+                    )
+                    .child(
+                        div()
+                            .w(px(84.0))
+                            .flex_shrink_0()
+                            .child(Input::new(&self.conn_id_input).small().cleanable(true)),
+                    )
+                    .child(
+                        div()
+                            .w(px(152.0))
+                            .flex_shrink_0()
+                            .child(Input::new(&self.from_date_input).small().cleanable(true)),
+                    )
+                    .child(
+                        div()
+                            .w(px(152.0))
+                            .flex_shrink_0()
+                            .child(Input::new(&self.to_date_input).small().cleanable(true)),
+                    ),
+            )
+            // Optional collapsible Webhook test form row (uniform CONTROL_MD 32px)
+            .when(self.webhook_open, |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .pb(px(SPACE_MD))
+                        .border_b_1()
+                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                        .flex()
+                        .items_end()
+                        .gap(px(SPACE_MD))
+                        .child(labeled_field(
+                            "告警 Webhook URL",
+                            Input::new(&self.webhook_url_input).into_any_element(),
+                            None,
+                            &tokens,
+                        ))
+                        .child(
+                            div().w(px(220.0)).flex_shrink_0().child(labeled_field(
+                                "HMAC Secret（可选）",
+                                Input::new(&self.webhook_secret_input).into_any_element(),
+                                None,
+                                &tokens,
+                            )),
+                        )
+                        .child(
+                            Button::new("audit-webhook-ping")
+                                .secondary()
+                                .label("发送测试 Ping")
+                                .loading(self.busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.test_webhook_ping(window, cx);
+                                })),
+                        ),
+                )
+            })
+            .when_some(self.verification.clone(), |d, v| {
+                let (label, color) = match v.status {
+                    AuditChainStatus::Valid => ("VALID · 防篡改链完整", tokens.success),
+                    AuditChainStatus::Partial => ("PARTIAL · 包含未入链历史记录", tokens.warning),
+                    AuditChainStatus::Invalid => ("INVALID · 检测到篡改或断链", tokens.danger),
+                };
+                d.child(
+                    div().flex_shrink_0().child(
+                        callout_box(color).child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_MD))
+                                .flex_wrap()
+                                .child(soft_pill(label, color, &tokens))
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_SM))
+                                        .text_color(ThemeTokens::color(tokens.text))
+                                        .child(format!(
+                                            "已校验 {} 条 · 未入链 {} 条 · 首条异常 ID：{}",
+                                            v.checked_count,
+                                            v.unchained_count,
+                                            v.first_invalid_id
+                                                .map(|i| format!("#{i}"))
+                                                .unwrap_or_else(|| "无".into())
+                                        )),
+                                ),
+                        ),
+                    ),
+                )
+            })
+            .when_some(self.status_msg.clone(), |d, (ok, msg)| {
+                d.child(div().flex_shrink_0().child(inline_feedback_banner(ok, msg, &tokens)))
+            })
+            // Selected entry detail card
+            .when_some(self.selected_entry.clone(), |d, sel| {
+                let hash_full = sel.event_hash.clone().unwrap_or_else(|| "-".into());
+                let hash_copy = hash_full.clone();
+                let mono = mono_font.clone();
+                d.child(
+                    div().flex_shrink_0().child(
+                        subtle_card(&tokens)
+                            .p(px(SPACE_LG))
+                            .gap(px(SPACE_XS))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(SPACE_SM))
-                                    .flex_wrap()
+                                    .gap(px(SPACE_MD))
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(SPACE_SM))
-                                            .child(
-                                                Button::new("audit-search")
-                                                    .primary()
-                                                    .small()
-                                                    .icon(IconName::Search)
-                                                    .label("查询审计日志")
-                                                    .on_click(cx.listener(|this, _, _, cx| this.query(cx))),
-                                            )
-                                            .child(
-                                                Button::new("audit-verify-chain")
-                                                    .secondary()
-                                                    .small()
-                                                    .icon(IconName::CircleCheck)
-                                                    .label("SHA-256 哈希链校验")
-                                                    .loading(self.busy)
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.verify_chain(window, cx);
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new("audit-export-csv")
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(IconName::Download)
-                                                    .label("导出 CSV（上限 10,000 行）")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.export_csv(window, cx);
-                                                    })),
-                                            ),
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_size(px(FONT_MD))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child(format!(
+                                                "审计事件 #{} · {} · 操作人 {} · {}",
+                                                sel.id, sel.action, sel.actor, sel.created_at
+                                            )),
                                     )
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
                                             .gap(px(SPACE_XS))
-                                            .child(div().w(px(190.0)).child(Input::new(&self.webhook_url_input).small()))
-                                            .child(div().w(px(110.0)).child(Input::new(&self.webhook_secret_input).small()))
+                                            .flex_shrink_0()
+                                            .when(sel.event_hash.is_some(), |d2| {
+                                                d2.child(
+                                                    Button::new("audit-copy-hash")
+                                                        .ghost()
+                                                        .small()
+                                                        .icon(IconName::Copy)
+                                                        .label("复制哈希")
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    hash_copy.clone(),
+                                                                ),
+                                                            );
+                                                        }),
+                                                )
+                                            })
                                             .child(
-                                                Button::new("audit-webhook-ping")
+                                                Button::new("audit-close-sel")
                                                     .ghost()
                                                     .small()
-                                                    .label("测试 Webhook")
-                                                    .loading(self.busy)
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.test_webhook_ping(window, cx);
+                                                    .label("收起")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.selected_entry = None;
+                                                        cx.notify();
                                                     })),
                                             ),
                                     ),
-                            ),
-                    )
-                    // Chain verification badge
-                    .when_some(self.verification.clone(), |d, v| {
-                        let (label, color) = match v.status {
-                            AuditChainStatus::Valid => ("VALID（防篡改链完整）", tokens.success),
-                            AuditChainStatus::Partial => ("PARTIAL（包含未入链历史记录）", tokens.warning),
-                            AuditChainStatus::Invalid => ("INVALID（检测到篡改或断链）", tokens.danger),
-                        };
-                        d.child(
-                            callout_box(color).child(
+                            )
+                            .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_MD))
-                                    .flex_wrap()
-                                    .child(soft_pill(label, color, &tokens))
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_SM))
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child(format!(
-                                                "已校验 {} 条 · 未入链 {} 条 · firstInvalidId={}",
-                                                v.checked_count,
-                                                v.unchained_count,
-                                                v.first_invalid_id
-                                                    .map(|i| i.to_string())
-                                                    .unwrap_or_else(|| "无".into())
-                                            )),
-                                    ),
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(format!(
+                                        "目标：{} · 详情：{}",
+                                        sel.target.as_deref().unwrap_or("-"),
+                                        sel.detail.as_deref().unwrap_or("-")
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono)
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                    .truncate()
+                                    .child(format!("SHA-256 eventHash: {hash_full}")),
                             ),
+                    ),
+                )
+            })
+            // Scrollable Audit Log List (or centered empty state)
+            .child(
+                div()
+                    .id("audit-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .child(if self.entries.is_empty() {
+                        gov_empty_block(
+                            IconName::FileText,
+                            "暂无匹配的审计日志记录",
+                            "所有数据库连接管理、SQL 执行、备份恢复与 MCP 调用均会自动写入防篡改哈希链",
+                            &tokens,
                         )
-                    })
-                    .when_some(self.status_msg.clone(), |d, (ok, msg)| {
-                        d.child(inline_feedback_banner(ok, msg, &tokens))
-                    })
-                    // Selected detail card (neutral border_subtle radius_lg, no blue wash)
-                    .when_some(self.selected_entry.clone(), |d, sel| {
-                        d.child(
-                            subtle_card(&tokens)
-                                .p(px(SPACE_LG))
-                                .gap(px(SPACE_XS))
-                                .child(
-                                    div()
-                                        .text_size(px(FONT_MD))
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(ThemeTokens::color(tokens.text))
-                                        .child(format!(
-                                            "审计详情 #{} · {} · 操作人 {} · {}",
-                                            sel.id, sel.action, sel.actor, sel.created_at
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(FONT_SM))
-                                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child(format!(
-                                            "目标: {} · 详情: {} · eventHash: {}",
-                                            sel.target.as_deref().unwrap_or("-"),
-                                            sel.detail.as_deref().unwrap_or("-"),
-                                            sel.event_hash.as_deref().unwrap_or("-")
-                                        )),
-                                ),
-                        )
-                    })
-                    // Audit list
-                    .child(
+                        .into_any_element()
+                    } else {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(SPACE_2XS))
+                            .pb(px(SPACE_2XL))
                             .children(self.entries.iter().map(|e| {
                                 let e_sel = e.clone();
                                 let is_selected = selected_id == Some(e.id);
+                                let action_color = audit_action_color(&e.action, &tokens);
+                                let mono1 = mono_font.clone();
+                                let mono2 = mono_font.clone();
+                                let short_hash = e
+                                    .event_hash
+                                    .as_deref()
+                                    .map(|h| format!("#{}", &h[..h.len().min(10)]))
+                                    .unwrap_or_else(|| "未入链".into());
+                                let target_txt = e.target.as_deref().unwrap_or("-");
+                                let detail_txt = e.detail.as_deref().unwrap_or("无附加详情");
+
                                 list_row(("audit-row", e.id as usize), is_selected, &tokens)
+                                    .min_h(px(ROW_LIST_TWO_LINE))
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -478,44 +709,112 @@ impl Render for AuditLogPanelView {
                                     )
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(SPACE_SM))
+                                            .w_full()
                                             .min_w_0()
-                                            .flex_1()
-                                            .overflow_hidden()
-                                            .child(soft_pill(e.action.clone(), tokens.primary, &tokens))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(SPACE_XS))
                                             .child(
                                                 div()
-                                                    .flex_shrink_0()
-                                                    .text_size(px(FONT_SM))
-                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                    .text_color(ThemeTokens::color(tokens.text))
-                                                    .child(e.actor.clone()),
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(SPACE_MD))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(SPACE_SM))
+                                                            .min_w_0()
+                                                            .flex_1()
+                                                            .overflow_hidden()
+                                                            .child(
+                                                                div()
+                                                                    .font_family(mono1)
+                                                                    .text_size(px(FONT_SM))
+                                                                    .text_color(ThemeTokens::color(
+                                                                        tokens.text_muted,
+                                                                    ))
+                                                                    .flex_shrink_0()
+                                                                    .child(format!("#{}", e.id)),
+                                                            )
+                                                            .child(soft_pill(
+                                                                e.action.clone(),
+                                                                action_color,
+                                                                &tokens,
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .text_size(px(FONT_MD))
+                                                                    .font_weight(
+                                                                        gpui_kit::FontWeight::MEDIUM,
+                                                                    )
+                                                                    .text_color(ThemeTokens::color(
+                                                                        tokens.text,
+                                                                    ))
+                                                                    .child(e.actor.clone()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .flex_1()
+                                                                    .truncate()
+                                                                    .text_size(px(FONT_SM))
+                                                                    .text_color(ThemeTokens::color(
+                                                                        tokens.text_secondary,
+                                                                    ))
+                                                                    .child(format!(
+                                                                        "目标：{target_txt}"
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_size(px(FONT_SM))
+                                                            .text_color(ThemeTokens::color(
+                                                                tokens.text_muted,
+                                                            ))
+                                                            .child(e.created_at.clone()),
+                                                    ),
                                             )
                                             .child(
                                                 div()
+                                                    .w_full()
                                                     .min_w_0()
-                                                    .flex_1()
-                                                    .truncate()
-                                                    .text_size(px(FONT_SM))
-                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                                    .child(format!(
-                                                        "{} {}",
-                                                        e.target.as_deref().unwrap_or(""),
-                                                        e.detail.as_deref().unwrap_or("")
-                                                    )),
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(SPACE_MD))
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .flex_1()
+                                                            .truncate()
+                                                            .text_size(px(FONT_SM))
+                                                            .text_color(ThemeTokens::color(
+                                                                tokens.text_secondary,
+                                                            ))
+                                                            .child(detail_txt.to_string()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .font_family(mono2)
+                                                            .text_size(px(FONT_SM))
+                                                            .text_color(ThemeTokens::color(
+                                                                tokens.text_muted,
+                                                            ))
+                                                            .child(short_hash),
+                                                    ),
                                             ),
                                     )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(px(FONT_XS))
-                                            .text_color(ThemeTokens::color(tokens.text_muted))
-                                            .child(e.created_at.clone()),
-                                    )
-                            })),
-                    ),
+                            }))
+                            .into_any_element()
+                    }),
             )
     }
 }
@@ -549,11 +848,20 @@ impl UserManagementPanelView {
             services,
             app_state,
             users: Vec::new(),
-            username_input: cx.new(|cx| InputState::new(window, cx).placeholder("用户名")),
-            display_name_input: cx.new(|cx| InputState::new(window, cx).placeholder("显示名称")),
-            password_input: cx.new(|cx| InputState::new(window, cx).placeholder("初始密码（>=8位）").masked(true)),
+            username_input: cx.new(|cx| InputState::new(window, cx).placeholder("登录用户名")),
+            display_name_input: cx
+                .new(|cx| InputState::new(window, cx).placeholder("显示名称（可选）")),
+            password_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("初始密码（至少 8 位）")
+                    .masked(true)
+            }),
             new_role: "OPERATOR".into(),
-            reset_pass_input: cx.new(|cx| InputState::new(window, cx).placeholder("重置密码输入（>=8位）").masked(true)),
+            reset_pass_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("输入新密码（至少 8 位）后点击用户行「重置密码」")
+                    .masked(true)
+            }),
             status_msg: None,
             _app_state_sub,
         };
@@ -577,10 +885,16 @@ impl UserManagementPanelView {
             .create_local_user(&u, &disp, &p, &self.new_role)
         {
             Ok(rec) => {
-                self.status_msg = Some((true, format!("已创建本地用户「{}」({})", rec.username, rec.role)));
-                self.username_input.update(cx, |i, cx| i.set_value("", window, cx));
-                self.display_name_input.update(cx, |i, cx| i.set_value("", window, cx));
-                self.password_input.update(cx, |i, cx| i.set_value("", window, cx));
+                self.status_msg = Some((
+                    true,
+                    format!("已创建本地用户「{}」({})", rec.username, rec.role),
+                ));
+                self.username_input
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+                self.display_name_input
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+                self.password_input
+                    .update(cx, |i, cx| i.set_value("", window, cx));
                 self.reload(cx);
             }
             Err(e) => {
@@ -603,62 +917,91 @@ impl Render for UserManagementPanelView {
             .child(
                 centered_content()
                     .child(
-                        section_stack()
-                            .child(group_header("新建本地用户", None, None, &tokens))
+                        panel_toolbar()
+                            .pb(px(SPACE_MD))
+                            .border_b_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_SM))
-                                    .flex_wrap()
-                                    .child(div().w(px(140.0)).child(Input::new(&self.username_input).small()))
-                                    .child(div().w(px(140.0)).child(Input::new(&self.display_name_input).small()))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(140.0))
-                                            .child(Input::new(&self.password_input).small()),
-                                    )
-                                    .children(ALL_USER_ROLES.iter().copied().enumerate().map(|(i, r)| {
-                                        let active = self.new_role == r;
-                                        Button::new(("usr-role", i))
-                                            .small()
-                                            .label(r)
-                                            .when(active, |b| b.secondary())
-                                            .when(!active, |b| b.ghost())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.new_role = r.into();
-                                                cx.notify();
-                                            }))
-                                    }))
-                                    .child(
-                                        Button::new("usr-create")
-                                            .primary()
-                                            .small()
-                                            .icon(IconName::Plus)
-                                            .label("新建用户")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.create_user(window, cx);
-                                            })),
-                                    ),
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(format!("共 {} 位本地或 SSO 用户", self.users.len())),
                             )
-                            .child(inline_field(
-                                "重置密码缓冲区：",
-                                div()
-                                    .w(px(220.0))
-                                    .child(Input::new(&self.reset_pass_input).small())
-                                    .into_any_element(),
-                                &tokens,
-                            )),
+                            .child(
+                                Button::new("usr-create")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .label("新建本地用户")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.create_user(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        form_section("新建用户配置", None, &tokens)
+                            .child(
+                                form_row()
+                                    .child(labeled_field(
+                                        "用户名 *",
+                                        Input::new(&self.username_input).into_any_element(),
+                                        None,
+                                        &tokens,
+                                    ))
+                                    .child(labeled_field(
+                                        "显示名称",
+                                        Input::new(&self.display_name_input).into_any_element(),
+                                        None,
+                                        &tokens,
+                                    )),
+                            )
+                            .child(
+                                form_row()
+                                    .child(labeled_field(
+                                        "初始密码 *",
+                                        Input::new(&self.password_input).into_any_element(),
+                                        None,
+                                        &tokens,
+                                    ))
+                                    .child(labeled_field(
+                                        "系统角色",
+                                        segmented_trough(&tokens)
+                                            .w_full()
+                                            .children(
+                                                ALL_USER_ROLES.iter().copied().enumerate().map(
+                                                    |(i, r)| {
+                                                        let active = self.new_role == r;
+                                                        segmented_text_item(
+                                                            ("usr-role", i),
+                                                            r,
+                                                            active,
+                                                            r == "ADMIN",
+                                                            &tokens,
+                                                        )
+                                                        .flex_1()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.new_role = r.into();
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                    },
+                                                ),
+                                            )
+                                            .into_any_element(),
+                                        None,
+                                        &tokens,
+                                    )),
+                            ),
                     )
                     .when_some(self.status_msg.clone(), |d, (ok, msg)| {
                         d.child(inline_feedback_banner(ok, msg, &tokens))
                     })
                     .child(if self.users.is_empty() {
-                        PanelEmpty::render(
+                        gov_empty_block(
                             IconName::Settings,
-                            "暂无系统用户记录（Desktop 模式默认免登录）",
-                            None,
+                            "暂无系统用户记录",
+                            "桌面单机模式默认免登录运行；创建用户后可用于多角色访问控制与 PAT 签发",
                             &tokens,
                         )
                         .into_any_element()
@@ -667,6 +1010,12 @@ impl Render for UserManagementPanelView {
                             .child(group_header(
                                 format!("用户列表 ({})", self.users.len()),
                                 None,
+                                None,
+                                &tokens,
+                            ))
+                            .child(labeled_field(
+                                "密码重置输入区（填写后点击对应本地用户的「重置密码」）",
+                                Input::new(&self.reset_pass_input).into_any_element(),
                                 None,
                                 &tokens,
                             ))
@@ -681,7 +1030,7 @@ impl Render for UserManagementPanelView {
                                     "OPERATOR" => tokens.primary,
                                     _ => tokens.text_secondary,
                                 };
-                                flat_row(&tokens)
+                                list_row(("usr-row", uid as usize), false, &tokens)
                                     .child(
                                         div()
                                             .flex()
@@ -691,6 +1040,9 @@ impl Render for UserManagementPanelView {
                                             .flex_1()
                                             .child(neutral_pill(u.provider.clone(), &tokens))
                                             .child(soft_pill(u.role.clone(), role_color, &tokens))
+                                            .when(!enabled, |d| {
+                                                d.child(neutral_pill("已禁用", &tokens))
+                                            })
                                             .child(
                                                 div()
                                                     .truncate()
@@ -709,33 +1061,34 @@ impl Render for UserManagementPanelView {
                                             .items_center()
                                             .gap(px(SPACE_XS))
                                             .flex_shrink_0()
-                                            .children(ALL_USER_ROLES.iter().copied().map(|target_role| {
-                                                let is_cur = role == target_role;
-                                                Button::new(gpui_kit::SharedString::from(format!(
-                                                    "usr-role-{uid}-{target_role}"
-                                                )))
-                                                .small()
-                                                .label(target_role)
-                                                .when(is_cur, |b| b.secondary())
-                                                .when(!is_cur, |b| b.ghost())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if !is_cur {
-                                                        let _ = update_user_role_and_enabled(
-                                                            &this.services.store,
-                                                            uid,
-                                                            target_role,
-                                                            enabled,
-                                                        );
-                                                        this.reload(cx);
-                                                    }
-                                                }))
-                                            }))
+                                            .children(ALL_USER_ROLES.iter().copied().map(
+                                                |target_role| {
+                                                    let is_cur = role == target_role;
+                                                    Button::new(SharedString::from(format!(
+                                                        "usr-role-{uid}-{target_role}"
+                                                    )))
+                                                    .small()
+                                                    .label(target_role)
+                                                    .when(is_cur, |b| b.secondary())
+                                                    .when(!is_cur, |b| b.ghost())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if !is_cur {
+                                                            let _ = update_user_role_and_enabled(
+                                                                &this.services.store,
+                                                                uid,
+                                                                target_role,
+                                                                enabled,
+                                                            );
+                                                            this.reload(cx);
+                                                        }
+                                                    }))
+                                                },
+                                            ))
                                             .child(
                                                 Button::new(("usr-toggle-en", uid as usize))
+                                                    .ghost()
                                                     .small()
                                                     .label(if enabled { "禁用" } else { "启用" })
-                                                    .when(enabled, |b| b.warning())
-                                                    .when(!enabled, |b| b.secondary())
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         let _ = update_user_role_and_enabled(
                                                             &this.services.store,
@@ -768,18 +1121,25 @@ impl Render for UserManagementPanelView {
                                                                     Ok(_) => {
                                                                         this.status_msg = Some((
                                                                             true,
-                                                                            format!("已重置用户 #{uid} 密码"),
+                                                                            format!(
+                                                                                "已重置用户 #{uid} 密码"
+                                                                            ),
                                                                         ));
                                                                         this.reset_pass_input
-                                                                            .update(cx, |i, cx| {
-                                                                                i.set_value(
-                                                                                    "", window, cx,
-                                                                                )
-                                                                            });
+                                                                            .update(
+                                                                                cx,
+                                                                                |i, cx| {
+                                                                                    i.set_value(
+                                                                                        "", window,
+                                                                                        cx,
+                                                                                    )
+                                                                                },
+                                                                            );
                                                                     }
                                                                     Err(e) => {
-                                                                        this.status_msg =
-                                                                            Some((false, e.message))
+                                                                        this.status_msg = Some((
+                                                                            false, e.message,
+                                                                        ))
                                                                     }
                                                                 }
                                                                 cx.notify();
@@ -835,8 +1195,13 @@ impl AccessTokenModal {
             users: Vec::new(),
             selected_user_id: None,
             tokens_list: Vec::new(),
-            token_name_input: cx.new(|cx| InputState::new(window, cx).placeholder("令牌名称，例如 ci-deploy")),
-            expiry_days_input: cx.new(|cx| InputState::new(window, cx).placeholder("有效天数（留空永不过期）").default_value("90")),
+            token_name_input: cx
+                .new(|cx| InputState::new(window, cx).placeholder("例如 ci-deploy")),
+            expiry_days_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("留空永不过期")
+                    .default_value("90")
+            }),
             scope_selected: false,
             scoped_conn_ids: HashSet::new(),
             revealed_token: None,
@@ -903,8 +1268,10 @@ impl AccessTokenModal {
         ) {
             Ok(created) => {
                 self.revealed_token = Some(created.plaintext);
-                self.token_name_input.update(cx, |i, cx| i.set_value("", window, cx));
-                self.status_msg = Some((true, "已生成个人访问令牌 (zql_pat_*)，请立即复制保存！".into()));
+                self.token_name_input
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+                self.status_msg =
+                    Some((true, "已生成个人访问令牌 (zql_pat_*)，请立即复制保存！".into()));
                 self.reload(cx);
             }
             Err(e) => {
@@ -929,7 +1296,16 @@ impl Render for AccessTokenModal {
             let st = self.app_state.read(cx);
             (st.tokens(), st.connections.clone())
         };
+        let mono_font = cx.theme().mono_font_family.clone();
         let revealed = self.revealed_token.clone();
+        let selected_user_name = self
+            .selected_user_id
+            .and_then(|uid| self.users.iter().find(|u| u.id == uid))
+            .map(|u| format!("{} ({})", u.display_name, u.username))
+            .unwrap_or_else(|| "请选择归属用户".to_string());
+        let users_menu = self.users.clone();
+        let sel_uid = self.selected_user_id;
+        let entity = cx.entity().clone();
 
         div()
             .id("pat-modal-backdrop")
@@ -955,15 +1331,17 @@ impl Render for AccessTokenModal {
                 div()
                     .id("pat-modal-card")
                     .w(px(MODAL_FORM_WIDTH))
-                    .max_h(px(620.0))
+                    .max_h(px(640.0))
                     .rounded(ThemeTokens::radius_lg())
                     .bg(ThemeTokens::color(tokens.surface_raised))
                     .border_1()
                     .border_color(ThemeTokens::color(tokens.border))
                     .shadow(tokens.popover_shadow())
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Modal header
                     .child(
                         div()
                             .px(px(SPACE_XL))
@@ -999,6 +1377,7 @@ impl Render for AccessTokenModal {
                                     .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                             ),
                     )
+                    // Scrollable modal body (two-column CONTROL_MD grid)
                     .child(
                         div()
                             .id("pat-scroll")
@@ -1012,92 +1391,174 @@ impl Render for AccessTokenModal {
                                     .flex_col()
                                     .gap(px(SPACE_LG))
                                     .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(SPACE_XS))
-                                            .flex_wrap()
-                                            .child(field_label("归属用户：", &tokens))
-                                            .children(self.users.iter().map(|u| {
-                                                let uid = u.id;
-                                                let active = self.selected_user_id == Some(uid);
-                                                Button::new(("pat-usr", uid as usize))
-                                                    .small()
-                                                    .label(u.username.clone())
-                                                    .when(active, |b| b.secondary())
-                                                    .when(!active, |b| b.ghost())
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.selected_user_id = Some(uid);
-                                                        cx.notify();
-                                                    }))
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(SPACE_SM))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .child(Input::new(&self.token_name_input).small()),
-                                            )
-                                            .child(inline_field(
-                                                "有效天数",
-                                                div()
-                                                    .w(px(76.0))
-                                                    .child(Input::new(&self.expiry_days_input).small())
+                                        form_row()
+                                            .child(labeled_field(
+                                                "归属用户 *",
+                                                Button::new("pat-user-select")
+                                                    .outline()
+                                                    .w_full()
+                                                    .dropdown_caret(true)
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_size(px(FONT_MD))
+                                                            .text_color(ThemeTokens::color(
+                                                                if sel_uid.is_some() {
+                                                                    tokens.text
+                                                                } else {
+                                                                    tokens.text_muted
+                                                                },
+                                                            ))
+                                                            .child(selected_user_name),
+                                                    )
+                                                    .dropdown_menu(
+                                                        move |mut menu: PopupMenu, _, _| {
+                                                            menu = menu
+                                                                .min_w(px(220.0))
+                                                                .max_h(px(260.0))
+                                                                .scrollable(true);
+                                                            if users_menu.is_empty() {
+                                                                menu = menu.item(
+                                                                    PopupMenuItem::new("暂无用户")
+                                                                        .disabled(true),
+                                                                );
+                                                            } else {
+                                                                for u in &users_menu {
+                                                                    let uid = u.id;
+                                                                    let ent = entity.clone();
+                                                                    menu = menu.item(
+                                                                        PopupMenuItem::new(
+                                                                            format!(
+                                                                                "{} ({})",
+                                                                                u.display_name,
+                                                                                u.username
+                                                                            ),
+                                                                        )
+                                                                        .checked(
+                                                                            sel_uid == Some(uid),
+                                                                        )
+                                                                        .on_click(
+                                                                            move |_, _, cx| {
+                                                                                ent.update(
+                                                                                    cx,
+                                                                                    |this, cx| {
+                                                                                        this.selected_user_id =
+                                                                                            Some(uid);
+                                                                                        cx.notify();
+                                                                                    },
+                                                                                );
+                                                                            },
+                                                                        ),
+                                                                    );
+                                                                }
+                                                            }
+                                                            menu
+                                                        },
+                                                    )
                                                     .into_any_element(),
+                                                None,
                                                 &tokens,
                                             ))
-                                            .child(
-                                                Button::new("pat-scope-toggle")
-                                                    .small()
-                                                    .label(if self.scope_selected {
-                                                        "指定连接"
-                                                    } else {
-                                                        "全部连接"
-                                                    })
-                                                    .when(self.scope_selected, |b| b.secondary())
-                                                    .when(!self.scope_selected, |b| b.ghost())
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.scope_selected = !this.scope_selected;
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new("pat-create-btn")
-                                                    .primary()
-                                                    .small()
-                                                    .icon(IconName::Plus)
-                                                    .label("签发 PAT")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.create_pat(window, cx);
-                                                    })),
-                                            ),
+                                            .child(labeled_field(
+                                                "令牌名称 *",
+                                                Input::new(&self.token_name_input)
+                                                    .into_any_element(),
+                                                None,
+                                                &tokens,
+                                            )),
+                                    )
+                                    .child(
+                                        form_row()
+                                            .child(labeled_field(
+                                                "有效天数（留空永不过期）",
+                                                Input::new(&self.expiry_days_input)
+                                                    .into_any_element(),
+                                                None,
+                                                &tokens,
+                                            ))
+                                            .child(labeled_field(
+                                                "连接访问范围",
+                                                segmented_trough(&tokens)
+                                                    .w_full()
+                                                    .child(
+                                                        segmented_text_item(
+                                                            "pat-scope-all",
+                                                            "全部连接",
+                                                            !self.scope_selected,
+                                                            false,
+                                                            &tokens,
+                                                        )
+                                                        .flex_1()
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.scope_selected = false;
+                                                            cx.notify();
+                                                        })),
+                                                    )
+                                                    .child(
+                                                        segmented_text_item(
+                                                            "pat-scope-sel",
+                                                            "指定连接",
+                                                            self.scope_selected,
+                                                            false,
+                                                            &tokens,
+                                                        )
+                                                        .flex_1()
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.scope_selected = true;
+                                                            cx.notify();
+                                                        })),
+                                                    )
+                                                    .into_any_element(),
+                                                None,
+                                                &tokens,
+                                            )),
                                     )
                                     .when(self.scope_selected, |d| {
-                                        d.child(div().flex().flex_wrap().gap(px(SPACE_XS)).children(
-                                            connections.into_iter().map(|c| {
-                                                let cid = c.id;
-                                                let sel = self.scoped_conn_ids.contains(&cid);
-                                                Button::new(("pat-conn", cid as usize))
-                                                    .small()
-                                                    .label(c.name)
-                                                    .when(sel, |b| b.secondary())
-                                                    .when(!sel, |b| b.ghost())
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if !this.scoped_conn_ids.remove(&cid) {
-                                                            this.scoped_conn_ids.insert(cid);
-                                                        }
-                                                        cx.notify();
-                                                    }))
-                                            }),
-                                        ))
+                                        d.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(SPACE_XS))
+                                                .child(field_label("勾选允许该 PAT 访问的连接", &tokens))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_wrap()
+                                                        .gap(px(SPACE_MD))
+                                                        .children(connections.into_iter().map(
+                                                            |c| {
+                                                                let cid = c.id;
+                                                                let sel = self
+                                                                    .scoped_conn_ids
+                                                                    .contains(&cid);
+                                                                Checkbox::new((
+                                                                    "pat-conn",
+                                                                    cid as usize,
+                                                                ))
+                                                                .checked(sel)
+                                                                .label(c.name)
+                                                                .on_click(cx.listener(
+                                                                    move |this, checked: &bool, _, cx| {
+                                                                        if *checked {
+                                                                            this.scoped_conn_ids
+                                                                                .insert(cid);
+                                                                        } else {
+                                                                            this.scoped_conn_ids
+                                                                                .remove(&cid);
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                            },
+                                                        )),
+                                                ),
+                                        )
                                     })
                                     .when_some(revealed, |d, plain| {
                                         let copy = plain.clone();
+                                        let mono = mono_font.clone();
                                         d.child(
                                             callout_box(tokens.warning).child(
                                                 div()
@@ -1109,7 +1570,8 @@ impl Render for AccessTokenModal {
                                                         div()
                                                             .min_w_0()
                                                             .flex_1()
-                                                            .text_size(px(FONT_SM))
+                                                            .font_family(mono)
+                                                            .text_size(px(FONT_MONO))
                                                             .font_weight(
                                                                 gpui_kit::FontWeight::MEDIUM,
                                                             )
@@ -1140,56 +1602,103 @@ impl Render for AccessTokenModal {
                                         d.child(inline_feedback_banner(ok, msg, &tokens))
                                     })
                                     .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(SPACE_2XS))
-                                            .children(self.tokens_list.iter().enumerate().map(|(i, t)| {
-                                                let tid = t.id.clone();
-                                                let revoked = t.revoked_at.is_some();
-                                                flat_row(&tokens)
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(SPACE_SM))
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(FONT_MD))
-                                                                    .text_color(ThemeTokens::color(
-                                                                        tokens.text,
-                                                                    ))
-                                                                    .child(t.name.clone()),
-                                                            )
-                                                            .child(soft_pill(
-                                                                t.connection_scope.clone(),
-                                                                tokens.primary,
-                                                                &tokens,
-                                                            ))
-                                                            .when(revoked, |d| {
-                                                                d.child(soft_pill(
-                                                                    "已吊销",
-                                                                    tokens.danger,
+                                        section_stack()
+                                            .child(group_header(
+                                                format!("已签发令牌 ({})", self.tokens_list.len()),
+                                                None,
+                                                None,
+                                                &tokens,
+                                            ))
+                                            .children(self.tokens_list.iter().enumerate().map(
+                                                |(i, t)| {
+                                                    let tid = t.id.clone();
+                                                    let revoked = t.revoked_at.is_some();
+                                                    flat_row(&tokens)
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(SPACE_SM))
+                                                                .min_w_0()
+                                                                .flex_1()
+                                                                .child(
+                                                                    div()
+                                                                        .truncate()
+                                                                        .text_size(px(FONT_MD))
+                                                                        .font_weight(
+                                                                            gpui_kit::FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(
+                                                                            ThemeTokens::color(
+                                                                                tokens.text,
+                                                                            ),
+                                                                        )
+                                                                        .child(t.name.clone()),
+                                                                )
+                                                                .child(soft_pill(
+                                                                    t.connection_scope.clone(),
+                                                                    tokens.primary,
                                                                     &tokens,
                                                                 ))
-                                                            }),
-                                                    )
-                                                    .child(
-                                                        Button::new(("pat-rev", i))
-                                                            .danger()
-                                                            .small()
-                                                            .label("吊销")
-                                                            .disabled(revoked)
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    let _ = this
-                                                                        .services
-                                                                        .store
-                                                                        .revoke_access_token(&tid);
-                                                                    this.reload(cx);
-                                                                },
-                                                            )),
-                                                    )
+                                                                .when(revoked, |d| {
+                                                                    d.child(soft_pill(
+                                                                        "已吊销",
+                                                                        tokens.danger,
+                                                                        &tokens,
+                                                                    ))
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            Button::new(("pat-rev", i))
+                                                                .ghost()
+                                                                .small()
+                                                                .label("吊销")
+                                                                .disabled(revoked)
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        let _ = this
+                                                                            .services
+                                                                            .store
+                                                                            .revoke_access_token(
+                                                                                &tid,
+                                                                            );
+                                                                        this.reload(cx);
+                                                                    },
+                                                                )),
+                                                        )
+                                                },
+                                            )),
+                                    ),
+                            ),
+                    )
+                    // Sticky modal action_bar footer
+                    .child(
+                        action_bar(&tokens)
+                            .bg(ThemeTokens::color(tokens.surface_raised))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                    .child("PAT 仅用于 CLI/CI 数据访问，禁止调用管理员接口"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_SM))
+                                    .child(
+                                        Button::new("pat-cancel-btn")
+                                            .ghost()
+                                            .label("关闭")
+                                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                                    )
+                                    .child(
+                                        Button::new("pat-create-btn")
+                                            .primary()
+                                            .icon(IconName::Plus)
+                                            .label("签发 PAT")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.create_pat(window, cx);
                                             })),
                                     ),
                             ),
@@ -1224,15 +1733,16 @@ impl AccessManagementPanelView {
         cx: &mut Context<Self>,
     ) -> Self {
         let active_cid = app_state.read(cx).active_connection_id;
-        let pat_modal = cx.new(|cx| AccessTokenModal::new(services.clone(), app_state.clone(), window, cx));
+        let pat_modal =
+            cx.new(|cx| AccessTokenModal::new(services.clone(), app_state.clone(), window, cx));
         let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
         let mut view = Self {
             services,
             app_state,
             groups: Vec::new(),
             users: Vec::new(),
-            group_name_input: cx.new(|cx| InputState::new(window, cx).placeholder("新用户组名称")),
-            group_desc_input: cx.new(|cx| InputState::new(window, cx).placeholder("描述（可选）")),
+            group_name_input: cx.new(|cx| InputState::new(window, cx).placeholder("例如 dba-team")),
+            group_desc_input: cx.new(|cx| InputState::new(window, cx).placeholder("职责描述（可选）")),
             selected_conn_id: active_cid,
             selected_grantee_is_group: false,
             selected_grantee_id: None,
@@ -1278,7 +1788,11 @@ impl AccessManagementPanelView {
         let (Some(cid), Some(gid)) = (self.selected_conn_id, self.selected_grantee_id) else {
             return;
         };
-        let gtype = if self.selected_grantee_is_group { "GROUP" } else { "USER" };
+        let gtype = if self.selected_grantee_is_group {
+            "GROUP"
+        } else {
+            "USER"
+        };
         let wanted: HashSet<ConnectionPermission> =
             permission_template_grants(tpl).into_iter().collect();
         for &(perm, _) in ALL_CONNECTION_PERMISSIONS {
@@ -1310,7 +1824,51 @@ impl Render for AccessManagementPanelView {
             .as_ref()
             .map(|p| p.access_mode.as_str())
             .unwrap_or("OPEN");
-        let gtype = if self.selected_grantee_is_group { "GROUP" } else { "USER" };
+        let gtype = if self.selected_grantee_is_group {
+            "GROUP"
+        } else {
+            "USER"
+        };
+        let selected_conn = self
+            .selected_conn_id
+            .and_then(|cid| connections.iter().find(|c| c.id == cid));
+        let conn_trigger = div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_SM))
+            .child(connection_avatar(
+                selected_conn.map(|c| c.db_type),
+                selected_conn.map(|c| c.environment),
+                18.0,
+                &tokens,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(FONT_MD))
+                    .text_color(ThemeTokens::color(if selected_conn.is_some() {
+                        tokens.text
+                    } else {
+                        tokens.text_muted
+                    }))
+                    .child(
+                        selected_conn
+                            .map(|c| c.name.clone())
+                            .unwrap_or_else(|| "请选择连接".to_string()),
+                    ),
+            )
+            .when_some(selected_conn, |d, c| {
+                d.child(env_badge(c.environment, &tokens))
+                    .when(c.readonly, |d2| d2.child(readonly_badge(&tokens)))
+            });
+        let conns_menu = connections.clone();
+        let sel_cid = self.selected_conn_id;
+        let ent_conn = cx.entity().clone();
 
         div()
             .relative()
@@ -1324,237 +1882,378 @@ impl Render for AccessManagementPanelView {
                     .overflow_y_scrollbar()
                     .child(
                         centered_content()
-                            .child(group_header(
-                                "用户组、连接访问策略与个人访问令牌 (PAT)",
-                                None,
-                                Some(
-                                    Button::new("acc-open-pat")
-                                        .secondary()
-                                        .small()
-                                        .icon(IconName::Key)
-                                        .label("管理个人访问令牌 (PAT)")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.pat_modal.update(cx, |m, cx| m.open(cx));
-                                        }))
-                                        .into_any_element(),
-                                ),
-                                &tokens,
-                            ))
+                            .child(
+                                panel_toolbar()
+                                    .pb(px(SPACE_MD))
+                                    .border_b_1()
+                                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child(format!(
+                                                "{} 个用户组 · 按连接配置 7 项细粒度权限矩阵",
+                                                self.groups.len()
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("acc-open-pat")
+                                            .secondary()
+                                            .small()
+                                            .icon(IconName::Key)
+                                            .label("管理个人访问令牌 (PAT)")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.pat_modal.update(cx, |m, cx| m.open(cx));
+                                            })),
+                                    ),
+                            )
                             .when_some(self.status_msg.clone(), |d, (ok, msg)| {
                                 d.child(inline_feedback_banner(ok, msg, &tokens))
                             })
-                            // User groups CRUD
+                            // User groups CRUD (hairline rows, no nested bordered cards)
                             .child(
-                                section_stack()
-                                    .child(group_header(
-                                        format!("用户组管理 ({})", self.groups.len()),
-                                        None,
-                                        None,
-                                        &tokens,
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(SPACE_SM))
-                                            .child(div().w(px(180.0)).child(Input::new(&self.group_name_input).small()))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .child(Input::new(&self.group_desc_input).small()),
-                                            )
-                                            .child(
-                                                Button::new("grp-create")
-                                                    .primary()
-                                                    .small()
-                                                    .icon(IconName::Plus)
-                                                    .label("新建用户组")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        let n = this.group_name_input.read(cx).value().trim().to_string();
-                                                        let d = this.group_desc_input.read(cx).value().trim().to_string();
-                                                        match this.services.store.create_user_group(
-                                                            &n,
-                                                            if d.is_empty() { None } else { Some(&d) },
-                                                        ) {
-                                                            Ok(_) => {
-                                                                this.group_name_input.update(cx, |i, cx| i.set_value("", window, cx));
-                                                                this.group_desc_input.update(cx, |i, cx| i.set_value("", window, cx));
-                                                                this.reload(cx);
-                                                            }
-                                                            Err(e) => {
-                                                                this.status_msg = Some((false, e.message));
-                                                                cx.notify();
-                                                            }
-                                                        }
-                                                    })),
-                                            ),
-                                    )
-                                    .children(self.groups.iter().map(|g| {
-                                        let gid = g.id;
-                                        let members: HashSet<i64> =
-                                            g.member_user_ids.iter().copied().collect();
-                                        subtle_card(&tokens)
-                                            .p(px(SPACE_LG))
-                                            .gap(px(SPACE_SM))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(FONT_MD))
-                                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                            .text_color(ThemeTokens::color(tokens.text))
-                                                            .child(format!(
-                                                                "{} ({} 成员)",
-                                                                g.name,
-                                                                g.member_user_ids.len()
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        Button::new(("grp-del", gid as usize))
-                                                            .ghost()
-                                                            .small()
-                                                            .icon(IconName::Trash)
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                let _ = delete_user_group(&this.services.store, gid);
-                                                                this.reload(cx);
-                                                            })),
-                                                    ),
-                                            )
-                                            .child(div().flex().flex_wrap().gap(px(SPACE_XS)).children(
-                                                self.users.iter().map(|u| {
-                                                    let uid = u.id;
-                                                    let is_mem = members.contains(&uid);
-                                                    Button::new(gpui_kit::SharedString::from(format!("grp-{gid}-u-{uid}")))
-                                                        .small()
-                                                        .label(u.username.clone())
-                                                        .when(is_mem, |b| b.secondary())
-                                                        .when(!is_mem, |b| b.ghost())
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            if is_mem {
-                                                                let _ = this.services.store.remove_user_from_group(gid, uid);
-                                                            } else {
-                                                                let _ = this.services.store.add_user_to_group(gid, uid);
-                                                            }
+                                form_section(
+                                    format!("用户组管理 ({})", self.groups.len()),
+                                    None,
+                                    &tokens,
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_end()
+                                        .gap(px(SPACE_MD))
+                                        .child(labeled_field(
+                                            "用户组名称 *",
+                                            Input::new(&self.group_name_input).into_any_element(),
+                                            None,
+                                            &tokens,
+                                        ))
+                                        .child(labeled_field(
+                                            "描述（可选）",
+                                            Input::new(&self.group_desc_input).into_any_element(),
+                                            None,
+                                            &tokens,
+                                        ))
+                                        .child(
+                                            Button::new("grp-create")
+                                                .primary()
+                                                .icon(IconName::Plus)
+                                                .label("新建用户组")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    let n = this
+                                                        .group_name_input
+                                                        .read(cx)
+                                                        .value()
+                                                        .trim()
+                                                        .to_string();
+                                                    let d = this
+                                                        .group_desc_input
+                                                        .read(cx)
+                                                        .value()
+                                                        .trim()
+                                                        .to_string();
+                                                    match this.services.store.create_user_group(
+                                                        &n,
+                                                        if d.is_empty() {
+                                                            None
+                                                        } else {
+                                                            Some(&d)
+                                                        },
+                                                    ) {
+                                                        Ok(_) => {
+                                                            this.group_name_input.update(
+                                                                cx,
+                                                                |i, cx| {
+                                                                    i.set_value("", window, cx)
+                                                                },
+                                                            );
+                                                            this.group_desc_input.update(
+                                                                cx,
+                                                                |i, cx| {
+                                                                    i.set_value("", window, cx)
+                                                                },
+                                                            );
                                                             this.reload(cx);
-                                                        }))
-                                                }),
-                                            ))
-                                    })),
+                                                        }
+                                                        Err(e) => {
+                                                            this.status_msg =
+                                                                Some((false, e.message));
+                                                            cx.notify();
+                                                        }
+                                                    }
+                                                })),
+                                        ),
+                                )
+                                .children(self.groups.iter().map(|g| {
+                                    let gid = g.id;
+                                    let members: HashSet<i64> =
+                                        g.member_user_ids.iter().copied().collect();
+                                    list_row(("grp-row", gid as usize), false, &tokens)
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(SPACE_XS))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(FONT_MD))
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .text_color(ThemeTokens::color(tokens.text))
+                                                        .child(format!(
+                                                            "{} ({} 成员)",
+                                                            g.name,
+                                                            g.member_user_ids.len()
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_wrap()
+                                                        .gap(px(SPACE_XS))
+                                                        .children(self.users.iter().map(|u| {
+                                                            let uid = u.id;
+                                                            let is_mem = members.contains(&uid);
+                                                            Button::new(SharedString::from(
+                                                                format!("grp-{gid}-u-{uid}"),
+                                                            ))
+                                                            .small()
+                                                            .label(u.username.clone())
+                                                            .when(is_mem, |b| b.secondary())
+                                                            .when(!is_mem, |b| b.ghost())
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if is_mem {
+                                                                        let _ = this
+                                                                            .services
+                                                                            .store
+                                                                            .remove_user_from_group(
+                                                                                gid, uid,
+                                                                            );
+                                                                    } else {
+                                                                        let _ = this
+                                                                            .services
+                                                                            .store
+                                                                            .add_user_to_group(
+                                                                                gid, uid,
+                                                                            );
+                                                                    }
+                                                                    this.reload(cx);
+                                                                },
+                                                            ))
+                                                        })),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new(("grp-del", gid as usize))
+                                                .ghost()
+                                                .small()
+                                                .icon(IconName::Trash)
+                                                .label("移除")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let _ = delete_user_group(
+                                                        &this.services.store,
+                                                        gid,
+                                                    );
+                                                    this.reload(cx);
+                                                })),
+                                        )
+                                })),
                             )
                             // Per-connection access policy & 7-permission grant matrix
                             .child(
-                                section_stack()
-                                    .child(group_header(
-                                        "连接级访问策略与 7 项细粒度权限矩阵",
-                                        None,
-                                        None,
-                                        &tokens,
-                                    ))
+                                form_section("连接级访问策略与权限矩阵", None, &tokens)
                                     .child(
-                                        div().flex().items_center().gap(px(SPACE_XS)).flex_wrap().children(
-                                            connections.into_iter().map(|c| {
-                                                let cid = c.id;
-                                                let active = self.selected_conn_id == Some(cid);
-                                                Button::new(("acc-conn", cid as usize))
-                                                    .small()
-                                                    .label(c.name)
-                                                    .when(active, |b| b.secondary())
-                                                    .when(!active, |b| b.ghost())
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.selected_conn_id = Some(cid);
-                                                        this.reload(cx);
-                                                    }))
+                                        form_row()
+                                            .child(labeled_field(
+                                                "目标数据库连接",
+                                                Button::new("acc-conn-select")
+                                                    .outline()
+                                                    .w_full()
+                                                    .dropdown_caret(true)
+                                                    .child(conn_trigger)
+                                                    .dropdown_menu(
+                                                        move |mut menu: PopupMenu, _, _| {
+                                                            menu = menu
+                                                                .min_w(px(260.0))
+                                                                .max_h(px(300.0))
+                                                                .scrollable(true);
+                                                            for c in &conns_menu {
+                                                                let cid = c.id;
+                                                                let env_tag = match c.environment {
+                                                                    Environment::Prod => " [PROD]",
+                                                                    Environment::Test => " [TEST]",
+                                                                    Environment::Dev => "",
+                                                                };
+                                                                let ent = ent_conn.clone();
+                                                                menu = menu.item(
+                                                                    PopupMenuItem::new(format!(
+                                                                        "{} · {}{}",
+                                                                        c.name,
+                                                                        c.db_type.label(),
+                                                                        env_tag
+                                                                    ))
+                                                                    .checked(sel_cid == Some(cid))
+                                                                    .on_click(move |_, _, cx| {
+                                                                        ent.update(
+                                                                            cx,
+                                                                            |this, cx| {
+                                                                                this.selected_conn_id =
+                                                                                    Some(cid);
+                                                                                this.reload(cx);
+                                                                            },
+                                                                        );
+                                                                    }),
+                                                                );
+                                                            }
+                                                            menu
+                                                        },
+                                                    )
+                                                    .into_any_element(),
+                                                None,
+                                                &tokens,
+                                            ))
+                                            .when_some(self.selected_conn_id, |d, cid| {
+                                                d.child(labeled_field(
+                                                    "连接访问模式",
+                                                    segmented_trough(&tokens)
+                                                        .w_full()
+                                                        .child(
+                                                            segmented_text_item(
+                                                                "acc-mode-open",
+                                                                "OPEN（开放）",
+                                                                access_mode == "OPEN",
+                                                                false,
+                                                                &tokens,
+                                                            )
+                                                            .flex_1()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let _ = this
+                                                                        .services
+                                                                        .store
+                                                                        .set_connection_access_policy(
+                                                                            cid, "OPEN", None,
+                                                                        );
+                                                                    this.reload(cx);
+                                                                },
+                                                            )),
+                                                        )
+                                                        .child(
+                                                            segmented_text_item(
+                                                                "acc-mode-rest",
+                                                                "RESTRICTED（受控授权）",
+                                                                access_mode == "RESTRICTED",
+                                                                true,
+                                                                &tokens,
+                                                            )
+                                                            .flex_1()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let _ = this
+                                                                        .services
+                                                                        .store
+                                                                        .set_connection_access_policy(
+                                                                            cid,
+                                                                            "RESTRICTED",
+                                                                            None,
+                                                                        );
+                                                                    this.reload(cx);
+                                                                },
+                                                            )),
+                                                        )
+                                                        .into_any_element(),
+                                                    None,
+                                                    &tokens,
+                                                ))
+                                            })
+                                            .when(self.selected_conn_id.is_none(), |d| {
+                                                d.child(form_cell())
                                             }),
-                                        ),
                                     )
                                     .when_some(self.selected_conn_id, |d, cid| {
                                         d.child(
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(SPACE_SM))
-                                                .child(field_label("访问模式：", &tokens))
-                                                .child(
-                                                    Button::new("acc-mode-open")
-                                                        .small()
-                                                        .label("OPEN（开放）")
-                                                        .when(access_mode == "OPEN", |b| b.secondary())
-                                                        .when(access_mode != "OPEN", |b| b.ghost())
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            let _ = this.services.store.set_connection_access_policy(cid, "OPEN", None);
-                                                            this.reload(cx);
-                                                        })),
-                                                )
-                                                .child(
-                                                    Button::new("acc-mode-rest")
-                                                        .small()
-                                                        .label("RESTRICTED（受控授权）")
-                                                        .when(access_mode == "RESTRICTED", |b| b.warning())
-                                                        .when(access_mode != "RESTRICTED", |b| b.ghost())
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            let _ = this.services.store.set_connection_access_policy(cid, "RESTRICTED", None);
-                                                            this.reload(cx);
-                                                        })),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(SPACE_SM))
+                                                .gap(px(SPACE_MD))
                                                 .flex_wrap()
                                                 .child(
-                                                    Button::new("acc-gt-user")
-                                                        .small()
-                                                        .label("按用户授权")
-                                                        .when(!self.selected_grantee_is_group, |b| b.secondary())
-                                                        .when(self.selected_grantee_is_group, |b| b.ghost())
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.selected_grantee_is_group = false;
-                                                            this.selected_grantee_id = this.users.first().map(|u| u.id);
-                                                            cx.notify();
-                                                        })),
+                                                    segmented_trough(&tokens)
+                                                        .child(
+                                                            segmented_text_item(
+                                                                "acc-gt-user",
+                                                                "按用户授权",
+                                                                !self.selected_grantee_is_group,
+                                                                false,
+                                                                &tokens,
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.selected_grantee_is_group =
+                                                                        false;
+                                                                    this.selected_grantee_id = this
+                                                                        .users
+                                                                        .first()
+                                                                        .map(|u| u.id);
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        )
+                                                        .child(
+                                                            segmented_text_item(
+                                                                "acc-gt-grp",
+                                                                "按用户组授权",
+                                                                self.selected_grantee_is_group,
+                                                                false,
+                                                                &tokens,
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.selected_grantee_is_group =
+                                                                        true;
+                                                                    this.selected_grantee_id = this
+                                                                        .groups
+                                                                        .first()
+                                                                        .map(|g| g.id);
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        ),
                                                 )
-                                                .child(
-                                                    Button::new("acc-gt-grp")
-                                                        .small()
-                                                        .label("按用户组授权")
-                                                        .when(self.selected_grantee_is_group, |b| b.secondary())
-                                                        .when(!self.selected_grantee_is_group, |b| b.ghost())
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.selected_grantee_is_group = true;
-                                                            this.selected_grantee_id = this.groups.first().map(|g| g.id);
-                                                            cx.notify();
-                                                        })),
-                                                )
-                                                .children(if self.selected_grantee_is_group {
-                                                    self.groups
-                                                        .iter()
-                                                        .map(|g| (g.id, g.name.clone()))
-                                                        .collect::<Vec<_>>()
-                                                } else {
-                                                    self.users
-                                                        .iter()
-                                                        .map(|u| (u.id, u.username.clone()))
-                                                        .collect::<Vec<_>>()
-                                                }
-                                                .into_iter()
-                                                .map(|(gid, name)| {
-                                                    let active = self.selected_grantee_id == Some(gid);
-                                                    Button::new(("acc-gid", gid as usize))
-                                                        .small()
-                                                        .label(name)
-                                                        .when(active, |b| b.secondary())
-                                                        .when(!active, |b| b.ghost())
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            this.selected_grantee_id = Some(gid);
-                                                            cx.notify();
-                                                        }))
-                                                })),
+                                                .children(
+                                                    if self.selected_grantee_is_group {
+                                                        self.groups
+                                                            .iter()
+                                                            .map(|g| (g.id, g.name.clone()))
+                                                            .collect::<Vec<_>>()
+                                                    } else {
+                                                        self.users
+                                                            .iter()
+                                                            .map(|u| (u.id, u.username.clone()))
+                                                            .collect::<Vec<_>>()
+                                                    }
+                                                    .into_iter()
+                                                    .map(|(gid, name)| {
+                                                        let active =
+                                                            self.selected_grantee_id == Some(gid);
+                                                        Button::new(("acc-gid", gid as usize))
+                                                            .small()
+                                                            .label(name)
+                                                            .when(active, |b| b.secondary())
+                                                            .when(!active, |b| b.ghost())
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.selected_grantee_id =
+                                                                        Some(gid);
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                    }),
+                                                ),
                                         )
                                         .when_some(self.selected_grantee_id, |d2, gid| {
                                             d2.child(
@@ -1562,59 +2261,90 @@ impl Render for AccessManagementPanelView {
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(SPACE_XS))
-                                                    .child(field_label("权限模板预设：", &tokens))
+                                                    .child(field_label("快速应用权限模板：", &tokens))
                                                     .child(
                                                         Button::new("acc-tpl-ro")
-                                                            .ghost()
+                                                            .outline()
                                                             .small()
                                                             .label("只读查询")
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.apply_template("readonly", cx);
-                                                            })),
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.apply_template(
+                                                                        "readonly", cx,
+                                                                    );
+                                                                },
+                                                            )),
                                                     )
                                                     .child(
                                                         Button::new("acc-tpl-dev")
-                                                            .ghost()
+                                                            .outline()
                                                             .small()
                                                             .label("开发读写")
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.apply_template("dev", cx);
-                                                            })),
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.apply_template("dev", cx);
+                                                                },
+                                                            )),
                                                     )
                                                     .child(
                                                         Button::new("acc-tpl-full")
-                                                            .ghost()
+                                                            .outline()
                                                             .small()
                                                             .label("完整管理")
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.apply_template("full", cx);
-                                                            })),
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.apply_template("full", cx);
+                                                                },
+                                                            )),
                                                     ),
                                             )
-                                            .child(div().flex().flex_wrap().gap(px(SPACE_SM)).children(
-                                                ALL_CONNECTION_PERMISSIONS.iter().enumerate().map(
-                                                    |(i, &(perm, lbl))| {
-                                                        let granted = self.grants.iter().any(|g| {
-                                                            g.grantee_type == gtype
-                                                                && g.grantee_id == gid
-                                                                && g.permission == perm
-                                                        });
-                                                        Button::new(("acc-perm", i))
-                                                            .small()
-                                                            .label(lbl)
-                                                            .when(granted, |b| b.secondary())
-                                                            .when(!granted, |b| b.ghost())
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                if granted {
-                                                                    let _ = this.services.store.revoke_connection_permission(cid, gtype, gid, perm);
-                                                                } else {
-                                                                    let _ = this.services.store.grant_connection_permission(cid, gtype, gid, perm);
-                                                                }
-                                                                this.reload(cx);
-                                                            }))
-                                                    },
-                                                ),
-                                            ))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap(px(SPACE_LG))
+                                                    .children(
+                                                        ALL_CONNECTION_PERMISSIONS
+                                                            .iter()
+                                                            .enumerate()
+                                                            .map(|(i, &(perm, lbl))| {
+                                                                let granted =
+                                                                    self.grants.iter().any(|g| {
+                                                                        g.grantee_type == gtype
+                                                                            && g.grantee_id == gid
+                                                                            && g.permission == perm
+                                                                    });
+                                                                Checkbox::new(("acc-perm", i))
+                                                                    .checked(granted)
+                                                                    .label(lbl)
+                                                                    .on_click(cx.listener(
+                                                                        move |this,
+                                                                              checked: &bool,
+                                                                              _,
+                                                                              cx| {
+                                                                            if *checked {
+                                                                                let _ = this
+                                                                                    .services
+                                                                                    .store
+                                                                                    .grant_connection_permission(
+                                                                                        cid, gtype,
+                                                                                        gid, perm,
+                                                                                    );
+                                                                            } else {
+                                                                                let _ = this
+                                                                                    .services
+                                                                                    .store
+                                                                                    .revoke_connection_permission(
+                                                                                        cid, gtype,
+                                                                                        gid, perm,
+                                                                                    );
+                                                                            }
+                                                                            this.reload(cx);
+                                                                        },
+                                                                    ))
+                                                            }),
+                                                    ),
+                                            )
                                         })
                                     }),
                             ),
