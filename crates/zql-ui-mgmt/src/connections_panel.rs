@@ -22,7 +22,10 @@ use zql_core::{
     StatusKind, WorkspaceStatus,
 };
 use zql_engine::TestConnectionRequest;
-use zql_engine::drivers::components::{default_maven_artifact, import_local_driver};
+use zql_engine::drivers::components::{
+    companion_maven_artifacts, default_maven_artifact, import_local_driver,
+};
+use zql_engine::drivers::registry::{matches_companion_jdbc_jar, matches_jdbc_jar};
 use zql_ops::{
     AppServices, ConfigArchiveConflictStrategy, ConfigArchiveExportOptions,
     ConfigArchiveImportOptions,
@@ -1726,7 +1729,21 @@ impl ConnectionsPanelView {
         let jdbc_rows = ov.entries.iter().enumerate().filter_map(|(i, entry)| {
             let db = entry.db_type;
             let artifact = default_maven_artifact(db)?;
-            let installed = !entry.matched_jdbc_jars.is_empty();
+            let companions = companion_maven_artifacts(db);
+            let has_primary = entry
+                .matched_jdbc_jars
+                .iter()
+                .any(|name| matches_jdbc_jar(db, std::path::Path::new(name)));
+            let missing_companions: Vec<&str> = companions
+                .iter()
+                .filter(|c| {
+                    !entry.matched_jdbc_jars.iter().any(|name| {
+                        matches_companion_jdbc_jar(db, &c.artifact_id, std::path::Path::new(name))
+                    })
+                })
+                .map(|c| c.artifact_id.as_str())
+                .collect();
+            let installed = has_primary && missing_companions.is_empty();
             let ready = installed && ov.jdbc_agent_ready;
             let progress = self.driver_install.as_ref()
                 .filter(|(active, _)| *active == db)
@@ -1739,6 +1756,24 @@ impl ConnectionsPanelView {
             };
             let detail = if installed {
                 entry.matched_jdbc_jars.join("、")
+            } else if has_primary && !missing_companions.is_empty() {
+                format!(
+                    "{}（缺少字符集扩展 {}）",
+                    entry.matched_jdbc_jars.join("、"),
+                    missing_companions.join("、")
+                )
+            } else if !entry.matched_jdbc_jars.is_empty() {
+                format!(
+                    "{}（缺少主驱动 {}）",
+                    entry.matched_jdbc_jars.join("、"),
+                    artifact.artifact_id
+                )
+            } else if !companions.is_empty() {
+                let names = std::iter::once(artifact.artifact_id.as_str())
+                    .chain(companions.iter().map(|c| c.artifact_id.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+                format!("{names}  ·  {}", artifact.version)
             } else {
                 format!("{}  ·  {}", artifact.artifact_id, artifact.version)
             };
@@ -1778,6 +1813,8 @@ impl ConnectionsPanelView {
                     "重试"
                 } else if installed {
                     "安装 Java 运行时"
+                } else if has_primary && !missing_companions.is_empty() {
+                    "补全组件"
                 } else {
                     "下载并安装"
                 };

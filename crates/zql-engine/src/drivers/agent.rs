@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -43,6 +43,7 @@ struct AgentLaunchSpec {
     args: Vec<String>,
     envs: Vec<(String, String)>,
     driver_label: String,
+    jdbc_fingerprint: Option<String>,
 }
 
 impl AgentLaunchSpec {
@@ -85,9 +86,11 @@ type PendingRpcMap = Arc<Mutex<HashMap<u64, oneshot::Sender<RpcResult>>>>;
 struct AgentProcess {
     key: AgentLaunchKey,
     driver_label: String,
+    jdbc_fingerprint: Option<String>,
     stdin: Mutex<ChildStdin>,
     pending: PendingRpcMap,
     next_id: AtomicU64,
+    active_sessions: AtomicUsize,
     alive: Arc<AtomicBool>,
     child: Mutex<Option<Child>>,
 }
@@ -187,9 +190,11 @@ impl AgentProcess {
         Ok(Arc::new(Self {
             key: spec.key(),
             driver_label: spec.driver_label.clone(),
+            jdbc_fingerprint: spec.jdbc_fingerprint.clone(),
             stdin: Mutex::new(stdin),
             pending,
             next_id: AtomicU64::new(1),
+            active_sessions: AtomicUsize::new(0),
             alive,
             child: Mutex::new(Some(child)),
         }))
@@ -317,7 +322,6 @@ impl AgentProcess {
         .await;
     }
 
-    #[allow(dead_code)]
     async fn shutdown(&self) {
         self.alive.store(false, Ordering::Release);
         if let Some(mut child) = self.child.lock().await.take() {
@@ -354,25 +358,76 @@ static AGENT_PROCESS_POOL: LazyLock<Mutex<HashMap<AgentLaunchKey, Arc<AgentProce
 
 async fn get_or_spawn_process(spec: &AgentLaunchSpec) -> ZqlResult<Arc<AgentProcess>> {
     let key = spec.key();
-    {
+    let stale_idle = {
         let mut pool = AGENT_PROCESS_POOL.lock().await;
         if let Some(existing) = pool.get(&key) {
             if existing.is_alive() {
-                return Ok(existing.clone());
+                if existing.jdbc_fingerprint == spec.jdbc_fingerprint
+                    || existing.active_sessions.load(Ordering::Acquire) > 0
+                {
+                    return Ok(existing.clone());
+                }
+                pool.remove(&key)
+            } else {
+                pool.remove(&key);
+                None
             }
-            pool.remove(&key);
+        } else {
+            None
         }
+    };
+    if let Some(stale) = stale_idle {
+        stale.shutdown().await;
     }
 
     let spawned = AgentProcess::spawn(spec).await?;
     let mut pool = AGENT_PROCESS_POOL.lock().await;
     if let Some(existing) = pool.get(&key)
         && existing.is_alive()
+        && (existing.jdbc_fingerprint == spec.jdbc_fingerprint
+            || existing.active_sessions.load(Ordering::Acquire) > 0)
     {
         return Ok(existing.clone());
     }
     pool.insert(key, spawned.clone());
     Ok(spawned)
+}
+
+fn jdbc_jars_fingerprint(jdbc_dir: &Path, extra_jars: &[PathBuf]) -> String {
+    let mut entries = Vec::new();
+    if let Ok(read_dir) = std::fs::read_dir(jdbc_dir) {
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("jar"))
+            {
+                entries.push(path);
+            }
+        }
+    }
+    for extra in extra_jars {
+        if extra.is_file() && !entries.contains(extra) {
+            entries.push(extra.clone());
+        }
+    }
+    entries.sort();
+    entries
+        .into_iter()
+        .map(|path| {
+            let meta = std::fs::metadata(&path).ok();
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let mtime = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            format!("{}@{mtime}:{size}", path.display())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 async fn evict_dead_process(proc_ref: &AgentProcess) {
@@ -608,6 +663,7 @@ impl AgentSession {
             args: vec![],
             envs: vec![],
             driver_label: label,
+            jdbc_fingerprint: None,
         }
     }
 
@@ -640,6 +696,7 @@ impl AgentSession {
             args,
             envs: vec![],
             driver_label: "zql-jdbc-agent".to_string(),
+            jdbc_fingerprint: Some(jdbc_jars_fingerprint(jdbc_dir, extra_jars)),
         }
     }
 
@@ -730,6 +787,7 @@ impl AgentSession {
             )
         })?;
 
+        process.active_sessions.fetch_add(1, Ordering::AcqRel);
         Ok(Self {
             process,
             session_id: parsed.session_id,
@@ -773,6 +831,7 @@ impl AgentSession {
 
 impl Drop for AgentSession {
     fn drop(&mut self) {
+        self.process.active_sessions.fetch_sub(1, Ordering::AcqRel);
         if !self.process.is_alive() {
             return;
         }

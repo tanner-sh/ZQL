@@ -421,6 +421,15 @@ pub(crate) async fn prepare_components(
     root: &std::path::Path,
     progress: Option<&tokio::sync::watch::Sender<String>>,
 ) -> ZqlResult<Vec<DriverComponentState>> {
+    prepare_components_inner(db_type, root, progress, false).await
+}
+
+async fn prepare_components_inner(
+    db_type: DbType,
+    root: &std::path::Path,
+    progress: Option<&tokio::sync::watch::Sender<String>>,
+    allow_companion_failure: bool,
+) -> ZqlResult<Vec<DriverComponentState>> {
     use zql_core::{DriverComponentKind, DriverComponentStatus, ErrorCode};
     static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = INSTALL.lock().await;
@@ -456,7 +465,15 @@ pub(crate) async fn prepare_components(
             detail: Some("已安装 ZQL 私有 Java 运行时".into()),
         });
     }
-    states.push(components::prepare_jdbc_with_progress(&client, db_type, root, progress).await?);
+    let jdbc_states = components::prepare_jdbc_components_with_progress(
+        &client,
+        db_type,
+        root,
+        progress,
+        allow_companion_failure,
+    )
+    .await?;
+    states.extend(jdbc_states);
     Ok(states)
 }
 
@@ -466,17 +483,20 @@ pub async fn open_session(params: &ConnectParams) -> ZqlResult<Arc<dyn DbSession
     if uses_jdbc(params.db_type, &params.jdbc_url, params.driver_mode, &root)
         && registry::find_jdbc_agent_jar(&root).is_some()
         && {
-            let installed = registry::collect_jdbc_jars(&root)
+            let jars = registry::collect_jdbc_jars(&root);
+            let has_primary = jars
                 .iter()
                 .any(|path| registry::matches_jdbc_jar(params.db_type, path));
-            if installed {
+            let has_missing_companions =
+                !registry::missing_companion_artifacts(params.db_type, &jars).is_empty();
+            if has_primary && !has_missing_companions {
                 registry::find_java_bin(&root).is_none()
             } else {
                 components::default_maven_artifact(params.db_type).is_some()
             }
         }
     {
-        prepare_components(params.db_type, &root, None)
+        prepare_components_inner(params.db_type, &root, None, true)
             .await
             .map_err(|err| {
                 let endpoint = parse_endpoint(params.db_type, &params.jdbc_url)

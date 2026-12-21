@@ -284,7 +284,7 @@ fn list_installed_external_agents(drivers_root: &Path) -> Vec<String> {
 
 pub fn recommended_jdbc_jar_hint(db_type: DbType) -> &'static str {
     match db_type {
-        DbType::Oracle => "ojdbc11.jar / ojdbc8.jar",
+        DbType::Oracle => "ojdbc11.jar / ojdbc8.jar（非 UTF-8 字符集如 ZHS16GBK 需搭配 orai18n.jar）",
         DbType::OceanBaseOracle => "oceanbase-client-*.jar",
         DbType::Dameng => "DmJdbcDriver18.jar",
         DbType::H2 => "h2-*.jar（如使用 PG 协议模式则无需 JAR）",
@@ -321,9 +321,44 @@ pub fn matches_jdbc_jar(db_type: DbType, path: &Path) -> bool {
     })
 }
 
+pub fn matches_companion_jdbc_jar(db_type: DbType, artifact_id: &str, path: &Path) -> bool {
+    let patterns: &[&str] = match (db_type, artifact_id) {
+        (DbType::Oracle, "orai18n") => &["orai18n"],
+        _ => return false,
+    };
+
+    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+        let lower = name.to_ascii_lowercase();
+        lower.ends_with(".jar")
+            && !lower.ends_with("-sources.jar")
+            && !lower.ends_with("-javadoc.jar")
+            && patterns.iter().any(|pat| lower.contains(pat))
+    })
+}
+
+pub fn missing_companion_artifacts(
+    db_type: DbType,
+    jars: &[PathBuf],
+) -> Vec<super::components::MavenArtifact> {
+    super::components::companion_maven_artifacts(db_type)
+        .into_iter()
+        .filter(|companion| {
+            !jars
+                .iter()
+                .any(|path| matches_companion_jdbc_jar(db_type, &companion.artifact_id, path))
+        })
+        .collect()
+}
+
 pub fn match_jdbc_jars_for_db(db_type: DbType, jars: &[PathBuf]) -> Vec<String> {
+    let companions = super::components::companion_maven_artifacts(db_type);
     jars.iter()
-        .filter(|path| matches_jdbc_jar(db_type, path))
+        .filter(|path| {
+            matches_jdbc_jar(db_type, path)
+                || companions
+                    .iter()
+                    .any(|c| matches_companion_jdbc_jar(db_type, &c.artifact_id, path))
+        })
         .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
         .map(ToString::to_string)
         .collect()
@@ -505,6 +540,8 @@ pub fn inspect_driver_overview(explicit_drivers_dir: Option<&Path>) -> DriverRun
         let tier = db_type.default_driver_tier();
         let native_builtin = matches!(tier, DriverTier::Native);
         let external_agent = find_external_agent_bin(db_type, &drivers_root);
+        let has_primary_jar = all_jars.iter().any(|p| matches_jdbc_jar(db_type, p));
+        let missing_companions = missing_companion_artifacts(db_type, &all_jars);
         let matched_jars = match_jdbc_jars_for_db(db_type, &all_jars);
         let jar_hint = recommended_jdbc_jar_hint(db_type).to_string();
 
@@ -560,7 +597,7 @@ pub fn inspect_driver_overview(explicit_drivers_dir: Option<&Path>) -> DriverRun
                 "已检测到 Java，但缺少通用代理包 zql-jdbc-agent.jar".to_string(),
                 Some("应用资源缺少 ZQL 自带代理，请修复或重新安装 ZQL".to_string()),
             )
-        } else if matched_jars.is_empty() {
+        } else if !has_primary_jar {
             let summary = if db_type == DbType::H2 {
                 "JDBC Agent 已就绪；PG 兼容 URL 可直连，嵌入式 H2 驱动尚未安装".to_string()
             } else {
@@ -571,6 +608,24 @@ pub fn inspect_driver_overview(explicit_drivers_dir: Option<&Path>) -> DriverRun
                 DriverRuntimeStatus::MissingDriverJar,
                 summary,
                 Some(format!("可自动准备 {}，也可以通过导入 JAR 安装", jar_hint)),
+            )
+        } else if !missing_companions.is_empty() {
+            let missing_names: Vec<&str> = missing_companions
+                .iter()
+                .map(|c| c.artifact_id.as_str())
+                .collect();
+            (
+                DriverMode::JdbcAgent,
+                DriverRuntimeStatus::MissingDriverJar,
+                format!(
+                    "通用 JDBC Agent 已就绪（已加载：{}），缺少字符集扩展组件（{}）",
+                    matched_jars.join(", "),
+                    missing_names.join(", ")
+                ),
+                Some(format!(
+                    "建议补全 {} 以支持 ZHS16GBK 等非 UTF-8 字符集，也可以通过导入 JAR 安装",
+                    missing_names.join(", ")
+                )),
             )
         } else {
             (
@@ -646,10 +701,30 @@ mod tests {
                 assert_eq!(artifact.sha256.len(), 64);
                 assert!(artifact.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
             }
+            for companion in super::super::components::companion_maven_artifacts(db) {
+                assert!(matches_companion_jdbc_jar(
+                    db,
+                    &companion.artifact_id,
+                    Path::new(&companion.file_name())
+                ));
+                assert!(!matches_jdbc_jar(db, Path::new(&companion.file_name())));
+                assert_eq!(companion.sha256.len(), 64);
+                assert!(companion.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
+            }
         }
         assert!(!matches_jdbc_jar(DbType::OceanBaseOracle, Path::new("ojdbc11.jar")));
         assert!(!matches_jdbc_jar(DbType::MySql, Path::new("oceanbase-client.jar")));
         assert!(!matches_jdbc_jar(DbType::H2, Path::new("h2-2.2.224-sources.jar")));
+        assert!(matches_companion_jdbc_jar(
+            DbType::Oracle,
+            "orai18n",
+            Path::new("orai18n.jar")
+        ));
+        assert!(!matches_companion_jdbc_jar(
+            DbType::Oracle,
+            "orai18n",
+            Path::new("orai18n-23.26.4.0.0-sources.jar")
+        ));
     }
 
     #[test]
@@ -737,6 +812,38 @@ mod tests {
         let pg = ov.entries.iter().find(|e| e.db_type == DbType::PostgreSql).unwrap();
         assert_eq!(pg.status, DriverRuntimeStatus::Ready);
         assert_eq!(pg.tier, DriverTier::Native);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oracle_overview_requires_orai18n_companion_for_ready_status() {
+        let dir = std::env::temp_dir().join(format!("zql-drv-ora-i18n-{}", Uuid::new_v4()));
+        let jdbc_dir = dir.join("jdbc");
+        let agents_dir = dir.join("agents");
+        let jre_bin_dir = dir.join("jre").join("bin");
+        std::fs::create_dir_all(&jdbc_dir).unwrap();
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::create_dir_all(&jre_bin_dir).unwrap();
+        let java_exe = if cfg!(windows) { "java.exe" } else { "java" };
+        std::fs::write(jre_bin_dir.join(java_exe), b"fake-java").unwrap();
+        std::fs::write(agents_dir.join("zql-jdbc-agent.jar"), b"fake-agent").unwrap();
+        std::fs::write(jdbc_dir.join("ojdbc11-23.26.4.0.0.jar"), b"fake-ojdbc").unwrap();
+
+        let ov = inspect_driver_overview(Some(&dir));
+        let ora = ov.entries.iter().find(|e| e.db_type == DbType::Oracle).unwrap();
+        assert_eq!(ora.status, DriverRuntimeStatus::MissingDriverJar);
+        assert_eq!(ora.matched_jdbc_jars, vec!["ojdbc11-23.26.4.0.0.jar"]);
+        assert!(ora.summary.contains("orai18n"));
+
+        std::fs::write(jdbc_dir.join("orai18n-23.26.4.0.0.jar"), b"fake-orai18n").unwrap();
+        let ov2 = inspect_driver_overview(Some(&dir));
+        let ora2 = ov2.entries.iter().find(|e| e.db_type == DbType::Oracle).unwrap();
+        assert_eq!(ora2.status, DriverRuntimeStatus::Ready);
+        assert_eq!(
+            ora2.matched_jdbc_jars,
+            vec!["ojdbc11-23.26.4.0.0.jar", "orai18n-23.26.4.0.0.jar"]
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }

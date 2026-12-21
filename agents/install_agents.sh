@@ -108,7 +108,7 @@ printf '\n安装完成！目录摘要：\n'
 printf '  代理目录：%s\n' "$AGENTS_DIR"
 printf '  JDBC 驱动目录：%s\n' "$JDBC_DIR"
 printf '  按需将厂商 JDBC JAR 放入 %s：\n' "$JDBC_DIR"
-printf '    - Oracle: ojdbc11.jar / ojdbc8.jar\n'
+printf '    - Oracle: ojdbc11.jar / ojdbc8.jar（ZHS16GBK 等非 UTF-8 字符集需搭配 orai18n.jar）\n'
 printf '    - OceanBase-Oracle: oceanbase-client-*.jar 或 ojdbc11.jar\n'
 printf '    - 达梦 DM8: DmJdbcDriver18.jar\n'
 printf '    - 嵌入式 H2: h2-*.jar\n'

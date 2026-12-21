@@ -8,6 +8,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 import java.sql.CallableStatement;
 import java.sql.Connection;
 import java.sql.ResultSet;
@@ -639,5 +643,44 @@ public class JdbcAgentTest {
             return '\0';
         }
         return null;
+    }
+
+    @Test
+    void driverLoaderReloadsNewlyAddedCompanionJarEvenWhenDriverAlreadyLoaded() throws Exception {
+        Path tempDir = Files.createTempDirectory("zql-jdbc-loader-test-");
+        try {
+            DriverLoader loader = new DriverLoader(tempDir, Collections.emptyList());
+            assertEquals(List.of(), loader.getScannedJarNames());
+
+            // Open an H2 session first while driversDir is empty (driver comes from classpath)
+            String dbUrl = "jdbc:h2:mem:zql_reload_" + UUID.randomUUID().toString().replace("-", "");
+            try (Connection c1 = loader.openConnection("h2", dbUrl, "sa", "", 5)) {
+                assertNotNull(c1);
+            }
+            assertEquals(List.of(), loader.getScannedJarNames());
+
+            // Now add a companion JAR (simulating orai18n.jar installed after ojdbc11.jar)
+            Path companion = tempDir.resolve("orai18n-23.26.4.0.0.jar");
+            try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(companion))) {
+                zos.putNextEntry(new ZipEntry("META-INF/MANIFEST.MF"));
+                zos.write("Manifest-Version: 1.0\n".getBytes(StandardCharsets.UTF_8));
+                zos.closeEntry();
+            }
+
+            // Next openConnection must detect the new companion JAR even though H2 driver was already cached
+            try (Connection c2 = loader.openConnection("h2", dbUrl, "sa", "", 5)) {
+                assertNotNull(c2);
+            }
+            assertEquals(List.of("orai18n-23.26.4.0.0.jar"), loader.getScannedJarNames());
+        } finally {
+            try (var stream = Files.walk(tempDir)) {
+                stream.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        Files.deleteIfExists(p);
+                    } catch (Exception ignored) {
+                    }
+                });
+            }
+        }
     }
 }

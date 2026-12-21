@@ -119,7 +119,11 @@ public final class JdbcSessionManager {
         } catch (DriverLoader.MissingDriverException e) {
             throw new RpcException(-32001, 501, e.getMessage());
         } catch (SQLException e) {
-            throw new RpcException(-32002, 502, "JDBC 连接失败：" + cleanSqlError(e));
+            String errMsg = cleanSqlError(e);
+            if (errMsg.contains("ORA-17056") || errMsg.contains("orai18n.jar")) {
+                errMsg = errMsg + "（请在「驱动管理」中补全 Oracle 组件或手动导入 orai18n.jar）";
+            }
+            throw new RpcException(-32002, 502, "JDBC 连接失败：" + errMsg);
         }
 
         if (defaultSchema != null && !defaultSchema.isBlank()) {

@@ -113,7 +113,7 @@
 
 #### 4.1.1 Agent 组件准备与导入
 
-标准安装包内置 ZQL 自有的 `zql-jdbc-agent.jar`。连接需要 JDBC 代理时，ZQL 在 `<ZQL_HOME>/drivers/` 内按需管理 Java 17 JRE 与厂商 JDBC JAR，优先使用已安装组件，缺少时通过受控 HTTPS 组件源自动下载。H2、Oracle、OceanBase Oracle 模式、达梦和 SQL Server 的 JDBC 驱动从 Maven Central 下载，坐标、版本与 SHA-256 固定在 `crates/zql-engine/src/drivers/components.rs`。内置原生连接不触发组件下载。
+标准安装包内置 ZQL 自有的 `zql-jdbc-agent.jar`。连接需要 JDBC 代理时，ZQL 在 `<ZQL_HOME>/drivers/` 内按需管理 Java 17 JRE 与厂商 JDBC JAR，优先使用已安装组件，缺少时通过受控 HTTPS 组件源自动下载。H2、Oracle（含 `orai18n` 字符集扩展以支持 `ZHS16GBK` 等非 UTF-8 字符集）、OceanBase Oracle 模式、达梦和 SQL Server 的 JDBC 驱动从 Maven Central 下载，坐标、版本与 SHA-256 固定在 `crates/zql-engine/src/drivers/components.rs`。内置原生连接不触发组件下载。
 
 连接表单只显示模式选择与管理入口。桌面「驱动管理」按数据库显示可安装版本或已安装文件。手动安装以 `OperationKind::DriverInstall` 注册后台任务，支持查看进度、取消和重试。手动安装和首次连接共用引擎中的安装锁，锁内重新检测并复用组件。安装结束后刷新管理页，返回连接表单时保留草稿。
 

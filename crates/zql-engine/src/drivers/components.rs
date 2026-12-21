@@ -72,19 +72,36 @@ async fn download_maven_with_progress(
     drivers_root: &Path,
     progress: Progress<'_>,
 ) -> ZqlResult<DriverComponentState> {
-    if default_maven_artifact(artifact.db_type).as_ref() != Some(artifact) {
+    let allowed = default_maven_artifacts(artifact.db_type);
+    if !allowed.contains(artifact) {
         return Err(ZqlError::bad_request("该驱动与 ZQL 内置的版本或校验值不符"));
     }
+    let is_primary = default_maven_artifact(artifact.db_type).as_ref() == Some(artifact);
+    let download_label = if is_primary {
+        "JDBC 驱动".to_string()
+    } else {
+        format!("{} 扩展组件（{}）", artifact.db_type.label(), artifact.artifact_id)
+    };
     let destination = jdbc_driver_dir(drivers_root).join(artifact.file_name());
-    let path = download_verified(
+    let path = download_verified_with_label(
         client,
         &artifact.jar_url(),
         &artifact.sha256,
         drivers_root,
         &destination,
+        &download_label,
         progress,
     )
     .await?;
+    let detail = if is_primary {
+        format!("已从 Maven Central 安装 {} JDBC 驱动", artifact.db_type.label())
+    } else {
+        format!(
+            "已从 Maven Central 安装 {} 字符集扩展（{}）",
+            artifact.db_type.label(),
+            artifact.artifact_id
+        )
+    };
     Ok(DriverComponentState {
         component_id: artifact.component_id.clone(),
         version: Some(artifact.version.clone()),
@@ -92,10 +109,7 @@ async fn download_maven_with_progress(
         status: DriverComponentStatus::Ready,
         path: Some(path.display().to_string()),
         sha256: Some(artifact.sha256.clone()),
-        detail: Some(format!(
-            "已从 Maven Central 安装 {} JDBC 驱动",
-            artifact.db_type.label()
-        )),
+        detail: Some(detail),
     })
 }
 
@@ -157,6 +171,33 @@ pub fn default_maven_artifact(db_type: DbType) -> Option<MavenArtifact> {
     })
 }
 
+/// Return pinned companion JAR artifacts required alongside the primary JDBC driver
+/// (e.g. `orai18n` for Oracle non-UTF-8 character sets such as `ZHS16GBK`).
+pub fn companion_maven_artifacts(db_type: DbType) -> Vec<MavenArtifact> {
+    match db_type {
+        DbType::Oracle => vec![MavenArtifact {
+            component_id: "oracle-jdbc-i18n".to_string(),
+            group_id: "com.oracle.database.nls".to_string(),
+            artifact_id: "orai18n".to_string(),
+            version: "23.26.4.0.0".to_string(),
+            sha256: "684a2e3469cdfdf96275ebe0d548b5366d8ec511de1ba36b13920d7afe0b084b".to_string(),
+            license: Some("Oracle FUTC".to_string()),
+            db_type,
+        }],
+        _ => Vec::new(),
+    }
+}
+
+/// Return all pinned Maven artifacts (primary driver + required companions) for `db_type`.
+pub fn default_maven_artifacts(db_type: DbType) -> Vec<MavenArtifact> {
+    let mut out = Vec::new();
+    if let Some(primary) = default_maven_artifact(db_type) {
+        out.push(primary);
+        out.extend(companion_maven_artifacts(db_type));
+    }
+    out
+}
+
 /// Prepare a JDBC driver when the current managed directory has no matching
 /// artifact. Existing drivers are reused.
 pub async fn prepare_jdbc_driver(
@@ -164,21 +205,25 @@ pub async fn prepare_jdbc_driver(
     db_type: DbType,
     drivers_root: &Path,
 ) -> ZqlResult<DriverComponentState> {
-    prepare_jdbc_with_progress(client, db_type, drivers_root, None).await
+    let mut states =
+        prepare_jdbc_components_with_progress(client, db_type, drivers_root, None, false).await?;
+    Ok(states.remove(0))
 }
 
-pub(super) async fn prepare_jdbc_with_progress(
+pub(super) async fn prepare_jdbc_components_with_progress(
     client: &reqwest::Client,
     db_type: DbType,
     drivers_root: &Path,
     progress: Progress<'_>,
-) -> ZqlResult<DriverComponentState> {
+    allow_companion_failure: bool,
+) -> ZqlResult<Vec<DriverComponentState>> {
     let jars = super::registry::collect_jdbc_jars(drivers_root);
+    let mut states = Vec::new();
     if let Some(path) = jars
         .iter()
         .find(|p| super::registry::matches_jdbc_jar(db_type, p))
     {
-        return Ok(DriverComponentState {
+        states.push(DriverComponentState {
             component_id: format!("{}-jdbc", db_type.code()),
             version: None,
             kind: DriverComponentKind::JdbcDriver,
@@ -187,18 +232,51 @@ pub(super) async fn prepare_jdbc_with_progress(
             sha256: sha256_file(path).ok(),
             detail: Some("已复用本地 JDBC 驱动".to_string()),
         });
+    } else {
+        let artifact = default_maven_artifact(db_type).ok_or_else(|| {
+            ZqlError::new(
+                424,
+                ErrorCode::ArtifactFileMissing,
+                format!(
+                    "{} 暂无受信任的自动下载源，请导入厂商 JDBC 驱动或配置企业镜像",
+                    db_type.label()
+                ),
+            )
+        })?;
+        states.push(download_maven_with_progress(client, &artifact, drivers_root, progress).await?);
     }
-    let artifact = default_maven_artifact(db_type).ok_or_else(|| {
-        ZqlError::new(
-            424,
-            ErrorCode::ArtifactFileMissing,
-            format!(
-                "{} 暂无受信任的自动下载源，请导入厂商 JDBC 驱动或配置企业镜像",
-                db_type.label()
-            ),
-        )
-    })?;
-    download_maven_with_progress(client, &artifact, drivers_root, progress).await
+
+    for companion in companion_maven_artifacts(db_type) {
+        if let Some(path) = jars
+            .iter()
+            .find(|p| super::registry::matches_companion_jdbc_jar(db_type, &companion.artifact_id, p))
+        {
+            states.push(DriverComponentState {
+                component_id: companion.component_id,
+                version: None,
+                kind: DriverComponentKind::JdbcDriver,
+                status: DriverComponentStatus::Ready,
+                path: Some(path.display().to_string()),
+                sha256: sha256_file(path).ok(),
+                detail: Some("已复用本地字符集扩展组件".to_string()),
+            });
+            continue;
+        }
+        match download_maven_with_progress(client, &companion, drivers_root, progress).await {
+            Ok(state) => states.push(state),
+            Err(err) if allow_companion_failure => {
+                tracing::warn!(
+                    db_type = %db_type.code(),
+                    artifact = %companion.artifact_id,
+                    error = %err.message,
+                    "准备 JDBC 扩展组件失败，将继续使用已安装的主驱动尝试连接"
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(states)
 }
 
 fn safe_archive_path(path: &Path) -> bool {
@@ -623,61 +701,86 @@ pub fn import_local_driver(source: &Path, drivers_root: &Path) -> ZqlResult<DbTy
         .map_err(|err| ZqlError::bad_request(format!("无法读取所选驱动：{err}")))?;
     let archive =
         ZipArchive::new(file).map_err(|_| ZqlError::bad_request("所选文件不是有效的 JAR 包"))?;
-    let (db, _, prefix) = [
-        (DbType::H2, "org/h2/Driver.class", "h2"),
-        (DbType::Oracle, "oracle/jdbc/OracleDriver.class", "ojdbc"),
+    let (db, _, prefix, companion_id) = [
+        (DbType::H2, "org/h2/Driver.class", "h2", None),
+        (DbType::Oracle, "oracle/jdbc/OracleDriver.class", "ojdbc", None),
         (
             DbType::Oracle,
             "oracle/jdbc/driver/OracleDriver.class",
             "ojdbc",
+            None,
+        ),
+        (
+            DbType::Oracle,
+            "oracle/i18n/text/converter/CharacterConverterOGS.class",
+            "orai18n",
+            Some("orai18n"),
+        ),
+        (
+            DbType::Oracle,
+            "oracle/sql/converter/CharacterConverterFactoryOGS.class",
+            "orai18n",
+            Some("orai18n"),
         ),
         (
             DbType::OceanBaseOracle,
             "com/oceanbase/jdbc/Driver.class",
             "oceanbase-client",
+            None,
         ),
         (
             DbType::Dameng,
             "dm/jdbc/driver/DmDriver.class",
             "DmJdbcDriver18",
+            None,
         ),
         (
             DbType::SqlServer,
             "com/microsoft/sqlserver/jdbc/SQLServerDriver.class",
             "mssql-jdbc",
+            None,
         ),
         (
             DbType::SqlServer,
             "net/sourceforge/jtds/jdbc/Driver.class",
             "jtds",
+            None,
         ),
         (
             DbType::MySql,
             "com/mysql/cj/jdbc/Driver.class",
             "mysql-connector-j",
+            None,
         ),
         (
             DbType::MariaDb,
             "org/mariadb/jdbc/Driver.class",
             "mariadb-java-client",
+            None,
         ),
         (
             DbType::PostgreSql,
             "org/postgresql/Driver.class",
             "postgresql",
+            None,
         ),
         (
             DbType::ClickHouse,
             "com/clickhouse/jdbc/ClickHouseDriver.class",
             "clickhouse-jdbc",
+            None,
         ),
-        (DbType::Sqlite, "org/sqlite/JDBC.class", "sqlite-jdbc"),
+        (DbType::Sqlite, "org/sqlite/JDBC.class", "sqlite-jdbc", None),
     ]
     .into_iter()
-    .find(|(_, class, _)| archive.index_for_name(class).is_some())
+    .find(|(_, class, _, _)| archive.index_for_name(class).is_some())
     .ok_or_else(|| ZqlError::bad_request("未找到支持的 JDBC 驱动类，请选择厂商发布的驱动 JAR"))?;
     let digest = sha256_file(source)?;
-    let file_name = if super::registry::matches_jdbc_jar(db, source) {
+    let name_matches = match companion_id {
+        Some(artifact_id) => super::registry::matches_companion_jdbc_jar(db, artifact_id, source),
+        None => super::registry::matches_jdbc_jar(db, source),
+    };
+    let file_name = if name_matches {
         name.into_owned()
     } else {
         format!("{prefix}-{}.jar", &digest[..12])
@@ -798,8 +901,21 @@ async fn download_verified(
     destination: &Path,
     progress: Progress<'_>,
 ) -> ZqlResult<PathBuf> {
-    let body = download_bytes(client, url, "JDBC 驱动", progress).await?;
-    report(progress, "正在校验并安装 JDBC 驱动…");
+    download_verified_with_label(client, url, sha256, drivers_root, destination, "JDBC 驱动", progress)
+        .await
+}
+
+async fn download_verified_with_label(
+    client: &reqwest::Client,
+    url: &str,
+    sha256: &str,
+    drivers_root: &Path,
+    destination: &Path,
+    label: &str,
+    progress: Progress<'_>,
+) -> ZqlResult<PathBuf> {
+    let body = download_bytes(client, url, label, progress).await?;
+    report(progress, format!("正在校验并安装{label}…"));
     let staging = staging_dir(drivers_root).join(Uuid::new_v4().to_string());
     fs::create_dir_all(&staging)
         .map_err(|err| ZqlError::internal(format!("创建组件暂存目录失败：{err}")))?;
@@ -942,11 +1058,55 @@ mod tests {
         assert_eq!(sha256_file(&installed).unwrap(), digest);
         super::super::install_component_rustls_provider();
         let client = reqwest::Client::new();
-        let state = prepare_jdbc_with_progress(&client, DbType::H2, &dir, None)
+        let states = prepare_jdbc_components_with_progress(&client, DbType::H2, &dir, None, false)
             .await
             .unwrap();
+        let state = &states[0];
         assert_eq!(state.path, Some(installed.display().to_string()));
         assert_eq!(state.sha256.as_deref(), Some(digest.as_str()));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn desktop_import_recognizes_orai18n_and_reuses_oracle_companions_offline() {
+        let dir = tempdir();
+
+        let ojdbc_src = dir.join("custom-oracle.jar");
+        let mut ojdbc = zip::ZipWriter::new(File::create(&ojdbc_src).unwrap());
+        ojdbc
+            .start_file(
+                "oracle/jdbc/OracleDriver.class",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        ojdbc.finish().unwrap();
+        assert_eq!(import_local_driver(&ojdbc_src, &dir).unwrap(), DbType::Oracle);
+
+        let i18n_src = dir.join("charset-ext.jar");
+        let mut i18n = zip::ZipWriter::new(File::create(&i18n_src).unwrap());
+        i18n.start_file(
+            "oracle/i18n/text/converter/CharacterConverterOGS.class",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        i18n.finish().unwrap();
+        assert_eq!(import_local_driver(&i18n_src, &dir).unwrap(), DbType::Oracle);
+
+        let i18n_digest = sha256_file(&i18n_src).unwrap();
+        let installed_i18n = dir
+            .join("jdbc")
+            .join(format!("orai18n-{}.jar", &i18n_digest[..12]));
+        assert_eq!(sha256_file(&installed_i18n).unwrap(), i18n_digest);
+
+        super::super::install_component_rustls_provider();
+        let client = reqwest::Client::new();
+        let states =
+            prepare_jdbc_components_with_progress(&client, DbType::Oracle, &dir, None, false)
+                .await
+                .unwrap();
+        assert_eq!(states.len(), 2);
+        assert_eq!(states[1].component_id, "oracle-jdbc-i18n");
+        assert_eq!(states[1].path, Some(installed_i18n.display().to_string()));
         fs::remove_dir_all(dir).unwrap();
     }
 

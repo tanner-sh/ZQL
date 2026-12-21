@@ -54,7 +54,9 @@ public final class DriverLoader {
         Set<String> fingerprint = new LinkedHashSet<>();
         for (Path p : jarPaths) {
             try {
-                fingerprint.add(p.toAbsolutePath() + "@" + Files.getLastModifiedTime(p).toMillis());
+                fingerprint.add(
+                    p.toAbsolutePath() + "@" + Files.getLastModifiedTime(p).toMillis() + ":" + Files.size(p)
+                );
             } catch (Exception ignored) {
                 fingerprint.add(p.toAbsolutePath().toString());
             }
@@ -121,6 +123,10 @@ public final class DriverLoader {
         loadedFingerprint = fingerprint;
     }
 
+    synchronized List<String> getScannedJarNames() {
+        return List.copyOf(scannedJarNames);
+    }
+
     public Connection openConnection(
         String dbType,
         String jdbcUrl,
@@ -128,11 +134,9 @@ public final class DriverLoader {
         String password,
         int connectTimeoutSecs
     ) throws SQLException {
+        // Always check for newly added companion JARs (e.g. orai18n.jar added after ojdbc11.jar).
+        reloadIfNeeded(false);
         Driver driver = findAcceptingDriver(jdbcUrl);
-        if (driver == null) {
-            reloadIfNeeded(false);
-            driver = findAcceptingDriver(jdbcUrl);
-        }
         if (driver == null) {
             String dirHint = driversDir != null ? driversDir.toAbsolutePath().toString() : "<未配置>";
             String loaded = scannedJarNames.isEmpty() ? "无" : String.join(", ", scannedJarNames);
@@ -166,11 +170,20 @@ public final class DriverLoader {
         }
         DriverManager.setLoginTimeout(Math.max(1, connectTimeoutSecs));
 
-        Connection conn = driver.connect(jdbcUrl, props);
-        if (conn == null) {
-            throw new SQLException("JDBC 驱动 " + driver.getClass().getName() + " 拒绝了该连接 URL");
+        ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
+        ClassLoader driverLoader = driver.getClass().getClassLoader();
+        if (driverLoader != null) {
+            Thread.currentThread().setContextClassLoader(driverLoader);
         }
-        return conn;
+        try {
+            Connection conn = driver.connect(jdbcUrl, props);
+            if (conn == null) {
+                throw new SQLException("JDBC 驱动 " + driver.getClass().getName() + " 拒绝了该连接 URL");
+            }
+            return conn;
+        } finally {
+            Thread.currentThread().setContextClassLoader(prevTccl);
+        }
     }
 
     private synchronized Driver findAcceptingDriver(String jdbcUrl) {

@@ -6,7 +6,7 @@
 
 - **Java 17+ 零第三方运行时依赖**：编译目标与 ZQL 运行时提示一致（Java 17，字节码 major version 61），采用守护线程池（`Executors.newCachedThreadPool` + daemon `ThreadFactory`）并发处理请求，打包产物 `target/zql-jdbc-agent.jar` 体积仅数十 KB。
 - **不污染主程序构建**：未纳入根目录 `Cargo.toml`，Rust 主程序依旧保持 100% 纯 Rust 零 JVM 构建依赖。
-- **动态加载厂商驱动 JAR**：运行时自动扫描 `<ZQL_HOME>/drivers/jdbc/*.jar`（及 `--extra-jars`），支持 Oracle（`ojdbc11.jar`）、OceanBase-Oracle（`oceanbase-client-*.jar`）、达梦 DM8（`DmJdbcDriver18.jar`）、嵌入式 H2（`h2-*.jar`）以及 SQL Server 旧版兼容降级（`mssql-jdbc` / `jtds`），并自动开启 `remarksReporting=true` / `remarks=true`。
+- **动态加载厂商驱动 JAR**：运行时自动扫描 `<ZQL_HOME>/drivers/jdbc/*.jar`（及 `--extra-jars`），支持 Oracle（`ojdbc11.jar` + `orai18n.jar`）、OceanBase-Oracle（`oceanbase-client-*.jar`）、达梦 DM8（`DmJdbcDriver18.jar`）、嵌入式 H2（`h2-*.jar`）以及 SQL Server 旧版兼容降级（`mssql-jdbc` / `jtds`），并自动开启 `remarksReporting=true` / `remarks=true`。
 - **完整协议能力**：
   - 多结果集读取（`session.query` / `session.multi_query` 循环 `getMoreResults()`，最多返回 20 个额外结果集与完整 `SQLWarning`）；
   - 例程参数化调用（`session.invoke_routine` 基于 `CallableStatement`，支持 `IN`/`OUT`/`INOUT`/`RETURN`、`SYS_REFCURSOR` 游标结果集、多结果集、`SQLWarning` 及 Oracle/DM `DBMS_OUTPUT` 采集且采集失败不中断成功调用）；
