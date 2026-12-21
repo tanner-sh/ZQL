@@ -70,6 +70,22 @@ pub fn find_java_bin(drivers_root: &Path) -> Option<PathBuf> {
             return Some(candidate);
         }
     }
+    let mut pending = vec![drivers_root.join("jre")];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.file_name().and_then(|name| name.to_str())
+                == Some(if cfg!(windows) { "java.exe" } else { "java" })
+                && path.parent().and_then(|parent| parent.file_name()).and_then(|name| name.to_str())
+                    == Some("bin")
+            {
+                return Some(path);
+            }
+        }
+    }
 
     if let Ok(java_home) = std::env::var("JAVA_HOME") {
         let trimmed = java_home.trim();
@@ -128,29 +144,6 @@ pub fn find_jdbc_agent_jar(drivers_root: &Path) -> Option<PathBuf> {
             candidates.push(parent.join("Resources").join("agents").join("zql-jdbc-agent.jar"));
             candidates.push(parent.join("agents").join("zql-jdbc-agent.jar"));
         }
-    }
-
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(
-            cwd.join("agents")
-                .join("jdbc-agent")
-                .join("target")
-                .join("zql-jdbc-agent.jar"),
-        );
-    }
-
-    // Development workspace fallback relative to this crate's manifest directory
-    let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent);
-    if let Some(repo_root) = manifest_root {
-        candidates.push(
-            repo_root
-                .join("agents")
-                .join("jdbc-agent")
-                .join("target")
-                .join("zql-jdbc-agent.jar"),
-        );
     }
 
     candidates.into_iter().find(|p| p.is_file())
@@ -351,12 +344,8 @@ fn resolve_jdbc_route(
             501,
             ErrorCode::ConnectionTestFailed,
             format!(
-                "{}{} 的通用 JDBC Agent 需要 Java 17+ 运行时，但当前未检测到 `java`。请安装 JRE/JDK（或设置环境变量 `ZQL_JAVA_BIN` / 将 JRE 放入 `{}`），并将厂商驱动（{}）放入 `{}`。",
-                db_type.label(),
-                ep_note,
-                drivers_root.join("jre").display(),
-                recommended_jdbc_jar_hint(db_type),
-                jdbc_dir.display()
+                "{}{} 的 JDBC 连接组件尚未准备好 Java 17+ 运行时。ZQL 会在连接时自动准备受支持的 JRE 和厂商驱动，网络受限时可在驱动管理中导入组件包。",
+                db_type.label(), ep_note
             ),
         ));
     };
@@ -366,12 +355,8 @@ fn resolve_jdbc_route(
             501,
             ErrorCode::ConnectionTestFailed,
             format!(
-                "{}{} 路由至通用 JDBC Agent，但未找到代理包 `zql-jdbc-agent.jar`。请将编译后的 `zql-jdbc-agent.jar` 放入 `{}`（或设置 `ZQL_JDBC_AGENT_JAR`），并将厂商驱动（{}）放入 `{}`。",
-                db_type.label(),
-                ep_note,
-                drivers_root.join("agents").display(),
-                recommended_jdbc_jar_hint(db_type),
-                jdbc_dir.display()
+                "{}{} 路由至通用 JDBC Agent，但应用资源中缺少 ZQL 自带的代理组件。请修复或重新安装 ZQL。",
+                db_type.label(), ep_note
             ),
         ));
     };
@@ -549,9 +534,8 @@ pub fn inspect_driver_overview(explicit_drivers_dir: Option<&Path>) -> DriverRun
                 DriverRuntimeStatus::MissingRuntime,
                 summary,
                 Some(format!(
-                    "请安装 Java 17+（或设置 ZQL_JAVA_BIN），并将 {} 放入 {}",
-                    jar_hint,
-                    jdbc_dir.display()
+                    "连接时将自动准备 Java 运行时和 {}，也可以从驱动管理导入企业组件包",
+                    jar_hint
                 )),
             )
         } else if jdbc_agent_jar.is_none() {
@@ -559,10 +543,7 @@ pub fn inspect_driver_overview(explicit_drivers_dir: Option<&Path>) -> DriverRun
                 DriverMode::JdbcAgent,
                 DriverRuntimeStatus::MissingAgent,
                 "已检测到 Java，但缺少通用代理包 zql-jdbc-agent.jar".to_string(),
-                Some(format!(
-                    "请构建或放置 zql-jdbc-agent.jar 至 {}",
-                    agents_dir.display()
-                )),
+                Some("应用资源缺少 ZQL 自带代理，请修复或重新安装 ZQL".to_string()),
             )
         } else if matched_jars.is_empty() {
             let summary = if db_type == DbType::H2 {

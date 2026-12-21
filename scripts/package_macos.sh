@@ -117,7 +117,13 @@ fi
 # 打包只消费独立构建的代理产物，无需在 Rust 构建机安装 Java。
 JDBC_AGENT_JAR="${ZQL_JDBC_AGENT_JAR:-agents/jdbc-agent/target/zql-jdbc-agent.jar}"
 if [[ ! -f "$JDBC_AGENT_JAR" ]]; then
-  echo "错误：缺少通用 JDBC Agent。请先运行 sh agents/jdbc-agent/build.sh，或将 ZQL_JDBC_AGENT_JAR 指向预构建产物。" >&2
+  if [[ -z "${ZQL_JDBC_AGENT_JAR:-}" ]] && command -v javac >/dev/null 2>&1 && command -v jar >/dev/null 2>&1; then
+    echo "==> 未发现通用 JDBC Agent，使用本机 JDK 17+ 自动构建..."
+    sh agents/jdbc-agent/build.sh
+  fi
+fi
+if [[ ! -f "$JDBC_AGENT_JAR" ]]; then
+  echo "错误：缺少通用 JDBC Agent。请提供预构建产物或在发行构建环境安装 JDK 17+。" >&2
   exit 1
 fi
 if ! unzip -tq "$JDBC_AGENT_JAR" >/dev/null ||

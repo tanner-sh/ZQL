@@ -11,6 +11,7 @@ base64.workspace = true
 chrono.workspace = true
 csv.workspace = true
 futures.workspace = true
+flate2.workspace = true
 zql-core.workspace = true
 zql-dialects.workspace = true
 zql-store.workspace = true
@@ -24,6 +25,7 @@ rustls-native-certs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tar.workspace = true
 tiberius.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true
@@ -31,6 +33,7 @@ tokio-postgres-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+zip.workspace = true
 webpki-roots.workspace = true
 
 [lints]

@@ -111,6 +111,14 @@
 
 > 进程外代理统一通过 `stdin`/`stdout` 换行分隔 JSON-RPC 2.0 协议通信，凭据仅经 `stdin` 传递；`ExecutionGuard`、审计链与 `russh` SSH 隧道端口重写仍在 `zql-engine` 主进程统一强制执行。独立通用代理源码位于 `agents/jdbc-agent/`（未纳入 Rust Workspace 构建）。
 
+#### 4.1.1 Agent 组件准备与导入
+
+标准安装包内置 ZQL 自有的 `zql-jdbc-agent.jar`。连接需要 JDBC 代理时，ZQL 在 `<ZQL_HOME>/drivers/` 内按需管理 Java 17 JRE 与厂商 JDBC JAR，优先使用已安装组件，缺少时通过受控 HTTPS 组件源自动下载。Maven Central 可作为固定版本 JDBC 驱动的来源，下载必须使用清单指定的坐标、版本与 SHA-256，禁止解析 `latest`。
+
+用户也可以通过 `/api/system/drivers/import` 导入 JDBC JAR。导入文件先写入暂存目录，校验 JAR 格式与可选 SHA-256 后原子安装到 ZQL 驱动目录。Java 可执行文件通过绝对路径传给外置 Agent，JDBC 目录通过 `--drivers-dir` 传入，禁止修改 `PATH`、`JAVA_HOME` 或 `CLASSPATH`。
+
+组件下载与导入失败时保留既有版本，不得静默切换到系统目录或未校验的任意 JAR。Oracle、达梦等厂商驱动的自动来源必须具备合法分发授权或企业镜像配置。
+
 ### 4.2 连接池、SSH 隧道与会话生命周期
 - SSH 隧道基于纯 Rust `russh`，绑定到连接池条目生命周期；开启隧道后自动重写目标连接串 `host:port` 为本地回环临时端口。
 - 会话若因取消或超时导致线协议不同步（`DbSession::is_broken() == true`），必须直接丢弃，禁止归还空闲池。

@@ -400,6 +400,67 @@ pub fn uses_postgres_wire_protocol(db_type: DbType, jdbc_url: &str) -> bool {
 
 /// Factory creating a live `DbSession` for the given `ConnectParams` using ZQL's tiered driver routing.
 pub async fn open_session(params: &ConnectParams) -> ZqlResult<Arc<dyn DbSession>> {
+    // Prepare managed JDBC components on first use without changing global
+    // JAVA_HOME, PATH, or CLASSPATH values.
+    if !registry::has_native_builtin(params.db_type, &params.jdbc_url)
+        && !matches!(params.driver_mode, DriverMode::Native | DriverMode::ExternalAgent)
+    {
+        let drivers_root = registry::resolve_drivers_root(params.drivers_dir.as_deref());
+        let needs_java = registry::find_java_bin(&drivers_root).is_none();
+        let needs_jdbc = registry::match_jdbc_jars_for_db(
+            params.db_type,
+            &registry::collect_jdbc_jars(&drivers_root),
+        )
+        .is_empty();
+        let agent_ready = registry::find_jdbc_agent_jar(&drivers_root).is_some();
+        if agent_ready && (needs_java || needs_jdbc) {
+            install_component_rustls_provider();
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(params.connect_timeout_secs.max(30)))
+                .build()
+                .map_err(|err| {
+                    ZqlError::new(
+                        502,
+                        zql_core::ErrorCode::ArtifactFileMissing,
+                        format!("创建驱动组件下载客户端失败：{err}"),
+                    )
+                })?;
+            if needs_java {
+                components::ensure_managed_jre(&client, &drivers_root)
+                    .await
+                    .map_err(|err| {
+                        let endpoint = parse_endpoint(params.db_type, &params.jdbc_url)
+                            .map(|ep| format!("（目标端点 {}:{}）", ep.host, ep.port))
+                            .unwrap_or_default();
+                        ZqlError::new(
+                            err.status,
+                            err.code,
+                            format!(
+                                "{}{} 连接组件准备失败：{}",
+                                params.db_type.label(), endpoint, err.message
+                            ),
+                        )
+                    })?;
+            }
+            if needs_jdbc {
+                components::prepare_jdbc_driver(&client, params.db_type, &drivers_root)
+                    .await
+                    .map_err(|err| {
+                        let endpoint = parse_endpoint(params.db_type, &params.jdbc_url)
+                            .map(|ep| format!("（目标端点 {}:{}）", ep.host, ep.port))
+                            .unwrap_or_default();
+                        ZqlError::new(
+                            err.status,
+                            err.code,
+                            format!(
+                                "{}{} 连接组件准备失败：{}",
+                                params.db_type.label(), endpoint, err.message
+                            ),
+                        )
+                    })?;
+            }
+        }
+    }
     let route = registry::resolve_driver_route(params)?;
     let session: Arc<dyn DbSession> = match route {
         registry::DriverRoute::NativeBuiltin => match params.db_type {
@@ -464,6 +525,11 @@ pub async fn open_session(params: &ConnectParams) -> ZqlResult<Arc<dyn DbSession
     }
 
     Ok(session)
+}
+
+#[allow(deprecated)]
+fn install_component_rustls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 #[cfg(test)]

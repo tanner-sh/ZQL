@@ -60,6 +60,9 @@ use crate::auth::{
     extract_production_confirmation, resolve_auth_context,
 };
 use crate::lifecycle::SERVER_VERSION;
+use base64::Engine;
+use std::fs;
+use std::path::Path as FsPath;
 
 pub const API_VERSION: u32 = 1;
 
@@ -68,6 +71,7 @@ pub fn api_router() -> Router<ServerState> {
         // System & Auth
         .route("/api/system/info", get(get_system_info))
         .route("/api/system/drivers", get(get_system_drivers))
+        .route("/api/system/drivers/import", post(post_system_driver_import))
         .route("/api/auth/status", get(get_auth_status))
         .route("/api/auth/whoami", get(get_whoami))
         .route("/api/auth/login", post(post_login))
@@ -328,6 +332,60 @@ async fn get_system_drivers(
     let overview = state.services.engine.driver_overview();
     Ok(Json(serde_json::to_value(overview).map_err(|e| {
         ZqlError::internal(format!("序列化驱动概览失败：{e}"))
+    })?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SystemDriverImportRequest {
+    db_type: DbType,
+    file_name: String,
+    content_base64: String,
+    expected_sha256: Option<String>,
+}
+
+/// Import a vendor JDBC JAR through the API without requiring the caller to
+/// know or modify `<ZQL_HOME>/drivers/jdbc`.
+async fn post_system_driver_import(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<SystemDriverImportRequest>,
+) -> ApiResult<Json<Value>> {
+    let _ctx = resolve_auth_context(&state, &headers, true)?;
+    let file_name = FsPath::new(req.file_name.trim())
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| name.to_ascii_lowercase().ends_with(".jar"))
+        .ok_or_else(|| ZqlError::bad_request("导入文件必须是 .jar，且文件名不能包含目录"))?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(req.content_base64.trim())
+        .map_err(|err| ZqlError::bad_request(format!("JDBC 驱动 Base64 内容无效：{err}")))?;
+    const MAX_IMPORT_BYTES: usize = 128 * 1024 * 1024;
+    if bytes.len() > MAX_IMPORT_BYTES {
+        return Err(ZqlError::new(
+            413,
+            ErrorCode::ArtifactFileMissing,
+            "JDBC 驱动包超过 128 MiB 导入限制",
+        )
+        .into());
+    }
+    let drivers_root = state.services.engine.store.home().drivers_dir();
+    let staging = zql_engine::drivers::components::staging_dir(&drivers_root);
+    fs::create_dir_all(&staging)
+        .map_err(|err| ZqlError::internal(format!("创建驱动组件暂存目录失败：{err}")))?;
+    let staged = staging.join(format!("{}.{}", Uuid::new_v4(), file_name));
+    fs::write(&staged, bytes)
+        .map_err(|err| ZqlError::internal(format!("写入驱动组件暂存文件失败：{err}")))?;
+    let result = zql_engine::drivers::components::import_jdbc_jar(
+        &staged,
+        &drivers_root,
+        req.db_type,
+        req.expected_sha256.as_deref(),
+    );
+    let _ = fs::remove_file(&staged);
+    let state = result?;
+    Ok(Json(serde_json::to_value(state).map_err(|err| {
+        ZqlError::internal(format!("序列化驱动组件状态失败：{err}"))
     })?))
 }
 
