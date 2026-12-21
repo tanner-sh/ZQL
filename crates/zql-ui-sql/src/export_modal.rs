@@ -16,8 +16,8 @@ use zql_core::{
 };
 use zql_engine::{EngineHub, QueryExportRequest};
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, FONT_LG, FONT_SM, FONT_XS, MODAL_FORM_WIDTH, ThemeTokens,
-    shortcuts::CloseModal,
+    AppState, ConfirmationPrompt, FONT_LG, FONT_SM, ICON_MD, MODAL_FORM_WIDTH, SPACE_LG, SPACE_MD,
+    SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, shortcuts::CloseModal,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -326,28 +326,35 @@ impl Render for SqlExportModal {
 
         let format_pills = formats.into_iter().map(|(fmt, label)| {
             let active = self.format == fmt;
+            let hover_bg = ThemeTokens::color(tokens.surface_hover);
             div()
                 .id(SharedString::from(format!("exp-fmt-{label}")))
-                .px(px(10.0))
-                .py(px(5.0))
-                .rounded(ThemeTokens::radius_sm())
+                .px(px(SPACE_LG))
+                .py(px(SPACE_SM))
+                .rounded(ThemeTokens::radius_md())
                 .border_1()
                 .border_color(ThemeTokens::color(if active {
-                    tokens.primary
+                    tokens.border_strong
                 } else {
-                    tokens.border
+                    tokens.border_subtle
                 }))
                 .bg(ThemeTokens::color(if active {
-                    tokens.primary_soft
+                    tokens.surface_active
                 } else {
                     tokens.surface_subtle
                 }))
                 .text_size(px(FONT_SM))
-                .text_color(ThemeTokens::color(if active {
-                    tokens.primary
+                .font_weight(if active {
+                    gpui_kit::FontWeight::MEDIUM
                 } else {
+                    gpui_kit::FontWeight::NORMAL
+                })
+                .text_color(ThemeTokens::color(if active {
                     tokens.text
+                } else {
+                    tokens.text_secondary
                 }))
+                .hover(move |s| s.bg(hover_bg))
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -371,7 +378,7 @@ impl Render for SqlExportModal {
                     this.close(cx);
                 }
             }))
-            .bg(ThemeTokens::color_alpha(0x000000, 0.45))
+            .bg(tokens.overlay_scrim())
             .flex()
             .items_center()
             .justify_center()
@@ -387,11 +394,11 @@ impl Render for SqlExportModal {
                     .bg(ThemeTokens::color(tokens.surface_raised))
                     .border_1()
                     .border_color(ThemeTokens::color(tokens.border))
-                    .shadow_lg()
-                    .p(px(18.0))
+                    .shadow(tokens.popover_shadow())
+                    .p(px(SPACE_XL))
                     .flex()
                     .flex_col()
-                    .gap(px(14.0))
+                    .gap(px(SPACE_LG))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
@@ -402,10 +409,10 @@ impl Render for SqlExportModal {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
                                     .child(
                                         Icon::new(IconName::Download)
-                                            .size(px(16.0))
+                                            .size(px(ICON_MD))
                                             .text_color(ThemeTokens::color(tokens.primary)),
                                     )
                                     .child(
@@ -428,10 +435,10 @@ impl Render for SqlExportModal {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_SM))
                             .child(
                                 div()
-                                    .text_size(px(FONT_XS))
+                                    .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .child("导出格式"),
                             )
@@ -439,53 +446,76 @@ impl Render for SqlExportModal {
                                 div()
                                     .flex()
                                     .flex_wrap()
-                                    .gap(px(6.0))
+                                    .gap(px(SPACE_SM))
                                     .children(format_pills),
                             ),
                     )
                     .child(
                         div()
                             .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .children([
-                                (SqlExportScope::LoadedBatch, "导出当前已加载批次"),
-                                (SqlExportScope::FullQuery, "重新执行完整查询导出"),
-                            ].into_iter().map(|(sc, lbl)| {
-                                let active = self.scope == sc;
+                            .flex_col()
+                            .gap(px(SPACE_SM))
+                            .child(
                                 div()
-                                    .id(SharedString::from(format!("exp-scope-{lbl}")))
-                                    .flex_1()
-                                    .py(px(6.0))
-                                    .px(px(10.0))
-                                    .rounded(ThemeTokens::radius_sm())
-                                    .border_1()
-                                    .border_color(ThemeTokens::color(if active {
-                                        tokens.primary
-                                    } else {
-                                        tokens.border
-                                    }))
-                                    .bg(ThemeTokens::color(if active {
-                                        tokens.primary_soft
-                                    } else {
-                                        tokens.surface_subtle
-                                    }))
                                     .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(if active {
-                                        tokens.primary
-                                    } else {
-                                        tokens.text
-                                    }))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.scope = sc;
-                                            cx.notify();
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child("导出范围"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_MD))
+                                    .children(
+                                        [
+                                            (SqlExportScope::LoadedBatch, "导出当前已加载批次"),
+                                            (SqlExportScope::FullQuery, "重新执行完整查询导出"),
+                                        ]
+                                        .into_iter()
+                                        .map(|(sc, lbl)| {
+                                            let active = self.scope == sc;
+                                            let hover_bg = ThemeTokens::color(tokens.surface_hover);
+                                            div()
+                                                .id(SharedString::from(format!("exp-scope-{lbl}")))
+                                                .flex_1()
+                                                .py(px(SPACE_SM))
+                                                .px(px(SPACE_LG))
+                                                .rounded(ThemeTokens::radius_md())
+                                                .border_1()
+                                                .border_color(ThemeTokens::color(if active {
+                                                    tokens.border_strong
+                                                } else {
+                                                    tokens.border_subtle
+                                                }))
+                                                .bg(ThemeTokens::color(if active {
+                                                    tokens.surface_active
+                                                } else {
+                                                    tokens.surface_subtle
+                                                }))
+                                                .text_size(px(FONT_SM))
+                                                .font_weight(if active {
+                                                    gpui_kit::FontWeight::MEDIUM
+                                                } else {
+                                                    gpui_kit::FontWeight::NORMAL
+                                                })
+                                                .text_color(ThemeTokens::color(if active {
+                                                    tokens.text
+                                                } else {
+                                                    tokens.text_secondary
+                                                }))
+                                                .hover(move |s| s.bg(hover_bg))
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.scope = sc;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(lbl)
                                         }),
-                                    )
-                                    .child(lbl)
-                            })),
+                                    ),
+                            ),
                     )
                     .children((self.format == ExportFormat::Csv).then(|| {
                         Button::new("exp-csv-bom")
@@ -505,10 +535,10 @@ impl Render for SqlExportModal {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(px(SPACE_XS))
                             .child(
                                 div()
-                                    .text_size(px(FONT_XS))
+                                    .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .child("目标表名"),
                             )
@@ -516,10 +546,10 @@ impl Render for SqlExportModal {
                     }))
                     .children(self.last_message.clone().map(|msg| {
                         div()
-                            .p(px(8.0))
-                            .rounded(ThemeTokens::radius_sm())
+                            .p(px(SPACE_MD))
+                            .rounded(ThemeTokens::radius_md())
                             .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .text_size(px(FONT_XS))
+                            .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.text))
                             .child(msg)
                     }))
@@ -528,10 +558,11 @@ impl Render for SqlExportModal {
                             .flex()
                             .items_center()
                             .justify_end()
-                            .gap(px(8.0))
+                            .gap(px(SPACE_MD))
                             .child(
                                 Button::new("exp-copy")
                                     .ghost()
+                                    .small()
                                     .icon(IconName::Copy)
                                     .label("复制到剪贴板")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -541,6 +572,7 @@ impl Render for SqlExportModal {
                             .child(
                                 Button::new("exp-file")
                                     .primary()
+                                    .small()
                                     .icon(IconName::Download)
                                     .label("导出到文件")
                                     .loading(self.exporting)

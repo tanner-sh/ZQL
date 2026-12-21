@@ -13,7 +13,8 @@ use gpui_kit::{
 };
 use zql_core::CellValue;
 use zql_ui_shell::{
-    AppState, FONT_LG, FONT_SM, FONT_XS, MODAL_FORM_WIDTH, ThemeTokens, shortcuts::CloseModal,
+    AppState, FONT_LG, FONT_SM, ICON_MD, MODAL_FORM_WIDTH, SPACE_LG, SPACE_MD, SPACE_XL,
+    ThemeTokens, shortcuts::CloseModal,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -178,7 +179,7 @@ impl Render for SqlParameterModal {
             div()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(SPACE_MD))
                 .child(
                     div()
                         .w(px(120.0))
@@ -234,7 +235,7 @@ impl Render for SqlParameterModal {
                     this.close(cx);
                 }
             }))
-            .bg(ThemeTokens::color_alpha(0x000000, 0.45))
+            .bg(tokens.overlay_scrim())
             .flex()
             .items_center()
             .justify_center()
@@ -250,11 +251,11 @@ impl Render for SqlParameterModal {
                     .bg(ThemeTokens::color(tokens.surface_raised))
                     .border_1()
                     .border_color(ThemeTokens::color(tokens.border))
-                    .shadow_lg()
-                    .p(px(18.0))
+                    .shadow(tokens.popover_shadow())
+                    .p(px(SPACE_XL))
                     .flex()
                     .flex_col()
-                    .gap(px(14.0))
+                    .gap(px(SPACE_LG))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
@@ -265,10 +266,10 @@ impl Render for SqlParameterModal {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
                                     .child(
                                         Icon::new(IconName::Braces)
-                                            .size(px(16.0))
+                                            .size(px(ICON_MD))
                                             .text_color(ThemeTokens::color(tokens.primary)),
                                     )
                                     .child(
@@ -289,7 +290,7 @@ impl Render for SqlParameterModal {
                     )
                     .child(
                         div()
-                            .text_size(px(FONT_XS))
+                            .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.text_secondary))
                             .child("检测到命名参数占位符，请填写各参数值后继续执行："),
                     )
@@ -303,7 +304,7 @@ impl Render for SqlParameterModal {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
                                     .children(rows),
                             ),
                     )
@@ -312,16 +313,18 @@ impl Render for SqlParameterModal {
                             .flex()
                             .items_center()
                             .justify_end()
-                            .gap(px(8.0))
+                            .gap(px(SPACE_MD))
                             .child(
                                 Button::new("param-cancel")
                                     .ghost()
+                                    .small()
                                     .label("取消")
                                     .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                             )
                             .child(
                                 Button::new("param-run")
                                     .primary()
+                                    .small()
                                     .icon(IconName::Play)
                                     .label("执行查询")
                                     .on_click(cx.listener(|this, _, window, cx| {

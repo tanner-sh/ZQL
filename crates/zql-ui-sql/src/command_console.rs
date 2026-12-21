@@ -3,9 +3,9 @@ use gpui_kit::{
     ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        Disableable as _, Icon, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::{Editor, EditorState, Position},
+        input::{Editor, EditorState, GutterStyle, Position},
         scroll::ScrollableElement as _,
     },
     div, px,
@@ -15,7 +15,8 @@ use zql_dialects::SqlSplitter;
 use zql_engine::{EngineHub, SqlExecuteRequest};
 use zql_ui_shell::{
     AppState, ConfirmationPrompt, DocumentTabId, FONT_SM, FONT_XS, HeaderDockAction,
-    HeaderDockState, PanelEmpty, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent,
+    HeaderDockState, ICON_XS, PanelEmpty, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens,
+    WIDE_DOCK_BREAKPOINT, WorkbenchEvent, hairline_v,
 };
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -436,28 +437,32 @@ impl CommandConsoleView {
 impl Render for CommandConsoleView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
+        let mono_font = cx.theme().mono_font_family.clone();
         let is_wide = f32::from(window.viewport_size().width) >= WIDE_DOCK_BREAKPOINT;
 
         let toolbar = div()
             .w_full()
-            .px(px(10.0))
-            .py(px(6.0))
-            .bg(ThemeTokens::color(tokens.surface_subtle))
+            .h(px(34.0))
+            .flex_shrink_0()
+            .px(px(SPACE_MD))
+            .bg(ThemeTokens::color(tokens.surface))
             .border_b_1()
             .border_color(ThemeTokens::color(tokens.border))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(SPACE_MD))
+            .overflow_hidden()
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(SPACE_XS))
+                    .min_w_0()
                     .child(
                         Button::new("cmd-console-run")
                             .primary()
-                            .small()
+                            .xsmall()
                             .icon(IconName::Play)
                             .label("执行脚本")
                             .disabled(self.running)
@@ -466,15 +471,16 @@ impl Render for CommandConsoleView {
                     .children(self.running.then(|| {
                         Button::new("cmd-console-cancel")
                             .danger()
-                            .small()
+                            .xsmall()
                             .icon(IconName::Square)
                             .label("停止")
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_script(cx)))
                     }))
+                    .child(hairline_v(14.0, &tokens))
                     .child(
                         Button::new("cmd-on-error-toggle")
                             .ghost()
-                            .small()
+                            .xsmall()
                             .label(match self.on_error {
                                 CommandOnError::Stop => "出错策略: 遇错停止 (STOP)",
                                 CommandOnError::Continue => "出错策略: 继续执行 (CONTINUE)",
@@ -488,10 +494,11 @@ impl Render for CommandConsoleView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_MD))
+                    .flex_shrink_0()
                     .children(self.located_line.map(|ln| {
                         div()
-                            .text_size(px(FONT_XS))
+                            .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.primary))
                             .child(format!("已定位到第 {ln} 行"))
                     }))
@@ -526,42 +533,46 @@ impl Render for CommandConsoleView {
                 .overflow_y_scrollbar()
                 .child(
                     div()
-                        .p(px(8.0))
                         .flex()
                         .flex_col()
-                        .gap(px(5.0))
                         .children(self.logs.iter().map(|entry| {
                             let start_ln = entry.start_line;
+                            let row_bg = if entry.ok {
+                                ThemeTokens::transparent()
+                            } else {
+                                ThemeTokens::color_alpha(tokens.danger, 0.06)
+                            };
                             div()
-                                .p(px(8.0))
-                                .rounded(ThemeTokens::radius_sm())
-                                .bg(ThemeTokens::color(tokens.surface_subtle))
-                                .border_1()
-                                .border_color(ThemeTokens::color(if entry.ok {
-                                    tokens.border_subtle
-                                } else {
-                                    tokens.danger
-                                }))
+                                .px(px(SPACE_LG))
+                                .py(px(SPACE_MD))
+                                .bg(row_bg)
+                                .border_b_1()
+                                .border_color(ThemeTokens::color(tokens.border_subtle))
                                 .flex()
                                 .flex_col()
-                                .gap(px(3.0))
+                                .gap(px(SPACE_XS))
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .justify_between()
+                                        .gap(px(SPACE_MD))
                                         .child(
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(6.0))
+                                                .gap(px(SPACE_SM))
+                                                .min_w_0()
+                                                .flex_1()
+                                                .overflow_hidden()
                                                 .child(
                                                     Icon::new(if entry.ok {
                                                         IconName::CircleCheck
                                                     } else {
                                                         IconName::CircleAlert
                                                     })
-                                                    .size(px(12.0))
+                                                    .size(px(ICON_XS))
+                                                    .flex_shrink_0()
                                                     .text_color(ThemeTokens::color(if entry.ok {
                                                         tokens.success
                                                     } else {
@@ -570,7 +581,8 @@ impl Render for CommandConsoleView {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(FONT_XS))
+                                                        .truncate()
+                                                        .text_size(px(FONT_SM))
                                                         .text_color(ThemeTokens::color(if entry.ok {
                                                             tokens.text
                                                         } else {
@@ -588,6 +600,7 @@ impl Render for CommandConsoleView {
                                                     "cmd-loc-{}",
                                                     entry.seq
                                                 )))
+                                                .flex_shrink_0()
                                                 .text_size(px(FONT_XS))
                                                 .text_color(ThemeTokens::color(tokens.primary))
                                                 .cursor_pointer()
@@ -616,6 +629,7 @@ impl Render for CommandConsoleView {
                                 )
                                 .child(
                                     div()
+                                        .font_family(mono_font.clone())
                                         .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
                                         .truncate()
@@ -623,7 +637,7 @@ impl Render for CommandConsoleView {
                                 )
                                 .children(entry.compilation_errors.iter().map(|ce| {
                                     div()
-                                        .text_size(px(FONT_XS))
+                                        .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.warning))
                                         .child(format!(
                                             "编译错误 (行 {}:{}): {}",
@@ -637,6 +651,9 @@ impl Render for CommandConsoleView {
 
         let mut root = div()
             .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .bg(ThemeTokens::color(tokens.surface))
             .flex()
             .flex_col();
@@ -650,8 +667,19 @@ impl Render for CommandConsoleView {
                 .flex_shrink_0()
                 .border_b_1()
                 .border_color(ThemeTokens::color(tokens.border))
-                .child(Editor::new(&self.editor_state).h_full().bordered(false)),
+                .child(
+                    Editor::new(&self.editor_state)
+                        .h_full()
+                        .bordered(false)
+                        .gutter_style(
+                            GutterStyle::default()
+                                .with_line_number_color(ThemeTokens::color(tokens.text_disabled))
+                                .with_active_line_number_color(ThemeTokens::color(
+                                    tokens.text_secondary,
+                                )),
+                        ),
+                ),
         )
-        .child(div().flex_1().min_h_0().w_full().child(log_panel))
+        .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(log_panel))
     }
 }

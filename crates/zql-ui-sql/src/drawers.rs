@@ -4,7 +4,7 @@ use gpui_kit::{
     Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
         scroll::ScrollableElement as _,
@@ -19,8 +19,9 @@ use zql_store::{
     SqlSnippetRequest, crypto::CryptoService,
 };
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, FONT_LG, FONT_SM, FONT_XS, PanelEmpty,
-    ThemeTokens, shortcuts::CloseModal,
+    AppState, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, FONT_LG, FONT_MD, FONT_SM, FONT_XL, FONT_XS,
+    ICON_MD, PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
+    inline_feedback_banner, shortcuts::CloseModal,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -149,6 +150,7 @@ impl Render for SqlHistoryDrawer {
             window.focus(&self.focus_handle, cx);
         }
         let tokens = self.app_state.read(cx).tokens();
+        let mono_font = cx.theme().mono_font_family.clone();
 
         let body = match self.tab {
             HistoryDrawerTab::Records => {
@@ -165,31 +167,33 @@ impl Render for SqlHistoryDrawer {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(6.0))
-                                .p(px(2.0))
                                 .children(self.records.iter().enumerate().map(|(ix, rec)| {
                                     let ok = rec.status.eq_ignore_ascii_case("SUCCESS");
                                     let sql_clone = rec.sql_text.clone();
                                     let on_load = self.on_load_sql.clone();
+                                    let hover_bg = ThemeTokens::color(tokens.surface_hover);
                                     div()
-                                        .p(px(10.0))
+                                        .id(("hist-row", ix))
+                                        .px(px(SPACE_MD))
+                                        .py(px(SPACE_MD))
                                         .rounded(ThemeTokens::radius_md())
-                                        .bg(ThemeTokens::color(tokens.surface_subtle))
-                                        .border_1()
+                                        .border_b_1()
                                         .border_color(ThemeTokens::color(tokens.border_subtle))
+                                        .hover(move |s| s.bg(hover_bg))
                                         .flex()
                                         .flex_col()
-                                        .gap(px(4.0))
+                                        .gap(px(SPACE_XS))
                                         .child(
                                             div()
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
+                                                .gap(px(SPACE_MD))
                                                 .child(
                                                     div()
                                                         .flex()
                                                         .items_center()
-                                                        .gap(px(6.0))
+                                                        .gap(px(SPACE_SM))
                                                         .text_size(px(FONT_XS))
                                                         .text_color(ThemeTokens::color(if ok {
                                                             tokens.success
@@ -220,6 +224,7 @@ impl Render for SqlHistoryDrawer {
                                         )
                                         .child(
                                             div()
+                                                .font_family(mono_font.clone())
                                                 .text_size(px(FONT_SM))
                                                 .text_color(ThemeTokens::color(tokens.text))
                                                 .truncate()
@@ -227,7 +232,7 @@ impl Render for SqlHistoryDrawer {
                                         )
                                         .children(rec.error_message.clone().map(|e| {
                                             div()
-                                                .text_size(px(FONT_XS))
+                                                .text_size(px(FONT_SM))
                                                 .text_color(ThemeTokens::color(tokens.danger))
                                                 .child(e)
                                         }))
@@ -249,12 +254,12 @@ impl Render for SqlHistoryDrawer {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(12.0))
-                            .p(px(4.0))
+                            .gap(px(SPACE_LG))
+                            .p(px(SPACE_XS))
                             .child(
                                 div()
                                     .flex()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
                                     .child(stat_card("总执行次数", st.total_count, tokens.primary, &tokens))
                                     .child(stat_card("成功", st.success_count, tokens.success, &tokens))
                                     .child(stat_card("失败", st.failed_count, tokens.danger, &tokens)),
@@ -263,32 +268,38 @@ impl Render for SqlHistoryDrawer {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(4.0))
+                                    .gap(px(SPACE_XS))
                                     .child(
                                         div()
-                                            .text_size(px(FONT_SM))
+                                            .text_size(px(FONT_MD))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(ThemeTokens::color(tokens.text))
                                             .child("最慢查询 TOP 10"),
                                     )
                                     .children(st.slowest.iter().map(|r| {
                                         div()
-                                            .p(px(6.0))
-                                            .rounded(ThemeTokens::radius_sm())
-                                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                                            .px(px(SPACE_MD))
+                                            .py(px(SPACE_SM))
+                                            .border_b_1()
+                                            .border_color(ThemeTokens::color(tokens.border_subtle))
                                             .flex()
+                                            .items_center()
                                             .justify_between()
-                                            .gap(px(8.0))
+                                            .gap(px(SPACE_MD))
                                             .child(
                                                 div()
-                                                    .text_size(px(FONT_XS))
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .overflow_hidden()
+                                                    .font_family(mono_font.clone())
+                                                    .text_size(px(FONT_SM))
                                                     .text_color(ThemeTokens::color(tokens.text))
                                                     .truncate()
-                                                    .flex_1()
                                                     .child(r.sql_text.clone()),
                                             )
                                             .child(
                                                 div()
+                                                    .flex_shrink_0()
                                                     .text_size(px(FONT_XS))
                                                     .text_color(ThemeTokens::color(tokens.warning))
                                                     .child(format!("{} ms", r.elapsed_ms)),
@@ -299,32 +310,38 @@ impl Render for SqlHistoryDrawer {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(4.0))
+                                    .gap(px(SPACE_XS))
                                     .child(
                                         div()
-                                            .text_size(px(FONT_SM))
+                                            .text_size(px(FONT_MD))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(ThemeTokens::color(tokens.text))
                                             .child("高频失败 SQL"),
                                     )
                                     .children(st.most_failed.iter().map(|f| {
                                         div()
-                                            .p(px(6.0))
-                                            .rounded(ThemeTokens::radius_sm())
-                                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                                            .px(px(SPACE_MD))
+                                            .py(px(SPACE_SM))
+                                            .border_b_1()
+                                            .border_color(ThemeTokens::color(tokens.border_subtle))
                                             .flex()
+                                            .items_center()
                                             .justify_between()
-                                            .gap(px(8.0))
+                                            .gap(px(SPACE_MD))
                                             .child(
                                                 div()
-                                                    .text_size(px(FONT_XS))
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .overflow_hidden()
+                                                    .font_family(mono_font.clone())
+                                                    .text_size(px(FONT_SM))
                                                     .text_color(ThemeTokens::color(tokens.danger))
                                                     .truncate()
-                                                    .flex_1()
                                                     .child(f.sql_text.clone()),
                                             )
                                             .child(
                                                 div()
+                                                    .flex_shrink_0()
                                                     .text_size(px(FONT_XS))
                                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                                     .child(format!("{} 次", f.fail_count)),
@@ -335,24 +352,32 @@ impl Render for SqlHistoryDrawer {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(4.0))
+                                    .gap(px(SPACE_XS))
                                     .child(
                                         div()
-                                            .text_size(px(FONT_SM))
+                                            .text_size(px(FONT_MD))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(ThemeTokens::color(tokens.text))
                                             .child("活跃执行者"),
                                     )
                                     .children(st.top_actors.iter().map(|a| {
                                         div()
-                                            .p(px(6.0))
-                                            .rounded(ThemeTokens::radius_sm())
-                                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                                            .px(px(SPACE_MD))
+                                            .py(px(SPACE_SM))
+                                            .border_b_1()
+                                            .border_color(ThemeTokens::color(tokens.border_subtle))
                                             .flex()
+                                            .items_center()
                                             .justify_between()
-                                            .text_size(px(FONT_XS))
+                                            .text_size(px(FONT_SM))
+                                            .text_color(ThemeTokens::color(tokens.text))
                                             .child(a.actor.clone())
-                                            .child(format!("{} 次", a.count))
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_XS))
+                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                    .child(format!("{} 次", a.count)),
+                                            )
                                     })),
                             ),
                     )
@@ -375,26 +400,26 @@ impl Render for SqlHistoryDrawer {
                 .size_full()
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(SPACE_LG))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.0))
+                        .gap(px(SPACE_MD))
                         .child(
                             div()
                                 .flex()
-                                .gap(px(4.0))
+                                .gap(px(SPACE_XS))
                                 .child(
                                     Button::new("hist-tab-records")
                                         .ghost()
-                                        .small()
+                                        .xsmall()
                                         .label("历史记录")
                                         .bg(if self.tab == HistoryDrawerTab::Records {
-                                            ThemeTokens::color(tokens.primary_soft)
+                                            ThemeTokens::color(tokens.surface_active)
                                         } else {
-                                            ThemeTokens::color(tokens.surface_subtle)
+                                            ThemeTokens::transparent()
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.tab = HistoryDrawerTab::Records;
@@ -404,12 +429,12 @@ impl Render for SqlHistoryDrawer {
                                 .child(
                                     Button::new("hist-tab-stats")
                                         .ghost()
-                                        .small()
+                                        .xsmall()
                                         .label("SQL 统计")
                                         .bg(if self.tab == HistoryDrawerTab::Stats {
-                                            ThemeTokens::color(tokens.primary_soft)
+                                            ThemeTokens::color(tokens.surface_active)
                                         } else {
-                                            ThemeTokens::color(tokens.surface_subtle)
+                                            ThemeTokens::transparent()
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.tab = HistoryDrawerTab::Stats;
@@ -421,7 +446,7 @@ impl Render for SqlHistoryDrawer {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(4.0))
+                                .gap(px(SPACE_XS))
                                 .children([
                                     ("hist-filter-all", "全部", None),
                                     ("hist-filter-ok", "成功", Some("SUCCESS")),
@@ -436,9 +461,9 @@ impl Render for SqlHistoryDrawer {
                                         .xsmall()
                                         .label(lbl)
                                         .bg(if active {
-                                            ThemeTokens::color(tokens.primary_soft)
+                                            ThemeTokens::color(tokens.surface_active)
                                         } else {
-                                            ThemeTokens::color(tokens.surface_subtle)
+                                            ThemeTokens::transparent()
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.status_filter = next_val.clone();
@@ -598,35 +623,73 @@ impl Render for SqlSnippetDrawer {
             window.focus(&self.focus_handle, cx);
         }
         let tokens = self.app_state.read(cx).tokens();
+        let mono_font = cx.theme().mono_font_family.clone();
 
         let form = div()
-            .p(px(10.0))
-            .rounded(ThemeTokens::radius_md())
-            .bg(ThemeTokens::color(tokens.surface_subtle))
-            .border_1()
-            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .pb(px(SPACE_LG))
+            .border_b_1()
+            .border_color(ThemeTokens::color(tokens.border))
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(SPACE_MD))
             .child(
                 div()
                     .flex()
-                    .gap(px(8.0))
-                    .child(div().flex_1().child(Input::new(&self.name_input).small()))
-                    .child(div().w(px(180.0)).child(Input::new(&self.tags_input).small())),
+                    .gap(px(SPACE_MD))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(SPACE_XS))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child("片段名称"),
+                            )
+                            .child(Input::new(&self.name_input).small()),
+                    )
+                    .child(
+                        div()
+                            .w(px(180.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(SPACE_XS))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child("标签"),
+                            )
+                            .child(Input::new(&self.tags_input).small()),
+                    ),
             )
-            .child(Textarea::new(&self.sql_input).h(px(86.0)))
-            .children(self.error_msg.clone().map(|e| {
+            .child(
                 div()
-                    .text_size(px(FONT_XS))
-                    .text_color(ThemeTokens::color(tokens.danger))
-                    .child(e)
-            }))
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_XS))
+                    .child(
+                        div()
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child("SQL 模板"),
+                    )
+                    .child(Textarea::new(&self.sql_input).h(px(86.0))),
+            )
+            .children(
+                self.error_msg
+                    .clone()
+                    .map(|e| inline_feedback_banner(false, e, &tokens)),
+            )
             .child(
                 div()
                     .flex()
                     .justify_end()
-                    .gap(px(6.0))
+                    .gap(px(SPACE_SM))
                     .children(self.editing_id.is_some().then(|| {
                         Button::new("snip-cancel-edit")
                             .ghost()
@@ -670,7 +733,6 @@ impl Render for SqlSnippetDrawer {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
                         .children(self.snippets.iter().map(|s| {
                             let sid = s.id;
                             let s_name = s.name.clone();
@@ -678,37 +740,46 @@ impl Render for SqlSnippetDrawer {
                             let s_sql = s.sql_text.clone();
                             let sql_for_ins = s.sql_text.clone();
                             let on_ins = self.on_insert_sql.clone();
+                            let hover_bg = ThemeTokens::color(tokens.surface_hover);
                             div()
-                                .p(px(10.0))
+                                .id(("snip-row", sid as usize))
+                                .px(px(SPACE_MD))
+                                .py(px(SPACE_MD))
                                 .rounded(ThemeTokens::radius_md())
-                                .bg(ThemeTokens::color(tokens.surface_subtle))
-                                .border_1()
+                                .border_b_1()
                                 .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .hover(move |s| s.bg(hover_bg))
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.0))
+                                .gap(px(SPACE_XS))
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .justify_between()
+                                        .gap(px(SPACE_MD))
                                         .child(
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(6.0))
+                                                .gap(px(SPACE_SM))
+                                                .min_w_0()
+                                                .flex_1()
+                                                .overflow_hidden()
                                                 .child(
                                                     div()
-                                                        .text_size(px(FONT_SM))
-                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .truncate()
+                                                        .text_size(px(FONT_MD))
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                         .text_color(ThemeTokens::color(tokens.text))
                                                         .child(s.name.clone()),
                                                 )
                                                 .child(
                                                     div()
+                                                        .flex_shrink_0()
                                                         .text_size(px(FONT_XS))
                                                         .text_color(ThemeTokens::color(
-                                                            tokens.text_secondary,
+                                                            tokens.text_muted,
                                                         ))
                                                         .child(format!("使用 {} 次", s.use_count)),
                                                 ),
@@ -716,12 +787,13 @@ impl Render for SqlSnippetDrawer {
                                         .child(
                                             div()
                                                 .flex()
-                                                .gap(px(4.0))
+                                                .flex_shrink_0()
+                                                .gap(px(SPACE_XS))
                                                 .child(
                                                     Button::new(SharedString::from(format!(
                                                         "snip-ins-{sid}"
                                                     )))
-                                                    .primary()
+                                                    .secondary()
                                                     .xsmall()
                                                     .label("插入")
                                                     .on_click(cx.listener(
@@ -779,7 +851,8 @@ impl Render for SqlSnippetDrawer {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(FONT_XS))
+                                        .font_family(mono_font.clone())
+                                        .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
                                         .truncate()
                                         .child(s.sql_text.clone()),
@@ -804,7 +877,7 @@ impl Render for SqlSnippetDrawer {
                 .size_full()
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(SPACE_LG))
                 .child(Input::new(&self.search_input).small().cleanable(true))
                 .child(form)
                 .child(list),
@@ -1353,47 +1426,57 @@ impl Render for SqlFileExecutionDrawer {
         let tokens = self.app_state.read(cx).tokens();
 
         let controls = div()
-            .p(px(10.0))
-            .rounded(ThemeTokens::radius_md())
-            .bg(ThemeTokens::color(tokens.surface_subtle))
-            .border_1()
-            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .pb(px(SPACE_LG))
+            .border_b_1()
+            .border_color(ThemeTokens::color(tokens.border))
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(SPACE_MD))
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.file_path_input).small()))
+                    .flex_col()
+                    .gap(px(SPACE_XS))
                     .child(
-                        Button::new("sqlfile-browse")
-                            .secondary()
-                            .small()
-                            .icon(IconName::FolderOpen)
-                            .label("选择文件…")
-                            .disabled(self.running)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let rx = cx.prompt_for_paths(PathPromptOptions {
-                                    files: true,
-                                    directories: false,
-                                    multiple: false,
-                                    prompt: Some("选择要执行的 SQL 文件".into()),
-                                });
-                                let inp = this.file_path_input.clone();
-                                cx.spawn_in(window, async move |_, cx| {
-                                    if let Ok(Ok(Some(paths))) = rx.await
-                                        && let Some(first) = paths.into_iter().next()
-                                    {
-                                        let p = first.to_string_lossy().to_string();
-                                        let _ = inp.update_in(cx, |state, window, cx| {
-                                            state.set_value(p, window, cx);
+                        div()
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child("SQL 脚本文件路径"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_SM))
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.file_path_input).small()))
+                            .child(
+                                Button::new("sqlfile-browse")
+                                    .secondary()
+                                    .small()
+                                    .icon(IconName::FolderOpen)
+                                    .label("选择文件…")
+                                    .disabled(self.running)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let rx = cx.prompt_for_paths(PathPromptOptions {
+                                            files: true,
+                                            directories: false,
+                                            multiple: false,
+                                            prompt: Some("选择要执行的 SQL 文件".into()),
                                         });
-                                    }
-                                })
-                                .detach();
-                            })),
+                                        let inp = this.file_path_input.clone();
+                                        cx.spawn_in(window, async move |_, cx| {
+                                            if let Ok(Ok(Some(paths))) = rx.await
+                                                && let Some(first) = paths.into_iter().next()
+                                            {
+                                                let p = first.to_string_lossy().to_string();
+                                                let _ = inp.update_in(cx, |state, window, cx| {
+                                                    state.set_value(p, window, cx);
+                                                });
+                                            }
+                                        })
+                                        .detach();
+                                    })),
+                            ),
                     ),
             )
             .child(
@@ -1401,11 +1484,11 @@ impl Render for SqlFileExecutionDrawer {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_MD))
                     .child(
                         div()
                             .flex()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_SM))
                             .child(
                                 Button::new("sqlfile-tx-mode")
                                     .ghost()
@@ -1442,7 +1525,7 @@ impl Render for SqlFileExecutionDrawer {
                     .child(
                         div()
                             .flex()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_SM))
                             .children(self.running.then(|| {
                                 Button::new("sqlfile-cancel")
                                     .danger()
@@ -1463,7 +1546,7 @@ impl Render for SqlFileExecutionDrawer {
             )
             .children(self.status_msg.clone().map(|m| {
                 div()
-                    .text_size(px(FONT_XS))
+                    .text_size(px(FONT_SM))
                     .text_color(ThemeTokens::color(tokens.text_secondary))
                     .child(m)
             }));
@@ -1481,30 +1564,38 @@ impl Render for SqlFileExecutionDrawer {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
                         .children(self.recent_jobs.iter().map(|j| {
                             let ok = j.status.eq_ignore_ascii_case("SUCCESS");
                             div()
-                                .p(px(10.0))
-                                .rounded(ThemeTokens::radius_md())
-                                .bg(ThemeTokens::color(tokens.surface_subtle))
-                                .border_1()
-                                .border_color(ThemeTokens::color(if ok {
-                                    tokens.border_subtle
+                                .px(px(SPACE_MD))
+                                .py(px(SPACE_MD))
+                                .bg(if ok {
+                                    ThemeTokens::transparent()
                                 } else {
-                                    tokens.danger
-                                }))
+                                    ThemeTokens::color_alpha(tokens.danger, 0.06)
+                                })
+                                .border_b_1()
+                                .border_color(ThemeTokens::color(tokens.border_subtle))
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.0))
+                                .gap(px(SPACE_XS))
                                 .child(
                                     div()
                                         .flex()
+                                        .items_center()
                                         .justify_between()
-                                        .text_size(px(FONT_SM))
-                                        .child(j.file_name.clone())
+                                        .gap(px(SPACE_MD))
                                         .child(
                                             div()
+                                                .truncate()
+                                                .text_size(px(FONT_MD))
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(ThemeTokens::color(tokens.text))
+                                                .child(j.file_name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
                                                 .text_size(px(FONT_XS))
                                                 .text_color(ThemeTokens::color(if ok {
                                                     tokens.success
@@ -1519,13 +1610,13 @@ impl Render for SqlFileExecutionDrawer {
                                 )
                                 .children(j.message.clone().map(|m| {
                                     div()
-                                        .text_size(px(FONT_XS))
+                                        .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
                                         .child(m)
                                 }))
                                 .children(j.failed_start_line.map(|ln| {
                                     div()
-                                        .text_size(px(FONT_XS))
+                                        .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.danger))
                                         .child(format!(
                                             "失败行 {}-{}: {}",
@@ -1554,7 +1645,7 @@ impl Render for SqlFileExecutionDrawer {
                 .size_full()
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(SPACE_LG))
                 .child(controls)
                 .child(jobs_list),
         )
@@ -1565,23 +1656,23 @@ impl Render for SqlFileExecutionDrawer {
 fn stat_card(label: &str, value: i64, accent: u32, tokens: &ThemeTokens) -> impl IntoElement {
     div()
         .flex_1()
-        .p(px(10.0))
-        .rounded(ThemeTokens::radius_md())
-        .bg(ThemeTokens::color(tokens.surface_subtle))
+        .p(px(SPACE_LG))
+        .rounded(ThemeTokens::radius_lg())
+        .bg(ThemeTokens::color(tokens.surface))
         .border_1()
         .border_color(ThemeTokens::color(tokens.border_subtle))
         .flex()
         .flex_col()
-        .gap(px(2.0))
+        .gap(px(SPACE_2XS))
         .child(
             div()
-                .text_size(px(FONT_XS))
+                .text_size(px(FONT_SM))
                 .text_color(ThemeTokens::color(tokens.text_secondary))
                 .child(label.to_string()),
         )
         .child(
             div()
-                .text_size(px(FONT_LG))
+                .text_size(px(FONT_XL))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(ThemeTokens::color(accent))
                 .child(value.to_string()),
@@ -1616,7 +1707,8 @@ fn drawer_shell(
                 close_key(window, cx);
             }
         })
-        .bg(ThemeTokens::color_alpha(0x000000, 0.35))
+        .bg(tokens.overlay_scrim())
+        .p(px(SPACE_SM))
         .flex()
         .justify_end()
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -1627,14 +1719,15 @@ fn drawer_shell(
                 .id(SharedString::from(id))
                 .w(px(width))
                 .h_full()
+                .rounded(ThemeTokens::radius_lg())
                 .bg(ThemeTokens::color(tokens.surface_raised))
-                .border_l_1()
+                .border_1()
                 .border_color(ThemeTokens::color(tokens.border))
-                .shadow_lg()
-                .p(px(16.0))
+                .shadow(tokens.popover_shadow())
+                .p(px(SPACE_XL))
                 .flex()
                 .flex_col()
-                .gap(px(12.0))
+                .gap(px(SPACE_LG))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
@@ -1645,10 +1738,10 @@ fn drawer_shell(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(px(SPACE_MD))
                                 .child(
                                     Icon::new(icon)
-                                        .size(px(16.0))
+                                        .size(px(ICON_MD))
                                         .text_color(ThemeTokens::color(tokens.primary)),
                                 )
                                 .child(

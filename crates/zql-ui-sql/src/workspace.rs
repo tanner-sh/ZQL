@@ -25,8 +25,9 @@ use zql_engine::{
 };
 use zql_ui_shell::{
     ActiveTxStatus, AppState, ConfirmationPrompt, DocumentTab, DocumentTabId, FONT_SM, FONT_XS,
-    HEADER_HEIGHT, HeaderDockAction, HeaderDockState, PaneResizer, STATUS_BAR_HEIGHT,
-    TAB_STRIP_HEIGHT, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent,
+    FOOTER_BAR_HEIGHT, HeaderDockAction, HeaderDockState, ICON_XS, PaneResizer, SHELL_INSET,
+    SHELL_VERTICAL_CHROME, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TAB_STRIP_HEIGHT,
+    ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, hairline_v,
     shortcuts::{ExecuteScript, ExecuteSql, FormatSql},
 };
 use std::collections::HashMap;
@@ -1132,18 +1133,19 @@ impl Render for SqlWorkspaceView {
         let viewport_h: f32 = viewport.height.into();
         let is_wide = viewport_w >= WIDE_DOCK_BREAKPOINT;
         let inline_toolbar_h = if is_wide { 0.0 } else { 34.0 };
-        let top_chrome_h = HEADER_HEIGHT + TAB_STRIP_HEIGHT + inline_toolbar_h;
-        let available_h = (viewport_h - top_chrome_h - STATUS_BAR_HEIGHT).max(240.0);
+        let top_chrome_h = SHELL_INSET + TAB_STRIP_HEIGHT + inline_toolbar_h;
+        let available_h = (viewport_h - (SHELL_VERTICAL_CHROME + inline_toolbar_h)).max(240.0);
         let editor_px = (available_h * self.editor_split_ratio)
             .clamp(120.0, (available_h - 120.0).max(120.0));
 
-        // On wide screens (>= 1200px), ALL SQL actions dock into AppHeader -> ZERO inline toolbar!
+        // On wide screens (>= 1200px), ALL SQL actions dock into the tab-strip right dock -> ZERO inline toolbar!
         let inline_toolbar = (!is_wide).then(|| {
             let mut left = div()
                 .flex()
                 .items_center()
-                .gap(px(5.0))
+                .gap(px(SPACE_XS))
                 .min_w_0()
+                .overflow_hidden()
                 .child(
                     Button::new("sql-tb-run")
                         .primary()
@@ -1195,6 +1197,8 @@ impl Render for SqlWorkspaceView {
                 );
             }
 
+            left = left.child(hairline_v(14.0, &tokens));
+
             if let Some(ref tx) = self.active_tx {
                 let lock_schema = tx
                     .schema_name
@@ -1204,17 +1208,18 @@ impl Render for SqlWorkspaceView {
                 left = left
                     .child(
                         div()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(ThemeTokens::radius_sm())
+                            .px(px(SPACE_SM))
+                            .py(px(SPACE_2XS))
+                            .rounded(ThemeTokens::radius_xs())
                             .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
                             .text_size(px(FONT_XS))
                             .text_color(ThemeTokens::color(tokens.warning))
+                            .flex_shrink_0()
                             .child(format!("事务中 ({} 条{lock_schema})", tx.statement_count)),
                     )
                     .child(
                         Button::new("sql-tx-commit")
-                            .primary()
+                            .secondary()
                             .xsmall()
                             .label("提交")
                             .on_click(cx.listener(|this, _, _, cx| this.finish_tx(true, cx))),
@@ -1240,8 +1245,9 @@ impl Render for SqlWorkspaceView {
             let right = div()
                 .flex()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(SPACE_XS))
                 .flex_shrink_0()
+                .child(hairline_v(14.0, &tokens))
                 .child(
                     Button::new("sql-open-history")
                         .ghost()
@@ -1280,14 +1286,14 @@ impl Render for SqlWorkspaceView {
                 .w_full()
                 .h(px(34.0))
                 .flex_shrink_0()
-                .px(px(8.0))
-                .bg(ThemeTokens::color(tokens.surface_subtle))
+                .px(px(SPACE_MD))
+                .bg(ThemeTokens::color(tokens.surface))
                 .border_b_1()
                 .border_color(ThemeTokens::color(tokens.border))
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(6.0))
+                .gap(px(SPACE_SM))
                 .overflow_hidden()
                 .child(left)
                 .child(right)
@@ -1319,10 +1325,10 @@ impl Render for SqlWorkspaceView {
                     .child(
                         div()
                             .w_full()
-                            .h(px(28.0))
+                            .h(px(FOOTER_BAR_HEIGHT))
                             .flex_shrink_0()
-                            .px(px(10.0))
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .px(px(SPACE_LG))
+                            .bg(ThemeTokens::color(tokens.surface))
                             .border_t_1()
                             .border_color(ThemeTokens::color(tokens.border))
                             .flex()
@@ -1332,7 +1338,7 @@ impl Render for SqlWorkspaceView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
                                     .child(
                                         div()
                                             .text_size(px(FONT_SM))
@@ -1342,8 +1348,8 @@ impl Render for SqlWorkspaceView {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(FONT_XS))
-                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .text_size(px(FONT_SM))
+                                            .text_color(ThemeTokens::color(tokens.text_muted))
                                             .child(res_summary),
                                     ),
                             )
@@ -1351,7 +1357,7 @@ impl Render for SqlWorkspaceView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(SPACE_XS))
                                     .child(
                                         Button::new("sql-res-expand")
                                             .ghost()
@@ -1421,7 +1427,7 @@ impl Render for SqlWorkspaceView {
                 .into_any_element(),
         };
 
-        // Quiet 24px amber transaction protection banner when a manual transaction is active
+        // Quiet amber transaction protection banner when a manual transaction is active
         let tx_banner = self.active_tx.as_ref().map(|tx| {
             let schema_note = tx
                 .schema_name
@@ -1430,31 +1436,33 @@ impl Render for SqlWorkspaceView {
                 .unwrap_or_default();
             div()
                 .w_full()
-                .h(px(24.0))
+                .h(px(FOOTER_BAR_HEIGHT))
                 .flex_shrink_0()
-                .px(px(10.0))
-                .bg(ThemeTokens::color_alpha(tokens.warning, 0.10))
+                .px(px(SPACE_LG))
+                .bg(ThemeTokens::color_alpha(tokens.warning, 0.08))
                 .border_b_1()
-                .border_color(ThemeTokens::color_alpha(tokens.warning, 0.35))
+                .border_color(ThemeTokens::color_alpha(tokens.warning, 0.25))
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(SPACE_MD))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(SPACE_SM))
                         .min_w_0()
+                        .overflow_hidden()
                         .child(
                             Icon::new(IconName::Lock)
-                                .size(px(11.5))
+                                .size(px(ICON_XS))
+                                .flex_shrink_0()
                                 .text_color(ThemeTokens::color(tokens.warning)),
                         )
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(FONT_XS))
+                                .text_size(px(FONT_SM))
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(ThemeTokens::color(tokens.warning))
                                 .child(format!(
@@ -1467,13 +1475,12 @@ impl Render for SqlWorkspaceView {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap(px(SPACE_XS))
                         .flex_shrink_0()
                         .child(
                             Button::new("sql-tx-banner-commit")
                                 .ghost()
                                 .xsmall()
-                                .h(px(18.0))
                                 .label("提交 COMMIT")
                                 .disabled(self.running)
                                 .on_click(cx.listener(|this, _, _, cx| this.finish_tx(true, cx))),
@@ -1482,7 +1489,6 @@ impl Render for SqlWorkspaceView {
                             Button::new("sql-tx-banner-rollback")
                                 .ghost()
                                 .xsmall()
-                                .h(px(18.0))
                                 .label("回滚 ROLLBACK")
                                 .disabled(self.running)
                                 .on_click(cx.listener(|this, _, _, cx| this.finish_tx(false, cx))),

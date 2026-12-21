@@ -13,12 +13,14 @@ use std::rc::Rc;
 use zql_core::{
     ChartType, SqlResult,
     chart_model::{
-        CHART_PALETTE_DARK, CHART_PALETTE_LIGHT, ChartConfig, ChartModel, MAX_SERIES,
-        ROW_NUMBER_CATEGORY, build_chart_model, chartable_columns, nice_ticks,
-        suggest_chart_config,
+        ChartConfig, ChartModel, MAX_SERIES, ROW_NUMBER_CATEGORY, build_chart_model,
+        chartable_columns, nice_ticks, suggest_chart_config,
     },
 };
-use zql_ui_shell::{AppState, FONT_XS, PanelEmpty, ThemeTokens};
+use zql_ui_shell::{
+    AppState, FONT_SM, FONT_XS, ICON_SM, PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
+    SPACE_XS, ThemeTokens,
+};
 
 /// Hovered data point tooltip info computed from chart canvas hit-testing.
 #[derive(Clone, Debug, PartialEq)]
@@ -216,11 +218,7 @@ impl ResultChartView {
 impl Render for ResultChartView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
-        let palette = if tokens.mode.is_dark() {
-            CHART_PALETTE_DARK
-        } else {
-            CHART_PALETTE_LIGHT
-        };
+        let palette = tokens.chart_series;
 
         let Some(ref res) = self.result else {
             return PanelEmpty::render(
@@ -266,28 +264,29 @@ impl Render for ResultChartView {
         .into_iter()
         .map(|(ct, label)| {
             let active = cfg.chart_type == ct;
+            let hover_bg = ThemeTokens::color(tokens.surface_hover);
             div()
                 .id(SharedString::from(format!("chart-type-{label}")))
-                .px(px(8.0))
-                .py(px(3.0))
-                .rounded(ThemeTokens::radius_sm())
-                .bg(ThemeTokens::color(if active {
-                    tokens.primary_soft
+                .px(px(SPACE_MD))
+                .py(px(SPACE_XS))
+                .rounded(ThemeTokens::radius_md())
+                .bg(if active {
+                    ThemeTokens::color(tokens.surface_active)
                 } else {
-                    tokens.surface_subtle
-                }))
-                .border_1()
-                .border_color(ThemeTokens::color(if active {
-                    tokens.primary
+                    ThemeTokens::transparent()
+                })
+                .text_size(px(FONT_SM))
+                .font_weight(if active {
+                    gpui_kit::FontWeight::MEDIUM
                 } else {
-                    tokens.border_subtle
-                }))
-                .text_size(px(FONT_XS))
+                    gpui_kit::FontWeight::NORMAL
+                })
                 .text_color(ThemeTokens::color(if active {
-                    tokens.primary
-                } else {
                     tokens.text
+                } else {
+                    tokens.text_secondary
                 }))
+                .hover(move |s| s.bg(hover_bg))
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -311,22 +310,29 @@ impl Render for ResultChartView {
         let cat_pills = cat_options.into_iter().map(|(key, label)| {
             let active = cfg.category_key == key;
             let key_click = key.clone();
+            let hover_bg = ThemeTokens::color(tokens.surface_hover);
             div()
                 .id(SharedString::from(format!("chart-cat-{key}")))
-                .px(px(6.0))
-                .py(px(2.0))
-                .rounded(ThemeTokens::radius_sm())
-                .bg(ThemeTokens::color(if active {
-                    tokens.primary_soft
+                .px(px(SPACE_SM))
+                .py(px(SPACE_2XS))
+                .rounded(ThemeTokens::radius_md())
+                .bg(if active {
+                    ThemeTokens::color(tokens.surface_active)
                 } else {
-                    tokens.surface_subtle
-                }))
+                    ThemeTokens::color(tokens.surface_subtle)
+                })
                 .text_size(px(FONT_XS))
+                .font_weight(if active {
+                    gpui_kit::FontWeight::MEDIUM
+                } else {
+                    gpui_kit::FontWeight::NORMAL
+                })
                 .text_color(ThemeTokens::color(if active {
-                    tokens.primary
+                    tokens.text
                 } else {
                     tokens.text_secondary
                 }))
+                .hover(move |s| s.bg(hover_bg))
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -347,15 +353,9 @@ impl Render for ResultChartView {
             let key_click = col.key.clone();
             div()
                 .id(SharedString::from(format!("chart-series-{}", col.key)))
-                .px(px(7.0))
-                .py(px(2.0))
-                .rounded(ThemeTokens::radius_sm())
-                .border_1()
-                .border_color(ThemeTokens::color(if active {
-                    slot_color
-                } else {
-                    tokens.border_subtle
-                }))
+                .px(px(SPACE_SM))
+                .py(px(SPACE_2XS))
+                .rounded(ThemeTokens::radius_md())
                 .bg(if active {
                     ThemeTokens::color_alpha(slot_color, 0.14)
                 } else {
@@ -363,7 +363,7 @@ impl Render for ResultChartView {
                 })
                 .flex()
                 .items_center()
-                .gap(px(5.0))
+                .gap(px(SPACE_XS))
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -382,36 +382,42 @@ impl Render for ResultChartView {
                 )
                 .child(
                     div()
-                        .w(px(7.0))
-                        .h(px(7.0))
+                        .w(px(SPACE_MD))
+                        .h(px(SPACE_MD))
                         .rounded(px(99.0))
                         .bg(ThemeTokens::color(slot_color)),
                 )
                 .child(
                     div()
                         .text_size(px(FONT_XS))
-                        .text_color(ThemeTokens::color(tokens.text))
+                        .text_color(ThemeTokens::color(if active {
+                            tokens.text
+                        } else {
+                            tokens.text_secondary
+                        }))
                         .child(col.label.clone()),
                 )
         });
 
         let toolbar = div()
             .w_full()
-            .px(px(10.0))
-            .py(px(6.0))
+            .flex_shrink_0()
+            .px(px(SPACE_LG))
+            .py(px(SPACE_SM))
+            .bg(ThemeTokens::color(tokens.surface))
             .border_b_1()
             .border_color(ThemeTokens::color(tokens.border_subtle))
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(10.0))
-            .child(div().flex().items_center().gap(px(4.0)).children(type_buttons))
+            .gap(px(SPACE_LG))
+            .child(div().flex().items_center().gap(px(SPACE_XS)).children(type_buttons))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(SPACE_XS))
                     .child(
                         div()
                             .text_size(px(FONT_XS))
@@ -423,8 +429,9 @@ impl Render for ResultChartView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(SPACE_XS))
                     .child(
                         div()
                             .text_size(px(FONT_XS))
@@ -451,22 +458,23 @@ impl Render for ResultChartView {
 
         let notices_bar = (!model.notices.is_empty()).then(|| {
             div()
-                .px(px(10.0))
-                .py(px(5.0))
-                .bg(ThemeTokens::color_alpha(tokens.warning, 0.10))
+                .flex_shrink_0()
+                .px(px(SPACE_LG))
+                .py(px(SPACE_XS))
+                .bg(ThemeTokens::color_alpha(tokens.warning, 0.08))
                 .border_b_1()
-                .border_color(ThemeTokens::color_alpha(tokens.warning, 0.30))
+                .border_color(ThemeTokens::color_alpha(tokens.warning, 0.25))
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(SPACE_SM))
                 .child(
                     Icon::new(IconName::TriangleAlert)
-                        .size(px(13.0))
+                        .size(px(ICON_SM))
                         .text_color(ThemeTokens::color(tokens.warning)),
                 )
                 .child(
                     div()
-                        .text_size(px(FONT_XS))
+                        .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.warning))
                         .child(model.notices.join(" · ")),
                 )
@@ -505,22 +513,22 @@ impl Render for ResultChartView {
                     }
                 }
             };
-            let tip_left = (tip.local_x + 14.0).max(8.0);
-            let tip_top = (tip.local_y - 36.0).max(8.0);
+            let tip_left = (tip.local_x + 14.0).max(SPACE_MD);
+            let tip_top = (tip.local_y - 36.0).max(SPACE_MD);
             div()
                 .absolute()
                 .left(px(tip_left))
                 .top(px(tip_top))
-                .px(px(8.0))
-                .py(px(5.0))
-                .rounded(ThemeTokens::radius_md())
+                .px(px(SPACE_MD))
+                .py(px(SPACE_SM))
+                .rounded(ThemeTokens::radius_lg())
                 .bg(ThemeTokens::color(tokens.surface_raised))
                 .border_1()
                 .border_color(ThemeTokens::color(tokens.border))
-                .shadow_md()
+                .shadow(tokens.popover_shadow())
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(px(SPACE_2XS))
                 .child(
                     div()
                         .text_size(px(FONT_XS))
@@ -532,13 +540,13 @@ impl Render for ResultChartView {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(5.0))
+                        .gap(px(SPACE_XS))
                         .text_size(px(FONT_XS))
                         .child(
                             div()
-                                .w(px(7.0))
-                                .h(px(7.0))
-                                .rounded(px(2.0))
+                                .w(px(SPACE_MD))
+                                .h(px(SPACE_MD))
+                                .rounded(ThemeTokens::radius_xs())
                                 .bg(ThemeTokens::color(tip.color_hex)),
                         )
                         .child(
@@ -558,20 +566,22 @@ impl Render for ResultChartView {
         // Bottom legend + tick summary
         let ticks = nice_ticks(model.min, model.max, 5);
         let legend = div()
-            .px(px(12.0))
-            .py(px(6.0))
+            .flex_shrink_0()
+            .px(px(SPACE_LG))
+            .py(px(SPACE_SM))
+            .bg(ThemeTokens::color(tokens.surface))
             .border_t_1()
             .border_color(ThemeTokens::color(tokens.border_subtle))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(SPACE_MD))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(SPACE_LG))
                     .children(if model.chart_type == ChartType::Pie {
                         model
                             .categories
@@ -588,14 +598,14 @@ impl Render for ResultChartView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(SPACE_XS))
                                     .text_size(px(FONT_XS))
                                     .text_color(ThemeTokens::color(tokens.text))
                                     .child(
                                         div()
-                                            .w(px(8.0))
-                                            .h(px(8.0))
-                                            .rounded(px(2.0))
+                                            .w(px(SPACE_MD))
+                                            .h(px(SPACE_MD))
+                                            .rounded(ThemeTokens::radius_xs())
                                             .bg(ThemeTokens::color(c)),
                                     )
                                     .child(format!("{cat}: {val:.2}"))
@@ -610,14 +620,14 @@ impl Render for ResultChartView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(SPACE_XS))
                                     .text_size(px(FONT_XS))
                                     .text_color(ThemeTokens::color(tokens.text))
                                     .child(
                                         div()
-                                            .w(px(8.0))
-                                            .h(px(8.0))
-                                            .rounded(px(2.0))
+                                            .w(px(SPACE_MD))
+                                            .h(px(SPACE_MD))
+                                            .rounded(ThemeTokens::radius_xs())
                                             .bg(ThemeTokens::color(c)),
                                     )
                                     .child(s.label.clone())
@@ -627,6 +637,7 @@ impl Render for ResultChartView {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_size(px(FONT_XS))
                     .text_color(ThemeTokens::color(tokens.text_secondary))
                     .child(format!(
@@ -651,7 +662,7 @@ impl Render for ResultChartView {
                     .flex_1()
                     .min_h(px(160.0))
                     .w_full()
-                    .p(px(8.0))
+                    .p(px(SPACE_MD))
                     .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
                         let next = this
                             .canvas_bounds

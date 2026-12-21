@@ -5,9 +5,9 @@ use gpui_kit::{
     Render, SharedString, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::{Editor, EditorState, Input, InputEvent, InputState},
+        input::{Editor, EditorState, GutterStyle, Input, InputEvent, InputState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
         table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState},
@@ -23,8 +23,9 @@ use zql_engine::{
     DataChangeBatch, EngineHub, ExplainResponse, RowUpdateChange, SqlStatementResult,
 };
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, ErrorBanner, FONT_LG, FONT_SM, FONT_XS, MODAL_WIDE_WIDTH,
-    PaneResizer, PanelEmpty, PanelLoading, ThemeTokens, null_pill, pill_badge,
+    AppState, CONTROL_SM, ConfirmationPrompt, ErrorBanner, FONT_LG, FONT_SM, FONT_XS, ICON_MD,
+    MODAL_WIDE_WIDTH, PaneResizer, PanelEmpty, PanelLoading, SPACE_2XS, SPACE_LG, SPACE_MD,
+    SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, hairline_v, null_pill, pill_badge,
     shortcuts::CloseModal, type_chip, workspace_footer_bar,
 };
 use std::collections::{HashMap, HashSet};
@@ -473,23 +474,57 @@ impl TableDelegate for SqlResultTableDelegate {
         cx.notify();
     }
 
+    fn render_th(
+        &mut self,
+        col_ix: usize,
+        _window: &mut Window,
+        _cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        if col_ix == 0 {
+            return div()
+                .w_full()
+                .pr(px(SPACE_XS))
+                .text_right()
+                .text_size(px(FONT_SM))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(ThemeTokens::color(self.tokens.text_disabled))
+                .child("#")
+                .into_any_element();
+        }
+        let label = self
+            .columns
+            .get(col_ix - 1)
+            .map(|c| c.label.clone())
+            .unwrap_or_default();
+        div()
+            .w_full()
+            .truncate()
+            .text_size(px(FONT_SM))
+            .font_weight(gpui_kit::FontWeight::MEDIUM)
+            .text_color(ThemeTokens::color(self.tokens.text_secondary))
+            .child(label)
+            .into_any_element()
+    }
+
     fn render_td(
         &mut self,
         row_ix: usize,
         col_ix: usize,
         _window: &mut Window,
-        _cx: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let Some(&raw_row) = self.visible_indices.get(row_ix) else {
             return div().into_any_element();
         };
+        let mono_font = cx.theme().mono_font_family.clone();
         if col_ix == 0 {
             return div()
                 .w_full()
-                .pr(px(4.0))
+                .pr(px(SPACE_XS))
                 .text_right()
+                .font_family(mono_font)
                 .text_size(px(FONT_XS))
-                .text_color(ThemeTokens::color(self.tokens.text_muted))
+                .text_color(ThemeTokens::color(self.tokens.text_disabled))
                 .child(format!("{}", raw_row + 1))
                 .into_any_element();
         }
@@ -507,7 +542,7 @@ impl TableDelegate for SqlResultTableDelegate {
         if is_edited {
             cell_wrap = cell_wrap
                 .bg(ThemeTokens::color(self.tokens.row_update_bg))
-                .pl(px(5.0))
+                .pl(px(SPACE_SM))
                 .child(
                     div()
                         .absolute()
@@ -541,6 +576,7 @@ impl TableDelegate for SqlResultTableDelegate {
             let mut el = div()
                 .w_full()
                 .truncate()
+                .font_family(mono_font)
                 .text_size(px(FONT_SM))
                 .text_color(ThemeTokens::color(text_color));
             if is_numeric {
@@ -1541,6 +1577,7 @@ impl ResultGridView {
 impl Render for ResultGridView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
+        let mono_font = cx.theme().mono_font_family.clone();
         let active_res = self.active_result().cloned();
         let (
             can_pushdown,
@@ -1589,11 +1626,10 @@ impl Render for ResultGridView {
         let pane_mode_controls = div()
             .flex()
             .items_center()
-            .gap(px(2.0))
-            .pl(px(6.0))
-            .border_l_1()
-            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .gap(px(SPACE_2XS))
             .flex_shrink_0()
+            .child(hairline_v(14.0, &tokens))
+            .child(div().w(px(SPACE_2XS)))
             .child(
                 Button::new("res-pane-collapse")
                     .ghost()
@@ -1615,9 +1651,9 @@ impl Render for ResultGridView {
                     .icon(IconName::PanelBottom)
                     .tooltip("标准分屏")
                     .bg(if cur_mode == ResultsPaneMode::Normal {
-                        ThemeTokens::color(tokens.primary_soft)
+                        ThemeTokens::color(tokens.surface_active)
                     } else {
-                        ThemeTokens::color_alpha(0x000000, 0.0)
+                        ThemeTokens::transparent()
                     })
                     .on_click(move |_, window, cx| {
                         if let Some(ref cb) = on_mode_2 {
@@ -1641,9 +1677,9 @@ impl Render for ResultGridView {
                         "最大化结果区"
                     })
                     .bg(if cur_mode == ResultsPaneMode::Maximized {
-                        ThemeTokens::color(tokens.primary_soft)
+                        ThemeTokens::color(tokens.surface_active)
                     } else {
-                        ThemeTokens::color_alpha(0x000000, 0.0)
+                        ThemeTokens::transparent()
                     })
                     .on_click(move |_, window, cx| {
                         if let Some(ref cb) = on_mode_3 {
@@ -1657,26 +1693,26 @@ impl Render for ResultGridView {
                     }),
             );
 
-        // Precision 28px flat underline result sub-bar (Zed × Winc style)
+        // Winc light-capsule result sub-tab bar (same surface as panel, hairline bottom border)
         let mut tab_row = div()
             .w_full()
-            .h(px(28.0))
+            .h(px(32.0))
             .flex_shrink_0()
-            .px(px(10.0))
-            .bg(ThemeTokens::color(tokens.surface_subtle))
+            .px(px(SPACE_LG))
+            .bg(ThemeTokens::color(tokens.surface))
             .border_b_1()
             .border_color(ThemeTokens::color(tokens.border))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(SPACE_MD))
             .overflow_hidden();
 
         let mut left_tabs = div()
             .h_full()
             .flex()
             .items_center()
-            .gap(px(2.0))
+            .gap(px(SPACE_XS))
             .min_w_0()
             .overflow_hidden();
 
@@ -1688,15 +1724,22 @@ impl Render for ResultGridView {
                             tokens: &ThemeTokens,
                             on_click: SubTabClickFn,
                             cx: &mut Context<ResultGridView>| {
-            let mut item = div()
+            let hover_bg = ThemeTokens::color(tokens.surface_hover);
+            let hover_fg = ThemeTokens::color(tokens.text);
+            div()
                 .id(id)
-                .relative()
-                .h_full()
-                .px(px(8.0))
+                .h(px(CONTROL_SM))
+                .px(px(SPACE_MD))
+                .rounded(ThemeTokens::radius_md())
+                .bg(if active {
+                    ThemeTokens::color(tokens.surface_active)
+                } else {
+                    ThemeTokens::transparent()
+                })
                 .flex()
                 .items_center()
                 .cursor_pointer()
-                .text_size(px(FONT_XS))
+                .text_size(px(FONT_SM))
                 .font_weight(if active {
                     gpui_kit::FontWeight::MEDIUM
                 } else {
@@ -1707,30 +1750,24 @@ impl Render for ResultGridView {
                 } else {
                     tokens.text_secondary
                 }))
-                .hover(|s| s.text_color(ThemeTokens::color(tokens.text)))
+                .hover(move |s| {
+                    if active {
+                        s.text_color(hover_fg)
+                    } else {
+                        s.bg(hover_bg).text_color(hover_fg)
+                    }
+                })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| on_click(this, window, cx)),
                 )
-                .child(label);
-            if active {
-                item = item.child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(1.5))
-                        .bg(ThemeTokens::color(tokens.primary)),
-                );
-            }
-            item
+                .child(label)
         };
 
         if is_empty_idle {
             left_tabs = left_tabs.child(
                 div()
-                    .text_size(px(FONT_XS))
+                    .text_size(px(FONT_SM))
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .text_color(ThemeTokens::color(tokens.text_muted))
                     .child("结果"),
@@ -1806,7 +1843,7 @@ impl Render for ResultGridView {
         let mut right_tools = div()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(SPACE_SM))
             .flex_shrink_0();
 
         if let Some(ref res) = active_res
@@ -1825,13 +1862,14 @@ impl Render for ResultGridView {
             };
             right_tools = right_tools.child(
                 Button::new("res-toggle-col-filters")
+                    .ghost()
                     .xsmall()
                     .icon(IconName::ListFilter)
                     .label(filter_badge)
                     .bg(if self.show_filter_builder || !col_filters.is_empty() {
-                        ThemeTokens::color(tokens.primary_soft)
+                        ThemeTokens::color(tokens.surface_active)
                     } else {
-                        ThemeTokens::color_alpha(0x000000, 0.0)
+                        ThemeTokens::transparent()
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_filter_builder = !this.show_filter_builder;
@@ -1913,9 +1951,9 @@ impl Render for ResultGridView {
                         .label("检视")
                         .tooltip("切换右侧行/单元格垂直检视面板")
                         .bg(if self.inspector_open {
-                            ThemeTokens::color(tokens.primary_soft)
+                            ThemeTokens::color(tokens.surface_active)
                         } else {
-                            ThemeTokens::color_alpha(0x000000, 0.0)
+                            ThemeTokens::transparent()
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.inspector_open = !this.inspector_open;
@@ -1965,8 +2003,9 @@ impl Render for ResultGridView {
             let mut left_meta = div()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(SPACE_MD))
                 .min_w_0()
+                .overflow_hidden()
                 .text_size(px(FONT_XS))
                 .text_color(ThemeTokens::color(tokens.text_secondary))
                 .child(range_text);
@@ -1974,7 +2013,7 @@ impl Render for ResultGridView {
                 left_meta = left_meta.child(pill_badge(
                     "本地筛选/排序",
                     tokens.warning,
-                    tokens.surface_raised,
+                    tokens.surface_inset,
                 ));
             }
             // Live selected cell / column quick numeric stats in footer
@@ -2012,12 +2051,10 @@ impl Render for ResultGridView {
                 };
                 left_meta = left_meta.child(
                     div()
-                        .px(px(5.0))
+                        .px(px(SPACE_SM))
                         .py(px(1.0))
                         .rounded(ThemeTokens::radius_xs())
-                        .bg(ThemeTokens::color(tokens.surface))
-                        .border_1()
-                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                        .bg(ThemeTokens::color(tokens.surface_inset))
                         .truncate()
                         .text_color(ThemeTokens::color(tokens.text_muted))
                         .child(stat_text),
@@ -2027,7 +2064,7 @@ impl Render for ResultGridView {
             let right_pager = div()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(SPACE_SM))
                 .flex_shrink_0()
                 .child(
                     Button::new("res-page-prev")
@@ -2083,17 +2120,20 @@ impl Render for ResultGridView {
                 .unwrap_or_else(|| format!("列 {}", data_col + 1));
             div()
                 .w_full()
-                .px(px(8.0))
-                .py(px(5.0))
-                .bg(ThemeTokens::color(tokens.surface_raised))
+                .flex_shrink_0()
+                .px(px(SPACE_LG))
+                .py(px(SPACE_SM))
+                .bg(ThemeTokens::color(tokens.surface_subtle))
                 .border_b_1()
-                .border_color(ThemeTokens::color(tokens.primary))
+                .border_color(ThemeTokens::color(tokens.border))
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(SPACE_SM))
                 .child(
                     div()
-                        .text_size(px(FONT_XS))
+                        .flex_shrink_0()
+                        .text_size(px(FONT_SM))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(tokens.primary))
                         .child(format!("编辑 第 {} 行 · {col_label}:", raw_row + 1)),
                 )
@@ -2150,7 +2190,7 @@ impl Render for ResultGridView {
         // Error overlay banner above stale results
         let error_strip = self.stale_error.clone().map(|err_msg| {
             let retry_cb = self.on_retry.clone();
-            div().p(px(6.0)).child(ErrorBanner::render(
+            div().p(px(SPACE_SM)).child(ErrorBanner::render(
                 "res-stale-retry",
                 err_msg,
                 retry_cb.map(|cb| {
@@ -2175,25 +2215,23 @@ impl Render for ResultGridView {
                     .overflow_y_scrollbar()
                     .child(
                         div()
-                            .p(px(8.0))
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
                             .children(self.script_log.iter().map(|s| {
                                 let ok = s.error.is_none();
                                 div()
-                                    .p(px(8.0))
-                                    .rounded(ThemeTokens::radius_sm())
-                                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                                    .border_1()
-                                    .border_color(ThemeTokens::color(if ok {
-                                        tokens.border_subtle
+                                    .px(px(SPACE_LG))
+                                    .py(px(SPACE_MD))
+                                    .bg(if ok {
+                                        ThemeTokens::transparent()
                                     } else {
-                                        tokens.danger
-                                    }))
+                                        ThemeTokens::color_alpha(tokens.danger, 0.06)
+                                    })
+                                    .border_b_1()
+                                    .border_color(ThemeTokens::color(tokens.border_subtle))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(3.0))
+                                    .gap(px(SPACE_XS))
                                     .child(
                                         div()
                                             .flex()
@@ -2218,13 +2256,14 @@ impl Render for ResultGridView {
                                     )
                                     .child(
                                         div()
+                                            .font_family(mono_font.clone())
                                             .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(tokens.text))
                                             .child(s.sql.clone()),
                                     )
                                     .children(s.error.clone().map(|e| {
                                         div()
-                                            .text_size(px(FONT_XS))
+                                            .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(tokens.danger))
                                             .child(e)
                                     }))
@@ -2252,6 +2291,8 @@ impl Render for ResultGridView {
                                 .overflow_hidden()
                                 .child(
                                     DataTable::new(&self.table_state)
+                                        .xsmall()
+                                        .header_row_height(px(28.0))
                                         .stripe(true)
                                         .bordered(true)
                                         .scrollbar_visible(true, true),
@@ -2281,7 +2322,11 @@ impl Render for ResultGridView {
                                     let is_json = formatted_preview != raw_str;
                                     let copy_val = formatted_preview.clone();
 
-                                    let mut kv_rows = div().flex().flex_col();
+                                    let mut kv_rows = div()
+                                        .p(px(SPACE_XS))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(SPACE_2XS));
                                     for (c_ix, col) in res.columns.iter().enumerate() {
                                         let cv = del.effective_cell(raw_row, c_ix);
                                         let is_cur_col = c_ix == data_col;
@@ -2294,17 +2339,14 @@ impl Render for ResultGridView {
                                         kv_rows = kv_rows.child(
                                             div()
                                                 .id(("res-insp-kv", c_ix))
-                                                .px(px(10.0))
-                                                .py(px(5.0))
+                                                .px(px(SPACE_MD))
+                                                .py(px(SPACE_SM))
+                                                .rounded(ThemeTokens::radius_md())
                                                 .bg(if is_cur_col {
                                                     ThemeTokens::color(tokens.surface_active)
                                                 } else {
-                                                    ThemeTokens::color_alpha(0x000000, 0.0)
+                                                    ThemeTokens::transparent()
                                                 })
-                                                .border_b_1()
-                                                .border_color(ThemeTokens::color(
-                                                    tokens.border_subtle,
-                                                ))
                                                 .hover(move |s| s.bg(hover_bg))
                                                 .cursor_pointer()
                                                 .on_mouse_down(
@@ -2319,23 +2361,25 @@ impl Render for ResultGridView {
                                                 )
                                                 .flex()
                                                 .flex_col()
-                                                .gap(px(2.0))
+                                                .gap(px(SPACE_2XS))
                                                 .child(
                                                     div()
                                                         .flex()
                                                         .items_center()
                                                         .justify_between()
-                                                        .gap(px(6.0))
+                                                        .gap(px(SPACE_SM))
                                                         .child(
                                                             div()
                                                                 .truncate()
                                                                 .text_size(px(FONT_XS))
-                                                                .font_weight(
-                                                                    gpui_kit::FontWeight::MEDIUM,
-                                                                )
+                                                                .font_weight(if is_cur_col {
+                                                                    gpui_kit::FontWeight::SEMIBOLD
+                                                                } else {
+                                                                    gpui_kit::FontWeight::MEDIUM
+                                                                })
                                                                 .text_color(ThemeTokens::color(
                                                                     if is_cur_col {
-                                                                        tokens.primary
+                                                                        tokens.text
                                                                     } else {
                                                                         tokens.text_secondary
                                                                     },
@@ -2353,6 +2397,7 @@ impl Render for ResultGridView {
                                                         .child(null_pill(false, &tokens))
                                                 } else {
                                                     div()
+                                                        .font_family(mono_font.clone())
                                                         .text_size(px(FONT_SM))
                                                         .text_color(ThemeTokens::color(tokens.text))
                                                         .truncate()
@@ -2369,23 +2414,23 @@ impl Render for ResultGridView {
                                         .child(
                                             div()
                                                 .flex_shrink_0()
-                                                .p(px(10.0))
+                                                .p(px(SPACE_LG))
                                                 .border_b_1()
                                                 .border_color(ThemeTokens::color(tokens.border))
                                                 .flex()
                                                 .flex_col()
-                                                .gap(px(6.0))
+                                                .gap(px(SPACE_SM))
                                                 .child(
                                                     div()
                                                         .flex()
                                                         .items_center()
                                                         .justify_between()
-                                                        .gap(px(6.0))
+                                                        .gap(px(SPACE_SM))
                                                         .child(
                                                             div()
                                                                 .flex()
                                                                 .items_center()
-                                                                .gap(px(5.0))
+                                                                .gap(px(SPACE_XS))
                                                                 .min_w_0()
                                                                 .child(
                                                                     div()
@@ -2420,7 +2465,7 @@ impl Render for ResultGridView {
                                                             div()
                                                                 .flex()
                                                                 .items_center()
-                                                                .gap(px(2.0))
+                                                                .gap(px(SPACE_2XS))
                                                                 .flex_shrink_0()
                                                                 .child(
                                                                     Button::new("res-insp-copy")
@@ -2464,19 +2509,16 @@ impl Render for ResultGridView {
                                                     div()
                                                         .id("res-insp-preview-box")
                                                         .max_h(px(120.0))
-                                                        .p(px(8.0))
-                                                        .rounded(ThemeTokens::radius_sm())
+                                                        .p(px(SPACE_MD))
+                                                        .rounded(ThemeTokens::radius_md())
                                                         .bg(ThemeTokens::color(
                                                             tokens.surface_inset,
-                                                        ))
-                                                        .border_1()
-                                                        .border_color(ThemeTokens::color(
-                                                            tokens.border_subtle,
                                                         ))
                                                         .overflow_y_scrollbar()
                                                         .child(
                                                             div()
-                                                                .text_size(px(FONT_XS))
+                                                                .font_family(mono_font.clone())
+                                                                .text_size(px(FONT_SM))
                                                                 .text_color(ThemeTokens::color(
                                                                     if sel_val.is_null() {
                                                                         tokens.text_muted
@@ -2492,8 +2534,8 @@ impl Render for ResultGridView {
                                             div()
                                                 .h(px(24.0))
                                                 .flex_shrink_0()
-                                                .px(px(10.0))
-                                                .bg(ThemeTokens::color(tokens.surface_subtle))
+                                                .px(px(SPACE_LG))
+                                                .bg(ThemeTokens::color(tokens.surface))
                                                 .border_b_1()
                                                 .border_color(ThemeTokens::color(
                                                     tokens.border_subtle,
@@ -2533,15 +2575,15 @@ impl Render for ResultGridView {
                                     .w(px(self.inspector_width))
                                     .h_full()
                                     .flex_shrink_0()
-                                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                                    .bg(ThemeTokens::color(tokens.surface))
                                     .flex()
                                     .flex_col()
                                     .overflow_hidden()
                                     .child(
                                         div()
-                                            .h(px(26.0))
+                                            .h(px(28.0))
                                             .flex_shrink_0()
-                                            .px(px(10.0))
+                                            .px(px(SPACE_LG))
                                             .border_b_1()
                                             .border_color(ThemeTokens::color(tokens.border_subtle))
                                             .flex()
@@ -2549,8 +2591,8 @@ impl Render for ResultGridView {
                                             .justify_between()
                                             .child(
                                                 div()
-                                                    .text_size(px(FONT_XS))
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_size(px(FONT_SM))
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                     .text_color(ThemeTokens::color(
                                                         tokens.text_secondary,
                                                     ))
@@ -2641,14 +2683,14 @@ impl Render for ResultGridView {
                     let live_changed = live != orig;
                     div()
                         .w_full()
-                        .px(px(10.0))
-                        .py(px(6.0))
+                        .px(px(SPACE_LG))
+                        .py(px(SPACE_SM))
                         .border_b_1()
                         .border_color(ThemeTokens::color(tokens.border_subtle))
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
-                        .text_size(px(FONT_XS))
+                        .gap(px(SPACE_MD))
+                        .text_size(px(FONT_SM))
                         .child(
                             div()
                                 .w(px(120.0))
@@ -2663,6 +2705,7 @@ impl Render for ResultGridView {
                                 .flex_1()
                                 .min_w_0()
                                 .overflow_hidden()
+                                .font_family(mono_font.clone())
                                 .text_color(ThemeTokens::color(tokens.text_secondary))
                                 .truncate()
                                 .child(orig),
@@ -2672,13 +2715,14 @@ impl Render for ResultGridView {
                                 .flex_1()
                                 .min_w_0()
                                 .overflow_hidden()
-                                .px(px(4.0))
-                                .rounded(px(3.0))
+                                .px(px(SPACE_XS))
+                                .rounded(ThemeTokens::radius_xs())
                                 .bg(if mine_changed {
                                     ThemeTokens::color_alpha(tokens.warning, 0.14)
                                 } else {
-                                    ThemeTokens::color(tokens.surface)
+                                    ThemeTokens::transparent()
                                 })
+                                .font_family(mono_font.clone())
                                 .text_color(ThemeTokens::color(tokens.text))
                                 .truncate()
                                 .child(mine),
@@ -2688,13 +2732,14 @@ impl Render for ResultGridView {
                                 .flex_1()
                                 .min_w_0()
                                 .overflow_hidden()
-                                .px(px(4.0))
-                                .rounded(px(3.0))
+                                .px(px(SPACE_XS))
+                                .rounded(ThemeTokens::radius_xs())
                                 .bg(if live_changed {
                                     ThemeTokens::color_alpha(tokens.danger, 0.14)
                                 } else {
-                                    ThemeTokens::color(tokens.surface)
+                                    ThemeTokens::transparent()
                                 })
+                                .font_family(mono_font.clone())
                                 .text_color(ThemeTokens::color(if live_changed {
                                     tokens.danger
                                 } else {
@@ -2726,7 +2771,7 @@ impl Render for ResultGridView {
                             cx.notify();
                         }
                     }))
-                    .bg(ThemeTokens::color_alpha(0x000000, 0.50))
+                    .bg(tokens.overlay_scrim())
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2746,116 +2791,159 @@ impl Render for ResultGridView {
                             .rounded(ThemeTokens::radius_lg())
                             .bg(ThemeTokens::color(tokens.surface_raised))
                             .border_1()
-                            .border_color(ThemeTokens::color(tokens.danger))
-                            .shadow_lg()
-                            .p(px(18.0))
+                            .border_color(ThemeTokens::color_alpha(tokens.danger, 0.55))
+                            .shadow(tokens.popover_shadow())
+                            .overflow_hidden()
                             .flex()
                             .flex_col()
-                            .gap(px(12.0))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(
                                 div()
+                                    .w_full()
+                                    .h(px(3.0))
+                                    .flex_shrink_0()
+                                    .bg(ThemeTokens::color(tokens.danger)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .p(px(SPACE_XL))
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
+                                    .flex_col()
+                                    .gap(px(SPACE_LG))
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(8.0))
-                                            .child(
-                                                Icon::new(IconName::TriangleAlert)
-                                                    .size(px(16.0))
-                                                    .text_color(ThemeTokens::color(tokens.danger)),
-                                            )
+                                            .justify_between()
                                             .child(
                                                 div()
-                                                    .text_size(px(FONT_LG))
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .text_color(ThemeTokens::color(tokens.text))
-                                                    .child("行内编辑并发冲突"),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(SPACE_MD))
+                                                    .child(
+                                                        Icon::new(IconName::TriangleAlert)
+                                                            .size(px(ICON_MD))
+                                                            .text_color(ThemeTokens::color(
+                                                                tokens.danger,
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(FONT_LG))
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::SEMIBOLD,
+                                                            )
+                                                            .text_color(ThemeTokens::color(
+                                                                tokens.text,
+                                                            ))
+                                                            .child("行内编辑并发冲突"),
+                                                    ),
+                                            )
+                                            .child(
+                                                Button::new("res-conflict-close-x")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(ComponentIconName::Close)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.conflict_modal = None;
+                                                        this.conflict_focused = false;
+                                                        cx.notify();
+                                                    })),
                                             ),
                                     )
                                     .child(
-                                        Button::new("res-conflict-close-x")
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(ComponentIconName::Close)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.conflict_modal = None;
-                                                this.conflict_focused = false;
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.danger))
-                                    .child(conflict_clone.message),
-                            )
-                            .child(
-                                div()
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                                    .rounded(ThemeTokens::radius_sm())
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .text_size(px(FONT_XS))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(div().w(px(120.0)).flex_shrink_0().child("列"))
-                                    .child(div().flex_1().min_w_0().overflow_hidden().child("原始值"))
-                                    .child(div().flex_1().min_w_0().overflow_hidden().child("我的修改"))
-                                    .child(div().flex_1().min_w_0().overflow_hidden().child("线上最新")),
-                            )
-                            .child(
-                                div()
-                                    .id("res-conflict-rows")
-                                    .flex_1()
-                                    .min_h_0()
-                                    .max_h(px(300.0))
-                                    .overflow_y_scrollbar()
-                                    .child(div().flex().flex_col().children(rows)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_end()
-                                    .gap(px(8.0))
-                                    .child(
-                                        Button::new("res-conflict-dismiss")
-                                            .ghost()
-                                            .small()
-                                            .label("稍后处理")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.conflict_modal = None;
-                                                this.conflict_focused = false;
-                                                cx.notify();
-                                            })),
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .text_color(ThemeTokens::color(tokens.danger))
+                                            .child(conflict_clone.message),
                                     )
                                     .child(
-                                        Button::new("res-conflict-refresh")
-                                            .primary()
-                                            .small()
-                                            .icon(IconName::RefreshCw)
-                                            .label("放弃修改并刷新最新行")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.conflict_modal = None;
-                                                this.conflict_focused = false;
-                                                this.editing_cell = None;
-                                                this.table_state.update(cx, |st, cx| {
-                                                    st.delegate_mut().pending_edits.clear();
-                                                    st.refresh(cx);
-                                                });
-                                                if let Some(ref cb) = retry_cb {
-                                                    cb(window, cx);
-                                                }
-                                                cx.notify();
-                                            })),
+                                        div()
+                                            .px(px(SPACE_LG))
+                                            .py(px(SPACE_SM))
+                                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                                            .rounded(ThemeTokens::radius_md())
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_MD))
+                                            .text_size(px(FONT_SM))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child(div().w(px(120.0)).flex_shrink_0().child("列"))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .child("原始值"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .child("我的修改"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .child("线上最新"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("res-conflict-rows")
+                                            .flex_1()
+                                            .min_h_0()
+                                            .max_h(px(300.0))
+                                            .overflow_y_scrollbar()
+                                            .child(div().flex().flex_col().children(rows)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .gap(px(SPACE_MD))
+                                            .child(
+                                                Button::new("res-conflict-dismiss")
+                                                    .ghost()
+                                                    .small()
+                                                    .label("稍后处理")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.conflict_modal = None;
+                                                        this.conflict_focused = false;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("res-conflict-refresh")
+                                                    .primary()
+                                                    .small()
+                                                    .icon(IconName::RefreshCw)
+                                                    .label("放弃修改并刷新最新行")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.conflict_modal = None;
+                                                            this.conflict_focused = false;
+                                                            this.editing_cell = None;
+                                                            this.table_state.update(cx, |st, cx| {
+                                                                st.delegate_mut()
+                                                                    .pending_edits
+                                                                    .clear();
+                                                                st.refresh(cx);
+                                                            });
+                                                            if let Some(ref cb) = retry_cb {
+                                                                cb(window, cx);
+                                                            }
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            ),
                                     ),
                             ),
                     ),
@@ -2884,19 +2972,19 @@ impl Render for ResultGridView {
             let mut row = div()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(10.0))
-                .py(px(6.0))
-                .bg(ThemeTokens::color(tokens.surface_subtle))
+                .px(px(SPACE_LG))
+                .py(px(SPACE_SM))
+                .bg(ThemeTokens::color(tokens.surface))
                 .border_b_1()
                 .border_color(ThemeTokens::color(tokens.border))
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(SPACE_SM))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(SPACE_SM))
                         .flex_wrap()
                         .child(
                             Button::new("res-cf-logic")
@@ -3003,7 +3091,7 @@ impl Render for ResultGridView {
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap(px(SPACE_XS))
                         .children(col_filters.iter().enumerate().map(|(ix, rule)| {
                             let summary = match &rule.value {
                                 Some(v) => format!(
@@ -3019,15 +3107,13 @@ impl Render for ResultGridView {
                                 ),
                             };
                             div()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(ThemeTokens::radius_xs())
-                                .bg(ThemeTokens::color(tokens.primary_soft))
-                                .border_1()
-                                .border_color(ThemeTokens::color_alpha(tokens.primary, 0.35))
+                                .px(px(SPACE_SM))
+                                .py(px(SPACE_2XS))
+                                .rounded(ThemeTokens::radius_sm())
+                                .bg(ThemeTokens::color(tokens.surface_inset))
                                 .flex()
                                 .items_center()
-                                .gap(px(4.0))
+                                .gap(px(SPACE_XS))
                                 .child(
                                     div()
                                         .text_size(px(FONT_XS))
@@ -3074,7 +3160,7 @@ impl Render for ResultGridView {
                         cx.notify();
                     }
                 }))
-                .bg(ThemeTokens::color_alpha(0x000000, 0.45))
+                .bg(tokens.overlay_scrim())
                 .flex()
                 .items_center()
                 .justify_center()
@@ -3094,14 +3180,14 @@ impl Render for ResultGridView {
                         .bg(ThemeTokens::color(tokens.surface_raised))
                         .border_1()
                         .border_color(ThemeTokens::color(tokens.border))
-                        .shadow_lg()
+                        .shadow(tokens.popover_shadow())
                         .flex()
                         .flex_col()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
-                                .px(px(14.0))
-                                .py(px(10.0))
+                                .px(px(SPACE_XL))
+                                .py(px(SPACE_LG))
                                 .border_b_1()
                                 .border_color(ThemeTokens::color(tokens.border_subtle))
                                 .flex()
@@ -3111,10 +3197,10 @@ impl Render for ResultGridView {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(8.0))
+                                        .gap(px(SPACE_MD))
                                         .child(
                                             Icon::new(IconName::Braces)
-                                                .size(px(15.0))
+                                                .size(px(ICON_MD))
                                                 .text_color(ThemeTokens::color(tokens.primary)),
                                         )
                                         .child(
@@ -3131,7 +3217,7 @@ impl Render for ResultGridView {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .gap(px(SPACE_SM))
                                         .child(
                                             Button::new("res-cv-fmt-json")
                                                 .ghost()
@@ -3180,10 +3266,10 @@ impl Render for ResultGridView {
                         )
                         .children(json_err.map(|e| {
                             div()
-                                .px(px(14.0))
-                                .py(px(5.0))
-                                .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
-                                .text_size(px(FONT_XS))
+                                .px(px(SPACE_XL))
+                                .py(px(SPACE_SM))
+                                .bg(ThemeTokens::color_alpha(tokens.danger, 0.08))
+                                .text_size(px(FONT_SM))
                                 .text_color(ThemeTokens::color(tokens.danger))
                                 .child(e)
                         }))
@@ -3191,19 +3277,33 @@ impl Render for ResultGridView {
                             div()
                                 .flex_1()
                                 .min_h_0()
-                                .p(px(10.0))
-                                .child(Editor::new(&editor).h_full().bordered(true).readonly(true)),
+                                .p(px(SPACE_LG))
+                                .child(
+                                    Editor::new(&editor)
+                                        .h_full()
+                                        .bordered(true)
+                                        .readonly(true)
+                                        .gutter_style(
+                                            GutterStyle::default()
+                                                .with_line_number_color(ThemeTokens::color(
+                                                    tokens.text_disabled,
+                                                ))
+                                                .with_active_line_number_color(ThemeTokens::color(
+                                                    tokens.text_secondary,
+                                                )),
+                                        ),
+                                ),
                         )
                         .child(
                             div()
-                                .px(px(14.0))
-                                .py(px(8.0))
+                                .px(px(SPACE_XL))
+                                .py(px(SPACE_MD))
                                 .border_t_1()
                                 .border_color(ThemeTokens::color(tokens.border_subtle))
                                 .flex()
                                 .items_center()
                                 .justify_end()
-                                .gap(px(8.0))
+                                .gap(px(SPACE_MD))
                                 .child(
                                     Button::new("res-cv-copy-raw")
                                         .ghost()

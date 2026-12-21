@@ -2,11 +2,14 @@ use gpui_kit::{
     Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _,
     Subscription, Window,
     assets::IconName,
-    component::{Icon, scroll::ScrollableElement as _},
+    component::{ActiveTheme as _, Icon, scroll::ScrollableElement as _},
     div, px,
 };
 use zql_engine::ExplainResponse;
-use zql_ui_shell::{AppState, FONT_SM, FONT_XS, PanelEmpty, ThemeTokens};
+use zql_ui_shell::{
+    AppState, FONT_SM, ICON_SM, PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
+    ThemeTokens, null_pill,
+};
 
 /// Displays `ExplainResponse` insights (full table scan, high cost, missing index warnings)
 /// alongside the tabular execution plan output.
@@ -45,6 +48,8 @@ impl Render for ExplainInsightsView {
             .into_any_element();
         };
 
+        let mono_font = cx.theme().mono_font_family.clone();
+
         let insight_cards = resp.insights.iter().map(|ins| {
             let (color, icon) = match ins.severity.to_ascii_lowercase().as_str() {
                 "danger" | "error" => (tokens.danger, IconName::CircleAlert),
@@ -52,24 +57,25 @@ impl Render for ExplainInsightsView {
                 _ => (tokens.primary, IconName::Info),
             };
             div()
-                .p(px(8.0))
+                .p(px(SPACE_MD))
                 .rounded(ThemeTokens::radius_md())
-                .bg(ThemeTokens::color_alpha(color, 0.10))
-                .border_1()
-                .border_color(ThemeTokens::color_alpha(color, 0.35))
+                .bg(ThemeTokens::color_alpha(color, 0.08))
                 .flex()
                 .items_start()
-                .gap(px(8.0))
+                .gap(px(SPACE_MD))
                 .child(
                     Icon::new(icon)
-                        .size(px(14.0))
+                        .size(px(ICON_SM))
+                        .flex_shrink_0()
                         .text_color(ThemeTokens::color(color)),
                 )
                 .child(
                     div()
+                        .min_w_0()
+                        .flex_1()
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(px(SPACE_2XS))
                         .child(
                             div()
                                 .text_size(px(FONT_SM))
@@ -79,7 +85,7 @@ impl Render for ExplainInsightsView {
                         )
                         .child(
                             div()
-                                .text_size(px(FONT_XS))
+                                .text_size(px(FONT_SM))
                                 .text_color(ThemeTokens::color(tokens.text_secondary))
                                 .child(ins.detail.clone()),
                         ),
@@ -95,17 +101,18 @@ impl Render for ExplainInsightsView {
                 div()
                     .min_w(px(120.0))
                     .flex_1()
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .text_size(px(FONT_XS))
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .px(px(SPACE_MD))
+                    .py(px(SPACE_SM))
+                    .text_size(px(FONT_SM))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .truncate()
                     .child(c.label.clone())
             }));
 
         let data_rows = resp.result.rows.iter().enumerate().map(|(rix, row)| {
             let bg = if rix % 2 == 1 {
-                ThemeTokens::color(tokens.surface_subtle)
+                ThemeTokens::color(tokens.table_stripe)
             } else {
                 ThemeTokens::color(tokens.surface)
             };
@@ -115,22 +122,29 @@ impl Render for ExplainInsightsView {
                 .border_b_1()
                 .border_color(ThemeTokens::color(tokens.border_subtle))
                 .children(row.iter().map(|cell| {
-                    div()
+                    let mut cell_el = div()
                         .min_w(px(120.0))
                         .flex_1()
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .text_size(px(FONT_SM))
-                        .text_color(ThemeTokens::color(if cell.is_null() {
-                            tokens.text_secondary
-                        } else {
-                            tokens.text
-                        }))
-                        .child(if cell.is_null() {
-                            "NULL".to_string()
-                        } else {
-                            cell.as_display_string()
-                        })
+                        .px(px(SPACE_MD))
+                        .py(px(SPACE_XS))
+                        .flex()
+                        .items_center()
+                        .overflow_hidden();
+                    if cell.is_null() {
+                        cell_el = cell_el.child(null_pill(false, &tokens));
+                    } else {
+                        cell_el = cell_el.child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .font_family(mono_font.clone())
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(tokens.text))
+                                .child(cell.as_display_string()),
+                        );
+                    }
+                    cell_el
                 }))
         });
 
@@ -141,22 +155,22 @@ impl Render for ExplainInsightsView {
             .overflow_y_scrollbar()
             .child(
                 div()
-                    .p(px(10.0))
+                    .p(px(SPACE_LG))
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(SPACE_LG))
                     .children((!resp.insights.is_empty()).then(|| {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_SM))
                             .children(insight_cards)
                     }))
                     .child(
                         div()
-                            .rounded(ThemeTokens::radius_md())
+                            .rounded(ThemeTokens::radius_lg())
                             .border_1()
-                            .border_color(ThemeTokens::color(tokens.border))
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
                             .overflow_hidden()
                             .child(header_row)
                             .children(data_rows),

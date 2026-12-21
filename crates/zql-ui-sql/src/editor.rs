@@ -7,7 +7,7 @@ use gpui_kit::{
     component::{
         Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::{Editor, EditorState, InputEvent},
+        input::{Editor, EditorState, GutterStyle, InputEvent},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     },
     div, px,
@@ -26,8 +26,9 @@ use zql_core::{
 use zql_dialects::{SqlFormatter, SqlSplitter};
 use zql_engine::{EngineHub, TableRelationsView};
 use zql_ui_shell::{
-    AppState, BREADCRUMB_HEIGHT, CatalogObjectItem, DocumentTab, DocumentTabId, EditorCursorStatus,
-    FONT_SM, FONT_XS, SchemaCatalog, ThemeTokens, WorkbenchEvent,
+    AppState, BREADCRUMB_HEIGHT, CONTROL_SM, CatalogObjectItem, DocumentTab, DocumentTabId,
+    EditorCursorStatus, FONT_MD, FONT_SM, FONT_XS, ICON_XS, ROW_MENU, SPACE_2XS, SPACE_LG,
+    SPACE_MD, SPACE_SM, SPACE_XS, SchemaCatalog, ThemeTokens, WorkbenchEvent,
     shortcuts::{GoToDefinition, TriggerCompletion},
 };
 
@@ -1408,7 +1409,7 @@ impl Render for SqlEditorView {
             .unwrap_or_else(|| "default".to_string());
         let sql_snapshot = self.editor_state.read(cx).value().to_string();
 
-        // Crisp 26px Winc-style interactive breadcrumb & context bar above the borderless editor
+        // Crisp Winc-style interactive breadcrumb & context bar seamlessly merged into the panel surface
         let schema_crumb_el: gpui_kit::AnyElement = if !schemas.is_empty()
             && let Some(tid) = active_tab_id
         {
@@ -1417,14 +1418,14 @@ impl Render for SqlEditorView {
             Button::new("sql-ed-crumb-schema")
                 .ghost()
                 .xsmall()
-                .h(px(20.0))
+                .h(px(CONTROL_SM))
                 .dropdown_caret(true)
                 .tooltip("切换本标签页执行 Schema")
                 .child(
                     div()
                         .max_w(px(120.0))
                         .truncate()
-                        .text_size(px(FONT_XS))
+                        .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(schema_crumb),
                 )
@@ -1451,6 +1452,7 @@ impl Render for SqlEditorView {
             div()
                 .truncate()
                 .max_w(px(120.0))
+                .text_size(px(FONT_SM))
                 .text_color(ThemeTokens::color(tokens.text_secondary))
                 .child(schema_crumb)
                 .into_any_element()
@@ -1459,10 +1461,10 @@ impl Render for SqlEditorView {
         let mut crumb_left = div()
             .flex()
             .items_center()
-            .gap(px(5.0))
+            .gap(px(SPACE_XS))
             .min_w_0()
             .overflow_hidden()
-            .text_size(px(FONT_XS))
+            .text_size(px(FONT_SM))
             .child(
                 div()
                     .truncate()
@@ -1472,41 +1474,39 @@ impl Render for SqlEditorView {
             )
             .child(
                 div()
-                    .text_color(ThemeTokens::color(tokens.text_muted))
+                    .text_color(ThemeTokens::color(tokens.text_disabled))
                     .child("›"),
             )
             .child(schema_crumb_el);
         if !db_label.is_empty() {
             crumb_left = crumb_left.child(
                 div()
-                    .ml(px(4.0))
-                    .px(px(4.5))
-                    .py(px(0.5))
+                    .ml(px(SPACE_XS))
+                    .px(px(SPACE_SM))
+                    .py(px(1.0))
                     .rounded(ThemeTokens::radius_xs())
-                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                    .border_1()
-                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .bg(ThemeTokens::color(tokens.surface_inset))
+                    .text_size(px(FONT_XS))
                     .text_color(ThemeTokens::color(tokens.text_muted))
+                    .flex_shrink_0()
                     .child(db_label),
             );
         }
 
-        let mut crumb_right = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+        let mut crumb_right = div().flex().items_center().gap(px(SPACE_SM)).flex_shrink_0();
         if let Some(first) = self.diagnostics.first() {
             let line_num = byte_offset_to_lsp_position(&sql_snapshot, first.start).line + 1;
             let hover_bg = ThemeTokens::color(tokens.surface_hover);
             crumb_right = crumb_right.child(
                 div()
                     .id("sql-ed-diag-jump")
-                    .px(px(6.0))
-                    .py(px(1.5))
-                    .rounded(ThemeTokens::radius_xs())
-                    .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
-                    .border_1()
-                    .border_color(ThemeTokens::color_alpha(tokens.warning, 0.35))
+                    .px(px(SPACE_SM))
+                    .py(px(SPACE_2XS))
+                    .rounded(ThemeTokens::radius_sm())
+                    .bg(ThemeTokens::color_alpha(tokens.warning, 0.12))
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(SPACE_XS))
                     .text_size(px(FONT_XS))
                     .text_color(ThemeTokens::color(tokens.warning))
                     .cursor_pointer()
@@ -1519,7 +1519,7 @@ impl Render for SqlEditorView {
                     )
                     .child(
                         Icon::new(IconName::TriangleAlert)
-                            .size(px(11.5))
+                            .size(px(ICON_XS))
                             .text_color(ThemeTokens::color(tokens.warning)),
                     )
                     .child(format!(
@@ -1533,10 +1533,10 @@ impl Render for SqlEditorView {
         if let Some(ref delim) = self.delimiter {
             crumb_right = crumb_right.child(
                 div()
-                    .px(px(4.5))
-                    .py(px(0.5))
+                    .px(px(SPACE_SM))
+                    .py(px(1.0))
                     .rounded(ThemeTokens::radius_xs())
-                    .bg(ThemeTokens::color(tokens.surface_active))
+                    .bg(ThemeTokens::color(tokens.surface_inset))
                     .text_size(px(FONT_XS))
                     .text_color(ThemeTokens::color(tokens.text_secondary))
                     .child(format!("分隔符 {delim}")),
@@ -1568,14 +1568,14 @@ impl Render for SqlEditorView {
             .w_full()
             .h(px(BREADCRUMB_HEIGHT))
             .flex_shrink_0()
-            .px(px(10.0))
+            .px(px(SPACE_LG))
             .bg(ThemeTokens::color(tokens.surface))
             .border_b_1()
             .border_color(ThemeTokens::color(tokens.border_subtle))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(SPACE_MD))
             .child(crumb_left)
             .child(crumb_right);
 
@@ -1592,22 +1592,22 @@ impl Render for SqlEditorView {
                 .id("sql-completion-popover")
                 .absolute()
                 .left(px(56.0))
-                .top(px(BREADCRUMB_HEIGHT + 12.0))
+                .top(px(BREADCRUMB_HEIGHT + SPACE_LG))
                 .w(px(380.0))
-                .max_h(px(244.0))
-                .rounded(ThemeTokens::radius_md())
+                .max_h(px(264.0))
+                .rounded(ThemeTokens::radius_lg())
                 .bg(ThemeTokens::color(tokens.surface_raised))
                 .border_1()
-                .border_color(ThemeTokens::color(tokens.border_strong))
-                .shadow_lg()
+                .border_color(ThemeTokens::color(tokens.border))
+                .shadow(tokens.popover_shadow())
                 .overflow_hidden()
                 .flex()
                 .flex_col()
                 .child(
                     div()
-                        .h(px(22.0))
+                        .h(px(24.0))
                         .flex_shrink_0()
-                        .px(px(8.0))
+                        .px(px(SPACE_LG))
                         .bg(ThemeTokens::color(tokens.surface_subtle))
                         .border_b_1()
                         .border_color(ThemeTokens::color(tokens.border_subtle))
@@ -1628,7 +1628,8 @@ impl Render for SqlEditorView {
                         .track_scroll(&self.completion_scroll_handle)
                         .flex()
                         .flex_col()
-                        .py(px(2.0))
+                        .p(px(SPACE_XS))
+                        .gap(px(SPACE_2XS))
                         .children(self.completions.iter().enumerate().map(|(ix, item)| {
                                     let comp_item = item.clone();
                                     let is_sel = ix == selected_ix;
@@ -1642,18 +1643,18 @@ impl Render for SqlEditorView {
                                     };
                                     let mut row = div()
                                         .id(SharedString::from(format!("sql-comp-{ix}")))
-                                        .relative()
-                                        .h(px(26.0))
-                                        .px(px(8.0))
+                                        .h(px(ROW_MENU))
+                                        .px(px(SPACE_MD))
+                                        .rounded(ThemeTokens::radius_md())
                                         .bg(if is_sel {
                                             ThemeTokens::color(tokens.surface_active)
                                         } else {
-                                            ThemeTokens::color_alpha(0x000000, 0.0)
+                                            ThemeTokens::transparent()
                                         })
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .gap(px(8.0))
+                                        .gap(px(SPACE_MD))
                                         .cursor_pointer()
                                         .hover(move |s| s.bg(hover_bg))
                                         .on_mouse_down(
@@ -1667,13 +1668,14 @@ impl Render for SqlEditorView {
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(6.0))
+                                                .gap(px(SPACE_SM))
                                                 .min_w_0()
                                                 .flex_1()
+                                                .overflow_hidden()
                                                 .child(
                                                     div()
                                                         .w(px(38.0))
-                                                        .py(px(0.5))
+                                                        .py(px(1.0))
                                                         .rounded(ThemeTokens::radius_xs())
                                                         .bg(ThemeTokens::color_alpha(
                                                             kind_color, 0.14,
@@ -1688,7 +1690,7 @@ impl Render for SqlEditorView {
                                                 .child(
                                                     div()
                                                         .truncate()
-                                                        .text_size(px(FONT_SM))
+                                                        .text_size(px(FONT_MD))
                                                         .font_weight(if is_sel {
                                                             gpui_kit::FontWeight::MEDIUM
                                                         } else {
@@ -1707,17 +1709,6 @@ impl Render for SqlEditorView {
                                                 .text_size(px(FONT_XS))
                                                 .text_color(ThemeTokens::color(tokens.text_muted))
                                                 .child(detail.clone()),
-                                        );
-                                    }
-                                    if is_sel {
-                                        row = row.child(
-                                            div()
-                                                .absolute()
-                                                .left_0()
-                                                .top(px(2.0))
-                                                .bottom(px(2.0))
-                                                .w(px(2.0))
-                                                .bg(ThemeTokens::color(tokens.primary)),
                                         );
                                     }
                                     row
@@ -1792,7 +1783,20 @@ impl Render for SqlEditorView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(Editor::new(&self.editor_state).h_full().bordered(false)),
+                    .child(
+                        Editor::new(&self.editor_state)
+                            .h_full()
+                            .bordered(false)
+                            .gutter_style(
+                                GutterStyle::default()
+                                    .with_line_number_color(ThemeTokens::color(
+                                        tokens.text_disabled,
+                                    ))
+                                    .with_active_line_number_color(ThemeTokens::color(
+                                        tokens.text_secondary,
+                                    )),
+                            ),
+                    ),
             )
             .children(completion_popover)
     }
