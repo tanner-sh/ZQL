@@ -15,8 +15,9 @@ use gpui_kit::{
 use zql_core::ManagementSection;
 
 /// Slim `36px` Winc-inspired vertical activity rail anchored to the far-left edge.
-/// Every button exposes a native tooltip (with shortcut hint), active left accent bar,
-/// and live micro-badges for errors / background operations.
+/// Kept intentionally minimal: core workbench toggles at top (Explorer / Quick Connections /
+/// New SQL / Object Search) and a single Management Center gear (plus conditional live alerts)
+/// at bottom. All 16 management sections live inside the native Management workspace tab.
 pub struct ActivityRailView {
     app_state: Entity<AppState>,
     _subscriptions: Vec<Subscription>,
@@ -132,7 +133,6 @@ impl Render for ActivityRailView {
             explorer_collapsed,
             dock_mode,
             active_tab_id,
-            mgmt_section,
             active_conn_id,
             error_count,
             bg_task_count,
@@ -143,7 +143,6 @@ impl Render for ActivityRailView {
                 s.explorer_collapsed,
                 s.left_dock_mode,
                 s.active_tab_id.clone(),
-                s.management_section,
                 s.active_connection_id,
                 s.error_logs.len(),
                 s.active_operations.count(),
@@ -153,41 +152,6 @@ impl Render for ActivityRailView {
         let is_mgmt_tab = matches!(active_tab_id, Some(DocumentTabId::Management));
         let explorer_active = !explorer_collapsed && dock_mode == LeftDockMode::Explorer;
         let conns_dock_active = !explorer_collapsed && dock_mode == LeftDockMode::Connections;
-
-        let is_conn_mgmt = is_mgmt_tab && mgmt_section == ManagementSection::Connections;
-        let is_backup_mgmt = is_mgmt_tab && mgmt_section == ManagementSection::Backups;
-        let is_compare_mgmt = is_mgmt_tab
-            && matches!(
-                mgmt_section,
-                ManagementSection::SchemaDiff
-                    | ManagementSection::SchemaSnapshots
-                    | ManagementSection::DataDiff
-                    | ManagementSection::SchemaExport
-                    | ManagementSection::ScheduledExports
-                    | ManagementSection::DataTransfer
-                    | ManagementSection::DatabaseMigration
-            );
-        let is_monitor_mgmt = is_mgmt_tab
-            && matches!(
-                mgmt_section,
-                ManagementSection::Sessions
-                    | ManagementSection::ServerInfo
-                    | ManagementSection::Pool
-            );
-        let is_security_mgmt = is_mgmt_tab
-            && matches!(
-                mgmt_section,
-                ManagementSection::Mcp | ManagementSection::Audit
-            );
-
-        let rail_sep = || {
-            div()
-                .w(px(18.0))
-                .h(px(1.0))
-                .my(px(4.0))
-                .bg(ThemeTokens::color(tokens.border))
-                .flex_shrink_0()
-        };
 
         let top_group = div()
             .w_full()
@@ -258,82 +222,6 @@ impl Render for ActivityRailView {
                     this.app_state.update(cx, |s, cx| s.open_object_search(cx));
                 },
                 cx,
-            ))
-            .child(rail_sep())
-            .child(Self::rail_button(
-                "rail-mgmt-connections",
-                IconName::Plug,
-                "连接与驱动管理",
-                is_conn_mgmt,
-                None,
-                None,
-                &tokens,
-                |this, _, cx| {
-                    this.app_state.update(cx, |s, cx| {
-                        s.open_management(ManagementSection::Connections, cx);
-                    });
-                },
-                cx,
-            ))
-            .child(Self::rail_button(
-                "rail-mgmt-backups",
-                IconName::HardDrive,
-                "备份与恢复",
-                is_backup_mgmt,
-                None,
-                None,
-                &tokens,
-                |this, _, cx| {
-                    this.app_state.update(cx, |s, cx| {
-                        s.open_management(ManagementSection::Backups, cx);
-                    });
-                },
-                cx,
-            ))
-            .child(Self::rail_button(
-                "rail-mgmt-compare",
-                IconName::ArrowRightLeft,
-                "对比、导出与异构迁移",
-                is_compare_mgmt,
-                None,
-                None,
-                &tokens,
-                |this, _, cx| {
-                    this.app_state.update(cx, |s, cx| {
-                        s.open_management(ManagementSection::SchemaDiff, cx);
-                    });
-                },
-                cx,
-            ))
-            .child(Self::rail_button(
-                "rail-mgmt-monitor",
-                IconName::Activity,
-                "活跃会话与连接池",
-                is_monitor_mgmt,
-                None,
-                None,
-                &tokens,
-                |this, _, cx| {
-                    this.app_state.update(cx, |s, cx| {
-                        s.open_management(ManagementSection::Sessions, cx);
-                    });
-                },
-                cx,
-            ))
-            .child(Self::rail_button(
-                "rail-mgmt-security",
-                IconName::ShieldCheck,
-                "MCP Server 与审计日志",
-                is_security_mgmt,
-                None,
-                None,
-                &tokens,
-                |this, _, cx| {
-                    this.app_state.update(cx, |s, cx| {
-                        s.open_management(ManagementSection::Mcp, cx);
-                    });
-                },
-                cx,
             ));
 
         let mut bottom_group = div()
@@ -382,42 +270,22 @@ impl Render for ActivityRailView {
             ));
         }
 
-        bottom_group = bottom_group
-            .child(Self::rail_button(
-                "rail-cmd-palette",
-                IconName::Terminal,
-                "命令面板与快捷键 (⌘K)",
-                false,
-                None,
-                None,
-                &tokens,
-                |this, _, cx| {
-                    this.app_state
-                        .update(cx, |s, cx| s.open_command_palette(cx));
-                },
-                cx,
-            ))
-            .child(Self::rail_button(
-                "rail-settings",
-                IconName::Settings,
-                "管理中心",
-                is_mgmt_tab
-                    && !is_conn_mgmt
-                    && !is_backup_mgmt
-                    && !is_compare_mgmt
-                    && !is_monitor_mgmt
-                    && !is_security_mgmt,
-                None,
-                None,
-                &tokens,
-                |this, _, cx| {
-                    this.app_state.update(cx, |s, cx| {
-                        let sec = s.management_section;
-                        s.open_management(sec, cx);
-                    });
-                },
-                cx,
-            ));
+        bottom_group = bottom_group.child(Self::rail_button(
+            "rail-settings",
+            IconName::Settings,
+            "管理中心",
+            is_mgmt_tab,
+            None,
+            None,
+            &tokens,
+            |this, _, cx| {
+                this.app_state.update(cx, |s, cx| {
+                    let sec = s.management_section;
+                    s.open_management(sec, cx);
+                });
+            },
+            cx,
+        ));
 
         div()
             .w(px(ACTIVITY_RAIL_WIDTH))

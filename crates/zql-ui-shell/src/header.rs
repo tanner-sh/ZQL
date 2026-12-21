@@ -1,14 +1,14 @@
 use crate::{
-    primitives::{db_type_badge, env_badge, hairline_v, kbd_chip, readonly_badge, status_dot},
+    primitives::{db_type_badge, env_badge, hairline_v, readonly_badge, status_dot},
     state::{AppState, DocumentTabId, WorkbenchEvent},
     theme::{FONT_SM, FONT_XS, HEADER_HEIGHT, ThemeTokens, WIDE_DOCK_BREAKPOINT},
 };
 use gpui_kit::{
-    Context, Entity, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, Window,
+    Context, Entity, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    Subscription, Window,
     assets::IconName,
     component::{
-        Disableable as _, Icon, Sizable as _, TitleBar,
+        Disableable as _, Sizable as _, TitleBar,
         button::{Button, ButtonVariants as _},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     },
@@ -95,7 +95,6 @@ impl Render for AppHeaderView {
         let show_secondary_labels = viewport_w >= 1340.0;
         let show_secondary_keycaps = viewport_w >= 1520.0;
         let show_db_type_tag = viewport_w >= 1660.0;
-        let show_cmd_label = viewport_w >= 1140.0;
 
         let (
             tokens,
@@ -684,7 +683,7 @@ impl Render for AppHeaderView {
             }
         }
 
-        // Right: Compact `⌘K` command trigger + Background Tasks + Errors + Theme toggle
+        // Right: Conditional Background Tasks + Errors + Theme toggle (minimal Winc chrome)
         let mut right_group = div()
             .flex()
             .items_center()
@@ -748,45 +747,6 @@ impl Render for AppHeaderView {
                     ),
             );
         }
-
-        // Minimal monochrome `⌘K` command trigger chip
-        let cmd_hover = ThemeTokens::color(tokens.surface_hover);
-        let mut cmd_chip = div()
-            .id("header-cmd-palette-trigger")
-            .h(px(24.0))
-            .px(px(7.0))
-            .rounded(ThemeTokens::radius_md())
-            .bg(ThemeTokens::color(tokens.surface_subtle))
-            .border_1()
-            .border_color(ThemeTokens::color(tokens.border))
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .cursor_pointer()
-            .hover(move |s| s.bg(cmd_hover))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.app_state
-                        .update(cx, |s, cx| s.open_command_palette(cx));
-                }),
-            )
-            .child(
-                Icon::new(IconName::Search)
-                    .size(px(12.0))
-                    .text_color(ThemeTokens::color(tokens.text_secondary)),
-            );
-        if show_cmd_label {
-            cmd_chip = cmd_chip.child(
-                div()
-                    .text_size(px(FONT_XS))
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child("命令"),
-            );
-        }
-        cmd_chip = cmd_chip.child(kbd_chip("⌘K", &tokens));
-        right_group = right_group.child(cmd_chip);
 
         if error_count > 0 {
             right_group = right_group.child(

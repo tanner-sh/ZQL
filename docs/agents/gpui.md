@@ -23,8 +23,8 @@
 
 | 改动对象 | 现有参照 | 可观察验收条件 |
 | --- | --- | --- |
-| 一体化顶栏与连接切换 | `crates/zql-ui-shell/src/header.rs` | `38px` `TitleBar`（macOS 红绿灯直嵌左侧，`PROD` 激活态顶部 `2px` 红线警示）；左侧为侧栏开关 + 按收藏/`PROD`/`TEST`/`DEV` 分组的路径式 `连接 / Schema` 选择器；中间 `HeaderDock` 分组收敛（`sql.run` 无缝拆分按钮）；右侧为 `⌘K` 触发芯片、后台任务、错误数与主题开关 |
-| 左侧图标轨与资源树 | `activity_rail.rs`、`explorer.rs` | `36px` `ActivityRailView` 全部图标具备原生 Tooltip 与错误/后台任务计数角标；对象树支持过滤高亮、悬停渐显行内操作及**表节点展开查看列/`PK`/`FK`/类型**（单击列直接插入 SQL） |
+| 一体化顶栏与连接切换 | `crates/zql-ui-shell/src/header.rs` | `38px` `TitleBar`（macOS 红绿灯直嵌左侧，`PROD` 激活态顶部 `2px` 红线警示）；左侧为侧栏开关 + 按收藏/`PROD`/`TEST`/`DEV` 分组的路径式 `连接 / Schema` 选择器；中间 `HeaderDock` 分组收敛（`sql.run` 无缝拆分按钮）；右侧仅保留按需后台任务/错误指示与主题开关（命令面板统一由 `⌘K` 唤起） |
+| 左侧图标轨与资源树 | `activity_rail.rs`、`explorer.rs` | `36px` `ActivityRailView` 保持极简：顶部仅留对象树/连接速切/新建 SQL/对象快跳 4 项，底部仅留管理中心齿轮与按需告警角标，全部具备原生 Tooltip；对象树支持过滤高亮、悬停渐显行内操作及**表节点展开查看列/`PK`/`FK`/类型**（单击列直接插入 SQL） |
 | 平切标签栏与可交互状态栏 | `tab_strip.rs`、`status_bar.rs` | `32px` 无缝平切标签（底部桥接覆盖 `1px` 缝隙、中键关闭、滚轮横滚、右键固定/复制/批量关闭、脏标 `●` 与 `×` 同槽切换）；`24px` 全宽交互状态栏（`PROD`/`TEST`/`DEV`+`RO` 块、手动事务下拉提交/回滚、实时 `行:列` 光标、方言、可点击 Schema 切换、后台进度、MCP 端口菜单） |
 | SQL 结果检视器与原生管理工作区 | `crates/zql-ui-sql/src/result_grid.rs`、`crates/zql-ui-mgmt/src/connections_panel.rs` | SQL 结果区支持 `null_pill` 与可拖拽折叠的右侧行/单元格垂直检视器；连接管理在视口 `>=1100px` 采用左列表 + 右编辑主从分栏（窄窗自动回退单栏）且消除双标题冗余 |
 
