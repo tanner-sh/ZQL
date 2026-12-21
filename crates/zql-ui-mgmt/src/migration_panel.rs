@@ -1,21 +1,29 @@
 use crate::runtime::{ensure_production_confirmation, run_on_tokio, update_weak};
 use crate::style::{
-    MGMT_CONTENT_MAX_W, centered_content, field_label, flat_row, group_header, inline_field,
-    list_row, neutral_pill, section_stack, soft_pill,
+    MGMT_CONTENT_MAX_W, action_bar, callout_box, centered_content, flat_row, form_cell, form_row,
+    form_section, group_header, labeled_field, list_row, neutral_pill, panel_toolbar,
+    section_stack, soft_pill,
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, Window,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window,
     assets::IconName,
     component::{
-        Sizable as _,
+        ActiveTheme as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
+        checkbox::Checkbox,
         input::{Editor, EditorState, Input, InputState},
+        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
         tab::{Tab, TabBar},
     },
     div, px,
 };
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use zql_core::{ConnectionProfile, Environment};
 use zql_ops::{
     AppServices, DirectMigrationRequest, ExportArtifactRequest, IdentifierCasePolicy,
     ImportArtifactRequest, MigrationAssessRequest, MigrationAssessment, MigrationConflictMode,
@@ -23,12 +31,10 @@ use zql_ops::{
 };
 use zql_store::{MigrationArtifactRecord, MigrationItemRecord, MigrationJobRecord};
 use zql_ui_shell::{
-    AppState, FONT_MD, FONT_SM, PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
-    ThemeTokens, inline_feedback_banner,
+    AppState, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_LG, ICON_XS, SPACE_2XL, SPACE_2XS,
+    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens, connection_avatar, env_badge,
+    inline_feedback_banner, readonly_badge, segmented_text_item, segmented_trough,
 };
-use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MigrationWizardMode {
@@ -63,6 +69,126 @@ pub fn parse_column_type_overrides(raw: &str) -> BTreeMap<String, String> {
     map
 }
 
+fn mig_empty_block(
+    icon: IconName,
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+    tokens: &ThemeTokens,
+) -> gpui_kit::Div {
+    div()
+        .w_full()
+        .py(px(SPACE_2XL))
+        .px(px(SPACE_LG))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(SPACE_XS))
+        .child(
+            Icon::new(icon)
+                .size(px(ICON_LG))
+                .text_color(ThemeTokens::color(tokens.text_disabled)),
+        )
+        .child(
+            div()
+                .text_size(px(FONT_LG))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(ThemeTokens::color(tokens.text))
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .text_size(px(FONT_SM))
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child(subtitle.into()),
+        )
+}
+
+fn mig_conn_dropdown(
+    id: &'static str,
+    selected_id: Option<i64>,
+    connections: &[ConnectionProfile],
+    tokens: &ThemeTokens,
+    entity: Entity<MigrationPanelView>,
+    is_source: bool,
+) -> gpui_kit::AnyElement {
+    let selected = selected_id.and_then(|cid| connections.iter().find(|c| c.id == cid));
+    let trigger = div()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .gap(px(SPACE_SM))
+        .child(connection_avatar(
+            selected.map(|c| c.db_type),
+            selected.map(|c| c.environment),
+            18.0,
+            tokens,
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(FONT_MD))
+                .text_color(ThemeTokens::color(if selected.is_some() {
+                    tokens.text
+                } else {
+                    tokens.text_muted
+                }))
+                .child(
+                    selected
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| "请选择数据库连接".to_string()),
+                ),
+        )
+        .when_some(selected, |d, c| {
+            d.child(env_badge(c.environment, tokens))
+                .when(c.readonly, |d2| d2.child(readonly_badge(tokens)))
+        });
+
+    let list = connections.to_vec();
+    Button::new(id)
+        .outline()
+        .w_full()
+        .dropdown_caret(true)
+        .child(trigger)
+        .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+            menu = menu.min_w(px(280.0)).max_h(px(320.0)).scrollable(true);
+            if list.is_empty() {
+                menu = menu.item(PopupMenuItem::new("暂无可用连接").disabled(true));
+            } else {
+                for c in &list {
+                    let cid = c.id;
+                    let checked = selected_id == Some(cid);
+                    let env_tag = match c.environment {
+                        Environment::Prod => " [PROD]",
+                        Environment::Test => " [TEST]",
+                        Environment::Dev => "",
+                    };
+                    let ro_tag = if c.readonly { " [只读]" } else { "" };
+                    let lbl = format!("{} · {}{}{}", c.name, c.db_type.label(), env_tag, ro_tag);
+                    let ent = entity.clone();
+                    menu = menu.item(PopupMenuItem::new(lbl).checked(checked).on_click(
+                        move |_, _, cx| {
+                            ent.update(cx, |this, cx| {
+                                if is_source {
+                                    this.source_conn_id = Some(cid);
+                                } else {
+                                    this.target_conn_id = Some(cid);
+                                }
+                                cx.notify();
+                            });
+                        },
+                    ));
+                }
+            }
+            menu
+        })
+        .into_any_element()
+}
+
 /// Full 11-dialect Heterogeneous Database Migration Panel:
 /// Direct Online / Export `.zqlpkg` / Import `.zqlpkg` wizard, Assessment & type mapping overrides,
 /// Execution monitor with checkpoint `retry_failed` & cancel, and `L1`/`L2`/`L3_FULL_HASH`
@@ -71,6 +197,7 @@ pub struct MigrationPanelView {
     services: Arc<AppServices>,
     app_state: Entity<AppState>,
     sub_tab: MigrationSubTab,
+    wizard_step: usize,
     mode: MigrationWizardMode,
 
     source_conn_id: Option<i64>,
@@ -115,15 +242,23 @@ impl MigrationPanelView {
             services,
             app_state,
             sub_tab: MigrationSubTab::Wizard,
+            wizard_step: 0,
             mode: MigrationWizardMode::DirectOnline,
             source_conn_id: active,
             target_conn_id: active,
             selected_artifact_id: None,
-            src_schema_input: cx.new(|cx| InputState::new(window, cx).placeholder("源 Schema（可选）")),
-            dst_schema_input: cx.new(|cx| InputState::new(window, cx).placeholder("目标 Schema（可选）")),
-            tables_input: cx.new(|cx| InputState::new(window, cx).placeholder("指定表名（逗号分隔，留空迁移全库表）")),
-            artifact_name_input: cx.new(|cx| InputState::new(window, cx).placeholder("迁移包名称（如 orders_v1.zqlpkg）")),
-            concurrency_input: cx.new(|cx| InputState::new(window, cx).placeholder("并发数 1-8").default_value("4")),
+            src_schema_input: cx
+                .new(|cx| InputState::new(window, cx).placeholder("留空使用默认 Schema")),
+            dst_schema_input: cx
+                .new(|cx| InputState::new(window, cx).placeholder("留空使用默认 Schema")),
+            tables_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("逗号分隔表名，留空迁移全部基础表")
+            }),
+            artifact_name_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("例如 orders_v1.zqlpkg（留空自动生成）")
+            }),
+            concurrency_input: cx
+                .new(|cx| InputState::new(window, cx).placeholder("1–8").default_value("4")),
             overrides_editor: cx.new(|cx| {
                 EditorState::new(window, cx)
                     .line_number(false)
@@ -158,6 +293,9 @@ impl MigrationPanelView {
             .migration
             .list_artifacts(50)
             .unwrap_or_default();
+        if self.selected_artifact_id.is_none() {
+            self.selected_artifact_id = self.artifacts.first().map(|a| a.id);
+        }
         if let Some(jid) = self.selected_job_id {
             self.selected_job_items = self
                 .services
@@ -205,6 +343,7 @@ impl MigrationPanelView {
     }
 
     fn run_assess(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.wizard_step = 2;
         let req = MigrationAssessRequest {
             source_connection_id: if self.mode == MigrationWizardMode::ImportArtifact {
                 None
@@ -243,7 +382,7 @@ impl MigrationPanelView {
                         this.status_msg = Some((
                             a.ready,
                             format!(
-                                "迁移评估完成：{} → {}（{} 张表，循环表 {}）",
+                                "迁移评估完成：{} → {}（{} 张表，循环依赖表 {}）",
                                 a.source_db_type.label(),
                                 a.target_db_type.label(),
                                 a.tables.len(),
@@ -315,8 +454,12 @@ impl MigrationPanelView {
             let res = run_on_tokio(async move {
                 match mode {
                     MigrationWizardMode::DirectOnline => {
-                        let s = src_cid.ok_or_else(|| zql_core::ZqlError::bad_request("请选择源连接"))?;
-                        let t = dst_cid.ok_or_else(|| zql_core::ZqlError::bad_request("请选择目标连接"))?;
+                        let s = src_cid.ok_or_else(|| {
+                            zql_core::ZqlError::bad_request("请选择源连接")
+                        })?;
+                        let t = dst_cid.ok_or_else(|| {
+                            zql_core::ZqlError::bad_request("请选择目标连接")
+                        })?;
                         services
                             .ops
                             .migration
@@ -333,7 +476,9 @@ impl MigrationPanelView {
                             .await
                     }
                     MigrationWizardMode::ExportArtifact => {
-                        let s = src_cid.ok_or_else(|| zql_core::ZqlError::bad_request("请选择源连接"))?;
+                        let s = src_cid.ok_or_else(|| {
+                            zql_core::ZqlError::bad_request("请选择源连接")
+                        })?;
                         services
                             .ops
                             .migration
@@ -350,8 +495,12 @@ impl MigrationPanelView {
                             .await
                     }
                     MigrationWizardMode::ImportArtifact => {
-                        let a = art_id.ok_or_else(|| zql_core::ZqlError::bad_request("请选择迁移包 (.zqlpkg)"))?;
-                        let t = dst_cid.ok_or_else(|| zql_core::ZqlError::bad_request("请选择目标连接"))?;
+                        let a = art_id.ok_or_else(|| {
+                            zql_core::ZqlError::bad_request("请选择迁移包 (.zqlpkg)")
+                        })?;
+                        let t = dst_cid.ok_or_else(|| {
+                            zql_core::ZqlError::bad_request("请选择目标连接")
+                        })?;
                         services
                             .ops
                             .migration
@@ -479,370 +628,722 @@ impl MigrationPanelView {
         .detach();
     }
 
+    fn render_step_bar(
+        &self,
+        dialect_count: usize,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let steps = [
+            "模式与连接",
+            "范围与策略",
+            "评估与启动",
+        ];
+        panel_toolbar()
+            .pb(px(SPACE_MD))
+            .border_b_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_SM))
+                    .min_w_0()
+                    .children(steps.into_iter().enumerate().map(|(i, title)| {
+                        let is_cur = self.wizard_step == i;
+                        let is_done = i < self.wizard_step;
+                        let badge_bg = if is_cur {
+                            ThemeTokens::color(tokens.primary_button_bg())
+                        } else if is_done {
+                            ThemeTokens::color_alpha(tokens.success, 0.16)
+                        } else {
+                            ThemeTokens::color(tokens.surface_inset)
+                        };
+                        let badge_fg = if is_cur {
+                            ThemeTokens::color(tokens.primary_foreground())
+                        } else if is_done {
+                            ThemeTokens::color(tokens.success)
+                        } else {
+                            ThemeTokens::color(tokens.text_secondary)
+                        };
+                        let hover_bg = ThemeTokens::color(tokens.surface_hover);
+
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_SM))
+                            .when(i > 0, |d| {
+                                d.child(
+                                    div()
+                                        .w(px(20.0))
+                                        .h(px(1.0))
+                                        .bg(ThemeTokens::color(tokens.border)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(("mig-wiz-step", i))
+                                    .px(px(SPACE_MD))
+                                    .py(px(SPACE_XS))
+                                    .rounded(ThemeTokens::radius_md())
+                                    .bg(if is_cur {
+                                        ThemeTokens::color(tokens.surface_active)
+                                    } else {
+                                        ThemeTokens::transparent()
+                                    })
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        if is_cur { s } else { s.bg(hover_bg) }
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.wizard_step = i;
+                                        cx.notify();
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_SM))
+                                    .child(
+                                        div()
+                                            .size(px(20.0))
+                                            .rounded(px(99.0))
+                                            .bg(badge_bg)
+                                            .text_color(badge_fg)
+                                            .text_size(px(FONT_XS))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .flex_shrink_0()
+                                            .child(if is_done {
+                                                Icon::new(IconName::Check)
+                                                    .size(px(ICON_XS))
+                                                    .into_any_element()
+                                            } else {
+                                                div().child((i + 1).to_string()).into_any_element()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_MD))
+                                            .font_weight(if is_cur {
+                                                gpui_kit::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui_kit::FontWeight::NORMAL
+                                            })
+                                            .text_color(ThemeTokens::color(if is_cur {
+                                                tokens.text
+                                            } else {
+                                                tokens.text_secondary
+                                            }))
+                                            .child(title),
+                                    ),
+                            )
+                    })),
+            )
+            .child(neutral_pill(
+                format!("支持 {dialect_count} 种数据库方言"),
+                tokens,
+            ))
+    }
+
+    fn render_wizard_step_0(
+        &self,
+        connections: &[ConnectionProfile],
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let entity = cx.entity().clone();
+        let selected_art = self
+            .selected_artifact_id
+            .and_then(|aid| self.artifacts.iter().find(|a| a.id == aid));
+        let art_label = selected_art
+            .map(|a| format!("#{} {} ({} 表 · {} 行)", a.id, a.name, a.table_count, a.total_rows))
+            .unwrap_or_else(|| "请选择 .zqlpkg 离线迁移包".to_string());
+        let arts_list = self.artifacts.clone();
+        let sel_art_id = self.selected_artifact_id;
+        let ent_art = entity.clone();
+
+        let source_cell = if self.mode == MigrationWizardMode::ImportArtifact {
+            form_cell().child(labeled_field(
+                "源 .zqlpkg 迁移包 *",
+                Button::new("mig-art-select")
+                    .outline()
+                    .w_full()
+                    .dropdown_caret(true)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(FONT_MD))
+                            .text_color(ThemeTokens::color(if selected_art.is_some() {
+                                tokens.text
+                            } else {
+                                tokens.text_muted
+                            }))
+                            .child(art_label),
+                    )
+                    .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                        menu = menu.min_w(px(280.0)).max_h(px(300.0)).scrollable(true);
+                        if arts_list.is_empty() {
+                            menu = menu.item(
+                                PopupMenuItem::new("暂无迁移包资产，请先执行导出").disabled(true),
+                            );
+                        } else {
+                            for a in &arts_list {
+                                let aid = a.id;
+                                let ent = ent_art.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(format!(
+                                        "#{} {} ({} 表)",
+                                        a.id, a.name, a.table_count
+                                    ))
+                                    .checked(sel_art_id == Some(aid))
+                                    .on_click(move |_, _, cx| {
+                                        ent.update(cx, |this, cx| {
+                                            this.selected_artifact_id = Some(aid);
+                                            cx.notify();
+                                        });
+                                    }),
+                                );
+                            }
+                        }
+                        menu
+                    })
+                    .into_any_element(),
+                Some("可在顶部「迁移包资产 .zqlpkg」标签页查看全部已生成归档".into()),
+                tokens,
+            ))
+        } else {
+            form_cell()
+                .gap(px(SPACE_LG))
+                .child(labeled_field(
+                    "源数据库连接 *",
+                    mig_conn_dropdown(
+                        "mig-src-conn",
+                        self.source_conn_id,
+                        connections,
+                        tokens,
+                        entity.clone(),
+                        true,
+                    ),
+                    None,
+                    tokens,
+                ))
+                .child(labeled_field(
+                    "源 Schema（可选）",
+                    Input::new(&self.src_schema_input).into_any_element(),
+                    None,
+                    tokens,
+                ))
+        };
+
+        let target_cell = if self.mode == MigrationWizardMode::ExportArtifact {
+            form_cell().child(labeled_field(
+                "导出迁移包文件名（可选）",
+                Input::new(&self.artifact_name_input).into_any_element(),
+                Some("留空将按源库名称与时间戳自动生成 .zqlpkg 文件".into()),
+                tokens,
+            ))
+        } else {
+            form_cell()
+                .gap(px(SPACE_LG))
+                .child(labeled_field(
+                    "目标数据库连接 *",
+                    mig_conn_dropdown(
+                        "mig-dst-conn",
+                        self.target_conn_id,
+                        connections,
+                        tokens,
+                        entity,
+                        false,
+                    ),
+                    None,
+                    tokens,
+                ))
+                .child(labeled_field(
+                    "目标 Schema（可选）",
+                    Input::new(&self.dst_schema_input).into_any_element(),
+                    None,
+                    tokens,
+                ))
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_LG))
+            .child(
+                form_section(
+                    "迁移执行模式",
+                    Some("选择在线跨库流式直迁，或通过含完整性清单的 .zqlpkg 迁移包离线传输".into()),
+                    tokens,
+                )
+                .child(
+                    segmented_trough(tokens).self_start().children(
+                        [
+                            (MigrationWizardMode::DirectOnline, "在线直迁 (Direct)"),
+                            (MigrationWizardMode::ExportArtifact, "导出迁移包 (.zqlpkg)"),
+                            (MigrationWizardMode::ImportArtifact, "导入迁移包 (.zqlpkg)"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (m, lbl))| {
+                            let active = self.mode == m;
+                            segmented_text_item(("mig-mode", i), lbl, active, false, tokens)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.mode = m;
+                                    this.assessment = None;
+                                    cx.notify();
+                                }))
+                        }),
+                    ),
+                ),
+            )
+            .child(
+                form_section(
+                    "源端与目标端",
+                    Some("左右两列分别配置数据来源与写入目标，目标为生产环境时将触发连接名确认".into()),
+                    tokens,
+                )
+                .child(form_row().child(source_cell).child(target_cell)),
+            )
+    }
+
+    fn render_wizard_step_1(
+        &self,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_LG))
+            .child(
+                form_section(
+                    "迁移对象范围与并发度",
+                    Some("不指定表名时将按外键拓扑依赖顺序迁移 Schema 下的全部基础表".into()),
+                    tokens,
+                )
+                .child(
+                    form_row()
+                        .child(labeled_field(
+                            "指定表名（逗号分隔，可选）",
+                            Input::new(&self.tables_input).into_any_element(),
+                            None,
+                            tokens,
+                        ))
+                        .child(labeled_field(
+                            "并行迁移工作线程 (1–8)",
+                            Input::new(&self.concurrency_input).into_any_element(),
+                            None,
+                            tokens,
+                        )),
+                ),
+            )
+            .child(
+                form_section(
+                    "冲突处理、标识符与校验策略",
+                    Some("控制目标同名表行为、跨方言大小写映射与迁移后数据一致性核验".into()),
+                    tokens,
+                )
+                .when(self.mode != MigrationWizardMode::ExportArtifact, |d| {
+                    d.child(labeled_field(
+                        "目标同名表冲突策略",
+                        segmented_trough(tokens)
+                            .w_full()
+                            .children(
+                                [
+                                    (MigrationConflictMode::Fail, "冲突失败", false),
+                                    (MigrationConflictMode::Skip, "跳过已存在", false),
+                                    (MigrationConflictMode::Truncate, "清空重写", true),
+                                    (MigrationConflictMode::Recreate, "删表重建", true),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, (cm, lbl, danger))| {
+                                    let active = self.conflict_mode == cm;
+                                    segmented_text_item(("mig-cm", i), lbl, active, danger, tokens)
+                                        .flex_1()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.conflict_mode = cm;
+                                            cx.notify();
+                                        }))
+                                }),
+                            )
+                            .into_any_element(),
+                        None,
+                        tokens,
+                    ))
+                })
+                .child(
+                    form_row()
+                        .child(labeled_field(
+                            "标识符大小写策略",
+                            segmented_trough(tokens)
+                                .w_full()
+                                .children(
+                                    [
+                                        (IdentifierCasePolicy::Preserve, "保留大小写"),
+                                        (IdentifierCasePolicy::Lower, "全小写"),
+                                        (IdentifierCasePolicy::Upper, "全大写"),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, (cp, lbl))| {
+                                        let active = self.case_policy == cp;
+                                        segmented_text_item(("mig-cp", i), lbl, active, false, tokens)
+                                            .flex_1()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.case_policy = cp;
+                                                cx.notify();
+                                            }))
+                                    }),
+                                )
+                                .into_any_element(),
+                            None,
+                            tokens,
+                        ))
+                        .child(labeled_field(
+                            "迁移后数据校验级别",
+                            segmented_trough(tokens)
+                                .w_full()
+                                .children(
+                                    [
+                                        (VerificationLevel::L1Count, "L1 行数"),
+                                        (VerificationLevel::L2Sampled, "L2 采样"),
+                                        (VerificationLevel::L3FullHash, "L3 全量哈希"),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, (vl, lbl))| {
+                                        let active = self.verify_level == vl;
+                                        segmented_text_item(("mig-vl", i), lbl, active, false, tokens)
+                                            .flex_1()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.verify_level = vl;
+                                                cx.notify();
+                                            }))
+                                    }),
+                                )
+                                .into_any_element(),
+                            None,
+                            tokens,
+                        )),
+                )
+                .child(
+                    Checkbox::new("mig-create-indexes")
+                        .checked(self.create_indexes)
+                        .label("数据写入完成后自动创建目标表二级索引")
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.create_indexes = *checked;
+                            cx.notify();
+                        })),
+                ),
+            )
+            .child(
+                form_section(
+                    "列类型映射覆盖（可选）",
+                    Some("每行一条：table.column=TARGET_TYPE（以 # 开头表示注释）".into()),
+                    tokens,
+                )
+                .child(
+                    div().h(px(88.0)).child(
+                        Editor::new(&self.overrides_editor)
+                            .h_full()
+                            .bordered(true),
+                    ),
+                ),
+            )
+    }
+
+    fn render_wizard_step_2(
+        &self,
+        connections: &[ConnectionProfile],
+        tokens: &ThemeTokens,
+        cx: &Context<Self>,
+    ) -> gpui_kit::Div {
+        let mono_font = cx.theme().mono_font_family.clone();
+        let src_summary = match self.mode {
+            MigrationWizardMode::ImportArtifact => self
+                .selected_artifact_id
+                .and_then(|aid| self.artifacts.iter().find(|a| a.id == aid))
+                .map(|a| format!("迁移包 #{} {}", a.id, a.name))
+                .unwrap_or_else(|| "未选择迁移包".into()),
+            _ => self
+                .source_conn_id
+                .and_then(|cid| connections.iter().find(|c| c.id == cid))
+                .map(|c| format!("{} ({})", c.name, c.db_type.label()))
+                .unwrap_or_else(|| "未选择源连接".into()),
+        };
+        let dst_summary = match self.mode {
+            MigrationWizardMode::ExportArtifact => {
+                Self::opt_input(&self.artifact_name_input, cx)
+                    .unwrap_or_else(|| "自动命名 .zqlpkg 归档".into())
+            }
+            _ => self
+                .target_conn_id
+                .and_then(|cid| connections.iter().find(|c| c.id == cid))
+                .map(|c| format!("{} ({})", c.name, c.db_type.label()))
+                .unwrap_or_else(|| "未选择目标连接".into()),
+        };
+        let mode_label = match self.mode {
+            MigrationWizardMode::DirectOnline => "在线直迁 (Direct)",
+            MigrationWizardMode::ExportArtifact => "导出迁移包 (.zqlpkg)",
+            MigrationWizardMode::ImportArtifact => "导入迁移包 (.zqlpkg)",
+        };
+        let conflict_label = match self.conflict_mode {
+            MigrationConflictMode::Fail => "冲突失败",
+            MigrationConflictMode::Skip => "跳过已存在",
+            MigrationConflictMode::Truncate => "清空重写",
+            MigrationConflictMode::Recreate => "删表重建",
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_LG))
+            .child(
+                form_section(
+                    "迁移配置摘要与兼容性评估",
+                    Some("确认源端与目标端摘要；可先运行拓扑序与列类型映射评估，再启动后台迁移".into()),
+                    tokens,
+                )
+                .child(
+                    form_row()
+                        .child(
+                            form_cell()
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_SM))
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .child("迁移路径与模式"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_MD))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(ThemeTokens::color(tokens.text))
+                                        .truncate()
+                                        .child(format!("{src_summary}  →  {dst_summary}")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_SM))
+                                        .text_color(ThemeTokens::color(tokens.text_muted))
+                                        .child(mode_label),
+                                ),
+                        )
+                        .child(
+                            form_cell()
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_SM))
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .child("策略与校验级别"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_MD))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(ThemeTokens::color(tokens.text))
+                                        .child(format!(
+                                            "{} · 校验 {}",
+                                            conflict_label,
+                                            self.verify_level.as_str()
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_SM))
+                                        .text_color(ThemeTokens::color(tokens.text_muted))
+                                        .child(if self.create_indexes {
+                                            "自动创建二级索引"
+                                        } else {
+                                            "跳过二级索引"
+                                        }),
+                                ),
+                        ),
+                ),
+            )
+            .child(if let Some(a) = self.assessment.clone() {
+                let warnings: Vec<String> = a
+                    .policy_warnings
+                    .into_iter()
+                    .chain(a.program_object_warnings)
+                    .collect();
+                section_stack()
+                    .child(group_header(
+                        format!("评估结果：共 {} 张表按拓扑序迁移", a.tables.len()),
+                        (!a.execution_order.is_empty())
+                            .then(|| SharedString::from(format!("拓扑序：{}", a.execution_order.join(" → ")))),
+                        None,
+                        tokens,
+                    ))
+                    .when(!warnings.is_empty(), |d| {
+                        d.child(
+                            callout_box(tokens.warning).children(warnings.into_iter().map(|w| {
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.warning))
+                                    .child(format!("• {w}"))
+                            })),
+                        )
+                    })
+                    .children(a.tables.into_iter().take(20).map(|t| {
+                        let mono = mono_font.clone();
+                        let mapping_preview = t
+                            .column_mappings
+                            .iter()
+                            .take(6)
+                            .map(|m| {
+                                format!("{}: {} → {}", m.source_column, m.source_type, m.target_type)
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        div()
+                            .py(px(SPACE_MD))
+                            .px(px(SPACE_MD))
+                            .border_b_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .flex()
+                            .flex_col()
+                            .gap(px(SPACE_2XS))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_MD))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(ThemeTokens::color(tokens.text))
+                                    .child(format!("{} → {}", t.source_name, t.target_name)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(mapping_preview),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono)
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.code_keyword))
+                                    .truncate()
+                                    .child(t.target_create_ddl),
+                            )
+                    }))
+                    .into_any_element()
+            } else {
+                mig_empty_block(
+                    IconName::Eye,
+                    "尚未生成迁移兼容性评估",
+                    "点击左下角「迁移评估与 DDL 预览」检查方言类型映射与表拓扑依赖，或直接点击右下角启动迁移",
+                    tokens,
+                )
+                .into_any_element()
+            })
+    }
+
     fn render_wizard_tab(
         &self,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let connections = self.app_state.read(cx).connections.clone();
-        let supported = self.services.ops.migration.supported_dialects();
+        let dialect_count = self.services.ops.migration.supported_dialects().len();
+
+        let step_body = match self.wizard_step {
+            0 => self.render_wizard_step_0(&connections, tokens, cx),
+            1 => self.render_wizard_step_1(tokens, cx),
+            _ => self.render_wizard_step_2(&connections, tokens, cx),
+        };
+
+        let start_label = match self.mode {
+            MigrationWizardMode::DirectOnline => "开始在线迁移",
+            MigrationWizardMode::ExportArtifact => "开始导出迁移包",
+            MigrationWizardMode::ImportArtifact => "开始导入迁移包",
+        };
 
         div()
-            .id("mig-wizard-scroll")
             .size_full()
             .min_w_0()
             .min_h_0()
-            .overflow_y_scrollbar()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
             .child(
-                centered_content()
-                    // Mode selector + 11 dialects pill strip
+                div()
+                    .w_full()
+                    .max_w(px(MGMT_CONTENT_MAX_W))
+                    .mx_auto()
+                    .flex_shrink_0()
+                    .mb(px(SPACE_LG))
+                    .child(self.render_step_bar(dialect_count, tokens, cx)),
+            )
+            .child(
+                div()
+                    .id("mig-wizard-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .child(centered_content().child(step_body)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(MGMT_CONTENT_MAX_W))
+                    .mx_auto()
+                    .flex_shrink_0()
                     .child(
-                        div()
-                            .w_full()
-                            .pb(px(SPACE_MD))
-                            .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(SPACE_MD))
-                            .flex_wrap()
+                        action_bar(tokens)
+                            .px(px(0.0))
                             .child(
-                                div().flex().gap(px(SPACE_SM)).children(
-                                    [
-                                        (MigrationWizardMode::DirectOnline, "在线直迁 (Direct)"),
-                                        (MigrationWizardMode::ExportArtifact, "导出迁移包 (.zqlpkg)"),
-                                        (MigrationWizardMode::ImportArtifact, "导入迁移包 (.zqlpkg)"),
-                                    ]
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, (m, lbl))| {
-                                        let active = self.mode == m;
-                                        Button::new(("mig-mode", i))
-                                            .small()
-                                            .label(lbl)
-                                            .when(active, |b| b.secondary())
-                                            .when(!active, |b| b.ghost())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.mode = m;
-                                                this.assessment = None;
+                                Button::new("mig-assess-btn")
+                                    .outline()
+                                    .icon(IconName::Eye)
+                                    .label("迁移评估与 DDL 预览")
+                                    .loading(self.busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.run_assess(window, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_SM))
+                                    .when(self.wizard_step > 0, |d| {
+                                        d.child(
+                                            Button::new("mig-prev-step")
+                                                .ghost()
+                                                .label("上一步")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.wizard_step =
+                                                        this.wizard_step.saturating_sub(1);
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
+                                    .child(if self.wizard_step < 2 {
+                                        Button::new("mig-next-step")
+                                            .primary()
+                                            .label("下一步")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.wizard_step = (this.wizard_step + 1).min(2);
                                                 cx.notify();
                                             }))
-                                    }),
-                                ),
-                            )
-                            .child(neutral_pill(
-                                format!("支持 {} 种数据库方言", supported.len()),
-                                tokens,
-                            )),
-                    )
-                    // Source & Target selection section
-                    .child(
-                        section_stack()
-                            .child(group_header("迁移源、目标与策略配置", None, None, tokens))
-                            .when(self.mode != MigrationWizardMode::ImportArtifact, |d| {
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_XS))
-                                        .flex_wrap()
-                                        .child(field_label("源连接：", tokens))
-                                        .children(connections.iter().map(|c| {
-                                            let cid = c.id;
-                                            let active = self.source_conn_id == Some(cid);
-                                            Button::new(("mig-src", cid as usize))
-                                                .small()
-                                                .label(c.name.clone())
-                                                .when(active, |b| b.secondary())
-                                                .when(!active, |b| b.ghost())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.source_conn_id = Some(cid);
-                                                    cx.notify();
-                                                }))
-                                        })),
-                                )
-                            })
-                            .when(self.mode == MigrationWizardMode::ImportArtifact, |d| {
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_XS))
-                                        .flex_wrap()
-                                        .child(field_label("选择 .zqlpkg 迁移包：", tokens))
-                                        .children(self.artifacts.iter().map(|a| {
-                                            let aid = a.id;
-                                            let active = self.selected_artifact_id == Some(aid);
-                                            Button::new(("mig-art", aid as usize))
-                                                .small()
-                                                .label(format!(
-                                                    "#{aid} {} ({} 表)",
-                                                    a.name, a.table_count
-                                                ))
-                                                .when(active, |b| b.secondary())
-                                                .when(!active, |b| b.ghost())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.selected_artifact_id = Some(aid);
-                                                    cx.notify();
-                                                }))
-                                        })),
-                                )
-                            })
-                            .when(self.mode != MigrationWizardMode::ExportArtifact, |d| {
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_XS))
-                                        .flex_wrap()
-                                        .child(field_label("目标连接：", tokens))
-                                        .children(connections.iter().map(|c| {
-                                            let cid = c.id;
-                                            let active = self.target_conn_id == Some(cid);
-                                            Button::new(("mig-dst", cid as usize))
-                                                .small()
-                                                .label(c.name.clone())
-                                                .when(active, |b| b.secondary())
-                                                .when(!active, |b| b.ghost())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.target_conn_id = Some(cid);
-                                                    cx.notify();
-                                                }))
-                                        })),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_MD))
-                                    .child(
-                                        div()
-                                            .w(px(140.0))
-                                            .child(Input::new(&self.src_schema_input).small()),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(140.0))
-                                            .child(Input::new(&self.dst_schema_input).small()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(Input::new(&self.tables_input).small()),
-                                    )
-                                    .child(inline_field(
-                                        "并发数",
-                                        div()
-                                            .w(px(64.0))
-                                            .child(Input::new(&self.concurrency_input).small())
-                                            .into_any_element(),
-                                        tokens,
-                                    )),
-                            )
-                            .when(self.mode == MigrationWizardMode::ExportArtifact, |d| {
-                                d.child(Input::new(&self.artifact_name_input).small())
-                            })
-                            // Conflict mode, Case Policy, Verification level
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_LG))
-                                    .flex_wrap()
-                                    .child(
-                                        div().flex().gap(px(SPACE_XS)).children(
-                                            [
-                                                (MigrationConflictMode::Fail, "冲突失败"),
-                                                (MigrationConflictMode::Skip, "跳过已存在"),
-                                                (MigrationConflictMode::Truncate, "清空重写"),
-                                                (MigrationConflictMode::Recreate, "删表重建"),
-                                            ]
-                                            .into_iter()
-                                            .enumerate()
-                                            .map(|(i, (cm, lbl))| {
-                                                let active = self.conflict_mode == cm;
-                                                Button::new(("mig-cm", i))
-                                                    .small()
-                                                    .label(lbl)
-                                                    .when(active, |b| b.secondary())
-                                                    .when(!active, |b| b.ghost())
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.conflict_mode = cm;
-                                                        cx.notify();
-                                                    }))
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        div().flex().gap(px(SPACE_XS)).children(
-                                            [
-                                                (IdentifierCasePolicy::Preserve, "保留大小写"),
-                                                (IdentifierCasePolicy::Lower, "全小写"),
-                                                (IdentifierCasePolicy::Upper, "全大写"),
-                                            ]
-                                            .into_iter()
-                                            .enumerate()
-                                            .map(|(i, (cp, lbl))| {
-                                                let active = self.case_policy == cp;
-                                                Button::new(("mig-cp", i))
-                                                    .small()
-                                                    .label(lbl)
-                                                    .when(active, |b| b.secondary())
-                                                    .when(!active, |b| b.ghost())
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.case_policy = cp;
-                                                        cx.notify();
-                                                    }))
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        div().flex().gap(px(SPACE_XS)).children(
-                                            [
-                                                (VerificationLevel::L1Count, "L1 行数"),
-                                                (VerificationLevel::L2Sampled, "L2 采样"),
-                                                (VerificationLevel::L3FullHash, "L3 全量哈希"),
-                                            ]
-                                            .into_iter()
-                                            .enumerate()
-                                            .map(|(i, (vl, lbl))| {
-                                                let active = self.verify_level == vl;
-                                                Button::new(("mig-vl", i))
-                                                    .small()
-                                                    .label(lbl)
-                                                    .when(active, |b| b.secondary())
-                                                    .when(!active, |b| b.ghost())
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.verify_level = vl;
-                                                        cx.notify();
-                                                    }))
-                                            }),
-                                        ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(SPACE_XS))
-                                    .child(field_label(
-                                        "列类型映射覆盖（每行一条：table.column=TARGET_TYPE，可选）",
-                                        tokens,
-                                    ))
-                                    .child(
-                                        div().h(px(64.0)).child(
-                                            Editor::new(&self.overrides_editor)
-                                                .h_full()
-                                                .bordered(true),
-                                        ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .pt(px(SPACE_XS))
-                                    .flex()
-                                    .items_center()
-                                    .justify_end()
-                                    .gap(px(SPACE_MD))
-                                    .child(
-                                        Button::new("mig-assess-btn")
-                                            .secondary()
-                                            .icon(IconName::Eye)
-                                            .label("迁移评估与 DDL 预览")
-                                            .loading(self.busy)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.run_assess(window, cx);
-                                            })),
-                                    )
-                                    .child(
+                                    } else {
                                         Button::new("mig-start-btn")
                                             .primary()
                                             .icon(IconName::Play)
-                                            .label("启动迁移任务")
+                                            .label(start_label)
                                             .loading(self.busy)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.start_migration(window, cx);
-                                            })),
-                                    ),
+                                            }))
+                                    }),
                             ),
-                    )
-                    // Assessment Preview
-                    .when_some(self.assessment.clone(), |d, a| {
-                        d.child(
-                            section_stack()
-                                .child(group_header(
-                                    format!(
-                                        "评估结果：拓扑执行序 ({}) → {}",
-                                        a.execution_order.len(),
-                                        a.execution_order.join(" → ")
-                                    ),
-                                    None,
-                                    None,
-                                    tokens,
-                                ))
-                                .children(
-                                    a.policy_warnings
-                                        .into_iter()
-                                        .chain(a.program_object_warnings)
-                                        .map(|w| {
-                                            div()
-                                                .text_size(px(FONT_SM))
-                                                .text_color(ThemeTokens::color(tokens.warning))
-                                                .child(format!("⚠ {w}"))
-                                        }),
-                                )
-                                .children(a.tables.into_iter().take(20).map(|t| {
-                                    let mapping_preview = t
-                                        .column_mappings
-                                        .iter()
-                                        .take(6)
-                                        .map(|m| {
-                                            format!(
-                                                "{}: {}→{}",
-                                                m.source_column, m.source_type, m.target_type
-                                            )
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .join(" · ");
-                                    div()
-                                        .py(px(SPACE_MD))
-                                        .px(px(SPACE_MD))
-                                        .border_b_1()
-                                        .border_color(ThemeTokens::color(tokens.border_subtle))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(SPACE_2XS))
-                                        .child(
-                                            div()
-                                                .text_size(px(FONT_MD))
-                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                .text_color(ThemeTokens::color(tokens.text))
-                                                .child(format!(
-                                                    "{} → {}",
-                                                    t.source_name, t.target_name
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(FONT_SM))
-                                                .text_color(ThemeTokens::color(
-                                                    tokens.text_secondary,
-                                                ))
-                                                .child(mapping_preview),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(FONT_SM))
-                                                .text_color(ThemeTokens::color(tokens.code_keyword))
-                                                .truncate()
-                                                .child(t.target_create_ddl),
-                                        )
-                                })),
-                        )
-                    }),
+                    ),
             )
     }
 
@@ -863,23 +1364,34 @@ impl MigrationPanelView {
             .overflow_y_scrollbar()
             .child(
                 centered_content()
-                    .child(group_header(
-                        format!("迁移任务列表 ({})", jobs.len()),
-                        None,
-                        Some(
-                            Button::new("mig-refresh-jobs")
-                                .ghost()
-                                .small()
-                                .icon(IconName::RefreshCw)
-                                .label("刷新")
-                                .on_click(cx.listener(|this, _, _, cx| this.reload_records(cx)))
-                                .into_any_element(),
-                        ),
-                        tokens,
-                    ))
+                    .child(
+                        panel_toolbar()
+                            .pb(px(SPACE_MD))
+                            .border_b_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(format!("共 {} 个迁移执行记录", jobs.len())),
+                            )
+                            .child(
+                                Button::new("mig-refresh-jobs")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .label("刷新")
+                                    .on_click(cx.listener(|this, _, _, cx| this.reload_records(cx))),
+                            ),
+                    )
                     .child(if jobs.is_empty() {
-                        PanelEmpty::render(IconName::Layers, "暂无迁移任务", None, tokens)
-                            .into_any_element()
+                        mig_empty_block(
+                            IconName::Layers,
+                            "暂无异构迁移任务",
+                            "通过「迁移向导与评估」启动在线直迁或导出/导入迁移包后，可在此监控进度与校验报告",
+                            tokens,
+                        )
+                        .into_any_element()
                     } else {
                         div()
                             .flex()
@@ -914,6 +1426,8 @@ impl MigrationPanelView {
                                                             "COMPLETED" | "SUCCESS"
                                                         ) {
                                                             tokens.success
+                                                        } else if has_failed {
+                                                            tokens.danger
                                                         } else {
                                                             tokens.warning
                                                         },
@@ -928,6 +1442,7 @@ impl MigrationPanelView {
                                                             .text_color(ThemeTokens::color(
                                                                 tokens.text,
                                                             ))
+                                                            .truncate()
                                                             .child(format!(
                                                                 "{} → {}",
                                                                 j.source_db_type, j.target_db_type
@@ -940,6 +1455,7 @@ impl MigrationPanelView {
                                                     .text_color(ThemeTokens::color(
                                                         tokens.text_secondary,
                                                     ))
+                                                    .truncate()
                                                     .child(format!(
                                                         "完成 {}/{} 表 · 失败 {} · 迁移 {} 行 · 校验: {}",
                                                         j.completed_items,
@@ -1083,9 +1599,8 @@ impl MigrationPanelView {
                                                                     .unwrap_or_else(|_| {
                                                                         std::env::temp_dir()
                                                                     });
-                                                                let path = dir.join(
-                                                                    "migration-report.md",
-                                                                );
+                                                                let path = dir
+                                                                    .join("migration-report.md");
                                                                 let res =
                                                                     run_on_tokio(async move {
                                                                         let _ = tokio::fs::create_dir_all(
@@ -1140,10 +1655,6 @@ impl MigrationPanelView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let arts = self.artifacts.clone();
-        if arts.is_empty() {
-            return PanelEmpty::render(IconName::Folder, "暂无 .zqlpkg 迁移包资产", None, tokens)
-                .into_any_element();
-        }
         div()
             .id("mig-arts-scroll")
             .size_full()
@@ -1151,62 +1662,92 @@ impl MigrationPanelView {
             .min_h_0()
             .overflow_y_scrollbar()
             .child(
-                centered_content().child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(SPACE_2XS))
-                        .children(arts.into_iter().map(|a| {
-                            let aid = a.id;
-                            flat_row(tokens)
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(SPACE_2XS))
-                                        .min_w_0()
-                                        .flex_1()
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(FONT_MD))
-                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                .text_color(ThemeTokens::color(tokens.text))
-                                                .child(format!("#{aid} {}", a.name)),
-                                        )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(FONT_SM))
-                                                .text_color(ThemeTokens::color(
-                                                    tokens.text_secondary,
-                                                ))
-                                                .child(format!(
-                                                    "来源 {} · {} 表 · {} 行 · {} B · 路径 {}",
-                                                    a.source_db_type,
-                                                    a.table_count,
-                                                    a.total_rows,
-                                                    a.file_size,
-                                                    a.file_path
-                                                )),
-                                        ),
-                                )
-                                .child(
-                                    Button::new(("mig-use-art", aid as usize))
-                                        .secondary()
-                                        .small()
-                                        .label("用于导入")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.selected_artifact_id = Some(aid);
-                                            this.mode = MigrationWizardMode::ImportArtifact;
-                                            this.sub_tab = MigrationSubTab::Wizard;
-                                            cx.notify();
-                                        })),
-                                )
-                        })),
-                ),
+                centered_content()
+                    .child(
+                        panel_toolbar()
+                            .pb(px(SPACE_MD))
+                            .border_b_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(format!("共 {} 个本地 .zqlpkg 迁移包资产", arts.len())),
+                            )
+                            .child(
+                                Button::new("mig-refresh-arts")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .label("刷新")
+                                    .on_click(cx.listener(|this, _, _, cx| this.reload_records(cx))),
+                            ),
+                    )
+                    .child(if arts.is_empty() {
+                        mig_empty_block(
+                            IconName::Folder,
+                            "暂无 .zqlpkg 迁移包资产",
+                            "在向导中选择「导出迁移包 (.zqlpkg)」即可打包源库结构与数据供离线导入",
+                            tokens,
+                        )
+                        .into_any_element()
+                    } else {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(SPACE_2XS))
+                            .children(arts.into_iter().map(|a| {
+                                let aid = a.id;
+                                list_row(("mig-art-row", aid as usize), false, tokens)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(SPACE_2XS))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(FONT_MD))
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(ThemeTokens::color(tokens.text))
+                                                    .child(format!("#{aid} {}", a.name)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(FONT_SM))
+                                                    .text_color(ThemeTokens::color(
+                                                        tokens.text_secondary,
+                                                    ))
+                                                    .child(format!(
+                                                        "来源 {} · {} 表 · {} 行 · {} B · {}",
+                                                        a.source_db_type,
+                                                        a.table_count,
+                                                        a.total_rows,
+                                                        a.file_size,
+                                                        a.file_path
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new(("mig-use-art", aid as usize))
+                                            .secondary()
+                                            .small()
+                                            .label("用于导入")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.selected_artifact_id = Some(aid);
+                                                this.mode = MigrationWizardMode::ImportArtifact;
+                                                this.wizard_step = 0;
+                                                this.sub_tab = MigrationSubTab::Wizard;
+                                                cx.notify();
+                                            })),
+                                    )
+                            }))
+                            .into_any_element()
+                    }),
             )
-            .into_any_element()
     }
 }
 
@@ -1282,7 +1823,6 @@ trait MigWhenExt: Sized {
 }
 
 impl MigWhenExt for gpui_kit::Div {}
-impl MigWhenExt for Button {}
 
 #[cfg(test)]
 mod tests {
@@ -1290,8 +1830,13 @@ mod tests {
 
     #[test]
     fn parses_column_type_overrides_ignoring_comments() {
-        let map = parse_column_type_overrides("# override\norders.amount = NUMERIC(18,2)\nusers.bio=CLOB\n");
-        assert_eq!(map.get("orders.amount").map(String::as_str), Some("NUMERIC(18,2)"));
+        let map = parse_column_type_overrides(
+            "# override\norders.amount = NUMERIC(18,2)\nusers.bio=CLOB\n",
+        );
+        assert_eq!(
+            map.get("orders.amount").map(String::as_str),
+            Some("NUMERIC(18,2)")
+        );
         assert_eq!(map.get("users.bio").map(String::as_str), Some("CLOB"));
     }
 }
