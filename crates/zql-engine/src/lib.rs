@@ -54,8 +54,8 @@ pub use sql::{
 pub use ssh::{SshTunnelGuard, SshTunnelManager};
 
 use zql_core::{
-    ConnectionProfile, ConnectionRequest, DbType, DriverMode, DriverRuntimeOverview,
-    MinedTableRelation, SshTunnelConfig, ZqlResult,
+    ConnectionProfile, ConnectionRequest, DbType, DriverComponentState, DriverMode,
+    DriverRuntimeOverview, MinedTableRelation, SshTunnelConfig, ZqlResult,
 };
 use zql_dialects::{DialectCapabilities, DialectRegistry, SqlJoinMiner};
 use zql_store::{ConnectionSecrets, NewAuditEvent, RemotePoolSettings, SqlHistoryQuery, Store, TableRelationRecord};
@@ -279,6 +279,27 @@ impl EngineHub {
     /// Inspect runtime readiness of all 11 database drivers under the tiered driver strategy.
     pub fn driver_overview(&self) -> DriverRuntimeOverview {
         inspect_driver_overview(Some(&self.store.home().drivers_dir()))
+    }
+
+    /// 按默认路由准备组件。纯原生驱动与已安装的独立代理无需联网。
+    pub async fn prepare_driver_components(
+        &self,
+        db_type: DbType,
+    ) -> ZqlResult<Vec<DriverComponentState>> {
+        let root = self.store.home().drivers_dir();
+        if !drivers::uses_jdbc(db_type, db_type.default_url(), DriverMode::Auto, &root) {
+            return Ok(Vec::new());
+        }
+        drivers::prepare_components(db_type, &root, None).await
+    }
+
+    /// 显式安装 JDBC 组件，包括原生数据库可选的 JDBC 兼容驱动。
+    pub async fn install_jdbc_driver(
+        &self,
+        db_type: DbType,
+        progress: &tokio::sync::watch::Sender<String>,
+    ) -> ZqlResult<Vec<DriverComponentState>> {
+        drivers::prepare_components(db_type, &self.store.home().drivers_dir(), Some(progress)).await
     }
 
     pub async fn test_draft_connection(&self, req: &TestConnectionRequest) -> ConnectionTestResponse {
@@ -1283,6 +1304,24 @@ mod tests {
             .await;
         assert!(!dm_res.ok);
         assert!(dm_res.message.contains("达梦"));
+    }
+
+    #[tokio::test]
+    async fn prepare_driver_components_is_idempotent_for_native_and_clear_when_agent_missing() {
+        let hub = make_hub();
+        let native = hub
+            .prepare_driver_components(DbType::PostgreSql)
+            .await
+            .unwrap();
+        assert!(native.is_empty());
+
+        let missing_agent = hub
+            .prepare_driver_components(DbType::Dameng)
+            .await
+            .unwrap_err();
+        assert_eq!(missing_agent.status, 424);
+        assert!(missing_agent.message.contains("JDBC Agent"));
+        assert!(missing_agent.message.contains("重新安装"));
     }
 
     #[tokio::test]

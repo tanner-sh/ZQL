@@ -91,7 +91,7 @@ pub fn find_java_bin(drivers_root: &Path) -> Option<PathBuf> {
         let trimmed = java_home.trim();
         if !trimmed.is_empty() {
             let candidate = PathBuf::from(trimmed).join("bin").join(exe);
-            if candidate.is_file() {
+            if candidate.is_file() && probe_java_version(&candidate).is_some() {
                 return Some(candidate);
             }
         }
@@ -100,7 +100,7 @@ pub fn find_java_bin(drivers_root: &Path) -> Option<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join(exe);
-            if candidate.is_file() {
+            if candidate.is_file() && probe_java_version(&candidate).is_some() {
                 return Some(candidate);
             }
         }
@@ -111,14 +111,24 @@ pub fn find_java_bin(drivers_root: &Path) -> Option<PathBuf> {
 /// Probe the first banner line from `java -version`.
 pub fn probe_java_version(java_bin: &Path) -> Option<String> {
     let out = Command::new(java_bin).arg("-version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
     let stderr = String::from_utf8_lossy(&out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
     stderr
         .lines()
         .chain(stdout.lines())
         .map(str::trim)
-        .find(|line| !line.is_empty())
+        .find(|line| supports_agent_java(line))
         .map(ToString::to_string)
+}
+
+fn supports_agent_java(line: &str) -> bool {
+    line.split_once("version \"")
+        .and_then(|(_, version)| version.split(['.', '-', '"', '+']).next())
+        .and_then(|major| major.parse::<u32>().ok())
+        .is_some_and(|major| major >= 17)
 }
 
 /// Locate the generic `zql-jdbc-agent.jar` binary.
@@ -218,7 +228,7 @@ pub async fn probe_jdbc_agent(explicit_drivers_dir: Option<&Path>) -> ZqlResult<
     }
 }
 
-fn is_h2_pg_agent_url(jdbc_url: &str) -> bool {
+pub(super) fn is_h2_pg_agent_url(jdbc_url: &str) -> bool {
     let lower = jdbc_url.trim().to_ascii_lowercase();
     lower.starts_with("jdbc:h2:pg:") || lower.starts_with("h2:pg:")
 }
@@ -275,7 +285,7 @@ fn list_installed_external_agents(drivers_root: &Path) -> Vec<String> {
 pub fn recommended_jdbc_jar_hint(db_type: DbType) -> &'static str {
     match db_type {
         DbType::Oracle => "ojdbc11.jar / ojdbc8.jar",
-        DbType::OceanBaseOracle => "oceanbase-client-*.jar 或 ojdbc11.jar",
+        DbType::OceanBaseOracle => "oceanbase-client-*.jar",
         DbType::Dameng => "DmJdbcDriver18.jar",
         DbType::H2 => "h2-*.jar（如使用 PG 协议模式则无需 JAR）",
         DbType::SqlServer => "mssql-jdbc-*.jar 或 jtds-1.3.1.jar（老版本降级）",
@@ -287,26 +297,34 @@ pub fn recommended_jdbc_jar_hint(db_type: DbType) -> &'static str {
     }
 }
 
-pub fn match_jdbc_jars_for_db(db_type: DbType, jars: &[PathBuf]) -> Vec<String> {
+pub fn matches_jdbc_jar(db_type: DbType, path: &Path) -> bool {
     let patterns: &[&str] = match db_type {
         DbType::Oracle => &["ojdbc", "oracle"],
-        DbType::OceanBaseOracle => &["oceanbase", "ojdbc"],
+        DbType::OceanBaseOracle => &["oceanbase"],
         DbType::Dameng => &["dmjdbc", "dm8", "dameng"],
         DbType::H2 => &["h2-", "h2."],
         DbType::SqlServer => &["mssql-jdbc", "sqljdbc", "jtds"],
         DbType::PostgreSql => &["postgresql"],
-        DbType::MySql | DbType::OceanBaseMySql => &["mysql-connector", "oceanbase"],
+        DbType::MySql => &["mysql-connector"],
+        DbType::OceanBaseMySql => &["mysql-connector", "oceanbase"],
         DbType::MariaDb => &["mariadb-java-client"],
         DbType::Sqlite => &["sqlite-jdbc"],
         DbType::ClickHouse => &["clickhouse-jdbc"],
     };
 
+    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+        let lower = name.to_ascii_lowercase();
+        lower.ends_with(".jar")
+            && !lower.ends_with("-sources.jar")
+            && !lower.ends_with("-javadoc.jar")
+            && patterns.iter().any(|pat| lower.contains(pat))
+    })
+}
+
+pub fn match_jdbc_jars_for_db(db_type: DbType, jars: &[PathBuf]) -> Vec<String> {
     jars.iter()
+        .filter(|path| matches_jdbc_jar(db_type, path))
         .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
-        .filter(|name| {
-            let lower = name.to_ascii_lowercase();
-            patterns.iter().any(|pat| lower.contains(pat))
-        })
         .map(ToString::to_string)
         .collect()
 }
@@ -344,7 +362,7 @@ fn resolve_jdbc_route(
             501,
             ErrorCode::ConnectionTestFailed,
             format!(
-                "{}{} 的 JDBC 连接组件尚未准备好 Java 17+ 运行时。ZQL 会在连接时自动准备受支持的 JRE 和厂商驱动，网络受限时可在驱动管理中导入组件包。",
+                "{}{} 的 JDBC 连接组件尚未准备好 Java 17+ 运行时。请在驱动管理中安装所需组件。",
                 db_type.label(), ep_note
             ),
         ));
@@ -533,10 +551,7 @@ pub fn inspect_driver_overview(explicit_drivers_dir: Option<&Path>) -> DriverRun
                 DriverMode::JdbcAgent,
                 DriverRuntimeStatus::MissingRuntime,
                 summary,
-                Some(format!(
-                    "连接时将自动准备 Java 运行时和 {}，也可以从驱动管理导入企业组件包",
-                    jar_hint
-                )),
+                Some("首次连接时自动下载所需组件，也可在驱动管理中提前安装".into()),
             )
         } else if jdbc_agent_jar.is_none() {
             (
@@ -547,19 +562,15 @@ pub fn inspect_driver_overview(explicit_drivers_dir: Option<&Path>) -> DriverRun
             )
         } else if matched_jars.is_empty() {
             let summary = if db_type == DbType::H2 {
-                "JDBC Agent 已就绪；PG 兼容 URL 可直连，嵌入式 H2 需放入 h2-*.jar".to_string()
+                "JDBC Agent 已就绪；PG 兼容 URL 可直连，嵌入式 H2 驱动尚未安装".to_string()
             } else {
-                "JDBC Agent 已就绪，待放入厂商 JDBC 驱动 JAR".to_string()
+                "JDBC Agent 已就绪，厂商 JDBC 驱动尚未安装".to_string()
             };
             (
                 DriverMode::JdbcAgent,
                 DriverRuntimeStatus::MissingDriverJar,
                 summary,
-                Some(format!(
-                    "请将 {} 放入 {} 后点击刷新",
-                    jar_hint,
-                    jdbc_dir.display()
-                )),
+                Some(format!("可自动准备 {}，也可以通过导入 JAR 安装", jar_hint)),
             )
         } else {
             (
@@ -617,6 +628,28 @@ mod tests {
             driver_mode: mode,
             drivers_dir: Some(dir),
         }
+    }
+
+    #[test]
+    fn agent_needs_real_java_17_or_newer() {
+        assert!(supports_agent_java(r#"openjdk version "17.0.15" 2025-04-15"#));
+        assert!(supports_agent_java(r#"java version "21" 2023-09-19 LTS"#));
+        assert!(!supports_agent_java(r#"java version "1.8.0_202""#));
+        assert!(!supports_agent_java("Unable to locate a Java Runtime."));
+    }
+
+    #[test]
+    fn pinned_jars_match_their_database_without_hiding_oceanbase() {
+        for &db in DbType::ALL {
+            if let Some(artifact) = super::super::components::default_maven_artifact(db) {
+                assert!(matches_jdbc_jar(db, Path::new(&artifact.file_name())));
+                assert_eq!(artifact.sha256.len(), 64);
+                assert!(artifact.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
+            }
+        }
+        assert!(!matches_jdbc_jar(DbType::OceanBaseOracle, Path::new("ojdbc11.jar")));
+        assert!(!matches_jdbc_jar(DbType::MySql, Path::new("oceanbase-client.jar")));
+        assert!(!matches_jdbc_jar(DbType::H2, Path::new("h2-2.2.224-sources.jar")));
     }
 
     #[test]

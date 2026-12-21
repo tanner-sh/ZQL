@@ -8,7 +8,7 @@
 
 - [ ] **CI 自动化工作流建设**。建立 `.github/workflows/ci.yml`，覆盖 `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 及跨平台构建基线；落地后在 [验证矩阵](docs/agents/verification.md) 补充 CI 排查章节。
 - [ ] **Tier 2/3 专有数据库真库联调与原生升级评估**。分层驱动路由、进程外 JSON-RPC 2.0 `AgentSession`、独立通用 JDBC Agent（`agents/jdbc-agent/`）及嵌入式 H2 端到端测试已落地；后续需在真实 Oracle、OceanBase-Oracle、达梦 DM8 实例上完成实库联调，并评估 Oracle 官方纯 Rust `oracledb` 或独立原生二进制 Agent（`zql-agent-oracle`）平滑升入 Tier 1/2。[ADR-0004](docs/adr/0004-tiered-driver-and-agent-architecture.md)
-- [ ] **Agent 组件源生产化**。当前已落地本地组件校验、原子安装、JDBC JAR 导入、Maven Central 固定版本下载与 Adoptium Java 17 JRE 自动准备基础；待接入 ZQL 签名清单、正式组件镜像、许可证确认和 Oracle/达梦厂商授权源，并完成跨平台真实下载回归。
+- [ ] **Agent 组件源生产化**。已支持桌面按库下载安装、取消和重试、按驱动类导入 JAR、Maven Central 固定版本与内置 SHA-256 校验、原子安装和 Adoptium Java 17 JRE 自动准备。待接入 ZQL 签名清单、正式组件镜像、许可证确认和 Oracle/达梦厂商授权源，并完成跨平台真实下载回归。
 - [ ] **补齐 `zql-app` 跨平台发行流程**。全平台产品图标资产（`assets/icons/` 含 SVG/PNG/`.icns`/`.ico` 及 `scripts/generate_icons.py`）、分层 `[profile.release]` 优化配置及 macOS 打包脚本（`scripts/package_macos.sh`，已完成 arm64 实测与签名校验，详见[体积与性能报告](docs/reviews/2026-12-20-package-size-and-performance.md)）已就绪；待补齐 macOS x64 交叉验证及 Windows、Linux 打包脚本。
 
 ## 待验证

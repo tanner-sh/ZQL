@@ -23,6 +23,7 @@ pub enum OperationKind {
     ScheduledQuery,
     DataTransfer,
     Migration,
+    DriverInstall,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -134,6 +135,7 @@ pub struct BackgroundTaskCoordinator {
     backup_sem: Arc<Semaphore>,
     sql_file_sem: Arc<Semaphore>,
     migration_sem: Arc<Semaphore>,
+    driver_install_sem: Arc<Semaphore>,
     events: broadcast::Sender<BackendEvent>,
 }
 
@@ -161,6 +163,7 @@ impl BackgroundTaskCoordinator {
             backup_sem: Arc::new(Semaphore::new(backup_workers.max(1))),
             sql_file_sem: Arc::new(Semaphore::new(sql_file_workers.max(1))),
             migration_sem: Arc::new(Semaphore::new(migration_workers.clamp(1, MAX_MIGRATION_WORKERS))),
+            driver_install_sem: Arc::new(Semaphore::new(1)),
             events,
         }
     }
@@ -199,6 +202,7 @@ impl BackgroundTaskCoordinator {
                 &self.sql_file_sem
             }
             OperationKind::Migration => &self.migration_sem,
+            OperationKind::DriverInstall => &self.driver_install_sem,
         }
     }
 
@@ -287,6 +291,10 @@ impl BackgroundTaskCoordinator {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
+        // 共享同一份 Java 运行时，非守卫注册也必须遵守单安装限制。
+        if kind == OperationKind::DriverInstall && guard.values().any(|op| op.item.kind == kind) {
+            return Err(queue_full_error(kind));
+        }
         if guard.contains_key(&id) {
             return Err(ZqlError::conflict(
                 ErrorCode::ExportAlreadyRunning,
@@ -449,6 +457,8 @@ impl ActiveOperationsSnapshot {
                 }
                 OperationKind::ScheduledQuery => snap.scheduled_queries += 1,
                 OperationKind::Migration => snap.migrations += 1,
+                // 驱动安装只计入总数和任务列表，保留现有快照字段。
+                OperationKind::DriverInstall => {}
             }
         }
         snap.items = items;
@@ -479,6 +489,7 @@ fn kind_label(kind: OperationKind) -> &'static str {
         OperationKind::CommandWindow => "命令窗口任务",
         OperationKind::DataTransfer => "数据传输任务",
         OperationKind::Migration => "数据库迁移任务",
+        OperationKind::DriverInstall => "驱动安装任务",
     }
 }
 
@@ -510,6 +521,11 @@ fn queue_full_error(kind: OperationKind) -> ZqlError {
             429,
             ErrorCode::MigrationQueueFull,
             "后台迁移执行队列已满，请等待当前任务完成后重试。",
+        ),
+        OperationKind::DriverInstall => ZqlError::new(
+            429,
+            ErrorCode::ArtifactInUse,
+            "正在安装其他驱动组件，请稍后重试。",
         ),
     }
 }
@@ -612,6 +628,43 @@ mod tests {
         // Dropping guards restores all permits
         assert_eq!(coord.available_permits(OperationKind::Backup), 2);
         assert_eq!(coord.available_permits(OperationKind::Migration), 1);
+    }
+
+    #[tokio::test]
+    async fn driver_install_is_exclusive_cancellable_and_independent_of_sql_tasks() {
+        let coord = test_coordinator(1, 1, 1);
+        let kind = OperationKind::DriverInstall;
+        let install = coord
+            .register_guarded("driver-1", kind, None, "安装 H2 驱动", 0)
+            .await
+            .unwrap();
+        assert!(coord.has_active_tasks().await);
+        assert_eq!(coord.available_permits(kind), 0);
+        assert_eq!(coord.available_permits(OperationKind::SqlFile), 1);
+        let snap = coord.snapshot(None).await;
+        assert_eq!(snap.total, 1);
+        assert_eq!(snap.sql_files, 0);
+        assert_eq!(snap.items[0].kind, kind);
+        assert_eq!(coord.snapshot(Some(1)).await.total, 0);
+
+        let err = coord
+            .register_guarded("driver-2", kind, None, "安装 Oracle 驱动", 0)
+            .await
+            .err()
+            .expect("同一时间只允许一个安装任务");
+        assert_eq!(err.status, 429);
+        assert_eq!(err.code, ErrorCode::ArtifactInUse);
+        assert!(
+            coord
+                .register("driver-3", kind, None, "安装达梦驱动", 0)
+                .await
+                .is_err()
+        );
+        assert!(coord.cancel(install.id()).await);
+        assert!(install.is_cancelled());
+        drop(install);
+        assert_eq!(coord.available_permits(kind), 1);
+        assert!(!coord.has_active_tasks().await);
     }
 
     #[tokio::test]

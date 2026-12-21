@@ -575,6 +575,7 @@ pub fn management_section_for_task_kind(kind: &str) -> ManagementSection {
         "SCHEDULED_QUERY" => ManagementSection::ScheduledExports,
         "DATA_TRANSFER" => ManagementSection::DataTransfer,
         "MIGRATION" => ManagementSection::DatabaseMigration,
+        "DRIVER_INSTALL" => ManagementSection::Connections,
         "SCHEMA_DIFF" => ManagementSection::SchemaDiff,
         "DATA_DIFF" => ManagementSection::DataDiff,
         _ => ManagementSection::Sessions,

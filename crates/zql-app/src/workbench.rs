@@ -1973,6 +1973,7 @@ fn map_active_op_to_summary(item: &ActiveOperationItem, state: &AppState) -> Bac
         OperationKind::ScheduledQuery => "SCHEDULED_QUERY",
         OperationKind::DataTransfer => "DATA_TRANSFER",
         OperationKind::Migration => "MIGRATION",
+        OperationKind::DriverInstall => "DRIVER_INSTALL",
     };
     let connection_name = item
         .connection_id

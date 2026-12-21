@@ -10,7 +10,7 @@ pub mod unsupported;
 
 use async_trait::async_trait;
 use zql_core::{
-    CellValue, ColumnInfo, DbType, DriverMode, ExtraResultSet, ForeignKeyInfo, IndexInfo,
+    CellValue, ColumnInfo, DbType, DriverComponentState, DriverMode, ExtraResultSet, ForeignKeyInfo, IndexInfo,
     ResultColumn, RoutineParameterMeta, RoutineParameterMode, SchemaObjectKind, ZqlError,
     ZqlResult,
 };
@@ -398,68 +398,101 @@ pub fn uses_postgres_wire_protocol(db_type: DbType, jdbc_url: &str) -> bool {
     false
 }
 
+pub(crate) fn uses_jdbc(
+    db_type: DbType,
+    url: &str,
+    mode: DriverMode,
+    root: &std::path::Path,
+) -> bool {
+    match mode {
+        DriverMode::JdbcAgent => true,
+        DriverMode::Native | DriverMode::ExternalAgent => false,
+        DriverMode::Auto => {
+            !registry::has_native_builtin(db_type, url)
+                && ((db_type == DbType::H2 && !registry::is_h2_pg_agent_url(url))
+                    || registry::find_external_agent_bin(db_type, root).is_none())
+        }
+    }
+}
+
+/// 管理页与首次连接共用同一安装流程。在锁内重新检查，避免并发覆盖共享 JRE。
+pub(crate) async fn prepare_components(
+    db_type: DbType,
+    root: &std::path::Path,
+    progress: Option<&tokio::sync::watch::Sender<String>>,
+) -> ZqlResult<Vec<DriverComponentState>> {
+    use zql_core::{DriverComponentKind, DriverComponentStatus, ErrorCode};
+    static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = INSTALL.lock().await;
+    if registry::find_jdbc_agent_jar(root).is_none() {
+        return Err(ZqlError::new(
+            424,
+            ErrorCode::ArtifactFileMissing,
+            "缺少内置 JDBC Agent，请重新安装 ZQL",
+        ));
+    }
+    install_component_rustls_provider();
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .map_err(|err| {
+            ZqlError::new(
+                502,
+                ErrorCode::ArtifactFileMissing,
+                format!("创建驱动组件下载客户端失败：{err}"),
+            )
+        })?;
+    let mut states = Vec::new();
+    if registry::find_java_bin(root).is_none() {
+        let java = components::ensure_jre_with_progress(&client, root, progress).await?;
+        states.push(DriverComponentState {
+            component_id: "managed-jre-17".into(),
+            version: registry::probe_java_version(&java),
+            kind: DriverComponentKind::ManagedJre,
+            status: DriverComponentStatus::Ready,
+            path: Some(java.display().to_string()),
+            sha256: None,
+            detail: Some("已安装 ZQL 私有 Java 运行时".into()),
+        });
+    }
+    states.push(components::prepare_jdbc_with_progress(&client, db_type, root, progress).await?);
+    Ok(states)
+}
+
 /// Factory creating a live `DbSession` for the given `ConnectParams` using ZQL's tiered driver routing.
 pub async fn open_session(params: &ConnectParams) -> ZqlResult<Arc<dyn DbSession>> {
-    // Prepare managed JDBC components on first use without changing global
-    // JAVA_HOME, PATH, or CLASSPATH values.
-    if !registry::has_native_builtin(params.db_type, &params.jdbc_url)
-        && !matches!(params.driver_mode, DriverMode::Native | DriverMode::ExternalAgent)
-    {
-        let drivers_root = registry::resolve_drivers_root(params.drivers_dir.as_deref());
-        let needs_java = registry::find_java_bin(&drivers_root).is_none();
-        let needs_jdbc = registry::match_jdbc_jars_for_db(
-            params.db_type,
-            &registry::collect_jdbc_jars(&drivers_root),
-        )
-        .is_empty();
-        let agent_ready = registry::find_jdbc_agent_jar(&drivers_root).is_some();
-        if agent_ready && (needs_java || needs_jdbc) {
-            install_component_rustls_provider();
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(params.connect_timeout_secs.max(30)))
-                .build()
-                .map_err(|err| {
-                    ZqlError::new(
-                        502,
-                        zql_core::ErrorCode::ArtifactFileMissing,
-                        format!("创建驱动组件下载客户端失败：{err}"),
-                    )
-                })?;
-            if needs_java {
-                components::ensure_managed_jre(&client, &drivers_root)
-                    .await
-                    .map_err(|err| {
-                        let endpoint = parse_endpoint(params.db_type, &params.jdbc_url)
-                            .map(|ep| format!("（目标端点 {}:{}）", ep.host, ep.port))
-                            .unwrap_or_default();
-                        ZqlError::new(
-                            err.status,
-                            err.code,
-                            format!(
-                                "{}{} 连接组件准备失败：{}",
-                                params.db_type.label(), endpoint, err.message
-                            ),
-                        )
-                    })?;
-            }
-            if needs_jdbc {
-                components::prepare_jdbc_driver(&client, params.db_type, &drivers_root)
-                    .await
-                    .map_err(|err| {
-                        let endpoint = parse_endpoint(params.db_type, &params.jdbc_url)
-                            .map(|ep| format!("（目标端点 {}:{}）", ep.host, ep.port))
-                            .unwrap_or_default();
-                        ZqlError::new(
-                            err.status,
-                            err.code,
-                            format!(
-                                "{}{} 连接组件准备失败：{}",
-                                params.db_type.label(), endpoint, err.message
-                            ),
-                        )
-                    })?;
+    let root = registry::resolve_drivers_root(params.drivers_dir.as_deref());
+    if uses_jdbc(params.db_type, &params.jdbc_url, params.driver_mode, &root)
+        && registry::find_jdbc_agent_jar(&root).is_some()
+        && {
+            let installed = registry::collect_jdbc_jars(&root)
+                .iter()
+                .any(|path| registry::matches_jdbc_jar(params.db_type, path));
+            if installed {
+                registry::find_java_bin(&root).is_none()
+            } else {
+                components::default_maven_artifact(params.db_type).is_some()
             }
         }
+    {
+        prepare_components(params.db_type, &root, None)
+            .await
+            .map_err(|err| {
+                let endpoint = parse_endpoint(params.db_type, &params.jdbc_url)
+                    .map(|ep| format!("（目标端点 {}:{}）", ep.host, ep.port))
+                    .unwrap_or_default();
+                ZqlError::new(
+                    err.status,
+                    err.code,
+                    format!(
+                        "{}{} 连接组件准备失败：{}",
+                        params.db_type.label(),
+                        endpoint,
+                        err.message
+                    ),
+                )
+            })?;
     }
     let route = registry::resolve_driver_route(params)?;
     let session: Arc<dyn DbSession> = match route {
@@ -535,6 +568,26 @@ fn install_component_rustls_provider() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_jdbc_routes_request_components() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        for (db, url, mode, expected) in [
+            (DbType::H2, "jdbc:h2:mem:test", DriverMode::Auto, true),
+            (
+                DbType::H2,
+                "jdbc:postgresql://localhost/test",
+                DriverMode::Auto,
+                false,
+            ),
+            (DbType::SqlServer, "", DriverMode::Auto, false),
+            (DbType::SqlServer, "", DriverMode::JdbcAgent, true),
+            (DbType::Oracle, "", DriverMode::ExternalAgent, false),
+            (DbType::Dameng, "", DriverMode::Native, false),
+        ] {
+            assert_eq!(uses_jdbc(db, url, mode, &root), expected, "{db:?} {mode:?}");
+        }
+    }
 
     #[test]
     fn parses_and_rewrites_urls_for_ssh_tunnel() {

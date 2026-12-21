@@ -53,8 +53,13 @@ ZQL 提供 **11 种数据库方言**。下表区分当前构建可用的连接�
 | MySQL、MariaDB、OceanBase MySQL 模式 | 内置 MySQL 协议驱动 |
 | SQL Server | 内置 TDS 驱动 |
 | ClickHouse | 通过 HTTP 接口连接 |
-| H2 | 需在服务端启用 PostgreSQL 兼容协议，使用 `postgresql://` 或 `jdbc:postgresql:` 连接。嵌入式 H2 返回 `501` |
-| Oracle、OceanBase Oracle 模式、达梦 DM8 | 支持方言解析与 SQL 生成，尚未内置直连驱动，连接时返回 `501` |
+| H2 | 嵌入式 H2 使用 JDBC 代理。启用 PostgreSQL 兼容协议后也可用 `postgresql://` 或 `jdbc:postgresql:` 直连 |
+| Oracle、OceanBase Oracle 模式 | 优先使用已安装的独立原生代理，缺省使用 JDBC 代理 |
+| 达梦 DM8 | 使用 JDBC 代理 |
+
+标准桌面安装包内置 ZQL 的 JDBC 代理。首次使用 JDBC 连接时，ZQL 会复用可用的 Java 17+ 和驱动，缺少时按需下载到应用私有目录，不修改系统环境变量。从源码运行时需另行提供 [JDBC 代理](agents/jdbc-agent/)。
+
+在「连接管理 → 驱动管理」中可提前下载 H2、Oracle、达梦、OceanBase Oracle 模式和 SQL Server 的 JDBC 驱动，查看进度、取消或重试。也可以用「导入 JAR」选择本地厂商驱动。SQL Server 默认使用内置 TDS 驱动，无需安装 JDBC。
 
 ## 桌面工作台
 

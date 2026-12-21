@@ -105,7 +105,7 @@
 | `mysql` / `mariadb` / `oceanbase-mysql` | Tier 1（`native`） | 完整 | 原生内置（`mysql_async` + `rustls`），取消/超时时触发 `KILL QUERY` |
 | `sqlserver` | Tier 1（`native`） | 完整 | 原生内置（`tiberius` + `rustls`）；老旧 TLS/域认证可按需切换 `jdbc-agent` 兼容降级 |
 | `clickhouse` | Tier 1（`native`） | 完整 | 原生内置（HTTP `reqwest` + `rustls`） |
-| `oracle` / `oceanbase-oracle` | Tier 2（`sidecar-native`） | 完整 | `auto` 优先检测独立原生二进制 Agent（`zql-agent-oracle` 插件位），未部署时自动路由至通用 JDBC Agent（需放入厂商 JAR）；均未就绪时返回 `501` 诊断 |
+| `oracle` / `oceanbase-oracle` | Tier 2（`sidecar-native`） | 完整 | `auto` 优先检测独立原生二进制 Agent（`zql-agent-oracle` 插件位），未部署时自动路由至通用 JDBC Agent（按需准备厂商 JAR）；均未就绪时返回 `501` 诊断 |
 | `dm`（达梦 DM8） | Tier 3（`jdbc-agent`） | 完整 | 经隔离进程 `zql-jdbc-agent.jar` 动态加载 `DmJdbcDriver18.jar`；未就绪时返回 `501` 诊断 |
 | `h2` | Tier 3（`jdbc-agent`） | 完整 | 传入 `postgresql://` 或 `jdbc:postgresql:` 时复用 Tier 1 PostgreSQL 驱动；嵌入式 URL（`jdbc:h2:mem:` / `file:`）自动路由至通用 JDBC Agent（加载 `h2-*.jar`），未就绪返回 `501` 诊断 |
 
@@ -113,7 +113,11 @@
 
 #### 4.1.1 Agent 组件准备与导入
 
-标准安装包内置 ZQL 自有的 `zql-jdbc-agent.jar`。连接需要 JDBC 代理时，ZQL 在 `<ZQL_HOME>/drivers/` 内按需管理 Java 17 JRE 与厂商 JDBC JAR，优先使用已安装组件，缺少时通过受控 HTTPS 组件源自动下载。Maven Central 可作为固定版本 JDBC 驱动的来源，下载必须使用清单指定的坐标、版本与 SHA-256，禁止解析 `latest`。
+标准安装包内置 ZQL 自有的 `zql-jdbc-agent.jar`。连接需要 JDBC 代理时，ZQL 在 `<ZQL_HOME>/drivers/` 内按需管理 Java 17 JRE 与厂商 JDBC JAR，优先使用已安装组件，缺少时通过受控 HTTPS 组件源自动下载。H2、Oracle、OceanBase Oracle 模式、达梦和 SQL Server 的 JDBC 驱动从 Maven Central 下载，坐标、版本与 SHA-256 固定在 `crates/zql-engine/src/drivers/components.rs`。内置原生连接不触发组件下载。
+
+连接表单只显示模式选择与管理入口。桌面「驱动管理」按数据库显示可安装版本或已安装文件。手动安装以 `OperationKind::DriverInstall` 注册后台任务，支持查看进度、取消和重试。手动安装和首次连接共用引擎中的安装锁，锁内重新检测并复用组件。安装结束后刷新管理页，返回连接表单时保留草稿。
+
+桌面「导入 JAR」用系统文件选择器读取本地文件，根据包内驱动类识别厂商，文件名无法匹配时使用驱动前缀和摘要生成安装名。未识别到支持的驱动类时拒绝导入。仅应导入可信来源的驱动。
 
 用户也可以通过 `/api/system/drivers/import` 导入 JDBC JAR。导入文件先写入暂存目录，校验 JAR 格式与可选 SHA-256 后原子安装到 ZQL 驱动目录。Java 可执行文件通过绝对路径传给外置 Agent，JDBC 目录通过 `--drivers-dir` 传入，禁止修改 `PATH`、`JAVA_HOME` 或 `CLASSPATH`。
 
