@@ -12,6 +12,7 @@ pub mod query_builder;
 pub mod routine_invoke;
 pub mod runtime;
 pub mod schema_objects;
+pub(crate) mod style;
 pub mod table_designer;
 pub mod table_workspace;
 

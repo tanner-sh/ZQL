@@ -1,6 +1,10 @@
 use crate::{
     lifecycle::{TableLifecycleEvent, TableLifecycleMode, TableLifecyclePanel},
     runtime::{ensure_production_confirmation, run_on_tokio, update_weak},
+    style::{
+        action_bar, form_row, group_header, labeled_field, metadata_row, sub_tab_pill, sub_toolbar,
+        table_head_strip, workspace_toolbar,
+    },
     table_designer::{TableDefinitionEditor, TableDesignerEvent},
 };
 use gpui_kit::{
@@ -11,6 +15,7 @@ use gpui_kit::{
         Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, Input, InputState},
+        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
     },
     div, px,
@@ -22,10 +27,10 @@ use zql_engine::{
     EngineHub, MySqlTableProperties, MySqlTablePropertiesChange, OracleTableStorage,
 };
 use zql_ui_shell::{
-    AppState, DocumentTab, DocumentTabId, ErrorBanner, FONT_MD, FONT_SM, FONT_XS,
-    HeaderDockAction, HeaderDockState, ICON_SM, PanelEmpty, PanelLoading, SPACE_2XS, SPACE_LG,
-    SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent,
-    hairline_v, inline_feedback_banner, key_badge, pill_badge,
+    AppState, DocumentTab, DocumentTabId, ErrorBanner, FONT_MD, FONT_SM, HeaderDockAction,
+    HeaderDockState, ICON_SM, PanelEmpty, PanelLoading, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
+    SPACE_XL, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, hairline_v,
+    inline_feedback_banner, key_badge, pill_badge,
 };
 use std::sync::Arc;
 
@@ -226,12 +231,17 @@ impl ObjectDetailWorkspaceView {
         if !self.is_active_tab(cx) {
             return;
         }
+        // Single-primary rule: Designer and MySqlProperties have their own primary Save/Execute button.
+        let open_data_is_primary = !matches!(
+            self.active_tab,
+            ObjectDetailTab::Designer | ObjectDetailTab::MySqlProperties
+        );
         let actions = vec![
             HeaderDockAction {
                 id: "obj.open_data".into(),
                 label: "打开数据".into(),
                 shortcut: None,
-                primary: true,
+                primary: open_data_is_primary,
                 danger: false,
                 disabled: false,
             },
@@ -249,14 +259,6 @@ impl ObjectDetailWorkspaceView {
                 shortcut: None,
                 primary: false,
                 danger: false,
-                disabled: false,
-            },
-            HeaderDockAction {
-                id: "obj.drop".into(),
-                label: "删除表".into(),
-                shortcut: None,
-                primary: false,
-                danger: true,
                 disabled: false,
             },
             HeaderDockAction {
@@ -741,29 +743,16 @@ impl ObjectDetailWorkspaceView {
     }
 
     fn render_columns_tab(&self, detail: &ObjectDetail, tokens: &ThemeTokens) -> impl IntoElement {
-        let hover_bg = ThemeTokens::color(tokens.surface_hover);
         let rows = detail.columns.iter().map(|c| {
             let size_text = match (c.column_size, c.decimal_digits) {
                 (Some(s), Some(d)) if d > 0 => format!("{s},{d}"),
                 (Some(s), _) => format!("{s}"),
                 _ => "-".into(),
             };
-            div()
-                .w_full()
-                .min_h(px(28.0))
-                .px(px(SPACE_LG))
-                .py(px(SPACE_SM))
-                .bg(ThemeTokens::color(tokens.surface))
-                .hover(move |s| s.bg(hover_bg))
-                .border_b_1()
-                .border_color(ThemeTokens::color(tokens.border_subtle))
-                .flex()
-                .items_center()
-                .gap(px(SPACE_MD))
-                .text_size(px(FONT_SM))
+            metadata_row(tokens)
                 .child(
                     div()
-                        .w(px(170.0))
+                        .w(px(190.0))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
@@ -784,23 +773,26 @@ impl ObjectDetailWorkspaceView {
                 )
                 .child(
                     div()
-                        .w(px(130.0))
+                        .w(px(140.0))
                         .flex_shrink_0()
+                        .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.code_type))
                         .truncate()
                         .child(c.type_name.clone()),
                 )
                 .child(
                     div()
-                        .w(px(64.0))
+                        .w(px(72.0))
                         .flex_shrink_0()
+                        .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(size_text),
                 )
                 .child(
                     div()
-                        .w(px(56.0))
+                        .w(px(64.0))
                         .flex_shrink_0()
+                        .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(if c.nullable {
                             tokens.text_secondary
                         } else {
@@ -810,8 +802,9 @@ impl ObjectDetailWorkspaceView {
                 )
                 .child(
                     div()
-                        .w(px(120.0))
+                        .w(px(130.0))
                         .flex_shrink_0()
+                        .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .truncate()
                         .child(c.default_value.clone().unwrap_or_else(|| "-".into())),
@@ -820,6 +813,7 @@ impl ObjectDetailWorkspaceView {
                     div()
                         .flex_1()
                         .min_w_0()
+                        .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .truncate()
                         .child(c.remarks.clone().unwrap_or_default()),
@@ -831,24 +825,12 @@ impl ObjectDetailWorkspaceView {
             .flex()
             .flex_col()
             .child(
-                div()
-                    .h(px(28.0))
-                    .flex_shrink_0()
-                    .px(px(SPACE_LG))
-                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                    .border_b_1()
-                    .border_color(ThemeTokens::color(tokens.border))
-                    .flex()
-                    .items_center()
-                    .gap(px(SPACE_MD))
-                    .text_size(px(FONT_SM))
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(div().w(px(170.0)).flex_shrink_0().child("列名"))
-                    .child(div().w(px(130.0)).flex_shrink_0().child("数据类型"))
-                    .child(div().w(px(64.0)).flex_shrink_0().child("长度/精度"))
-                    .child(div().w(px(56.0)).flex_shrink_0().child("可空"))
-                    .child(div().w(px(120.0)).flex_shrink_0().child("默认值"))
+                table_head_strip(tokens)
+                    .child(div().w(px(190.0)).flex_shrink_0().child("列名"))
+                    .child(div().w(px(140.0)).flex_shrink_0().child("数据类型"))
+                    .child(div().w(px(72.0)).flex_shrink_0().child("长度/精度"))
+                    .child(div().w(px(64.0)).flex_shrink_0().child("可空"))
+                    .child(div().w(px(130.0)).flex_shrink_0().child("默认值"))
                     .child(div().flex_1().min_w_0().child("注释")),
             )
             .child(
@@ -866,24 +848,11 @@ impl ObjectDetailWorkspaceView {
             return PanelEmpty::render(IconName::Key, "该表暂无索引定义", None, tokens)
                 .into_any_element();
         }
-        let hover_bg = ThemeTokens::color(tokens.surface_hover);
         let rows = detail.indexes.iter().map(|idx| {
-            div()
-                .w_full()
-                .min_h(px(28.0))
-                .px(px(SPACE_LG))
-                .py(px(SPACE_SM))
-                .bg(ThemeTokens::color(tokens.surface))
-                .hover(move |s| s.bg(hover_bg))
-                .border_b_1()
-                .border_color(ThemeTokens::color(tokens.border_subtle))
-                .flex()
-                .items_center()
-                .gap(px(SPACE_MD))
-                .text_size(px(FONT_SM))
+            metadata_row(tokens)
                 .child(
                     div()
-                        .w(px(220.0))
+                        .w(px(230.0))
                         .flex_shrink_0()
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(tokens.text))
@@ -904,7 +873,11 @@ impl ObjectDetailWorkspaceView {
                             d.child(pill_badge("UNIQUE", tokens.primary, tokens.primary_soft))
                         })
                         .when(!idx.unique && !idx.primary_key_backing, |d| {
-                            d.child(pill_badge("NORMAL", tokens.text_secondary, tokens.surface_inset))
+                            d.child(pill_badge(
+                                "NORMAL",
+                                tokens.text_secondary,
+                                tokens.surface_inset,
+                            ))
                         }),
                 )
                 .child(
@@ -912,6 +885,7 @@ impl ObjectDetailWorkspaceView {
                         .flex_1()
                         .min_w_0()
                         .truncate()
+                        .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text))
                         .child(idx.columns.join(", ")),
                 )
@@ -919,6 +893,7 @@ impl ObjectDetailWorkspaceView {
                     div()
                         .w(px(100.0))
                         .flex_shrink_0()
+                        .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(idx.index_type.clone().unwrap_or_else(|| "BTREE".into())),
                 )
@@ -928,20 +903,8 @@ impl ObjectDetailWorkspaceView {
             .flex()
             .flex_col()
             .child(
-                div()
-                    .h(px(28.0))
-                    .flex_shrink_0()
-                    .px(px(SPACE_LG))
-                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                    .border_b_1()
-                    .border_color(ThemeTokens::color(tokens.border))
-                    .flex()
-                    .items_center()
-                    .gap(px(SPACE_MD))
-                    .text_size(px(FONT_SM))
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(div().w(px(220.0)).flex_shrink_0().child("索引名"))
+                table_head_strip(tokens)
+                    .child(div().w(px(230.0)).flex_shrink_0().child("索引名"))
                     .child(div().w(px(110.0)).flex_shrink_0().child("类型"))
                     .child(div().flex_1().min_w_0().child("包含列"))
                     .child(div().w(px(100.0)).flex_shrink_0().child("方法")),
@@ -1194,31 +1157,35 @@ impl ObjectDetailWorkspaceView {
                                         .into_any_element()
                                 } else {
                                     div()
-                                        .rounded(ThemeTokens::radius_lg())
-                                        .border_1()
+                                        .border_y_1()
                                         .border_color(ThemeTokens::color(tokens.border_subtle))
                                         .overflow_hidden()
                                         .flex()
                                         .flex_col()
                                         .child(
-                                            div()
-                                                .h(px(28.0))
-                                                .px(px(SPACE_LG))
-                                                .bg(ThemeTokens::color(tokens.surface_subtle))
-                                                .border_b_1()
-                                                .border_color(ThemeTokens::color(tokens.border))
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(SPACE_MD))
-                                                .text_size(px(FONT_SM))
-                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            table_head_strip(tokens)
                                                 .child(div().w(px(36.0)).flex_shrink_0().child("#"))
-                                                .child(div().w(px(160.0)).flex_shrink_0().child("分区名"))
-                                                .child(div().w(px(120.0)).flex_shrink_0().child("表空间"))
-                                                .child(div().w(px(84.0)).flex_shrink_0().child("压缩"))
-                                                .child(div().w(px(84.0)).flex_shrink_0().child("估算行数"))
-                                                .child(div().flex_1().min_w_0().child("分区上限 (HIGH_VALUE)")),
+                                                .child(
+                                                    div().w(px(160.0)).flex_shrink_0().child("分区名"),
+                                                )
+                                                .child(
+                                                    div().w(px(120.0)).flex_shrink_0().child("表空间"),
+                                                )
+                                                .child(
+                                                    div().w(px(84.0)).flex_shrink_0().child("压缩"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(84.0))
+                                                        .flex_shrink_0()
+                                                        .child("估算行数"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .child("分区上限 (HIGH_VALUE)"),
+                                                ),
                                         )
                                         .children(partition_rows)
                                         .into_any_element()
@@ -1244,85 +1211,114 @@ impl ObjectDetailWorkspaceView {
             .into_any_element();
         };
 
-        let field = |label: &'static str, input: &Entity<InputState>| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(SPACE_XS))
-                .child(
-                    div()
-                        .text_size(px(FONT_SM))
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(label),
-                )
-                .child(Input::new(input))
-        };
-
         div()
-            .id("od-mysql-props-scroll")
             .size_full()
             .min_h_0()
-            .overflow_y_scrollbar()
-            .p(px(SPACE_XL))
+            .flex()
+            .flex_col()
             .child(
                 div()
-                    .max_w(px(640.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(SPACE_LG))
-                    .child(field("存储引擎 (ENGINE)", &form.engine))
-                    .child(field("字符集 (DEFAULT CHARSET)", &form.charset))
-                    .child(field("排序规则 (COLLATE)", &form.collation))
-                    .child(field("自增起始值 (AUTO_INCREMENT)", &form.auto_increment))
-                    .child(field("表注释 (COMMENT)", &form.table_comment))
-                    .when_some(form.error.clone(), |d, err| {
-                        d.child(inline_feedback_banner(false, err, tokens))
-                    })
+                    .id("od-mysql-props-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .p(px(SPACE_XL))
                     .child(
                         div()
+                            .w_full()
+                            .max_w(px(880.0))
+                            .mx_auto()
                             .flex()
-                            .items_center()
-                            .gap(px(SPACE_MD))
+                            .flex_col()
+                            .gap(px(SPACE_LG))
+                            .child(group_header(
+                                "MySQL / MariaDB 表级物理属性",
+                                None,
+                                None,
+                                tokens,
+                            ))
                             .child(
-                                Button::new("mysql-props-preview")
-                                    .secondary()
-                                    .icon(IconName::Eye)
-                                    .label("预览 ALTER TABLE")
-                                    .disabled(form.busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.preview_mysql_props(window, cx);
-                                    })),
+                                form_row()
+                                    .child(labeled_field(
+                                        "存储引擎 (ENGINE)",
+                                        Input::new(&form.engine).into_any_element(),
+                                        None,
+                                        tokens,
+                                    ))
+                                    .child(labeled_field(
+                                        "自增起始值 (AUTO_INCREMENT)",
+                                        Input::new(&form.auto_increment).into_any_element(),
+                                        None,
+                                        tokens,
+                                    )),
                             )
                             .child(
-                                Button::new("mysql-props-exec")
-                                    .primary()
-                                    .icon(IconName::Save)
-                                    .label("执行属性变更")
-                                    .loading(form.busy)
-                                    .disabled(form.busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.execute_mysql_props(window, cx);
-                                    })),
-                            ),
+                                form_row()
+                                    .child(labeled_field(
+                                        "字符集 (DEFAULT CHARSET)",
+                                        Input::new(&form.charset).into_any_element(),
+                                        None,
+                                        tokens,
+                                    ))
+                                    .child(labeled_field(
+                                        "排序规则 (COLLATE)",
+                                        Input::new(&form.collation).into_any_element(),
+                                        None,
+                                        tokens,
+                                    )),
+                            )
+                            .child(labeled_field(
+                                "表注释 (COMMENT)",
+                                Input::new(&form.table_comment).into_any_element(),
+                                None,
+                                tokens,
+                            ))
+                            .when_some(form.error.clone(), |d, err| {
+                                d.child(inline_feedback_banner(false, err, tokens))
+                            })
+                            .when_some(form.preview_editor.clone(), |d, ed| {
+                                d.child(
+                                    div()
+                                        .h(px(140.0))
+                                        .rounded(ThemeTokens::radius_md())
+                                        .bg(ThemeTokens::color(tokens.surface))
+                                        .border_1()
+                                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                                        .overflow_hidden()
+                                        .child(
+                                            Editor::new(&ed)
+                                                .h_full()
+                                                .appearance(false)
+                                                .bordered(false)
+                                                .readonly(true),
+                                        ),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                action_bar(tokens)
+                    .child(
+                        Button::new("mysql-props-preview")
+                            .outline()
+                            .icon(IconName::Eye)
+                            .label("预览 ALTER TABLE")
+                            .disabled(form.busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.preview_mysql_props(window, cx);
+                            })),
                     )
-                    .when_some(form.preview_editor.clone(), |d, ed| {
-                        d.child(
-                            div()
-                                .h(px(140.0))
-                                .rounded(ThemeTokens::radius_md())
-                                .bg(ThemeTokens::color(tokens.surface_inset))
-                                .border_1()
-                                .border_color(ThemeTokens::color(tokens.border_subtle))
-                                .overflow_hidden()
-                                .child(
-                                    Editor::new(&ed)
-                                        .h_full()
-                                        .appearance(false)
-                                        .bordered(false)
-                                        .readonly(true),
-                                ),
-                        )
-                    }),
+                    .child(
+                        Button::new("mysql-props-exec")
+                            .primary()
+                            .icon(IconName::Save)
+                            .label("执行属性变更")
+                            .loading(form.busy)
+                            .disabled(form.busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.execute_mysql_props(window, cx);
+                            })),
+                    ),
             )
             .into_any_element()
     }
@@ -1368,7 +1364,7 @@ impl ObjectDetailWorkspaceView {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(FONT_SM))
+                                    .text_size(px(FONT_MD))
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .text_color(ThemeTokens::color(tokens.text))
                                     .child(desc),
@@ -1493,72 +1489,70 @@ impl ObjectDetailWorkspaceView {
             .flex()
             .flex_col()
             .child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(SPACE_LG))
-                    .py(px(SPACE_MD))
-                    .bg(ThemeTokens::color(tokens.surface))
-                    .border_b_1()
-                    .border_color(ThemeTokens::color(tokens.border))
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(SPACE_SM))
+                sub_toolbar(tokens)
                     .child(
-                        Button::new("od-copy-ddl")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Copy)
-                            .label("复制 DDL")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    this.ddl_text.clone(),
-                                ));
-                                this.app_state.update(cx, |s, cx| {
-                                    s.set_status(
-                                        WorkspaceStatus {
-                                            kind: StatusKind::Success,
-                                            text: "已复制表 DDL 到剪贴板".into(),
-                                            detail: None,
-                                        },
-                                        cx,
-                                    );
-                                });
-                            })),
+                        div()
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child("只读对象 DDL 定义"),
                     )
                     .child(
-                        Button::new("od-open-sql-ddl")
-                            .primary()
-                            .small()
-                            .icon(IconName::FileCode)
-                            .label("在 SQL 工作台打开")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_ddl_in_sql(cx);
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_SM))
+                            .child(
+                                Button::new("od-copy-ddl")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Copy)
+                                    .label("复制 DDL")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            this.ddl_text.clone(),
+                                        ));
+                                        this.app_state.update(cx, |s, cx| {
+                                            s.set_status(
+                                                WorkspaceStatus {
+                                                    kind: StatusKind::Success,
+                                                    text: "已复制表 DDL 到剪贴板".into(),
+                                                    detail: None,
+                                                },
+                                                cx,
+                                            );
+                                        });
+                                    })),
+                            )
+                            .child(
+                                Button::new("od-open-sql-ddl")
+                                    .secondary()
+                                    .small()
+                                    .icon(IconName::FileCode)
+                                    .label("在 SQL 工作台打开")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_ddl_in_sql(cx);
+                                    })),
+                            ),
                     ),
             )
-            .child(div().flex_1().min_h_0().p(px(SPACE_LG)).child(
-                if let Some(ref ed) = self.ddl_editor {
-                    div()
-                        .size_full()
-                        .rounded(ThemeTokens::radius_md())
-                        .bg(ThemeTokens::color(tokens.surface_inset))
-                        .border_1()
-                        .border_color(ThemeTokens::color(tokens.border_subtle))
-                        .overflow_hidden()
-                        .child(
-                            Editor::new(ed)
-                                .h_full()
-                                .appearance(false)
-                                .bordered(false)
-                                .readonly(true),
-                        )
-                        .into_any_element()
-                } else {
-                    PanelEmpty::render(IconName::FileCode, "暂无 DDL 内容", None, tokens)
-                        .into_any_element()
-                },
-            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .bg(ThemeTokens::color(tokens.surface))
+                    .overflow_hidden()
+                    .child(if let Some(ref ed) = self.ddl_editor {
+                        Editor::new(ed)
+                            .h_full()
+                            .appearance(false)
+                            .bordered(false)
+                            .readonly(true)
+                            .into_any_element()
+                    } else {
+                        PanelEmpty::render(IconName::FileCode, "暂无 DDL 内容", None, tokens)
+                            .into_any_element()
+                    }),
+            )
     }
 }
 
@@ -1569,6 +1563,10 @@ impl Render for ObjectDetailWorkspaceView {
         let tabs = visible_detail_tabs(db_type);
         let designer_dirty = self.designer_dirty;
         let is_docked = window.viewport_size().width >= px(WIDE_DOCK_BREAKPOINT);
+        let open_data_is_primary = !matches!(
+            self.active_tab,
+            ObjectDetailTab::Designer | ObjectDetailTab::MySqlProperties
+        );
 
         let col_count = self.detail.as_ref().map(|d| d.columns.len());
         let idx_count = self.detail.as_ref().map(|d| d.indexes.len());
@@ -1576,128 +1574,92 @@ impl Render for ObjectDetailWorkspaceView {
             .detail
             .as_ref()
             .map(|d| d.foreign_keys.len() + self.incoming_fks.len());
+        let entity_menu = cx.entity().clone();
 
-        // Inline toolbar (hidden on wide screens >= 1200px when docked in HeaderDock)
-        let header = (!is_docked).then(|| {
-            div()
-                .w_full()
-                .min_w_0()
-                .h(px(34.0))
-                .flex_shrink_0()
-                .overflow_hidden()
-                .px(px(SPACE_LG))
-                .bg(ThemeTokens::color(tokens.surface))
-                .border_b_1()
-                .border_color(ThemeTokens::color(tokens.border))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(SPACE_MD))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_MD))
-                        .child(
-                            Icon::new(IconName::Table)
-                                .size(px(ICON_SM))
-                                .flex_shrink_0()
-                                .text_color(ThemeTokens::color(tokens.text_secondary)),
+        // Single unified identity & action header (`TOOLBAR_HEIGHT = 36px`), zero duplicate title rows in narrow mode,
+        // destructive `删除表` tucked at the bottom of the `…` overflow menu per Winc guidelines.
+        let summary_bar = {
+            let pk_label = self
+                .detail
+                .as_ref()
+                .filter(|d| !d.primary_keys.is_empty())
+                .map(|d| format!("PK: {}", d.primary_keys.join(", ")));
+            let fk_total = self
+                .detail
+                .as_ref()
+                .map(|d| d.foreign_keys.len() + self.incoming_fks.len());
+            let obj_type = self
+                .detail
+                .as_ref()
+                .map(|d| {
+                    if d.object_type.is_empty() {
+                        "TABLE".to_string()
+                    } else {
+                        d.object_type.clone()
+                    }
+                })
+                .unwrap_or_else(|| "TABLE".to_string());
+            let display_name = self
+                .detail
+                .as_ref()
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| self.object_name.clone());
+            let display_schema = self
+                .detail
+                .as_ref()
+                .and_then(|d| d.schema_name.clone())
+                .or_else(|| self.schema_name.clone());
+            let remarks = self
+                .detail
+                .as_ref()
+                .and_then(|d| d.remarks.as_deref())
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(ToString::to_string);
+
+            let ent_more = entity_menu.clone();
+            let more_menu_btn = Button::new("od-more-actions")
+                .ghost()
+                .small()
+                .icon(IconName::Ellipsis)
+                .tooltip("表生命周期操作")
+                .dropdown_menu(move |menu: PopupMenu, _, _| {
+                    let e_create = ent_more.clone();
+                    let e_rename = ent_more.clone();
+                    let e_drop = ent_more.clone();
+                    menu.min_w(px(184.0))
+                        .item(
+                            PopupMenuItem::new("新建表（可视化建表）…")
+                                .icon(IconName::Plus)
+                                .on_click(move |_, window, cx| {
+                                    e_create.update(cx, |this, cx| {
+                                        this.open_lifecycle(TableLifecycleMode::Create, window, cx);
+                                    });
+                                }),
                         )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .max_w(px(240.0))
-                                .truncate()
-                                .text_size(px(FONT_MD))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(ThemeTokens::color(tokens.text))
-                                .child(self.object_name.clone()),
-                        )
-                        .when_some(self.schema_name.clone(), |d, sc| {
-                            d.child(pill_badge(sc, tokens.text_secondary, tokens.surface_inset))
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_XS))
-                        .child(
-                            Button::new("od-open-data")
-                                .primary()
-                                .small()
-                                .icon(IconName::Table2)
-                                .label("打开数据")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let sc = this.schema_name.clone();
-                                    let name = this.object_name.clone();
-                                    this.open_table_data(sc, name, cx);
-                                })),
-                        )
-                        .child(hairline_v(14.0, &tokens))
-                        .child(
-                            Button::new("od-rename-tbl")
-                                .ghost()
-                                .small()
+                        .item(
+                            PopupMenuItem::new("重命名当前表…")
                                 .icon(IconName::Pencil)
-                                .label("重命名")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_lifecycle(TableLifecycleMode::Rename, window, cx);
-                                })),
+                                .on_click(move |_, window, cx| {
+                                    e_rename.update(cx, |this, cx| {
+                                        this.open_lifecycle(TableLifecycleMode::Rename, window, cx);
+                                    });
+                                }),
                         )
-                        .child(
-                            Button::new("od-drop-tbl")
-                                .danger()
-                                .small()
+                        .separator()
+                        .item(
+                            PopupMenuItem::new("删除当前表…")
                                 .icon(IconName::Trash)
-                                .label("删除表")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_lifecycle(TableLifecycleMode::Drop, window, cx);
-                                })),
+                                .danger()
+                                .on_click(move |_, window, cx| {
+                                    e_drop.update(cx, |this, cx| {
+                                        this.open_lifecycle(TableLifecycleMode::Drop, window, cx);
+                                    });
+                                }),
                         )
-                        .child(hairline_v(14.0, &tokens))
-                        .child(
-                            Button::new("od-refresh")
-                                .ghost()
-                                .small()
-                                .icon(IconName::RefreshCw)
-                                .tooltip("刷新结构")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.reload(window, cx);
-                                })),
-                        ),
-                )
-        });
+                });
 
-        // Compact ObjectSummary header strip
-        let summary_card = self.detail.as_ref().map(|d| {
-            let pk_label = if d.primary_keys.is_empty() {
-                None
-            } else {
-                Some(format!("PK: {}", d.primary_keys.join(", ")))
-            };
-            let fk_total = d.foreign_keys.len() + self.incoming_fks.len();
-            let obj_type = if d.object_type.is_empty() {
-                "TABLE".to_string()
-            } else {
-                d.object_type.clone()
-            };
-            div()
-                .w_full()
-                .min_w_0()
-                .flex_shrink_0()
-                .px(px(SPACE_LG))
-                .py(px(SPACE_MD))
-                .bg(ThemeTokens::color(tokens.surface))
-                .border_b_1()
-                .border_color(ThemeTokens::color(tokens.border_subtle))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(SPACE_LG))
+            workspace_toolbar(&tokens)
                 .child(
                     div()
                         .min_w_0()
@@ -1705,7 +1667,7 @@ impl Render for ObjectDetailWorkspaceView {
                         .overflow_hidden()
                         .flex()
                         .items_center()
-                        .gap(px(SPACE_MD))
+                        .gap(px(SPACE_SM))
                         .child(
                             Icon::new(IconName::Table)
                                 .size(px(ICON_SM))
@@ -1714,95 +1676,119 @@ impl Render for ObjectDetailWorkspaceView {
                         )
                         .child(
                             div()
-                                .max_w(px(260.0))
+                                .max_w(px(240.0))
                                 .truncate()
                                 .text_size(px(FONT_MD))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(ThemeTokens::color(tokens.text))
-                                .child(d.name.clone()),
+                                .child(display_name),
                         )
-                        .child(pill_badge(obj_type, tokens.text_secondary, tokens.surface_inset))
-                        .when_some(
-                            d.schema_name.clone().or_else(|| self.schema_name.clone()),
-                            |el, sc| {
-                                el.child(pill_badge(sc, tokens.text_secondary, tokens.surface_inset))
-                            },
-                        )
+                        .child(pill_badge(
+                            obj_type,
+                            tokens.text_secondary,
+                            tokens.surface_inset,
+                        ))
+                        .when_some(display_schema, |el, sc| {
+                            el.child(pill_badge(sc, tokens.text_secondary, tokens.surface_inset))
+                        })
                         .when_some(pk_label, |el, pk| {
                             el.child(pill_badge(pk, tokens.warning, tokens.surface_inset))
                         })
-                        .when_some(
-                            d.remarks
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|r| !r.is_empty())
-                                .map(ToString::to_string),
-                            |el, remarks| {
-                                el.child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .truncate()
-                                        .text_size(px(FONT_SM))
-                                        .text_color(ThemeTokens::color(tokens.text_muted))
-                                        .child(remarks),
-                                )
-                            },
-                        ),
+                        .when_some(remarks, |el, r| {
+                            el.child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                    .child(r),
+                            )
+                        }),
                 )
                 .child(
                     div()
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap(px(SPACE_MD))
-                        .text_size(px(FONT_XS))
-                        .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child(format!("{} 字段", d.columns.len()))
-                        .child(format!("{} 索引", d.indexes.len()))
-                        .child(format!("{fk_total} 外键")),
+                        .gap(px(SPACE_SM))
+                        .when_some(
+                            col_count.zip(idx_count).zip(fk_total),
+                            |el, ((cc, ic), fkc)| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(SPACE_MD))
+                                        .text_size(px(FONT_SM))
+                                        .text_color(ThemeTokens::color(tokens.text_muted))
+                                        .child(format!("{cc} 字段 · {ic} 索引 · {fkc} 外键")),
+                                )
+                            },
+                        )
+                        .when(!is_docked, |d| {
+                            let mut open_btn = Button::new("od-open-data")
+                                .small()
+                                .icon(IconName::Table2)
+                                .label("打开数据")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let sc = this.schema_name.clone();
+                                    let name = this.object_name.clone();
+                                    this.open_table_data(sc, name, cx);
+                                }));
+                            open_btn = if open_data_is_primary {
+                                open_btn.primary()
+                            } else {
+                                open_btn.secondary()
+                            };
+                            d.child(hairline_v(14.0, &tokens))
+                                .child(open_btn)
+                                .child(
+                                    Button::new("od-open-ddl-inline")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::FileCode)
+                                        .label("SQL 打开 DDL")
+                                        .disabled(self.ddl_text.is_empty())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_ddl_in_sql(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("od-refresh")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::RefreshCw)
+                                        .tooltip("刷新结构")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.reload(window, cx);
+                                        })),
+                                )
+                        })
+                        .child(more_menu_btn),
                 )
-        });
+        };
 
-        let hover_bg = ThemeTokens::color(tokens.surface_hover);
-        let active_bg = ThemeTokens::color(tokens.surface_active);
         let tab_bar = div()
             .flex()
             .items_center()
             .gap(px(SPACE_XS))
             .children(tabs.iter().enumerate().map(|(ix, &t)| {
                 let active = t == self.active_tab;
-                div()
-                    .id(("object-detail-tab", ix))
-                    .px(px(SPACE_MD))
-                    .py(px(SPACE_XS))
-                    .rounded(ThemeTokens::radius_md())
-                    .cursor_pointer()
-                    .text_size(px(FONT_SM))
-                    .font_weight(if active {
-                        gpui_kit::FontWeight::MEDIUM
-                    } else {
-                        gpui_kit::FontWeight::NORMAL
-                    })
-                    .bg(if active {
-                        active_bg
-                    } else {
-                        ThemeTokens::transparent()
-                    })
-                    .text_color(ThemeTokens::color(if active {
-                        tokens.text
-                    } else {
-                        tokens.text_secondary
-                    }))
-                    .hover(move |s| s.bg(if active { active_bg } else { hover_bg }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.active_tab = t;
-                            cx.notify();
-                        }),
-                    )
-                    .child(t.label_with_counts(col_count, idx_count, rel_count, designer_dirty))
+                sub_tab_pill(
+                    ("object-detail-tab", ix),
+                    t.label_with_counts(col_count, idx_count, rel_count, designer_dirty),
+                    active,
+                    &tokens,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.active_tab = t;
+                        this.sync_header_dock(cx);
+                        cx.notify();
+                    }),
+                )
             }));
 
         let content = if self.loading {
@@ -1819,17 +1805,21 @@ impl Render for ObjectDetailWorkspaceView {
                 .into_any_element()
         } else if let Some(detail) = self.detail.clone() {
             match self.active_tab {
-                ObjectDetailTab::Columns => self.render_columns_tab(&detail, &tokens).into_any_element(),
-                ObjectDetailTab::Indexes => self.render_indexes_tab(&detail, &tokens).into_any_element(),
+                ObjectDetailTab::Columns => {
+                    self.render_columns_tab(&detail, &tokens).into_any_element()
+                }
+                ObjectDetailTab::Indexes => {
+                    self.render_indexes_tab(&detail, &tokens).into_any_element()
+                }
                 ObjectDetailTab::OracleStorage => {
                     self.render_oracle_storage_tab(&tokens).into_any_element()
                 }
-                ObjectDetailTab::MySqlProperties => {
-                    self.render_mysql_props_tab(&tokens, cx).into_any_element()
-                }
-                ObjectDetailTab::Relations => {
-                    self.render_relations_tab(&detail, &tokens, cx).into_any_element()
-                }
+                ObjectDetailTab::MySqlProperties => self
+                    .render_mysql_props_tab(&tokens, cx)
+                    .into_any_element(),
+                ObjectDetailTab::Relations => self
+                    .render_relations_tab(&detail, &tokens, cx)
+                    .into_any_element(),
                 ObjectDetailTab::Ddl => self.render_ddl_tab(&tokens, cx).into_any_element(),
                 ObjectDetailTab::Designer => {
                     if let Some(ref designer) = self.designer {
@@ -1853,18 +1843,18 @@ impl Render for ObjectDetailWorkspaceView {
             .flex()
             .flex_col()
             .bg(ThemeTokens::color(tokens.surface))
-            .when_some(header, |d, h| d.child(h))
-            .when_some(summary_card, |d, s| d.child(s))
+            .child(summary_bar)
+            .child(sub_toolbar(&tokens).child(tab_bar))
             .child(
                 div()
-                    .flex_shrink_0()
-                    .px(px(SPACE_LG))
-                    .py(px(SPACE_SM))
-                    .border_b_1()
-                    .border_color(ThemeTokens::color(tokens.border))
-                    .child(tab_bar),
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(content),
             )
-            .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().child(content))
             .when_some(self.lifecycle_panel.clone(), |d, panel| d.child(panel))
     }
 }

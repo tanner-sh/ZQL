@@ -1,10 +1,13 @@
+use crate::style::{
+    action_bar, form_cell, form_row, group_header, modal_header, segmented_sm_item,
+};
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     KeyDownEvent, MouseButton, ParentElement as _, Render, SharedString, Styled as _, Subscription,
     Window,
     assets::IconName,
     component::{
-        Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
+        Disableable as _, IconName as ComponentIconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -17,8 +20,8 @@ use zql_core::{
     TableSortRule,
 };
 use zql_ui_shell::{
-    AppState, DRAWER_FORM_WIDTH, FONT_LG, FONT_MD, FONT_SM, ICON_MD, SPACE_LG, SPACE_MD, SPACE_SM,
-    SPACE_XL, SPACE_XS, ThemeTokens, shortcuts::CloseModal,
+    AppState, DRAWER_FORM_WIDTH, FONT_SM, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
+    segmented_trough, shortcuts::CloseModal,
 };
 use std::sync::Arc;
 
@@ -367,13 +370,12 @@ impl Render for TableQueryBuilderDrawer {
         let columns = self.columns.clone();
         let entity = cx.entity().clone();
 
-        // Filter logic toggle (AND / OR) — neutral light pills
+        // Filter logic toggle (AND / OR) — 2-option segmented control
         let is_and = self.filter_logic == FilterLogic::And;
-        let hover_bg = ThemeTokens::color(tokens.surface_hover);
-        let active_bg = ThemeTokens::color(tokens.surface_active);
         let logic_toggle = div()
             .flex()
             .items_center()
+            .justify_between()
             .gap(px(SPACE_SM))
             .child(
                 div()
@@ -382,79 +384,30 @@ impl Render for TableQueryBuilderDrawer {
                     .child("条件组合逻辑"),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(SPACE_XS))
+                segmented_trough(&tokens)
                     .child(
-                        div()
-                            .id("qb-logic-and")
-                            .px(px(SPACE_MD))
-                            .py(px(SPACE_XS))
-                            .rounded(ThemeTokens::radius_md())
-                            .cursor_pointer()
-                            .text_size(px(FONT_SM))
-                            .font_weight(if is_and {
-                                gpui_kit::FontWeight::MEDIUM
-                            } else {
-                                gpui_kit::FontWeight::NORMAL
-                            })
-                            .bg(if is_and {
-                                active_bg
-                            } else {
-                                ThemeTokens::transparent()
-                            })
-                            .text_color(ThemeTokens::color(if is_and {
-                                tokens.text
-                            } else {
-                                tokens.text_secondary
-                            }))
-                            .hover(move |s| s.bg(if is_and { active_bg } else { hover_bg }))
+                        segmented_sm_item("qb-logic-and", "满足全部 (AND)", is_and, false, &tokens)
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     this.filter_logic = FilterLogic::And;
                                     cx.notify();
                                 }),
-                            )
-                            .child("满足全部 (AND)"),
+                            ),
                     )
                     .child(
-                        div()
-                            .id("qb-logic-or")
-                            .px(px(SPACE_MD))
-                            .py(px(SPACE_XS))
-                            .rounded(ThemeTokens::radius_md())
-                            .cursor_pointer()
-                            .text_size(px(FONT_SM))
-                            .font_weight(if !is_and {
-                                gpui_kit::FontWeight::MEDIUM
-                            } else {
-                                gpui_kit::FontWeight::NORMAL
-                            })
-                            .bg(if !is_and {
-                                active_bg
-                            } else {
-                                ThemeTokens::transparent()
-                            })
-                            .text_color(ThemeTokens::color(if !is_and {
-                                tokens.text
-                            } else {
-                                tokens.text_secondary
-                            }))
-                            .hover(move |s| s.bg(if !is_and { active_bg } else { hover_bg }))
+                        segmented_sm_item("qb-logic-or", "满足任一 (OR)", !is_and, false, &tokens)
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     this.filter_logic = FilterLogic::Or;
                                     cx.notify();
                                 }),
-                            )
-                            .child("满足任一 (OR)"),
+                            ),
                     ),
             );
 
-        // Filter rows (hairline-separated, no redundant boxed cards)
+        // Filter rows (2-column CONTROL_MD selectors + CONTROL_MD value inputs, hairline-separated)
         let filter_cards = self.filters.iter().enumerate().map(|(idx, row)| {
             let row_id = row.id;
             let col_label: SharedString = if row.column.is_empty() {
@@ -475,78 +428,82 @@ impl Render for TableQueryBuilderDrawer {
                 .border_color(ThemeTokens::color(tokens.border_subtle))
                 .flex()
                 .flex_col()
-                .gap(px(SPACE_MD))
+                .gap(px(SPACE_SM))
                 .child(
-                    div()
-                        .flex()
+                    form_row()
                         .items_center()
-                        .justify_between()
-                        .gap(px(SPACE_SM))
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(SPACE_SM))
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .child(
-                                    Button::new(("qb-fcol", row_id))
-                                        .ghost()
-                                        .small()
-                                        .label(col_label)
-                                        .dropdown_caret(true)
-                                        .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                                            menu = menu.min_w(px(180.0)).max_h(px(260.0)).scrollable(true);
-                                            for c in &cols_for_menu {
-                                                let c_val = c.clone();
-                                                let e = ent_col.clone();
-                                                menu = menu.item(PopupMenuItem::new(c.clone()).on_click(
+                            form_cell().child(
+                                Button::new(("qb-fcol", row_id))
+                                    .outline()
+                                    .w_full()
+                                    .label(col_label)
+                                    .dropdown_caret(true)
+                                    .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                                        menu =
+                                            menu.min_w(px(180.0)).max_h(px(260.0)).scrollable(true);
+                                        for c in &cols_for_menu {
+                                            let c_val = c.clone();
+                                            let e = ent_col.clone();
+                                            menu = menu.item(
+                                                PopupMenuItem::new(c.clone()).on_click(
                                                     move |_, _, cx| {
                                                         e.update(cx, |this, cx| {
-                                                            if let Some(r) = this.filters.iter_mut().find(|r| r.id == row_id) {
+                                                            if let Some(r) = this
+                                                                .filters
+                                                                .iter_mut()
+                                                                .find(|r| r.id == row_id)
+                                                            {
                                                                 r.column = c_val.clone();
                                                                 cx.notify();
                                                             }
                                                         });
                                                     },
-                                                ));
-                                            }
-                                            menu
-                                        }),
-                                )
-                                .child(
-                                    Button::new(("qb-fop", row_id))
-                                        .ghost()
-                                        .small()
-                                        .label(op_label)
-                                        .dropdown_caret(true)
-                                        .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                                            menu = menu.min_w(px(180.0)).max_h(px(320.0)).scrollable(true);
-                                            for &op in ALL_FILTER_OPERATORS {
-                                                let e = ent_op.clone();
-                                                menu = menu.item(
-                                                    PopupMenuItem::new(filter_operator_label(op)).on_click(
-                                                        move |_, _, cx| {
-                                                            e.update(cx, |this, cx| {
-                                                                if let Some(r) = this.filters.iter_mut().find(|r| r.id == row_id) {
-                                                                    r.operator = op;
-                                                                    cx.notify();
-                                                                }
-                                                            });
-                                                        },
-                                                    ),
-                                                );
-                                            }
-                                            menu
-                                        }),
-                                ),
+                                                ),
+                                            );
+                                        }
+                                        menu
+                                    }),
+                            ),
+                        )
+                        .child(
+                            form_cell().child(
+                                Button::new(("qb-fop", row_id))
+                                    .outline()
+                                    .w_full()
+                                    .label(op_label)
+                                    .dropdown_caret(true)
+                                    .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                                        menu =
+                                            menu.min_w(px(180.0)).max_h(px(320.0)).scrollable(true);
+                                        for &op in ALL_FILTER_OPERATORS {
+                                            let e = ent_op.clone();
+                                            menu = menu.item(
+                                                PopupMenuItem::new(filter_operator_label(op))
+                                                    .on_click(move |_, _, cx| {
+                                                        e.update(cx, |this, cx| {
+                                                            if let Some(r) = this
+                                                                .filters
+                                                                .iter_mut()
+                                                                .find(|r| r.id == row_id)
+                                                            {
+                                                                r.operator = op;
+                                                                cx.notify();
+                                                            }
+                                                        });
+                                                    }),
+                                            );
+                                        }
+                                        menu
+                                    }),
+                            ),
                         )
                         .child(
                             Button::new(("qb-fdel", idx))
                                 .ghost()
                                 .small()
                                 .icon(IconName::Trash)
+                                .tooltip("移除此筛选条件")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.remove_filter_rule(row_id, cx);
                                 })),
@@ -579,24 +536,27 @@ impl Render for TableQueryBuilderDrawer {
                                     .text_color(ThemeTokens::color(tokens.text_muted))
                                     .child("至"),
                             )
-                            .child(div().flex_1().min_w_0().child(Input::new(&row.second_value_input))),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&row.second_value_input)),
+                            ),
                     );
                 }
                 FilterValueArity::List => {
-                    card = card
-                        .child(Input::new(&row.value_input))
-                        .child(
-                            div()
-                                .text_size(px(FONT_SM))
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child("多个值请使用英文逗号 `,` 分隔"),
-                        );
+                    card = card.child(Input::new(&row.value_input)).child(
+                        div()
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child("多个值请使用英文逗号 `,` 分隔"),
+                    );
                 }
             }
             card
         });
 
-        // Sort rows (hairline-separated)
+        // Sort rows (equal-height CONTROL_SM controls + 2-option ASC/DESC segmented trough)
         let sort_count = self.sorts.len();
         let sort_cards = self.sorts.iter().enumerate().map(|(idx, sort)| {
             let row_id = sort.id;
@@ -620,40 +580,53 @@ impl Render for TableQueryBuilderDrawer {
                 .child(
                     div()
                         .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .gap(px(SPACE_SM))
                         .child(
                             div()
+                                .w(px(22.0))
                                 .flex_shrink_0()
                                 .text_size(px(FONT_SM))
                                 .text_color(ThemeTokens::color(tokens.text_muted))
                                 .child(format!("#{}", idx + 1)),
                         )
                         .child(
-                            Button::new(("qb-scol", row_id))
-                                .ghost()
-                                .small()
-                                .label(col_label)
-                                .dropdown_caret(true)
-                                .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                                    menu = menu.min_w(px(180.0)).max_h(px(260.0)).scrollable(true);
-                                    for c in &cols_for_menu {
-                                        let c_val = c.clone();
-                                        let e = ent_col.clone();
-                                        menu = menu.item(PopupMenuItem::new(c.clone()).on_click(
-                                            move |_, _, cx| {
-                                                e.update(cx, |this, cx| {
-                                                    if let Some(s) = this.sorts.iter_mut().find(|s| s.id == row_id) {
-                                                        s.column = c_val.clone();
-                                                        cx.notify();
-                                                    }
-                                                });
-                                            },
-                                        ));
-                                    }
-                                    menu
-                                }),
+                            div().flex_1().min_w_0().child(
+                                Button::new(("qb-scol", row_id))
+                                    .outline()
+                                    .small()
+                                    .w_full()
+                                    .label(col_label)
+                                    .dropdown_caret(true)
+                                    .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                                        menu =
+                                            menu.min_w(px(180.0)).max_h(px(260.0)).scrollable(true);
+                                        for c in &cols_for_menu {
+                                            let c_val = c.clone();
+                                            let e = ent_col.clone();
+                                            menu = menu.item(
+                                                PopupMenuItem::new(c.clone()).on_click(
+                                                    move |_, _, cx| {
+                                                        e.update(cx, |this, cx| {
+                                                            if let Some(s) = this
+                                                                .sorts
+                                                                .iter_mut()
+                                                                .find(|s| s.id == row_id)
+                                                            {
+                                                                s.column = c_val.clone();
+                                                                cx.notify();
+                                                            }
+                                                        });
+                                                    },
+                                                ),
+                                            );
+                                        }
+                                        menu
+                                    }),
+                            ),
                         ),
                 )
                 .child(
@@ -663,21 +636,47 @@ impl Render for TableQueryBuilderDrawer {
                         .items_center()
                         .gap(px(SPACE_XS))
                         .child(
-                            Button::new(("qb-sdir", row_id))
-                                .ghost()
-                                .small()
-                                .icon(if is_asc { IconName::ArrowUp } else { IconName::ArrowDown })
-                                .label(if is_asc { "ASC 升序" } else { "DESC 降序" })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(s) = this.sorts.iter_mut().find(|s| s.id == row_id) {
-                                        s.direction = if s.direction == SortDirection::Asc {
-                                            SortDirection::Desc
-                                        } else {
-                                            SortDirection::Asc
-                                        };
-                                        cx.notify();
-                                    }
-                                })),
+                            segmented_trough(&tokens)
+                                .child(
+                                    segmented_sm_item(
+                                        ("qb-sdir-asc", row_id),
+                                        "ASC",
+                                        is_asc,
+                                        false,
+                                        &tokens,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Some(s) =
+                                                this.sorts.iter_mut().find(|s| s.id == row_id)
+                                            {
+                                                s.direction = SortDirection::Asc;
+                                                cx.notify();
+                                            }
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    segmented_sm_item(
+                                        ("qb-sdir-desc", row_id),
+                                        "DESC",
+                                        !is_asc,
+                                        false,
+                                        &tokens,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Some(s) =
+                                                this.sorts.iter_mut().find(|s| s.id == row_id)
+                                            {
+                                                s.direction = SortDirection::Desc;
+                                                cx.notify();
+                                            }
+                                        }),
+                                    ),
+                                ),
                         )
                         .child(
                             Button::new(("qb-sup", row_id))
@@ -709,6 +708,21 @@ impl Render for TableQueryBuilderDrawer {
                                 })),
                         ),
                 )
+        });
+
+        let filter_empty_hint = self.filters.is_empty().then(|| {
+            div()
+                .py(px(SPACE_SM))
+                .text_size(px(FONT_SM))
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child("尚未添加筛选条件，点击右上角「添加筛选」新建规则。")
+        });
+        let sort_empty_hint = self.sorts.is_empty().then(|| {
+            div()
+                .py(px(SPACE_SM))
+                .text_size(px(FONT_SM))
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child("尚未配置排序规则，默认按数据库返回顺序展示。")
         });
 
         div()
@@ -743,44 +757,19 @@ impl Render for TableQueryBuilderDrawer {
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     // Header
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(SPACE_XL))
-                            .py(px(SPACE_LG))
-                            .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.border))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_MD))
-                                    .child(
-                                        Icon::new(IconName::ListFilter)
-                                            .size(px(ICON_MD))
-                                            .text_color(ThemeTokens::color(tokens.text_secondary)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_LG))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child("筛选与排序构建器"),
-                                    ),
-                            )
-                            .child(
-                                Button::new("qb-close-btn")
-                                    .ghost()
-                                    .small()
-                                    .icon(ComponentIconName::Close)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close(window, cx);
-                                    })),
-                            ),
-                    )
+                    .child(modal_header(
+                        IconName::ListFilter,
+                        "筛选与排序构建器",
+                        Button::new("qb-close-btn")
+                            .ghost()
+                            .small()
+                            .icon(ComponentIconName::Close)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close(window, cx);
+                            }))
+                            .into_any_element(),
+                        &tokens,
+                    ))
                     // Scrollable Body
                     .child(
                         div()
@@ -800,34 +789,27 @@ impl Render for TableQueryBuilderDrawer {
                                             .flex()
                                             .flex_col()
                                             .gap(px(SPACE_MD))
-                                            .child(
-                                                div()
-                                                    .pb(px(SPACE_SM))
-                                                    .border_b_1()
-                                                    .border_color(ThemeTokens::color(tokens.border))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(FONT_MD))
-                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                            .text_color(ThemeTokens::color(tokens.text))
-                                                            .child(format!("筛选条件 ({})", self.filters.len())),
-                                                    )
-                                                    .child(
-                                                        Button::new("qb-add-filter")
-                                                            .ghost()
-                                                            .small()
-                                                            .icon(IconName::Plus)
-                                                            .label("添加筛选")
-                                                            .disabled(self.columns.is_empty())
-                                                            .on_click(cx.listener(|this, _, window, cx| {
+                                            .child(group_header(
+                                                format!("筛选条件 ({})", self.filters.len()),
+                                                None,
+                                                Some(
+                                                    Button::new("qb-add-filter")
+                                                        .ghost()
+                                                        .small()
+                                                        .icon(IconName::Plus)
+                                                        .label("添加筛选")
+                                                        .disabled(self.columns.is_empty())
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
                                                                 this.add_filter_rule(window, cx);
-                                                            })),
-                                                    ),
-                                            )
+                                                            },
+                                                        ))
+                                                        .into_any_element(),
+                                                ),
+                                                &tokens,
+                                            ))
                                             .child(logic_toggle)
+                                            .children(filter_empty_hint)
                                             .child(div().flex().flex_col().children(filter_cards)),
                                     )
                                     // Sort Section
@@ -836,48 +818,31 @@ impl Render for TableQueryBuilderDrawer {
                                             .flex()
                                             .flex_col()
                                             .gap(px(SPACE_MD))
-                                            .child(
-                                                div()
-                                                    .pb(px(SPACE_SM))
-                                                    .border_b_1()
-                                                    .border_color(ThemeTokens::color(tokens.border))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(FONT_MD))
-                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                            .text_color(ThemeTokens::color(tokens.text))
-                                                            .child(format!("多列排序 ({})", self.sorts.len())),
-                                                    )
-                                                    .child(
-                                                        Button::new("qb-add-sort")
-                                                            .ghost()
-                                                            .small()
-                                                            .icon(IconName::Plus)
-                                                            .label("添加排序")
-                                                            .disabled(self.columns.is_empty())
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.add_sort_rule(cx);
-                                                            })),
-                                                    ),
-                                            )
+                                            .child(group_header(
+                                                format!("多列排序 ({})", self.sorts.len()),
+                                                None,
+                                                Some(
+                                                    Button::new("qb-add-sort")
+                                                        .ghost()
+                                                        .small()
+                                                        .icon(IconName::Plus)
+                                                        .label("添加排序")
+                                                        .disabled(self.columns.is_empty())
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.add_sort_rule(cx);
+                                                        }))
+                                                        .into_any_element(),
+                                                ),
+                                                &tokens,
+                                            ))
+                                            .children(sort_empty_hint)
                                             .child(div().flex().flex_col().children(sort_cards)),
                                     ),
                             ),
                     )
-                    // Footer
+                    // Sticky Footer Action Bar
                     .child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(SPACE_XL))
-                            .py(px(SPACE_LG))
-                            .border_t_1()
-                            .border_color(ThemeTokens::color(tokens.border))
-                            .flex()
-                            .items_center()
-                            .justify_between()
+                        action_bar(&tokens)
                             .child(
                                 Button::new("qb-reset-btn")
                                     .ghost()

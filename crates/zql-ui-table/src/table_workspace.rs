@@ -6,6 +6,7 @@ use crate::{
     },
     query_builder::TableQueryBuilderDrawer,
     runtime::{ensure_production_confirmation, run_on_tokio, update_weak},
+    style::{action_bar, form_row, labeled_field, modal_header, workspace_toolbar},
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
@@ -13,11 +14,14 @@ use gpui_kit::{
     Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
+        Disableable as _, Icon, IconName as ComponentIconName, IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, Input, InputState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
+        searchable_list::SearchableVec,
+        select::{Select, SelectEvent, SelectState},
+        switch::Switch,
     },
     div, px,
 };
@@ -30,10 +34,10 @@ use zql_engine::{
     TableExportRequest,
 };
 use zql_ui_shell::{
-    AppState, DocumentTab, DocumentTabId, ErrorBanner, FONT_LG, FONT_SM, FONT_XS,
-    HeaderDockAction, HeaderDockState, ICON_MD, MODAL_FORM_WIDTH, PanelLoading, SPACE_2XS,
-    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT,
-    WorkbenchEvent, hairline_v, inline_feedback_banner, pill_badge,
+    AppState, CONTROL_SM, DocumentTab, DocumentTabId, ErrorBanner, FONT_SM, HeaderDockAction,
+    HeaderDockState, ICON_XS, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, PanelLoading, SPACE_LG, SPACE_MD,
+    SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, hairline_v,
+    inline_feedback_banner, pill_badge, segmented_text_item, segmented_trough,
     shortcuts::{CloseModal, SaveActiveTab, TableRedo, TableUndo},
     workspace_footer_bar,
 };
@@ -161,12 +165,47 @@ struct CommitPreviewModalState {
 
 struct ExportModalState {
     format: ExportFormat,
+    format_select: Entity<SelectState<SearchableVec<SharedString>>>,
+    _format_sub: Subscription,
     csv_bom: bool,
     max_rows_input: Entity<InputState>,
     output_path_input: Entity<InputState>,
     exporting: bool,
     status_message: Option<String>,
     error: Option<String>,
+}
+
+fn format_filter_rule_chip(rule: &TableFilterRule) -> String {
+    let op_str = match rule.operator {
+        FilterOperator::Eq => "=",
+        FilterOperator::Ne => "!=",
+        FilterOperator::Contains => "包含",
+        FilterOperator::NotContains => "不包含",
+        FilterOperator::StartsWith => "前缀",
+        FilterOperator::EndsWith => "后缀",
+        FilterOperator::Gt => ">",
+        FilterOperator::Gte => ">=",
+        FilterOperator::Lt => "<",
+        FilterOperator::Lte => "<=",
+        FilterOperator::Between => "区间",
+        FilterOperator::In => "IN",
+        FilterOperator::IsNull => "IS NULL",
+        FilterOperator::IsNotNull => "IS NOT NULL",
+    };
+    match rule.operator {
+        FilterOperator::IsNull | FilterOperator::IsNotNull => format!("{} {op_str}", rule.column),
+        FilterOperator::Between => format!(
+            "{} BETWEEN \"{}\" .. \"{}\"",
+            rule.column,
+            rule.value.as_deref().unwrap_or(""),
+            rule.second_value.as_deref().unwrap_or("")
+        ),
+        FilterOperator::In => format!("{} IN ({})", rule.column, rule.values.join(", ")),
+        _ => match rule.value.as_deref() {
+            Some(v) => format!("{} {op_str} \"{v}\"", rule.column),
+            None => format!("{} {op_str}", rule.column),
+        },
+    }
 }
 
 enum ImportSource {
@@ -522,7 +561,7 @@ impl TableWorkspaceView {
                 label: "撤销全部".into(),
                 shortcut: None,
                 primary: false,
-                danger: true,
+                danger: false,
                 disabled: false,
             });
             actions.push(HeaderDockAction {
@@ -639,7 +678,7 @@ impl TableWorkspaceView {
             })
             .await;
 
-            update_weak(&weak, cx, |this, _, cx| {
+            update_weak(&weak, cx, |this, _window, cx| {
                 this.loading = false;
                 match res {
                     Ok((page, fks)) => {
@@ -1114,6 +1153,41 @@ impl TableWorkspaceView {
             .map(|h| PathBuf::from(h).join("Downloads"))
             .unwrap_or_else(|_| std::env::temp_dir());
         let default_path = default_dir.join(format!("{}.csv", self.table_name));
+        let format_items: Vec<SharedString> = ALL_EXPORT_FORMATS
+            .iter()
+            .map(|(_, lbl)| SharedString::from(*lbl))
+            .collect();
+        let format_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(format_items),
+                Some(IndexPath::default()),
+                window,
+                cx,
+            )
+        });
+        let _format_sub = cx.subscribe_in(
+            &format_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<SharedString>>, window, cx| {
+                let SelectEvent::Confirm(Some(selected_label)) = ev else {
+                    return;
+                };
+                if let Some(&(fmt, _)) = ALL_EXPORT_FORMATS
+                    .iter()
+                    .find(|(_, lbl)| *lbl == selected_label.as_ref())
+                    && let Some(ref mut m) = this.export_modal
+                {
+                    m.format = fmt;
+                    let cur = m.output_path_input.read(cx).value().to_string();
+                    let pb = PathBuf::from(&cur);
+                    let updated = pb.with_extension(fmt.extension());
+                    m.output_path_input.update(cx, |inp, cx| {
+                        inp.set_value(updated.display().to_string(), window, cx);
+                    });
+                    cx.notify();
+                }
+            },
+        );
         let max_rows_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("最大行数 (默认 10000)")
@@ -1121,11 +1195,13 @@ impl TableWorkspaceView {
         });
         let output_path_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("导出文件绝对路径...")
+                .placeholder("导出文件保存路径...")
                 .default_value(default_path.display().to_string())
         });
         self.export_modal = Some(ExportModalState {
             format: ExportFormat::Csv,
+            format_select,
+            _format_sub,
             csv_bom: true,
             max_rows_input,
             output_path_input,
@@ -1564,52 +1640,31 @@ impl TableWorkspaceView {
                         .flex()
                         .flex_col()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(modal_header(
+                            IconName::Save,
+                            "SQL 变更预览与提交",
+                            Button::new("commit-modal-close")
+                                .ghost()
+                                .small()
+                                .icon(ComponentIconName::Close)
+                                .disabled(committing)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.commit_modal = None;
+                                    cx.notify();
+                                }))
+                                .into_any_element(),
+                            tokens,
+                        ))
                         .child(
                             div()
                                 .flex_shrink_0()
                                 .px(px(SPACE_XL))
-                                .py(px(SPACE_LG))
+                                .py(px(SPACE_SM))
                                 .border_b_1()
-                                .border_color(ThemeTokens::color(tokens.border))
+                                .border_color(ThemeTokens::color(tokens.border_subtle))
                                 .flex()
                                 .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_MD))
-                                        .child(
-                                            Icon::new(IconName::Save)
-                                                .size(px(ICON_MD))
-                                                .flex_shrink_0()
-                                                .text_color(ThemeTokens::color(tokens.text_secondary)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(FONT_LG))
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .text_color(ThemeTokens::color(tokens.text))
-                                                .child("SQL 变更预览与提交"),
-                                        ),
-                                )
-                                .child(
-                                    Button::new("commit-modal-close")
-                                        .ghost()
-                                        .small()
-                                        .icon(ComponentIconName::Close)
-                                        .disabled(committing)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.commit_modal = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(SPACE_XL))
-                                .py(px(SPACE_MD))
+                                .gap(px(SPACE_SM))
                                 .text_size(px(FONT_SM))
                                 .text_color(ThemeTokens::color(tokens.text_secondary))
                                 .child(counts),
@@ -1619,6 +1674,7 @@ impl TableWorkspaceView {
                                 div()
                                     .flex_shrink_0()
                                     .mx(px(SPACE_XL))
+                                    .mt(px(SPACE_SM))
                                     .child(inline_feedback_banner(false, msg, tokens)),
                             )
                         })
@@ -1626,55 +1682,45 @@ impl TableWorkspaceView {
                             div()
                                 .flex_1()
                                 .min_h_0()
-                                .p(px(SPACE_LG))
+                                .bg(ThemeTokens::color(tokens.surface))
+                                .overflow_hidden()
                                 .child(
-                                    div()
-                                        .size_full()
-                                        .rounded(ThemeTokens::radius_md())
-                                        .bg(ThemeTokens::color(tokens.surface_inset))
-                                        .border_1()
-                                        .border_color(ThemeTokens::color(tokens.border_subtle))
-                                        .overflow_hidden()
-                                        .child(
-                                            Editor::new(&editor)
-                                                .h_full()
-                                                .appearance(false)
-                                                .bordered(false)
-                                                .readonly(true),
-                                        ),
+                                    Editor::new(&editor)
+                                        .h_full()
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .readonly(true),
                                 ),
                         )
                         .child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(SPACE_XL))
-                                .py(px(SPACE_LG))
-                                .border_t_1()
-                                .border_color(ThemeTokens::color(tokens.border))
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .gap(px(SPACE_MD))
+                            action_bar(tokens)
+                                .child(div())
                                 .child(
-                                    Button::new("commit-cancel-btn")
-                                        .ghost()
-                                        .label("取消")
-                                        .disabled(committing)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.commit_modal = None;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("commit-exec-btn")
-                                        .primary()
-                                        .icon(IconName::Check)
-                                        .label("确认提交事务")
-                                        .loading(committing)
-                                        .disabled(committing)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.execute_commit(window, cx);
-                                        })),
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(SPACE_MD))
+                                        .child(
+                                            Button::new("commit-cancel-btn")
+                                                .ghost()
+                                                .label("取消")
+                                                .disabled(committing)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.commit_modal = None;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("commit-exec-btn")
+                                                .primary()
+                                                .icon(IconName::Check)
+                                                .label("确认提交事务")
+                                                .loading(committing)
+                                                .disabled(committing)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.execute_commit(window, cx);
+                                                })),
+                                        ),
                                 ),
                         ),
                 ),
@@ -1688,14 +1734,13 @@ impl TableWorkspaceView {
     ) -> Option<impl IntoElement + use<>> {
         let modal = self.export_modal.as_ref()?;
         let format = modal.format;
+        let format_select = modal.format_select.clone();
         let csv_bom = modal.csv_bom;
         let exporting = modal.exporting;
         let status_msg = modal.status_message.clone();
         let err = modal.error.clone();
         let max_rows_inp = modal.max_rows_input.clone();
         let path_inp = modal.output_path_input.clone();
-        let hover_bg = ThemeTokens::color(tokens.surface_hover);
-        let active_bg = ThemeTokens::color(tokens.surface_active);
 
         Some(
             div()
@@ -1740,184 +1785,108 @@ impl TableWorkspaceView {
                         .border_1()
                         .border_color(ThemeTokens::color(tokens.border))
                         .shadow(tokens.popover_shadow())
-                        .p(px(SPACE_XL))
+                        .overflow_hidden()
                         .flex()
                         .flex_col()
-                        .gap(px(SPACE_LG))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(modal_header(
+                            IconName::Download,
+                            format!("导出表数据 — {}", self.table_name),
+                            Button::new("export-close")
+                                .ghost()
+                                .small()
+                                .icon(ComponentIconName::Close)
+                                .disabled(exporting)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.export_modal = None;
+                                    cx.notify();
+                                }))
+                                .into_any_element(),
+                            tokens,
+                        ))
                         .child(
                             div()
+                                .p(px(SPACE_XL))
                                 .flex()
-                                .items_center()
-                                .justify_between()
+                                .flex_col()
+                                .gap(px(SPACE_LG))
+                                .child(
+                                    form_row()
+                                        .child(labeled_field(
+                                            "导出格式",
+                                            Select::new(&format_select)
+                                                .id("exp-format-select")
+                                                .into_any_element(),
+                                            None,
+                                            tokens,
+                                        ))
+                                        .child(labeled_field(
+                                            "最大导出行数",
+                                            Input::new(&max_rows_inp).into_any_element(),
+                                            None,
+                                            tokens,
+                                        )),
+                                )
+                                .child(labeled_field(
+                                    "保存文件路径 *",
+                                    Input::new(&path_inp).into_any_element(),
+                                    None,
+                                    tokens,
+                                ))
+                                .when(format == ExportFormat::Csv, |d| {
+                                    d.child(
+                                        Switch::new("exp-csv-bom")
+                                            .checked(csv_bom)
+                                            .label("写入 UTF-8 BOM（兼容 Excel 打开中文 CSV）")
+                                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                                if let Some(ref mut m) = this.export_modal {
+                                                    m.csv_bom = *checked;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                })
+                                .when_some(status_msg, |d, msg| {
+                                    d.child(inline_feedback_banner(true, msg, tokens))
+                                })
+                                .when_some(err, |d, msg| {
+                                    d.child(inline_feedback_banner(false, msg, tokens))
+                                }),
+                        )
+                        .child(
+                            action_bar(tokens)
                                 .child(
                                     div()
-                                        .min_w_0()
+                                        .text_size(px(FONT_SM))
+                                        .text_color(ThemeTokens::color(tokens.text_muted))
+                                        .child("按当前筛选与排序条件重新查询导出"),
+                                )
+                                .child(
+                                    div()
                                         .flex()
                                         .items_center()
                                         .gap(px(SPACE_MD))
                                         .child(
-                                            Icon::new(IconName::Download)
-                                                .size(px(ICON_MD))
-                                                .flex_shrink_0()
-                                                .text_color(ThemeTokens::color(tokens.text_secondary)),
+                                            Button::new("exp-cancel")
+                                                .ghost()
+                                                .label("取消")
+                                                .disabled(exporting)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.export_modal = None;
+                                                    cx.notify();
+                                                })),
                                         )
                                         .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(FONT_LG))
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .text_color(ThemeTokens::color(tokens.text))
-                                                .child(format!("导出表数据 — {}", self.table_name)),
+                                            Button::new("exp-go")
+                                                .primary()
+                                                .icon(IconName::Download)
+                                                .label("开始导出")
+                                                .loading(exporting)
+                                                .disabled(exporting)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.run_export(window, cx);
+                                                })),
                                         ),
-                                )
-                                .child(
-                                    Button::new("export-close")
-                                        .ghost()
-                                        .small()
-                                        .icon(ComponentIconName::Close)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.export_modal = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(SPACE_SM))
-                                .child(
-                                    div()
-                                        .text_size(px(FONT_SM))
-                                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child("选择导出格式（支持全部 6 种格式）"),
-                                )
-                                .child(
-                                    div().flex().flex_wrap().gap(px(SPACE_XS)).children(
-                                        ALL_EXPORT_FORMATS.iter().enumerate().map(|(i, &(fmt, lbl))| {
-                                            let active = format == fmt;
-                                            div()
-                                                .id(("exp-fmt", i))
-                                                .px(px(SPACE_MD))
-                                                .py(px(SPACE_XS))
-                                                .rounded(ThemeTokens::radius_md())
-                                                .cursor_pointer()
-                                                .text_size(px(FONT_SM))
-                                                .font_weight(if active {
-                                                    gpui_kit::FontWeight::MEDIUM
-                                                } else {
-                                                    gpui_kit::FontWeight::NORMAL
-                                                })
-                                                .bg(if active {
-                                                    active_bg
-                                                } else {
-                                                    ThemeTokens::transparent()
-                                                })
-                                                .text_color(ThemeTokens::color(if active {
-                                                    tokens.text
-                                                } else {
-                                                    tokens.text_secondary
-                                                }))
-                                                .hover(move |s| {
-                                                    s.bg(if active { active_bg } else { hover_bg })
-                                                })
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, window, cx| {
-                                                        if let Some(ref mut m) = this.export_modal {
-                                                            m.format = fmt;
-                                                            let cur = m.output_path_input.read(cx).value().to_string();
-                                                            let pb = PathBuf::from(&cur);
-                                                            let updated = pb.with_extension(fmt.extension());
-                                                            m.output_path_input.update(cx, |inp, cx| {
-                                                                inp.set_value(updated.display().to_string(), window, cx);
-                                                            });
-                                                            cx.notify();
-                                                        }
-                                                    }),
-                                                )
-                                                .child(lbl)
-                                        }),
-                                    ),
-                                ),
-                        )
-                        .when(format == ExportFormat::Csv, |d| {
-                            d.child(
-                                Button::new("exp-csv-bom")
-                                    .ghost()
-                                    .small()
-                                    .icon(if csv_bom {
-                                        IconName::CircleCheck
-                                    } else {
-                                        IconName::Square
-                                    })
-                                    .label("包含 UTF-8 BOM（兼容 Excel 中文）")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(ref mut m) = this.export_modal {
-                                            m.csv_bom = !m.csv_bom;
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(SPACE_XS))
-                                .child(
-                                    div()
-                                        .text_size(px(FONT_SM))
-                                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child("最大导出行数"),
-                                )
-                                .child(Input::new(&max_rows_inp)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(SPACE_XS))
-                                .child(
-                                    div()
-                                        .text_size(px(FONT_SM))
-                                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child("保存文件路径"),
-                                )
-                                .child(Input::new(&path_inp)),
-                        )
-                        .when_some(status_msg, |d, msg| {
-                            d.child(inline_feedback_banner(true, msg, tokens))
-                        })
-                        .when_some(err, |d, msg| {
-                            d.child(inline_feedback_banner(false, msg, tokens))
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .gap(px(SPACE_MD))
-                                .child(
-                                    Button::new("exp-cancel")
-                                        .ghost()
-                                        .label("关闭")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.export_modal = None;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("exp-go")
-                                        .primary()
-                                        .icon(IconName::Download)
-                                        .label("开始导出")
-                                        .loading(exporting)
-                                        .disabled(exporting)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.run_export(window, cx);
-                                        })),
                                 ),
                         ),
                 ),
@@ -1939,8 +1908,108 @@ impl TableWorkspaceView {
         let previews = modal.preview_statements.clone();
         let status_msg = modal.status_message.clone();
         let err = modal.error.clone();
-        let hover_bg = ThemeTokens::color(tokens.surface_hover);
-        let active_bg = ThemeTokens::color(tokens.surface_active);
+
+        let format_seg = segmented_trough(tokens).children(
+            [
+                (ImportFormat::Csv, "CSV"),
+                (ImportFormat::Xlsx, "Excel"),
+                (ImportFormat::Json, "JSON"),
+                (ImportFormat::Sql, "SQL"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (fmt, lbl))| {
+                let active = format == fmt;
+                segmented_text_item(("imp-fmt", i), lbl, active, false, tokens)
+                    .flex_1()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(ref mut m) = this.import_modal {
+                                m.format = fmt;
+                                cx.notify();
+                            }
+                        }),
+                    )
+            }),
+        );
+
+        let conflict_seg = segmented_trough(tokens).children(
+            [
+                (ImportConflictMode::Insert, "INSERT"),
+                (ImportConflictMode::Skip, "SKIP"),
+                (ImportConflictMode::Upsert, "UPSERT"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (cm, lbl))| {
+                let active = conflict == cm;
+                segmented_text_item(("imp-cm", i), lbl, active, false, tokens)
+                    .flex_1()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(ref mut m) = this.import_modal {
+                                m.conflict_mode = cm;
+                                cx.notify();
+                            }
+                        }),
+                    )
+            }),
+        );
+
+        let file_picker_row = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_SM))
+            .child(div().flex_1().min_w_0().child(Input::new(&file_inp)))
+            .child(
+                Button::new("imp-browse-file")
+                    .outline()
+                    .icon(IconName::FolderOpen)
+                    .label("选择文件…")
+                    .disabled(importing)
+                    .on_click(cx.listener(|_this, _, window, cx| {
+                        let rx = cx.prompt_for_paths(PathPromptOptions {
+                            files: true,
+                            directories: false,
+                            multiple: false,
+                            prompt: Some("选择要导入的数据文件".into()),
+                        });
+                        let weak = cx.entity().downgrade();
+                        cx.spawn_in(window, async move |_, cx| {
+                            if let Ok(Ok(Some(paths))) = rx.await
+                                && let Some(first) = paths.into_iter().next()
+                            {
+                                let p = first.to_string_lossy().to_string();
+                                let ext = first
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .map(|e| e.to_ascii_lowercase());
+                                update_weak(&weak, cx, |this, window, cx| {
+                                    if let Some(ref mut m) = this.import_modal {
+                                        m.file_path_input.update(cx, |i, cx| {
+                                            i.set_value(p, window, cx);
+                                        });
+                                        match ext.as_deref() {
+                                            Some("csv") => m.format = ImportFormat::Csv,
+                                            Some("xlsx") | Some("xls") => {
+                                                m.format = ImportFormat::Xlsx
+                                            }
+                                            Some("json") => m.format = ImportFormat::Json,
+                                            Some("sql") => m.format = ImportFormat::Sql,
+                                            _ => {}
+                                        }
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        })
+                        .detach();
+                    })),
+            );
 
         Some(
             div()
@@ -1979,275 +2048,155 @@ impl TableWorkspaceView {
                 .child(
                     div()
                         .id("table-import-card")
-                        .w(px(MODAL_FORM_WIDTH))
-                        .max_h(px(620.0))
+                        .w(px(MODAL_WIDE_WIDTH))
+                        .max_h(px(640.0))
                         .rounded(ThemeTokens::radius_lg())
                         .bg(ThemeTokens::color(tokens.surface_raised))
                         .border_1()
                         .border_color(ThemeTokens::color(tokens.border))
                         .shadow(tokens.popover_shadow())
-                        .p(px(SPACE_XL))
+                        .overflow_hidden()
                         .flex()
                         .flex_col()
-                        .gap(px(SPACE_LG))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(modal_header(
+                            IconName::Upload,
+                            format!("导入数据 — {}", self.table_name),
+                            Button::new("imp-close")
+                                .ghost()
+                                .small()
+                                .icon(ComponentIconName::Close)
+                                .disabled(importing)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.import_modal = None;
+                                    cx.notify();
+                                }))
+                                .into_any_element(),
+                            tokens,
+                        ))
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
+                                .id("imp-body-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scrollbar()
+                                .p(px(SPACE_XL))
                                 .child(
                                     div()
-                                        .min_w_0()
                                         .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_MD))
+                                        .flex_col()
+                                        .gap(px(SPACE_LG))
                                         .child(
-                                            Icon::new(IconName::Upload)
-                                                .size(px(ICON_MD))
-                                                .flex_shrink_0()
-                                                .text_color(ThemeTokens::color(tokens.text_secondary)),
+                                            form_row()
+                                                .child(labeled_field(
+                                                    "导入格式",
+                                                    format_seg.into_any_element(),
+                                                    None,
+                                                    tokens,
+                                                ))
+                                                .child(labeled_field(
+                                                    "主键 / 唯一键冲突策略",
+                                                    conflict_seg.into_any_element(),
+                                                    None,
+                                                    tokens,
+                                                )),
                                         )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(FONT_LG))
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .text_color(ThemeTokens::color(tokens.text))
-                                                .child(format!("导入数据 — {}", self.table_name)),
-                                        ),
-                                )
-                                .child(
-                                    Button::new("imp-close")
-                                        .ghost()
-                                        .small()
-                                        .icon(ComponentIconName::Close)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.import_modal = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(SPACE_MD))
-                                .child(
-                                    div().flex().items_center().gap(px(SPACE_XS)).children(
-                                        ALL_IMPORT_FORMATS.iter().enumerate().map(|(i, &(fmt, lbl))| {
-                                            let active = format == fmt;
-                                            div()
-                                                .id(("imp-fmt", i))
-                                                .px(px(SPACE_MD))
-                                                .py(px(SPACE_XS))
-                                                .rounded(ThemeTokens::radius_md())
-                                                .cursor_pointer()
-                                                .text_size(px(FONT_SM))
-                                                .font_weight(if active {
-                                                    gpui_kit::FontWeight::MEDIUM
-                                                } else {
-                                                    gpui_kit::FontWeight::NORMAL
-                                                })
-                                                .bg(if active {
-                                                    active_bg
-                                                } else {
-                                                    ThemeTokens::transparent()
-                                                })
-                                                .text_color(ThemeTokens::color(if active {
-                                                    tokens.text
-                                                } else {
-                                                    tokens.text_secondary
-                                                }))
-                                                .hover(move |s| {
-                                                    s.bg(if active { active_bg } else { hover_bg })
-                                                })
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        if let Some(ref mut m) = this.import_modal {
-                                                            m.format = fmt;
-                                                            cx.notify();
-                                                        }
-                                                    }),
+                                        .child(labeled_field(
+                                            "本地数据文件（留空则读取下方文本区）",
+                                            file_picker_row.into_any_element(),
+                                            None,
+                                            tokens,
+                                        ))
+                                        .when(
+                                            matches!(format, ImportFormat::Csv | ImportFormat::Json),
+                                            |d| {
+                                                d.child(
+                                                    Switch::new("imp-stage-toggle")
+                                                        .checked(stage_small)
+                                                        .label("小文件（≤ 10 MB）先暂存为表格待新增行，逐行核对后再提交（大于 10 MB 或 Excel 自动流式导入）")
+                                                        .on_change(cx.listener(
+                                                            |this, checked: &bool, _, cx| {
+                                                                if let Some(ref mut m) =
+                                                                    this.import_modal
+                                                                {
+                                                                    m.stage_small_locally =
+                                                                        *checked;
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        )),
                                                 )
-                                                .child(lbl)
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    div().flex().items_center().gap(px(SPACE_XS)).children(
-                                        [
-                                            (ImportConflictMode::Insert, "INSERT"),
-                                            (ImportConflictMode::Skip, "SKIP"),
-                                            (ImportConflictMode::Upsert, "UPSERT"),
-                                        ]
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(i, (cm, lbl))| {
-                                            let active = conflict == cm;
+                                            },
+                                        )
+                                        .child(labeled_field(
+                                            "或直接粘贴 CSV / JSON / SQL 内容",
                                             div()
-                                                .id(("imp-cm", i))
-                                                .px(px(SPACE_SM))
-                                                .py(px(SPACE_XS))
+                                                .h(px(136.0))
                                                 .rounded(ThemeTokens::radius_md())
-                                                .cursor_pointer()
-                                                .text_size(px(FONT_XS))
-                                                .font_weight(if active {
-                                                    gpui_kit::FontWeight::MEDIUM
-                                                } else {
-                                                    gpui_kit::FontWeight::NORMAL
-                                                })
-                                                .bg(if active {
-                                                    active_bg
-                                                } else {
-                                                    ThemeTokens::transparent()
-                                                })
-                                                .text_color(ThemeTokens::color(if active {
-                                                    tokens.text
-                                                } else {
-                                                    tokens.text_secondary
-                                                }))
-                                                .hover(move |s| {
-                                                    s.bg(if active { active_bg } else { hover_bg })
-                                                })
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        if let Some(ref mut m) = this.import_modal {
-                                                            m.conflict_mode = cm;
-                                                            cx.notify();
-                                                        }
-                                                    }),
+                                                .bg(ThemeTokens::color(tokens.surface))
+                                                .border_1()
+                                                .border_color(ThemeTokens::color(
+                                                    tokens.border_subtle,
+                                                ))
+                                                .overflow_hidden()
+                                                .child(
+                                                    Editor::new(&text_ed)
+                                                        .h_full()
+                                                        .appearance(false)
+                                                        .bordered(false),
                                                 )
-                                                .child(lbl)
-                                        }),
-                                    ),
-                                ),
-                        )
-                        .when(matches!(format, ImportFormat::Csv | ImportFormat::Json), |d| {
-                            d.child(
-                                Button::new("imp-stage-toggle")
-                                    .ghost()
-                                    .small()
-                                    .icon(if stage_small {
-                                        IconName::CircleCheck
-                                    } else {
-                                        IconName::Square
-                                    })
-                                    .label("≤10MB 小文件先暂存为待新增行（逐行核对后再提交）；大于 10MB 或 XLSX 自动走流式导入")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(ref mut m) = this.import_modal {
-                                            m.stage_small_locally = !m.stage_small_locally;
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(SPACE_SM))
-                                .child(div().flex_1().min_w_0().child(Input::new(&file_inp)))
-                                .child(
-                                    Button::new("imp-browse-file")
-                                        .secondary()
-                                        .icon(IconName::FolderOpen)
-                                        .label("选择文件…")
-                                        .disabled(importing)
-                                        .on_click(cx.listener(|_this, _, window, cx| {
-                                            let rx = cx.prompt_for_paths(PathPromptOptions {
-                                                files: true,
-                                                directories: false,
-                                                multiple: false,
-                                                prompt: Some("选择要导入的数据文件".into()),
-                                            });
-                                            let weak = cx.entity().downgrade();
-                                            cx.spawn_in(window, async move |_, cx| {
-                                                if let Ok(Ok(Some(paths))) = rx.await
-                                                    && let Some(first) = paths.into_iter().next()
-                                                {
-                                                    let p = first.to_string_lossy().to_string();
-                                                    let ext = first
-                                                        .extension()
-                                                        .and_then(|e| e.to_str())
-                                                        .map(|e| e.to_ascii_lowercase());
-                                                    update_weak(&weak, cx, |this, window, cx| {
-                                                        if let Some(ref mut m) = this.import_modal {
-                                                            m.file_path_input.update(cx, |i, cx| {
-                                                                i.set_value(p, window, cx);
-                                                            });
-                                                            match ext.as_deref() {
-                                                                Some("csv") => m.format = ImportFormat::Csv,
-                                                                Some("xlsx") | Some("xls") => m.format = ImportFormat::Xlsx,
-                                                                Some("json") => m.format = ImportFormat::Json,
-                                                                Some("sql") => m.format = ImportFormat::Sql,
-                                                                _ => {}
-                                                            }
-                                                            cx.notify();
-                                                        }
-                                                    });
-                                                }
-                                            })
-                                            .detach();
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .h(px(140.0))
-                                .rounded(ThemeTokens::radius_md())
-                                .bg(ThemeTokens::color(tokens.surface_inset))
-                                .border_1()
-                                .border_color(ThemeTokens::color(tokens.border_subtle))
-                                .overflow_hidden()
-                                .child(
-                                    Editor::new(&text_ed)
-                                        .h_full()
-                                        .appearance(false)
-                                        .bordered(false),
-                                ),
-                        )
-                        .when(!previews.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .id("imp-sql-preview")
-                                    .min_h_0()
-                                    .max_h(px(110.0))
-                                    .p(px(SPACE_MD))
-                                    .rounded(ThemeTokens::radius_md())
-                                    .bg(ThemeTokens::color(tokens.surface_inset))
-                                    .border_1()
-                                    .border_color(ThemeTokens::color(tokens.border_subtle))
-                                    .overflow_y_scrollbar()
-                                    .child(
-                                        div().flex().flex_col().gap(px(SPACE_XS)).children(
-                                            previews.into_iter().map(|s| {
+                                                .into_any_element(),
+                                            None,
+                                            tokens,
+                                        ))
+                                        .when(!previews.is_empty(), |d| {
+                                            d.child(
                                                 div()
-                                                    .text_size(px(FONT_SM))
-                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                                    .child(s)
-                                            }),
-                                        ),
-                                    ),
-                            )
-                        })
-                        .when_some(status_msg, |d, msg| {
-                            d.child(inline_feedback_banner(true, msg, tokens))
-                        })
-                        .when_some(err, |d, msg| {
-                            d.child(inline_feedback_banner(false, msg, tokens))
-                        })
+                                                    .id("imp-sql-preview")
+                                                    .min_h_0()
+                                                    .max_h(px(110.0))
+                                                    .p(px(SPACE_MD))
+                                                    .rounded(ThemeTokens::radius_md())
+                                                    .bg(ThemeTokens::color(tokens.surface_inset))
+                                                    .border_1()
+                                                    .border_color(ThemeTokens::color(
+                                                        tokens.border_subtle,
+                                                    ))
+                                                    .overflow_y_scrollbar()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(SPACE_XS))
+                                                            .children(previews.into_iter().map(
+                                                                |s| {
+                                                                    div()
+                                                                        .text_size(px(FONT_SM))
+                                                                        .text_color(
+                                                                            ThemeTokens::color(
+                                                                                tokens
+                                                                                    .text_secondary,
+                                                                            ),
+                                                                        )
+                                                                        .child(s)
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                        })
+                                        .when_some(status_msg, |d, msg| {
+                                            d.child(inline_feedback_banner(true, msg, tokens))
+                                        })
+                                        .when_some(err, |d, msg| {
+                                            d.child(inline_feedback_banner(false, msg, tokens))
+                                        }),
+                                ),
+                        )
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
+                            action_bar(tokens)
                                 .child(
                                     Button::new("imp-preview-btn")
-                                        .ghost()
+                                        .outline()
                                         .icon(IconName::Eye)
                                         .label("预览生成 SQL")
                                         .disabled(importing)
@@ -2264,6 +2213,7 @@ impl TableWorkspaceView {
                                             Button::new("imp-cancel")
                                                 .ghost()
                                                 .label("取消")
+                                                .disabled(importing)
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.import_modal = None;
                                                     cx.notify();
@@ -2315,24 +2265,13 @@ impl Render for TableWorkspaceView {
 
         // Top toolbar (hidden on wide screens >= 1200px because actions dock into HeaderDock)
         let toolbar = (!is_docked).then(|| {
-            div()
-                .w_full()
-                .min_w_0()
-                .h(px(34.0))
-                .flex_shrink_0()
-                .overflow_hidden()
-                .px(px(SPACE_LG))
-                .bg(ThemeTokens::color(tokens.surface))
-                .border_b_1()
-                .border_color(ThemeTokens::color(tokens.border))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(SPACE_MD))
+            workspace_toolbar(&tokens)
                 // Left: primary browse/edit actions matching ZQL order
                 .child(
                     div()
+                        .flex_1()
                         .min_w_0()
+                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .gap(px(SPACE_XS))
@@ -2518,7 +2457,7 @@ impl Render for TableWorkspaceView {
                 )
                 .child(
                     div()
-                        .text_size(px(FONT_XS))
+                        .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(format!(
                             "第 {} 页 · 本页 {} 行 ({} ms)",
@@ -2547,7 +2486,7 @@ impl Render for TableWorkspaceView {
                 .when_some(self.row_count_error.clone(), |d, err| {
                     d.child(
                         div()
-                            .text_size(px(FONT_XS))
+                            .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.warning))
                             .child(err),
                     )
@@ -2591,51 +2530,64 @@ impl Render for TableWorkspaceView {
             &tokens,
         );
 
-        // Compact Winc-style active filter/sort pill strip when query constraints are active
+        // Compact Winc-style active filter/sort pill strip (`CONTROL_SM = 24px` equal-height chips)
         let active_query_strip = (!self.query.filters.is_empty() || !self.query.sorts.is_empty())
             .then(|| {
+                let hover_bg = ThemeTokens::color(tokens.surface_hover);
                 let mut pills = div()
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(SPACE_XS))
+                    .gap(px(SPACE_SM))
                     .flex_1()
                     .min_w_0();
                 for (ix, rule) in self.query.filters.iter().enumerate() {
-                    let val_part = rule
-                        .value
-                        .as_deref()
-                        .map(|v| format!(" \"{v}\""))
-                        .unwrap_or_default();
-                    let label = format!("{} {:?}{val_part}", rule.column, rule.operator);
+                    let label = format_filter_rule_chip(rule);
                     pills = pills.child(
                         div()
-                            .px(px(SPACE_SM))
-                            .py(px(SPACE_2XS))
-                            .rounded(ThemeTokens::radius_sm())
+                            .h(px(CONTROL_SM))
+                            .pl(px(SPACE_MD))
+                            .pr(px(SPACE_XS))
+                            .rounded(ThemeTokens::radius_md())
                             .bg(ThemeTokens::color(tokens.surface_inset))
                             .flex()
                             .items_center()
                             .gap(px(SPACE_XS))
                             .child(
                                 div()
-                                    .text_size(px(FONT_XS))
+                                    .max_w(px(260.0))
+                                    .truncate()
+                                    .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text))
                                     .child(label),
                             )
                             .child(
-                                Button::new(("tw-rm-filter", ix))
-                                    .ghost()
-                                    .small()
-                                    .compact()
-                                    .icon(ComponentIconName::Close)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if ix < this.query.filters.len() {
-                                            this.query.filters.remove(ix);
-                                            this.sync_header_dock(cx);
-                                            this.load_page(None, 1, window, cx);
-                                        }
-                                    })),
+                                div()
+                                    .id(("tw-rm-filter", ix))
+                                    .size(px(18.0))
+                                    .rounded(ThemeTokens::radius_sm())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .hover(move |s| {
+                                        s.bg(hover_bg)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            if ix < this.query.filters.len() {
+                                                this.query.filters.remove(ix);
+                                                this.sync_header_dock(cx);
+                                                this.load_page(None, 1, window, cx);
+                                            }
+                                        }),
+                                    )
+                                    .child(
+                                        Icon::new(ComponentIconName::Close).size(px(ICON_XS)),
+                                    ),
                             ),
                     );
                 }
@@ -2646,40 +2598,58 @@ impl Render for TableWorkspaceView {
                     };
                     pills = pills.child(
                         div()
-                            .px(px(SPACE_SM))
-                            .py(px(SPACE_2XS))
-                            .rounded(ThemeTokens::radius_sm())
+                            .h(px(CONTROL_SM))
+                            .pl(px(SPACE_MD))
+                            .pr(px(SPACE_XS))
+                            .rounded(ThemeTokens::radius_md())
                             .bg(ThemeTokens::color(tokens.surface_inset))
                             .flex()
                             .items_center()
                             .gap(px(SPACE_XS))
                             .child(
                                 div()
-                                    .text_size(px(FONT_XS))
+                                    .max_w(px(220.0))
+                                    .truncate()
+                                    .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .child(format!("排序: {} {dir_str}", sort.column)),
                             )
                             .child(
-                                Button::new(("tw-rm-sort", ix))
-                                    .ghost()
-                                    .small()
-                                    .compact()
-                                    .icon(ComponentIconName::Close)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if ix < this.query.sorts.len() {
-                                            this.query.sorts.remove(ix);
-                                            this.sync_header_dock(cx);
-                                            this.load_page(None, 1, window, cx);
-                                        }
-                                    })),
+                                div()
+                                    .id(("tw-rm-sort", ix))
+                                    .size(px(18.0))
+                                    .rounded(ThemeTokens::radius_sm())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .hover(move |s| {
+                                        s.bg(hover_bg)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            if ix < this.query.sorts.len() {
+                                                this.query.sorts.remove(ix);
+                                                this.sync_header_dock(cx);
+                                                this.load_page(None, 1, window, cx);
+                                            }
+                                        }),
+                                    )
+                                    .child(
+                                        Icon::new(ComponentIconName::Close).size(px(ICON_XS)),
+                                    ),
                             ),
                     );
                 }
                 div()
                     .w_full()
+                    .min_w_0()
                     .flex_shrink_0()
                     .px(px(SPACE_LG))
-                    .py(px(SPACE_XS))
+                    .py(px(SPACE_SM))
                     .bg(ThemeTokens::color(tokens.surface))
                     .border_b_1()
                     .border_color(ThemeTokens::color(tokens.border_subtle))

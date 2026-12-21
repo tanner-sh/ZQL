@@ -1,7 +1,10 @@
-use crate::runtime::{ensure_production_confirmation, run_on_tokio, update_weak};
+use crate::{
+    runtime::{ensure_production_confirmation, run_on_tokio, update_weak},
+    style::{group_header, segmented_sm_item, table_head_strip, workspace_toolbar},
+};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, Window,
+    MouseButton, ParentElement as _, Render, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, Sizable as _,
@@ -17,8 +20,8 @@ use zql_core::{
 };
 use zql_engine::EngineHub;
 use zql_ui_shell::{
-    AppState, FONT_MD, FONT_SM, ICON_SM, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
-    ThemeTokens, hairline_v, inline_feedback_banner, pill_badge,
+    AppState, FONT_SM, ICON_SM, ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
+    SPACE_XS, ThemeTokens, hairline_v, inline_feedback_banner, pill_badge, segmented_trough,
 };
 use std::sync::Arc;
 
@@ -737,8 +740,9 @@ impl Render for TableDefinitionEditor {
 
                 let mut row = div()
                     .w_full()
-                    .px(px(SPACE_MD))
-                    .py(px(SPACE_SM))
+                    .min_h(px(ROW_LIST))
+                    .px(px(SPACE_LG))
+                    .py(px(SPACE_XS))
                     .border_b_1()
                     .border_color(ThemeTokens::color(tokens.border_subtle))
                     .when(is_new, |d| {
@@ -749,7 +753,7 @@ impl Render for TableDefinitionEditor {
                     .gap(px(SPACE_SM))
                     .child(
                         div()
-                            .w(px(50.0))
+                            .w(px(56.0))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
@@ -775,76 +779,131 @@ impl Render for TableDefinitionEditor {
                                     })),
                             ),
                     )
-                    .child(div().w(px(140.0)).flex_shrink_0().child(Input::new(&inp.name).small()))
-                    .child(div().w(px(130.0)).flex_shrink_0().child(Input::new(&inp.type_name).small()))
                     .child(
-                        Button::new(("td-pk", col_id))
-                            .small()
-                            .icon(IconName::Key)
-                            .label("PK")
-                            .when(is_pk, |b| b.warning())
-                            .when(!is_pk, |b| b.ghost())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.sync_from_inputs(cx);
-                                if let Some(c) = this.draft.columns.iter_mut().find(|c| c.id == col_id) {
-                                    c.primary_key = !c.primary_key;
-                                    if c.primary_key {
-                                        c.nullable = false;
+                        div()
+                            .w(px(156.0))
+                            .flex_shrink_0()
+                            .child(Input::new(&inp.name).small()),
+                    )
+                    .child(
+                        div()
+                            .w(px(136.0))
+                            .flex_shrink_0()
+                            .child(Input::new(&inp.type_name).small()),
+                    )
+                    .child(
+                        div().w(px(64.0)).flex_shrink_0().child(
+                            Button::new(("td-pk", col_id))
+                                .small()
+                                .w_full()
+                                .icon(IconName::Key)
+                                .label("PK")
+                                .when(is_pk, |b| b.warning())
+                                .when(!is_pk, |b| b.ghost())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.sync_from_inputs(cx);
+                                    if let Some(c) =
+                                        this.draft.columns.iter_mut().find(|c| c.id == col_id)
+                                    {
+                                        c.primary_key = !c.primary_key;
+                                        if c.primary_key {
+                                            c.nullable = false;
+                                        }
                                     }
-                                }
-                                this.emit_dirty(cx);
-                                cx.notify();
-                            })),
+                                    this.emit_dirty(cx);
+                                    cx.notify();
+                                })),
+                        ),
                     )
                     .child(
-                        Button::new(("td-null", col_id))
-                            .small()
-                            .label(if is_nullable { "可空" } else { "非空" })
-                            .disabled(is_pk)
-                            .when(!is_nullable, |b| b.secondary())
-                            .when(is_nullable, |b| b.ghost())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.sync_from_inputs(cx);
-                                if let Some(c) = this.draft.columns.iter_mut().find(|c| c.id == col_id) {
-                                    c.nullable = !c.nullable;
-                                }
-                                this.emit_dirty(cx);
-                                cx.notify();
-                            })),
+                        div().w(px(56.0)).flex_shrink_0().child(
+                            Button::new(("td-null", col_id))
+                                .small()
+                                .w_full()
+                                .label(if is_nullable { "可空" } else { "非空" })
+                                .disabled(is_pk)
+                                .when(!is_nullable, |b| b.secondary())
+                                .when(is_nullable, |b| b.ghost())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.sync_from_inputs(cx);
+                                    if let Some(c) =
+                                        this.draft.columns.iter_mut().find(|c| c.id == col_id)
+                                    {
+                                        c.nullable = !c.nullable;
+                                    }
+                                    this.emit_dirty(cx);
+                                    cx.notify();
+                                })),
+                        ),
                     )
                     .child(
-                        Button::new(("td-ai", col_id))
-                            .small()
-                            .label("自增")
-                            .when(is_ai, |b| b.secondary())
-                            .when(!is_ai, |b| b.ghost())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.sync_from_inputs(cx);
-                                if let Some(c) = this.draft.columns.iter_mut().find(|c| c.id == col_id) {
-                                    c.auto_increment = !c.auto_increment;
-                                }
-                                this.emit_dirty(cx);
-                                cx.notify();
-                            })),
+                        div().w(px(56.0)).flex_shrink_0().child(
+                            Button::new(("td-ai", col_id))
+                                .small()
+                                .w_full()
+                                .label("自增")
+                                .when(is_ai, |b| b.secondary())
+                                .when(!is_ai, |b| b.ghost())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.sync_from_inputs(cx);
+                                    if let Some(c) =
+                                        this.draft.columns.iter_mut().find(|c| c.id == col_id)
+                                    {
+                                        c.auto_increment = !c.auto_increment;
+                                    }
+                                    this.emit_dirty(cx);
+                                    cx.notify();
+                                })),
+                        ),
                     )
-                    .child(div().w(px(110.0)).flex_shrink_0().child(Input::new(&inp.default_value).small()));
+                    .child(
+                        div()
+                            .w(px(120.0))
+                            .flex_shrink_0()
+                            .child(Input::new(&inp.default_value).small()),
+                    );
 
                 if show_comments {
-                    row = row.child(div().flex_1().min_w(px(140.0)).child(Input::new(&inp.comment).small()));
+                    row = row.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(140.0))
+                            .child(Input::new(&inp.comment).small()),
+                    );
                 } else {
                     row = row.child(div().flex_1().min_w_0());
                 }
 
                 row.child(
-                    Button::new(("td-drop-col", col_id))
-                        .ghost()
-                        .small()
-                        .icon(IconName::Trash)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.drop_column(col_id, cx);
-                        })),
+                    div().w(px(32.0)).flex_shrink_0().child(
+                        Button::new(("td-drop-col", col_id))
+                            .ghost()
+                            .small()
+                            .icon(IconName::Trash)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.drop_column(col_id, cx);
+                            })),
+                    ),
                 )
             });
+
+        let idx_head = (!self.draft.indexes.is_empty()).then(|| {
+            table_head_strip(&tokens)
+                .gap(px(SPACE_MD))
+                .child(div().w(px(184.0)).flex_shrink_0().child("索引名"))
+                .child(div().w(px(116.0)).flex_shrink_0().child("索引类型"))
+                .child(div().flex_1().min_w_0().child("包含列（逗号分隔）"))
+                .child(div().w(px(32.0)).flex_shrink_0())
+        });
+
+        let idx_empty = self.draft.indexes.is_empty().then(|| {
+            div()
+                .px(px(SPACE_LG))
+                .py(px(SPACE_MD))
+                .text_size(px(FONT_SM))
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child("当前表暂无二级索引，可点击上方「添加二级索引」新建。")
+        });
 
         let idx_rows = self
             .draft
@@ -856,38 +915,91 @@ impl Render for TableDefinitionEditor {
                 let is_unique = idx.unique;
                 div()
                     .w_full()
-                    .px(px(SPACE_MD))
-                    .py(px(SPACE_SM))
+                    .min_h(px(ROW_LIST))
+                    .px(px(SPACE_LG))
+                    .py(px(SPACE_XS))
                     .border_b_1()
                     .border_color(ThemeTokens::color(tokens.border_subtle))
                     .flex()
                     .items_center()
                     .gap(px(SPACE_MD))
-                    .child(div().w(px(180.0)).flex_shrink_0().child(Input::new(&inp.name).small()))
                     .child(
-                        Button::new(("td-idx-uniq", idx_id))
-                            .small()
-                            .label(if is_unique { "UNIQUE" } else { "普通索引" })
-                            .when(is_unique, |b| b.secondary())
-                            .when(!is_unique, |b| b.ghost())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.sync_from_inputs(cx);
-                                if let Some(i) = this.draft.indexes.iter_mut().find(|i| i.id == idx_id) {
-                                    i.unique = !i.unique;
-                                }
-                                this.emit_dirty(cx);
-                                cx.notify();
-                            })),
+                        div()
+                            .w(px(184.0))
+                            .flex_shrink_0()
+                            .child(Input::new(&inp.name).small()),
                     )
-                    .child(div().flex_1().min_w_0().child(Input::new(&inp.columns_csv).small()))
                     .child(
-                        Button::new(("td-drop-idx", idx_id))
-                            .ghost()
-                            .small()
-                            .icon(IconName::Trash)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.drop_index(idx_id, cx);
-                            })),
+                        div().w(px(116.0)).flex_shrink_0().child(
+                            segmented_trough(&tokens)
+                                .child(
+                                    segmented_sm_item(
+                                        ("td-idx-norm", idx_id),
+                                        "普通",
+                                        !is_unique,
+                                        false,
+                                        &tokens,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.sync_from_inputs(cx);
+                                            if let Some(i) = this
+                                                .draft
+                                                .indexes
+                                                .iter_mut()
+                                                .find(|i| i.id == idx_id)
+                                            {
+                                                i.unique = false;
+                                            }
+                                            this.emit_dirty(cx);
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    segmented_sm_item(
+                                        ("td-idx-uniq", idx_id),
+                                        "唯一",
+                                        is_unique,
+                                        false,
+                                        &tokens,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.sync_from_inputs(cx);
+                                            if let Some(i) = this
+                                                .draft
+                                                .indexes
+                                                .iter_mut()
+                                                .find(|i| i.id == idx_id)
+                                            {
+                                                i.unique = true;
+                                            }
+                                            this.emit_dirty(cx);
+                                            cx.notify();
+                                        }),
+                                    ),
+                                ),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&inp.columns_csv).small()),
+                    )
+                    .child(
+                        div().w(px(32.0)).flex_shrink_0().child(
+                            Button::new(("td-drop-idx", idx_id))
+                                .ghost()
+                                .small()
+                                .icon(IconName::Trash)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.drop_index(idx_id, cx);
+                                })),
+                        ),
                     )
             });
 
@@ -898,25 +1010,14 @@ impl Render for TableDefinitionEditor {
             .overflow_hidden()
             .flex()
             .flex_col()
-            // Designer toolbar
+            // Designer toolbar (`TOOLBAR_HEIGHT = 36px`, equal-height `CONTROL_SM` controls)
             .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex_shrink_0()
-                    .overflow_hidden()
-                    .px(px(SPACE_LG))
-                    .py(px(SPACE_MD))
-                    .bg(ThemeTokens::color(tokens.surface))
-                    .border_b_1()
-                    .border_color(ThemeTokens::color(tokens.border))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(SPACE_MD))
+                workspace_toolbar(&tokens)
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap(px(SPACE_SM))
@@ -1054,14 +1155,14 @@ impl Render for TableDefinitionEditor {
                         .child(inline_feedback_banner(false, err, &tokens)),
                 )
             })
-            // Scrollable designer body
+            // Scrollable designer body (full-bleed hairline sections, zero redundant card boxes)
             .child(
                 div()
                     .id("td-scroll-body")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
-                    .p(px(SPACE_LG))
+                    .pb(px(SPACE_XL))
                     .child(
                         div()
                             .flex()
@@ -1070,37 +1171,34 @@ impl Render for TableDefinitionEditor {
                             // Columns section
                             .child(
                                 div()
-                                    .rounded(ThemeTokens::radius_lg())
-                                    .border_1()
-                                    .border_color(ThemeTokens::color(tokens.border_subtle))
-                                    .overflow_hidden()
                                     .flex()
                                     .flex_col()
                                     .child(
-                                        div()
-                                            .h(px(28.0))
-                                            .px(px(SPACE_MD))
-                                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                                            .border_b_1()
-                                            .border_color(ThemeTokens::color(tokens.border))
-                                            .flex()
-                                            .items_center()
+                                        table_head_strip(&tokens)
                                             .gap(px(SPACE_SM))
-                                            .text_size(px(FONT_SM))
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child(div().w(px(50.0)).flex_shrink_0().child("顺序"))
-                                            .child(div().w(px(140.0)).flex_shrink_0().child("列名"))
-                                            .child(div().w(px(130.0)).flex_shrink_0().child("数据类型"))
-                                            .child(div().w(px(48.0)).flex_shrink_0().child("主键"))
-                                            .child(div().w(px(46.0)).flex_shrink_0().child("可空"))
-                                            .child(div().w(px(46.0)).flex_shrink_0().child("自增"))
-                                            .child(div().w(px(110.0)).flex_shrink_0().child("默认值"))
+                                            .child(div().w(px(56.0)).flex_shrink_0().child("顺序"))
+                                            .child(div().w(px(156.0)).flex_shrink_0().child("列名"))
+                                            .child(
+                                                div().w(px(136.0)).flex_shrink_0().child("数据类型"),
+                                            )
+                                            .child(div().w(px(64.0)).flex_shrink_0().child("主键"))
+                                            .child(div().w(px(56.0)).flex_shrink_0().child("可空"))
+                                            .child(div().w(px(56.0)).flex_shrink_0().child("自增"))
+                                            .child(
+                                                div().w(px(120.0)).flex_shrink_0().child("默认值"),
+                                            )
                                             .when(show_comments, |d| {
-                                                d.child(div().flex_1().min_w_0().child("列注释（清空即移除注释）"))
+                                                d.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .child("列注释（清空即移除注释）"),
+                                                )
                                             })
-                                            .when(!show_comments, |d| d.child(div().flex_1().min_w_0()))
-                                            .child(div().w(px(28.0)).flex_shrink_0().child("")),
+                                            .when(!show_comments, |d| {
+                                                d.child(div().flex_1().min_w_0())
+                                            })
+                                            .child(div().w(px(32.0)).flex_shrink_0()),
                                     )
                                     .children(col_rows),
                             )
@@ -1109,49 +1207,44 @@ impl Render for TableDefinitionEditor {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(SPACE_SM))
                                     .child(
-                                        div()
-                                            .text_size(px(FONT_MD))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child(format!("二级索引 ({})", self.draft.indexes.len())),
+                                        div().px(px(SPACE_LG)).child(group_header(
+                                            format!("二级索引 ({})", self.draft.indexes.len()),
+                                            None,
+                                            None,
+                                            &tokens,
+                                        )),
                                     )
-                                    .child(
-                                        div()
-                                            .rounded(ThemeTokens::radius_lg())
-                                            .border_1()
-                                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                                            .overflow_hidden()
-                                            .flex()
-                                            .flex_col()
-                                            .children(idx_rows),
-                                    ),
+                                    .children(idx_head)
+                                    .children(idx_empty)
+                                    .children(idx_rows),
                             )
                             // DDL Preview Box
                             .when_some(self.preview_editor.clone(), |d, editor| {
                                 d.child(
                                     div()
+                                        .px(px(SPACE_LG))
                                         .flex()
                                         .flex_col()
                                         .gap(px(SPACE_SM))
-                                        .child(
-                                            div()
-                                                .text_size(px(FONT_SM))
-                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                                .child(format!(
-                                                    "DDL 预览（{} 条语句）",
-                                                    self.preview_statements.len()
-                                                )),
-                                        )
+                                        .child(group_header(
+                                            format!(
+                                                "DDL 预览（{} 条语句）",
+                                                self.preview_statements.len()
+                                            ),
+                                            None,
+                                            None,
+                                            &tokens,
+                                        ))
                                         .child(
                                             div()
                                                 .h(px(180.0))
                                                 .rounded(ThemeTokens::radius_md())
-                                                .bg(ThemeTokens::color(tokens.surface_inset))
+                                                .bg(ThemeTokens::color(tokens.surface))
                                                 .border_1()
-                                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                                .border_color(ThemeTokens::color(
+                                                    tokens.border_subtle,
+                                                ))
                                                 .overflow_hidden()
                                                 .child(
                                                     Editor::new(&editor)

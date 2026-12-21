@@ -1,4 +1,7 @@
-use crate::runtime::{run_on_tokio, update_weak};
+use crate::{
+    runtime::{run_on_tokio, update_weak},
+    style::{segmented_sm_item, workspace_toolbar},
+};
 use gpui_kit::{
     AppContext as _, Bounds, ClipboardItem, Context, CursorStyle, Entity, InteractiveElement as _,
     IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
@@ -15,14 +18,17 @@ use gpui_kit::{
 };
 use zql_core::{
     StatusKind, WorkspaceStatus,
-    er_layout::{ErEdge, ErModel, ErNode, build_er_model},
+    er_layout::{
+        ErEdge, ErModel, ErNode, NODE_FOOTER_HEIGHT, NODE_HEADER_HEIGHT, NODE_ROW_HEIGHT,
+        NODE_WIDTH, build_er_model,
+    },
 };
 use zql_engine::EngineHub;
 use zql_ui_shell::{
-    AppState, DocumentTab, DocumentTabId, ErrorBanner, FONT_LG, FONT_MD, FONT_SM, FONT_XS,
-    HeaderDockAction, HeaderDockState, ICON_SM, PanelEmpty, PanelLoading, SPACE_2XS, SPACE_LG,
+    AppState, DocumentTab, DocumentTabId, ErrorBanner, FONT_LG, FONT_MD, FONT_SM, FONT_XL,
+    FONT_XS, HeaderDockAction, HeaderDockState, ICON_SM, PanelEmpty, PanelLoading, SPACE_LG,
     SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent,
-    hairline_v, pill_badge,
+    hairline_v, pill_badge, segmented_trough,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -30,6 +36,28 @@ use std::sync::Arc;
 
 pub const MIN_ZOOM: f32 = 0.25;
 pub const MAX_ZOOM: f32 = 2.5;
+/// Uniform world-space readability scale applied on top of `zql_core::er_layout` (`200px` -> `236px`
+/// node cards, `30px` -> `35.4px` headers, `20px` -> `23.6px` column rows) so `FONT_MD` table titles
+/// and `FONT_SM` column labels fit comfortably without altering relative FK port attachment points.
+const ER_DISPLAY_SCALE: f32 = 1.18;
+
+fn scale_er_model_for_display(mut model: ErModel) -> ErModel {
+    model.width *= ER_DISPLAY_SCALE;
+    model.height *= ER_DISPLAY_SCALE;
+    for node in &mut model.nodes {
+        node.x *= ER_DISPLAY_SCALE;
+        node.y *= ER_DISPLAY_SCALE;
+        node.width *= ER_DISPLAY_SCALE;
+        node.height *= ER_DISPLAY_SCALE;
+    }
+    for edge in &mut model.edges {
+        for pt in &mut edge.points {
+            pt.x *= ER_DISPLAY_SCALE;
+            pt.y *= ER_DISPLAY_SCALE;
+        }
+    }
+    model
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ErEdgeStyle {
@@ -80,7 +108,7 @@ impl ErViewport {
         let pad = 32.0;
         let zx = (canvas_w - pad * 2.0).max(40.0) / model.width;
         let zy = (canvas_h - pad * 2.0).max(40.0) / model.height;
-        self.zoom = zx.min(zy).clamp(MIN_ZOOM, 1.25);
+        self.zoom = zx.min(zy).clamp(MIN_ZOOM, 1.0);
         self.pan_x = (canvas_w - model.width * self.zoom) * 0.5;
         self.pan_y = (canvas_h - model.height * self.zoom) * 0.5;
     }
@@ -185,6 +213,12 @@ pub fn export_er_svg(model: &ErModel, tokens: &ThemeTokens, edge_style: ErEdgeSt
         let ny = node.y;
         let nw = node.width;
         let nh = node.height;
+        let scale = (nw / NODE_WIDTH).clamp(1.0, 1.6);
+        let hdr_h = NODE_HEADER_HEIGHT * scale;
+        let row_h = NODE_ROW_HEIGHT * scale;
+        let f_hdr = (FONT_MD * (scale / ER_DISPLAY_SCALE)).max(12.0);
+        let f_col = (FONT_SM * (scale / ER_DISPLAY_SCALE)).max(11.0);
+        let f_meta = FONT_XS;
         out.push_str(&format!(
             r##"<g transform="translate({nx:.1},{ny:.1})">"##
         ));
@@ -192,17 +226,18 @@ pub fn export_er_svg(model: &ErModel, tokens: &ThemeTokens, edge_style: ErEdgeSt
             r##"<rect width="{nw:.1}" height="{nh:.1}" rx="8" fill="{card_bg}" stroke="{border}" stroke-width="1"/>"##
         ));
         out.push_str(&format!(
-            r##"<rect width="{nw:.1}" height="30" rx="8" fill="{header_bg}"/>"##
+            r##"<rect width="{nw:.1}" height="{hdr_h:.1}" rx="8" fill="{header_bg}"/>"##
         ));
         out.push_str(&format!(
-            r##"<line x1="0" y1="30" x2="{nw:.1}" y2="30" stroke="{border}" stroke-width="1"/>"##
+            r##"<line x1="0" y1="{hdr_h:.1}" x2="{nw:.1}" y2="{hdr_h:.1}" stroke="{border}" stroke-width="1"/>"##
         ));
         out.push_str(&format!(
-            r##"<text x="10" y="19" font-size="12" font-weight="600" fill="{text}">{}</text>"##,
+            r##"<text x="12" y="{:.1}" font-size="{f_hdr:.0}" font-weight="600" fill="{text}">{}</text>"##,
+            hdr_h * 0.64,
             xml_escape(&node.name)
         ));
         for (i, col) in node.columns.iter().enumerate() {
-            let cy = 44.0 + (i as f32) * 20.0;
+            let cy = hdr_h + (i as f32 + 0.68) * row_h;
             let tag = if col.primary_key {
                 "PK"
             } else if col.foreign_key {
@@ -212,24 +247,24 @@ pub fn export_er_svg(model: &ErModel, tokens: &ThemeTokens, edge_style: ErEdgeSt
             };
             let tag_color = if col.primary_key { &warning } else { &primary };
             out.push_str(&format!(
-                r##"<text x="8" y="{cy:.1}" font-size="10" font-weight="600" fill="{tag_color}">{tag}</text>"##
+                r##"<text x="10" y="{cy:.1}" font-size="{f_meta:.0}" font-weight="600" fill="{tag_color}">{tag}</text>"##
             ));
             out.push_str(&format!(
-                r##"<text x="30" y="{cy:.1}" font-size="11" fill="{text}">{}</text>"##,
+                r##"<text x="34" y="{cy:.1}" font-size="{f_col:.0}" fill="{text}">{}</text>"##,
                 xml_escape(&col.name)
             ));
             if let Some(ref ty) = col.type_name {
                 out.push_str(&format!(
-                    r##"<text x="{:.1}" y="{cy:.1}" text-anchor="end" font-size="10" fill="{text_sec}">{}</text>"##,
-                    nw - 8.0,
+                    r##"<text x="{:.1}" y="{cy:.1}" text-anchor="end" font-size="{f_meta:.0}" fill="{text_sec}">{}</text>"##,
+                    nw - 10.0,
                     xml_escape(ty)
                 ));
             }
         }
         if node.hidden_column_count > 0 {
-            let fy = nh - 5.0;
+            let fy = nh - (NODE_FOOTER_HEIGHT * scale * 0.3);
             out.push_str(&format!(
-                r##"<text x="10" y="{fy:.1}" font-size="10" fill="{text_sec}">+{} 列</text>"##,
+                r##"<text x="12" y="{fy:.1}" font-size="{f_meta:.0}" fill="{text_sec}">+{} 列</text>"##,
                 node.hidden_column_count
             ));
         }
@@ -258,6 +293,7 @@ pub struct ErDiagramView {
     dragging: bool,
     drag_last_pos: Option<Point<Pixels>>,
     last_canvas_size: (f32, f32),
+    needs_initial_fit: bool,
 
     search_input: Entity<InputState>,
     selected_table: Option<String>,
@@ -322,6 +358,7 @@ impl ErDiagramView {
             dragging: false,
             drag_last_pos: None,
             last_canvas_size: (960.0, 640.0),
+            needs_initial_fit: true,
             search_input,
             selected_table: None,
             hovered_table: None,
@@ -423,7 +460,7 @@ impl ErDiagramView {
                     .metadata
                     .schema_diagram(conn_id, schema.as_deref())
                     .await?;
-                Ok::<_, zql_core::ZqlError>(build_er_model(&diagram))
+                Ok::<_, zql_core::ZqlError>(scale_er_model_for_display(build_er_model(&diagram)))
             })
             .await;
 
@@ -433,6 +470,7 @@ impl ErDiagramView {
                     Ok(model) => {
                         let (cw, ch) = this.last_canvas_size;
                         this.viewport.fit_to_canvas(&model, cw, ch);
+                        this.needs_initial_fit = true;
                         this.model = Some(model);
                     }
                     Err(err) => {
@@ -665,23 +703,34 @@ impl Render for ErDiagramView {
         let table_count = self.model.as_ref().map(|m| m.nodes.len()).unwrap_or(0);
         let edge_count = self.model.as_ref().map(|m| m.edges.len()).unwrap_or(0);
 
-        let toolbar = div()
-            .w_full()
-            .min_w_0()
-            .h(px(34.0))
-            .flex_shrink_0()
-            .overflow_hidden()
-            .px(px(SPACE_LG))
-            .bg(ThemeTokens::color(tokens.surface))
-            .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(SPACE_MD))
+        let is_ortho = self.edge_style == ErEdgeStyle::Orthogonal;
+        let edge_segment = segmented_trough(&tokens)
+            .child(
+                segmented_sm_item("er-style-ortho", "正交", is_ortho, false, &tokens).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.edge_style = ErEdgeStyle::Orthogonal;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                segmented_sm_item("er-style-bezier", "曲线", !is_ortho, false, &tokens)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.edge_style = ErEdgeStyle::Bezier;
+                            cx.notify();
+                        }),
+                    ),
+            );
+
+        let toolbar = workspace_toolbar(&tokens)
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .gap(px(SPACE_SM))
@@ -690,31 +739,11 @@ impl Render for ErDiagramView {
                             Button::new("er-back-sql")
                                 .ghost()
                                 .small()
-                                .icon(IconName::ChevronLeft)
-                                .label("返回 SQL 工作台")
+                                .icon(IconName::ArrowLeft)
+                                .label("SQL 工作台")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.return_to_sql_workbench(cx);
                                 })),
-                        )
-                        .child(hairline_v(14.0, &tokens))
-                        .child(
-                            Icon::new(IconName::Layers)
-                                .size(px(ICON_SM))
-                                .flex_shrink_0()
-                                .text_color(ThemeTokens::color(tokens.text_secondary)),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .max_w(px(220.0))
-                                .truncate()
-                                .text_size(px(FONT_MD))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(ThemeTokens::color(tokens.text))
-                                .child(format!(
-                                    "ER 图 · {}",
-                                    self.schema_name.as_deref().unwrap_or("默认 Schema")
-                                )),
                         )
                         .child(hairline_v(14.0, &tokens))
                     })
@@ -725,20 +754,21 @@ impl Render for ErDiagramView {
                     ))
                     .child(
                         div()
-                            .w(px(160.0))
+                            .w(px(if is_docked { 164.0 } else { 132.0 }))
                             .flex_shrink_0()
                             .child(Input::new(&self.search_input).small().cleanable(true)),
                     )
-                    .child(
-                        Button::new("er-focus-btn")
+                    .child({
+                        let btn = Button::new("er-focus-btn")
                             .ghost()
                             .small()
                             .icon(IconName::Search)
-                            .label("定位")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.focus_search_match(cx);
-                            })),
-                    ),
+                            .tooltip("定位匹配表 (Enter)");
+                        let btn = if is_docked { btn.label("定位") } else { btn };
+                        btn.on_click(cx.listener(|this, _, _, cx| {
+                            this.focus_search_match(cx);
+                        }))
+                    }),
             )
             .child(
                 div()
@@ -746,22 +776,7 @@ impl Render for ErDiagramView {
                     .flex()
                     .items_center()
                     .gap(px(SPACE_XS))
-                    .child(
-                        Button::new("er-edge-style")
-                            .ghost()
-                            .small()
-                            .label(match self.edge_style {
-                                ErEdgeStyle::Orthogonal => "正交连线",
-                                ErEdgeStyle::Bezier => "贝塞尔曲线",
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.edge_style = match this.edge_style {
-                                    ErEdgeStyle::Orthogonal => ErEdgeStyle::Bezier,
-                                    ErEdgeStyle::Bezier => ErEdgeStyle::Orthogonal,
-                                };
-                                cx.notify();
-                            })),
-                    )
+                    .child(edge_segment)
                     .child(hairline_v(14.0, &tokens))
                     .child(
                         Button::new("er-zoom-out")
@@ -773,9 +788,9 @@ impl Render for ErDiagramView {
                     )
                     .child(
                         div()
-                            .w(px(44.0))
+                            .w(px(48.0))
                             .text_center()
-                            .text_size(px(FONT_XS))
+                            .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.text_secondary))
                             .child(format!("{zoom_pct}%")),
                     )
@@ -794,7 +809,8 @@ impl Render for ErDiagramView {
                                     .ghost()
                                     .small()
                                     .icon(IconName::Maximize2)
-                                    .label("适应画布")
+                                    .label("适应")
+                                    .tooltip("适应画布")
                                     .on_click(cx.listener(|this, _, _, cx| this.fit_canvas(cx))),
                             )
                             .child(
@@ -856,9 +872,20 @@ impl Render for ErDiagramView {
                     move |bounds: Bounds<Pixels>, _window, cx| {
                         let w = f32::from(bounds.size.width);
                         let h = f32::from(bounds.size.height);
-                        let _ = weak_size.update(cx, |this, _| {
+                        let _ = weak_size.update(cx, |this, cx| {
                             if w > 10.0 && h > 10.0 {
+                                let size_changed = (this.last_canvas_size.0 - w).abs() > 2.0
+                                    || (this.last_canvas_size.1 - h).abs() > 2.0;
                                 this.last_canvas_size = (w, h);
+                                if this.needs_initial_fit {
+                                    this.needs_initial_fit = false;
+                                    if size_changed
+                                        && let Some(ref m) = this.model
+                                    {
+                                        this.viewport.fit_to_canvas(m, w, h);
+                                        cx.notify();
+                                    }
+                                }
                             }
                         });
                     },
@@ -882,6 +909,7 @@ impl Render for ErDiagramView {
                     let (sx, sy) = viewport.world_to_screen(node.x, node.y);
                     let sw = node.width * viewport.zoom;
                     let sh = node.height * viewport.zoom;
+                    let card_scale = (node.width / NODE_WIDTH).clamp(1.0, 1.6);
 
                     let is_selected = self
                         .selected_table
@@ -899,15 +927,18 @@ impl Render for ErDiagramView {
                     } else if is_connected {
                         ThemeTokens::color_alpha(tokens.primary, 0.7)
                     } else {
-                        ThemeTokens::color(tokens.border_subtle)
+                        ThemeTokens::color(tokens.border)
                     };
 
                     let name_click = node.name.clone();
                     let name_hover = node.name.clone();
-                    let header_h = (30.0 * viewport.zoom).max(22.0);
-                    let row_h = (22.0 * viewport.zoom).max(16.0);
-                    let font_hdr = (FONT_SM * viewport.zoom).clamp(FONT_XS, FONT_LG);
-                    let font_row = (FONT_XS * viewport.zoom).clamp(FONT_XS, FONT_MD);
+                    let header_h = NODE_HEADER_HEIGHT * card_scale * viewport.zoom;
+                    let row_h = NODE_ROW_HEIGHT * card_scale * viewport.zoom;
+                    let footer_h = NODE_FOOTER_HEIGHT * card_scale * viewport.zoom;
+                    let font_hdr = (FONT_MD * viewport.zoom).clamp(FONT_XS, FONT_XL);
+                    let font_row = (FONT_SM * viewport.zoom).clamp(FONT_XS, FONT_LG);
+                    let font_badge = (FONT_XS * viewport.zoom).clamp(FONT_XS, FONT_SM);
+                    let pad_x = (SPACE_LG * viewport.zoom).clamp(SPACE_SM, SPACE_XL);
 
                     div()
                         .id(("er-node", idx))
@@ -915,11 +946,12 @@ impl Render for ErDiagramView {
                         .left(px(sx))
                         .top(px(sy))
                         .w(px(sw))
-                        .min_h(px(sh))
+                        .h(px(sh))
                         .rounded(ThemeTokens::radius_lg())
-                        .bg(ThemeTokens::color(tokens.surface))
+                        .bg(ThemeTokens::color(tokens.surface_raised))
                         .border_1()
                         .border_color(border_color)
+                        .shadow(tokens.panel_shadow())
                         .overflow_hidden()
                         .cursor_pointer()
                         .when(is_dimmed, |d| d.opacity(0.45))
@@ -947,17 +979,18 @@ impl Render for ErDiagramView {
                         .child(
                             div()
                                 .h(px(header_h))
-                                .px(px(SPACE_MD))
+                                .px(px(pad_x))
                                 .bg(ThemeTokens::color(tokens.surface_subtle))
                                 .border_b_1()
                                 .border_color(ThemeTokens::color(tokens.border_subtle))
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(SPACE_XS))
+                                .gap(px(SPACE_SM))
                                 .child(
                                     div()
                                         .min_w_0()
+                                        .flex_1()
                                         .truncate()
                                         .text_size(px(font_hdr))
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
@@ -967,20 +1000,23 @@ impl Render for ErDiagramView {
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_size(px(font_row))
-                                        .text_color(ThemeTokens::color(tokens.text_muted))
-                                        .child(format!("{}", node.column_count)),
+                                        .px(px(SPACE_XS))
+                                        .rounded(ThemeTokens::radius_xs())
+                                        .bg(ThemeTokens::color(tokens.surface_inset))
+                                        .text_size(px(font_badge))
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .child(format!("{} 列", node.column_count)),
                                 ),
                         )
                         // Column Rows
                         .children(node.columns.iter().map(|col| {
                             div()
                                 .h(px(row_h))
-                                .px(px(SPACE_SM))
+                                .px(px(pad_x))
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(SPACE_XS))
+                                .gap(px(SPACE_SM))
                                 .child(
                                     div()
                                         .flex()
@@ -993,7 +1029,10 @@ impl Render for ErDiagramView {
                                             d.child(
                                                 div()
                                                     .flex_shrink_0()
-                                                    .text_size(px(font_row))
+                                                    .px(px(SPACE_XS))
+                                                    .rounded(ThemeTokens::radius_xs())
+                                                    .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
+                                                    .text_size(px(font_badge))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(ThemeTokens::color(tokens.warning))
                                                     .child("PK"),
@@ -1003,7 +1042,10 @@ impl Render for ErDiagramView {
                                             d.child(
                                                 div()
                                                     .flex_shrink_0()
-                                                    .text_size(px(font_row))
+                                                    .px(px(SPACE_XS))
+                                                    .rounded(ThemeTokens::radius_xs())
+                                                    .bg(ThemeTokens::color_alpha(tokens.primary, 0.14))
+                                                    .text_size(px(font_badge))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(ThemeTokens::color(tokens.primary))
                                                     .child("FK"),
@@ -1023,22 +1065,23 @@ impl Render for ErDiagramView {
                                         div()
                                             .flex_shrink_0()
                                             .truncate()
-                                            .max_w(px(64.0 * viewport.zoom))
-                                            .text_size(px(font_row))
+                                            .max_w(px(84.0 * viewport.zoom))
+                                            .text_size(px(font_badge))
                                             .text_color(ThemeTokens::color(tokens.text_muted))
                                             .child(ty),
                                     )
                                 })
                         }))
                         .when(node.hidden_column_count > 0, |d| {
-                            d.child(
-                                div()
-                                    .px(px(SPACE_MD))
-                                    .py(px(SPACE_2XS))
-                                    .text_size(px(font_row))
-                                    .text_color(ThemeTokens::color(tokens.text_muted))
-                                    .child(format!("+{} 更多列", node.hidden_column_count)),
-                            )
+                            div()
+                                .h(px(footer_h))
+                                .px(px(pad_x))
+                                .flex()
+                                .items_center()
+                                .text_size(px(font_badge))
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child(format!("+{} 更多列", node.hidden_column_count))
+                                .pipe(|footer| d.child(footer))
                         })
                 });
 
@@ -1071,7 +1114,7 @@ impl Render for ErDiagramView {
                             div()
                                 .max_w(px(240.0))
                                 .truncate()
-                                .text_size(px(FONT_SM))
+                                .text_size(px(FONT_MD))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(ThemeTokens::color(tokens.text))
                                 .child(tbl),
@@ -1101,7 +1144,7 @@ impl Render for ErDiagramView {
                 div()
                     .id("er-canvas-viewport")
                     .relative()
-                    .flex_1()
+                    .size_full()
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
@@ -1170,7 +1213,16 @@ impl Render for ErDiagramView {
             .flex_col()
             .bg(ThemeTokens::color(tokens.surface))
             .child(toolbar)
-            .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().child(body))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(body),
+            )
     }
 }
 
@@ -1183,6 +1235,9 @@ trait ErWhenExt: Sized {
             Some(v) => f(self, v),
             None => self,
         }
+    }
+    fn pipe<R>(self, f: impl FnOnce(Self) -> R) -> R {
+        f(self)
     }
 }
 
