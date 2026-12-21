@@ -3,22 +3,28 @@ use crate::runtime::{
     run_on_tokio, update_weak,
 };
 use crate::style::{
-    MGMT_CONTENT_MAX_W, callout_box, centered_content, field_label, flat_row, group_header,
-    inline_field, neutral_pill, section_stack, soft_pill,
+    MGMT_CONTENT_MAX_W, callout_box, centered_content, flat_row, form_row, form_section,
+    group_header, labeled_field, labeled_field_with_action, neutral_pill, panel_toolbar,
+    section_stack, soft_pill,
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, Render, Styled as _, Subscription, Window,
+    MouseButton, ParentElement as _, PathPromptOptions, Render, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        Disableable as _, Sizable as _,
+        Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
+        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
-        tab::{Tab, TabBar},
+        switch::Switch,
     },
     div, px,
 };
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
 use zql_core::{BackupTask, DbType, ErrorCode, RestoreConflictMode};
 use zql_ops::{
     AppServices, BackupStorageRegistry, BackupVerificationResponse, NativeToolsResponse,
@@ -30,12 +36,10 @@ use zql_store::{
     StorageProfileRequest, StorageProfileSecrets,
 };
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, FONT_MD, FONT_SM, PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD,
-    SPACE_SM, SPACE_XS, ThemeTokens, inline_feedback_banner,
+    AppState, CONTROL_MD, ConfirmationPrompt, FONT_MD, FONT_SM, PanelEmpty, PanelLoading, ROW_MENU,
+    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
+    inline_feedback_banner, segmented_text_item, segmented_trough,
 };
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Arc;
 
 /// Map a database dialect to the exact native CLI backup method accepted by `BackupService`.
 pub fn native_backup_method_for_db(db_type: DbType) -> Option<&'static str> {
@@ -76,6 +80,26 @@ pub enum BackupSubTab {
     Restore,
     Storage,
     NativeTools,
+}
+
+impl BackupSubTab {
+    const ALL: [Self; 5] = [
+        Self::Tasks,
+        Self::History,
+        Self::Restore,
+        Self::Storage,
+        Self::NativeTools,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Tasks => "备份任务",
+            Self::History => "备份历史",
+            Self::Restore => "恢复中心",
+            Self::Storage => "文件服务",
+            Self::NativeTools => "原生工具",
+        }
+    }
 }
 
 /// 5-tab Backup & Restore management panel: Tasks, History (+SHA-256 Verify),
@@ -160,7 +184,7 @@ impl BackupPanelView {
         let app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
         let restore_file_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("待恢复 .sql / .dump / .dmp 备份文件绝对路径...")
+                .placeholder("待恢复 .sql / .dump / .dmp 备份文件绝对路径…")
         });
         let restore_input_sub =
             cx.subscribe_in(&restore_file_input, window, |_, _, ev: &InputEvent, _, cx| {
@@ -183,16 +207,31 @@ impl BackupPanelView {
             native_tools: None,
             editing_task_id: None,
             task_enabled: true,
-            task_name_input: cx.new(|cx| InputState::new(window, cx).placeholder("例如 每日全库备份")),
+            task_name_input: cx
+                .new(|cx| InputState::new(window, cx).placeholder("例如 每日全库备份")),
             task_scope: "FULL".into(),
             task_method: "SQL".into(),
-            task_schema_input: cx.new(|cx| InputState::new(window, cx).placeholder("Schema 名称（可选）")),
-            task_tables_input: cx.new(|cx| InputState::new(window, cx).placeholder("表名（逗号分隔，TABLES 模式）")),
-            task_cron_input: cx.new(|cx| InputState::new(window, cx).placeholder("Cron，例如 0 2 * * *").default_value("0 2 * * *")),
-            task_tz_input: cx.new(|cx| InputState::new(window, cx).placeholder("时区，如 Asia/Shanghai").default_value("Asia/Shanghai")),
-            task_retention_input: cx.new(|cx| InputState::new(window, cx).placeholder("保留份数").default_value("10")),
+            task_schema_input: cx
+                .new(|cx| InputState::new(window, cx).placeholder("例如 public（可选）")),
+            task_tables_input: cx
+                .new(|cx| InputState::new(window, cx).placeholder("逗号分隔，如 orders, customers")),
+            task_cron_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("例如 0 2 * * *（留空仅手动触发）")
+                    .default_value("0 2 * * *")
+            }),
+            task_tz_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("例如 Asia/Shanghai")
+                    .default_value("Asia/Shanghai")
+            }),
+            task_retention_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("保留份数")
+                    .default_value("10")
+            }),
             task_retention_days_input: cx.new(|cx| {
-                let mut st = InputState::new(window, cx).placeholder("保留天数（可选）");
+                let mut st = InputState::new(window, cx).placeholder("可选，如 30");
                 if let Some(days) = env_retention_days {
                     st = st.default_value(days.to_string());
                 }
@@ -200,7 +239,8 @@ impl BackupPanelView {
             }),
             task_retention_days_map: HashMap::new(),
             task_storage_id: None,
-            task_remote_path_input: cx.new(|cx| InputState::new(window, cx).placeholder("远端目录（可选）")),
+            task_remote_path_input: cx
+                .new(|cx| InputState::new(window, cx).placeholder("例如 daily/orders（可选）")),
             cron_preview: Vec::new(),
             last_verify: None,
             restore_file_input,
@@ -209,28 +249,46 @@ impl BackupPanelView {
             restore_conflict_mode: RestoreConflictMode::Safe,
             restore_format_override: None,
             restore_use_native_tool: false,
-            restore_ns_map_input: cx.new(|cx| InputState::new(window, cx).placeholder("命名空间映射（可选，如 src:dst）")),
+            restore_ns_map_input: cx
+                .new(|cx| InputState::new(window, cx).placeholder("例如 src_schema:dst_schema（可选）")),
             restore_preflight: None,
             editing_sp_id: None,
             sp_type: "SFTP".into(),
-            sp_name_input: cx.new(|cx| InputState::new(window, cx).placeholder("文件服务名称")),
-            sp_host_input: cx.new(|cx| InputState::new(window, cx).placeholder("主机地址")),
-            sp_port_input: cx.new(|cx| InputState::new(window, cx).placeholder("端口")),
-            sp_base_path_input: cx.new(|cx| InputState::new(window, cx).placeholder("基础路径 /backups")),
-            sp_user_input: cx.new(|cx| InputState::new(window, cx).placeholder("用户名")),
-            sp_pass_input: cx.new(|cx| InputState::new(window, cx).placeholder("密码（编辑留空保留原值）").masked(true)),
+            sp_name_input: cx
+                .new(|cx| InputState::new(window, cx).placeholder("例如 归档备份服务器")),
+            sp_host_input: cx
+                .new(|cx| InputState::new(window, cx).placeholder("例如 10.0.0.20 或 nas.local")),
+            sp_port_input: cx.new(|cx| InputState::new(window, cx).placeholder("默认端口")),
+            sp_base_path_input: cx
+                .new(|cx| InputState::new(window, cx).placeholder("例如 /backups/zql")),
+            sp_user_input: cx.new(|cx| InputState::new(window, cx).placeholder("登录用户名")),
+            sp_pass_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("密码（编辑留空保留原值）")
+                    .masked(true)
+            }),
             sp_sftp_auth_mode: "PASSWORD".into(),
-            sp_private_key_input: cx.new(|cx| TextareaState::new(window, cx).placeholder("SSH 私钥 PEM 内容（编辑留空保留原值）").rows(3)),
-            sp_passphrase_input: cx.new(|cx| InputState::new(window, cx).placeholder("私钥密语（可选）").masked(true)),
-            sp_fingerprint_input: cx.new(|cx| InputState::new(window, cx).placeholder("主机指纹 SHA256:...（可选）")),
+            sp_private_key_input: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .placeholder("SSH 私钥 PEM 内容（编辑留空保留原值）")
+                    .rows(3)
+            }),
+            sp_passphrase_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("私钥密语（可选）")
+                    .masked(true)
+            }),
+            sp_fingerprint_input: cx
+                .new(|cx| InputState::new(window, cx).placeholder("SHA256:...（可选）")),
             sp_skip_verify: false,
             sp_ftp_tls_mode: "NONE".into(),
-            sp_share: cx.new(|cx| InputState::new(window, cx).placeholder("SMB 共享名")),
-            sp_domain: cx.new(|cx| InputState::new(window, cx).placeholder("域（可选）")),
-            sp_export: cx.new(|cx| InputState::new(window, cx).placeholder("NFS 导出路径，如 /exports")),
-            sp_uid: cx.new(|cx| InputState::new(window, cx).placeholder("UID（65534）")),
-            sp_gid: cx.new(|cx| InputState::new(window, cx).placeholder("GID（65534）")),
-            sp_groups: cx.new(|cx| InputState::new(window, cx).placeholder("附加组，如 20,30")),
+            sp_share: cx.new(|cx| InputState::new(window, cx).placeholder("例如 db_backups")),
+            sp_domain: cx.new(|cx| InputState::new(window, cx).placeholder("例如 CORP（可选）")),
+            sp_export: cx
+                .new(|cx| InputState::new(window, cx).placeholder("例如 /exports/backups")),
+            sp_uid: cx.new(|cx| InputState::new(window, cx).placeholder("默认 65534")),
+            sp_gid: cx.new(|cx| InputState::new(window, cx).placeholder("默认 65534")),
+            sp_groups: cx.new(|cx| InputState::new(window, cx).placeholder("例如 20,30（可选）")),
             busy: false,
             status_msg: None,
             _subs: vec![app_state_sub, restore_input_sub],
@@ -254,7 +312,8 @@ impl BackupPanelView {
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let resp = run_on_tokio(async move { services.ops.native_tools.detect_all().await }).await;
+            let resp =
+                run_on_tokio(async move { services.ops.native_tools.detect_all().await }).await;
             update_weak(&weak, cx, |this, _, cx| {
                 this.native_tools = Some(resp);
                 cx.notify();
@@ -269,7 +328,10 @@ impl BackupPanelView {
         match preview_cron_schedule(&expr, if tz.is_empty() { None } else { Some(&tz) }, 5) {
             Ok(runs) => {
                 self.cron_preview = runs;
-                self.status_msg = Some((true, "Cron 计划表达式有效，已计算最近 5 次触发时间".into()));
+                self.status_msg = Some((
+                    true,
+                    "Cron 计划表达式有效，已计算最近 5 次触发时间".into(),
+                ));
             }
             Err(err) => {
                 self.cron_preview.clear();
@@ -310,11 +372,7 @@ impl BackupPanelView {
             );
         });
         self.task_retention_input.update(cx, |i, cx| {
-            i.set_value(
-                task.retention_count.unwrap_or(10).to_string(),
-                window,
-                cx,
-            );
+            i.set_value(task.retention_count.unwrap_or(10).to_string(), window, cx);
         });
         let saved_days = self
             .task_retention_days_map
@@ -333,6 +391,7 @@ impl BackupPanelView {
     fn reset_task_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_task_id = None;
         self.task_enabled = true;
+        self.cron_preview.clear();
         self.task_name_input
             .update(cx, |i, cx| i.set_value("", window, cx));
         self.task_schema_input
@@ -370,7 +429,12 @@ impl BackupPanelView {
             remote_path: task.remote_path.clone(),
             enabled: !task.enabled,
         };
-        match self.services.ops.backup.save_task(Some(task.id), &req, "desktop") {
+        match self
+            .services
+            .ops
+            .backup
+            .save_task(Some(task.id), &req, "desktop")
+        {
             Ok(updated) => {
                 self.status_msg = Some((
                     true,
@@ -398,10 +462,8 @@ impl BackupPanelView {
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let cancelled = run_on_tokio(async move {
-                services.ops.backup.cancel_run(&rec).await
-            })
-            .await;
+            let cancelled =
+                run_on_tokio(async move { services.ops.backup.cancel_run(&rec).await }).await;
             update_weak(&weak, cx, |this, window, cx| {
                 this.status_msg = Some((
                     cancelled,
@@ -470,7 +532,10 @@ impl BackupPanelView {
                 None => {
                     self.status_msg = Some((
                         false,
-                        format!("{} 暂不支持原生 CLI 备份，请选择逻辑 SQL 备份。", db_type.label()),
+                        format!(
+                            "{} 暂不支持原生 CLI 备份，请选择逻辑 SQL 备份。",
+                            db_type.label()
+                        ),
                     ));
                     cx.notify();
                     return;
@@ -505,7 +570,11 @@ impl BackupPanelView {
                 } else {
                     self.task_retention_days_map.remove(&task.id);
                 }
-                let verb = if editing.is_some() { "已更新" } else { "已创建" };
+                let verb = if editing.is_some() {
+                    "已更新"
+                } else {
+                    "已创建"
+                };
                 self.status_msg = Some((true, format!("{verb}备份任务「{}」", task.name)));
                 self.reset_task_form(window, cx);
                 self.reload_all(window, cx);
@@ -531,7 +600,12 @@ impl BackupPanelView {
             .filter(|&d| d > 0)
     }
 
-    fn prune_task_retention(&mut self, task: &BackupTask, window: &mut Window, cx: &mut Context<Self>) {
+    fn prune_task_retention(
+        &mut self,
+        task: &BackupTask,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let keep_count = task.retention_count.filter(|&k| k > 0).map(|k| k as usize);
         let retention_days = self.effective_retention_days_for_task(task.id, cx);
         if keep_count.is_none() && retention_days.is_none() {
@@ -562,7 +636,9 @@ impl BackupPanelView {
                     .unwrap_or_default();
                 this.status_msg = Some((
                     true,
-                    format!("任务「{tname}」保留策略清理完成：共删除 {pruned} 份过期备份{days_hint}"),
+                    format!(
+                        "任务「{tname}」保留策略清理完成：共删除 {pruned} 份过期备份{days_hint}"
+                    ),
                 ));
                 this.reload_all(window, cx);
             });
@@ -640,10 +716,9 @@ impl BackupPanelView {
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move {
-                services.ops.backup.verify_history(&rec, "desktop").await
-            })
-            .await;
+            let res =
+                run_on_tokio(async move { services.ops.backup.verify_history(&rec, "desktop").await })
+                    .await;
             update_weak(&weak, cx, |this, _, cx| {
                 this.busy = false;
                 match res {
@@ -734,7 +809,12 @@ impl BackupPanelView {
         .detach();
     }
 
-    fn start_restore(&mut self, submit_background: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_restore(
+        &mut self,
+        submit_background: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(conn_id) = self.app_state.read(cx).active_connection_id else {
             return;
         };
@@ -1187,219 +1267,305 @@ impl BackupPanelView {
     ) -> impl IntoElement + use<> {
         let tasks = self.tasks.clone();
         let storage_profiles = self.storage_profiles.clone();
+        let entity = cx.entity().clone();
+
+        let active_native = self
+            .app_state
+            .read(cx)
+            .active_connection()
+            .and_then(|c| native_backup_method_for_db(c.db_type));
+        let mut methods: Vec<(&'static str, &'static str)> = vec![("SQL", "逻辑 SQL")];
+        if let Some(m) = active_native {
+            methods.push((m, m));
+        } else if self.task_method != "SQL" {
+            for m in ["MYSQLDUMP", "PG_DUMP", "ORACLE_EXP"] {
+                if self.task_method == m {
+                    methods.push((m, m));
+                }
+            }
+        }
+
+        let scope_trough = segmented_trough(tokens).w_full().children(
+            [
+                ("FULL", "全库 FULL"),
+                ("SCHEMA", "指定 Schema"),
+                ("TABLES", "指定表"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (sc, lbl))| {
+                segmented_text_item(
+                    ("bk-sc-seg", i),
+                    lbl,
+                    self.task_scope == sc,
+                    false,
+                    tokens,
+                )
+                .flex_1()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.task_scope = sc.into();
+                    cx.notify();
+                }))
+            }),
+        );
+
+        let method_control: gpui_kit::AnyElement = if methods.len() <= 1 {
+            let lbl = methods.first().map(|(_, l)| *l).unwrap_or("逻辑 SQL");
+            div()
+                .w_full()
+                .h(px(CONTROL_MD))
+                .px(px(SPACE_MD))
+                .rounded(ThemeTokens::radius_md())
+                .bg(ThemeTokens::color(tokens.surface_subtle))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(SPACE_SM))
+                .child(
+                    div()
+                        .text_size(px(FONT_MD))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text))
+                        .child(lbl),
+                )
+                .child(neutral_pill("当前方言内置", tokens))
+                .into_any_element()
+        } else {
+            segmented_trough(tokens)
+                .w_full()
+                .children(methods.into_iter().enumerate().map(|(i, (m, lbl))| {
+                    segmented_text_item(
+                        ("bk-method-seg", i),
+                        lbl,
+                        self.task_method == m,
+                        false,
+                        tokens,
+                    )
+                    .flex_1()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.task_method = m.into();
+                        cx.notify();
+                    }))
+                }))
+                .into_any_element()
+        };
+
+        let selected_storage_label = match self.task_storage_id {
+            None => "仅本地存储".to_string(),
+            Some(spid) => storage_profiles
+                .iter()
+                .find(|s| s.id == spid)
+                .map(|s| format!("{} ({})", s.name, s.storage_type))
+                .unwrap_or_else(|| "仅本地存储".into()),
+        };
+
+        let sp_list_for_menu = storage_profiles.clone();
+        let e_for_sp = entity.clone();
+        let storage_selector = Button::new("bk-storage-select")
+            .outline()
+            .w_full()
+            .label(selected_storage_label)
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                let e_local = e_for_sp.clone();
+                menu = menu.min_w(px(220.0)).item(
+                    PopupMenuItem::new("仅本地存储").on_click(move |_, _, cx| {
+                        e_local.update(cx, |this, cx| {
+                            this.task_storage_id = None;
+                            cx.notify();
+                        });
+                    }),
+                );
+                for sp in &sp_list_for_menu {
+                    let spid = sp.id;
+                    let lbl = format!("{} ({})", sp.name, sp.storage_type);
+                    let e_item = e_for_sp.clone();
+                    menu = menu.item(PopupMenuItem::new(lbl).on_click(move |_, _, cx| {
+                        e_item.update(cx, |this, cx| {
+                            this.task_storage_id = Some(spid);
+                            cx.notify();
+                        });
+                    }));
+                }
+                menu
+            });
+
+        let cron_hint = (!self.cron_preview.is_empty()).then(|| {
+            (
+                gpui_kit::SharedString::from(format!(
+                    "最近触发：{}",
+                    self.cron_preview.join(" · ")
+                )),
+                tokens.text_secondary,
+            )
+        });
+
+        let busy = self.busy;
+
         div()
             .id("bk-tasks-scroll")
             .size_full()
             .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
+            .px(px(SPACE_XL))
+            .py(px(SPACE_LG))
             .child(
                 centered_content()
-                    // Create/edit task section
                     .child(
-                        section_stack()
-                            .child(group_header(
-                                if self.editing_task_id.is_some() {
-                                    "编辑备份任务"
-                                } else {
-                                    "新建备份任务"
-                                },
-                                None,
-                                self.editing_task_id.map(|_| {
-                                    Button::new("bk-cancel-edit")
-                                        .ghost()
-                                        .small()
-                                        .label("取消编辑")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.reset_task_form(window, cx);
-                                        }))
-                                        .into_any_element()
-                                }),
-                                tokens,
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_MD))
-                                    .flex_wrap()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(180.0))
-                                            .child(Input::new(&self.task_name_input).small()),
-                                    )
-                                    .children(["FULL", "SCHEMA", "TABLES"].into_iter().enumerate().map(
-                                        |(i, sc)| {
-                                            let active = self.task_scope == sc;
-                                            Button::new(("bk-sc", i))
-                                                .small()
-                                                .label(sc)
-                                                .when(active, |b| b.secondary())
-                                                .when(!active, |b| b.ghost())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.task_scope = sc.into();
-                                                    cx.notify();
-                                                }))
-                                        },
-                                    ))
-                                    .children(
-                                        {
-                                            let active_native = self
-                                                .app_state
-                                                .read(cx)
-                                                .active_connection()
-                                                .and_then(|c| native_backup_method_for_db(c.db_type));
-                                            let mut methods: Vec<(&'static str, &'static str)> =
-                                                vec![("SQL", "逻辑 SQL")];
-                                            if let Some(m) = active_native {
-                                                methods.push((m, m));
-                                            } else {
-                                                methods.push(("MYSQLDUMP", "MYSQLDUMP"));
-                                                methods.push(("PG_DUMP", "PG_DUMP"));
-                                                methods.push(("ORACLE_EXP", "ORACLE_EXP"));
-                                            }
-                                            methods
-                                        }
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(i, (m, lbl))| {
-                                            let active = self.task_method == m;
-                                            Button::new(("bk-m", i))
-                                                .small()
-                                                .label(lbl)
-                                                .when(active, |b| b.secondary())
-                                                .when(!active, |b| b.ghost())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.task_method = m.into();
-                                                    cx.notify();
-                                                }))
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_MD))
-                                    .flex_wrap()
-                                    .child(div().w(px(160.0)).child(Input::new(&self.task_schema_input).small()))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(140.0))
-                                            .child(Input::new(&self.task_tables_input).small()),
-                                    )
-                                    .child(inline_field(
-                                        "保留份数",
-                                        div()
-                                            .w(px(72.0))
-                                            .child(Input::new(&self.task_retention_input).small())
-                                            .into_any_element(),
+                        form_section(
+                            if self.editing_task_id.is_some() {
+                                "编辑备份任务"
+                            } else {
+                                "新建备份任务"
+                            },
+                            None,
+                            tokens,
+                        )
+                        .child(
+                            form_row()
+                                .child(labeled_field(
+                                    "任务名称 *",
+                                    Input::new(&self.task_name_input).into_any_element(),
+                                    None,
+                                    tokens,
+                                ))
+                                .child(labeled_field(
+                                    "备份方式",
+                                    method_control,
+                                    None,
+                                    tokens,
+                                )),
+                        )
+                        .child(
+                            form_row()
+                                .child(labeled_field(
+                                    "备份范围",
+                                    scope_trough.into_any_element(),
+                                    None,
+                                    tokens,
+                                ))
+                                .child(labeled_field(
+                                    "目标存储位置",
+                                    storage_selector.into_any_element(),
+                                    None,
+                                    tokens,
+                                )),
+                        )
+                        .when(self.task_scope != "FULL", |d| {
+                            d.child(
+                                form_row()
+                                    .child(labeled_field(
+                                        "目标 Schema",
+                                        Input::new(&self.task_schema_input).into_any_element(),
+                                        None,
                                         tokens,
                                     ))
-                                    .child(inline_field(
-                                        "保留天数",
-                                        div()
-                                            .w(px(90.0))
-                                            .child(Input::new(&self.task_retention_days_input).small())
+                                    .child(labeled_field(
+                                        "表名清单（TABLES 模式，逗号分隔）",
+                                        Input::new(&self.task_tables_input)
+                                            .disabled(self.task_scope != "TABLES")
                                             .into_any_element(),
+                                        None,
                                         tokens,
                                     )),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_MD))
-                                    .flex_wrap()
-                                    .child(div().w(px(160.0)).child(Input::new(&self.task_cron_input).small()))
-                                    .child(div().w(px(150.0)).child(Input::new(&self.task_tz_input).small()))
-                                    .child(
-                                        Button::new("bk-cron-preview")
-                                            .ghost()
-                                            .small()
-                                            .icon(IconName::Clock)
-                                            .label("预览计划")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.preview_cron(cx);
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(120.0))
-                                            .child(Input::new(&self.task_remote_path_input).small()),
-                                    )
-                                    .child(
-                                        Button::new("bk-create-btn")
-                                            .primary()
-                                            .icon(if self.editing_task_id.is_some() {
-                                                IconName::Save
-                                            } else {
-                                                IconName::Plus
-                                            })
-                                            .label(if self.editing_task_id.is_some() {
-                                                "更新任务"
-                                            } else {
-                                                "保存任务"
-                                            })
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.save_backup_task(window, cx);
-                                            })),
-                                    ),
-                            )
-                            .when(!storage_profiles.is_empty(), |d| {
-                                d.child(
+                        })
+                        .child(
+                            form_row()
+                                .child(labeled_field_with_action(
+                                    "定时计划 (Cron)",
+                                    Button::new("bk-cron-preview")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Clock)
+                                        .label("预览触发时间")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.preview_cron(cx);
+                                        }))
+                                        .into_any_element(),
+                                    Input::new(&self.task_cron_input).into_any_element(),
+                                    cron_hint,
+                                    tokens,
+                                ))
+                                .child(labeled_field(
+                                    "计划时区",
+                                    Input::new(&self.task_tz_input).into_any_element(),
+                                    None,
+                                    tokens,
+                                )),
+                        )
+                        .child(
+                            form_row()
+                                .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_XS))
-                                        .flex_wrap()
-                                        .child(field_label("目标存储：", tokens))
-                                        .child(
-                                            Button::new("bk-sp-local")
-                                                .small()
-                                                .label("仅本地")
-                                                .when(self.task_storage_id.is_none(), |b| b.secondary())
-                                                .when(self.task_storage_id.is_some(), |b| b.ghost())
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.task_storage_id = None;
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .children(storage_profiles.into_iter().map(|sp| {
-                                            let spid = sp.id;
-                                            let active = self.task_storage_id == Some(spid);
-                                            Button::new(("bk-sp", spid as usize))
-                                                .small()
-                                                .label(format!("{} ({})", sp.name, sp.storage_type))
-                                                .when(active, |b| b.secondary())
-                                                .when(!active, |b| b.ghost())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.task_storage_id = Some(spid);
-                                                    cx.notify();
-                                                }))
-                                        })),
-                                )
-                            })
-                            .when(!self.cron_preview.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .text_size(px(FONT_SM))
-                                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child(format!(
-                                            "最近计划触发：{}",
-                                            self.cron_preview.join("  |  ")
+                                        .items_start()
+                                        .gap(px(SPACE_MD))
+                                        .child(labeled_field(
+                                            "保留份数",
+                                            Input::new(&self.task_retention_input)
+                                                .into_any_element(),
+                                            None,
+                                            tokens,
+                                        ))
+                                        .child(labeled_field(
+                                            "保留天数（可选）",
+                                            Input::new(&self.task_retention_days_input)
+                                                .into_any_element(),
+                                            None,
+                                            tokens,
                                         )),
                                 )
-                            }),
+                                .child(labeled_field(
+                                    "远端存储子目录（可选）",
+                                    Input::new(&self.task_remote_path_input).into_any_element(),
+                                    None,
+                                    tokens,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .pt(px(SPACE_XS))
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(SPACE_SM))
+                                .when(self.editing_task_id.is_some(), |d| {
+                                    d.child(
+                                        Button::new("bk-cancel-edit")
+                                            .ghost()
+                                            .label("取消编辑")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.reset_task_form(window, cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("bk-create-btn")
+                                        .primary()
+                                        .icon(if self.editing_task_id.is_some() {
+                                            IconName::Save
+                                        } else {
+                                            IconName::Plus
+                                        })
+                                        .label(if self.editing_task_id.is_some() {
+                                            "更新备份任务"
+                                        } else {
+                                            "保存备份任务"
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.save_backup_task(window, cx);
+                                        })),
+                                ),
+                        ),
                     )
-                    // Task list
-                    .child(if tasks.is_empty() {
-                        PanelEmpty::render(IconName::Clock, "暂无备份任务", None, tokens)
-                            .into_any_element()
-                    } else {
+                    .child(
                         section_stack()
                             .child(group_header(
                                 format!("备份任务列表 ({})", tasks.len()),
@@ -1407,150 +1573,195 @@ impl BackupPanelView {
                                 None,
                                 tokens,
                             ))
-                            .children(tasks.into_iter().map(|t| {
-                                let tid = t.id;
-                                let t_edit = t.clone();
-                                let t_toggle = t.clone();
-                                let t_prune = t.clone();
-                                let enabled = t.enabled;
-                                let days_text = self
-                                    .task_retention_days_map
-                                    .get(&tid)
-                                    .map(|d| format!(" · 保留 {d} 天"))
-                                    .unwrap_or_default();
-                                flat_row(tokens)
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(SPACE_2XS))
-                                            .min_w_0()
-                                            .flex_1()
+                            .child(if tasks.is_empty() {
+                                div()
+                                    .py(px(SPACE_MD))
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                    .child("当前连接尚未配置定时或手动备份任务。")
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .children(tasks.into_iter().map(|t| {
+                                        let tid = t.id;
+                                        let t_edit = t.clone();
+                                        let t_toggle = t.clone();
+                                        let t_prune = t.clone();
+                                        let enabled = t.enabled;
+                                        let e_menu = entity.clone();
+                                        let days_text = self
+                                            .task_retention_days_map
+                                            .get(&tid)
+                                            .map(|d| format!(" · 保留 {d} 天"))
+                                            .unwrap_or_default();
+
+                                        let more_btn = Button::new(("bk-more", tid as usize))
+                                            .ghost()
+                                            .small()
+                                            .compact()
+                                            .icon(IconName::Ellipsis)
+                                            .tooltip("更多操作")
+                                            .dropdown_menu(move |menu: PopupMenu, _, _| {
+                                                let e1 = e_menu.clone();
+                                                let e2 = e_menu.clone();
+                                                let e3 = e_menu.clone();
+                                                let tg = t_toggle.clone();
+                                                let pr = t_prune.clone();
+                                                menu.min_w(px(160.0))
+                                                    .item(
+                                                        PopupMenuItem::new(if enabled {
+                                                            "停用定时计划"
+                                                        } else {
+                                                            "启用定时计划"
+                                                        })
+                                                        .on_click(move |_, window, cx| {
+                                                            let t_ref = tg.clone();
+                                                            e1.update(cx, |this, cx| {
+                                                                this.toggle_task_enabled(
+                                                                    &t_ref, window, cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                    )
+                                                    .item(
+                                                        PopupMenuItem::new("按保留策略清理过期备份")
+                                                            .disabled(busy)
+                                                            .on_click(move |_, window, cx| {
+                                                                let t_ref = pr.clone();
+                                                                e2.update(cx, |this, cx| {
+                                                                    this.prune_task_retention(
+                                                                        &t_ref, window, cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                    )
+                                                    .separator()
+                                                    .item(
+                                                        PopupMenuItem::new("删除备份任务")
+                                                            .icon(IconName::Trash)
+                                                            .danger()
+                                                            .on_click(move |_, window, cx| {
+                                                                e3.update(cx, |this, cx| {
+                                                                    let _ = this
+                                                                        .services
+                                                                        .ops
+                                                                        .backup
+                                                                        .delete_task(
+                                                                            tid, "desktop",
+                                                                        );
+                                                                    this.reload_all(window, cx);
+                                                                });
+                                                            }),
+                                                    )
+                                            });
+
+                                        flat_row(tokens)
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(SPACE_2XS))
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(SPACE_SM))
+                                                            .flex_wrap()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(FONT_MD))
+                                                                    .font_weight(
+                                                                        gpui_kit::FontWeight::MEDIUM,
+                                                                    )
+                                                                    .text_color(ThemeTokens::color(
+                                                                        tokens.text,
+                                                                    ))
+                                                                    .child(t.name),
+                                                            )
+                                                            .child(if enabled {
+                                                                soft_pill(
+                                                                    "已启用",
+                                                                    tokens.success,
+                                                                    tokens,
+                                                                )
+                                                            } else {
+                                                                neutral_pill("已停用", tokens)
+                                                            })
+                                                            .child(soft_pill(
+                                                                t.scope,
+                                                                tokens.primary,
+                                                                tokens,
+                                                            ))
+                                                            .child(neutral_pill(
+                                                                t.backup_method,
+                                                                tokens,
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .truncate()
+                                                            .text_size(px(FONT_SM))
+                                                            .text_color(ThemeTokens::color(
+                                                                tokens.text_secondary,
+                                                            ))
+                                                            .child(format!(
+                                                                "计划: {} · 保留 {} 份{days_text} · 上次状态: {}",
+                                                                t.cron.as_deref().unwrap_or("仅手动"),
+                                                                t.retention_count.unwrap_or(10),
+                                                                t.last_status
+                                                                    .as_deref()
+                                                                    .unwrap_or("未运行")
+                                                            )),
+                                                    ),
+                                            )
                                             .child(
                                                 div()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(SPACE_SM))
-                                                    .flex_wrap()
+                                                    .gap(px(SPACE_XS))
+                                                    .flex_shrink_0()
                                                     .child(
-                                                        div()
-                                                            .text_size(px(FONT_MD))
-                                                            .font_weight(
-                                                                gpui_kit::FontWeight::MEDIUM,
-                                                            )
-                                                            .text_color(ThemeTokens::color(
-                                                                tokens.text,
-                                                            ))
-                                                            .child(t.name),
+                                                        Button::new(("bk-run", tid as usize))
+                                                            .secondary()
+                                                            .small()
+                                                            .icon(IconName::Play)
+                                                            .label("立即备份")
+                                                            .loading(self.busy)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.run_backup_now(
+                                                                        tid, window, cx,
+                                                                    );
+                                                                },
+                                                            )),
                                                     )
-                                                    .child(if enabled {
-                                                        soft_pill("已启用", tokens.success, tokens)
-                                                    } else {
-                                                        neutral_pill("已停用", tokens)
-                                                    })
-                                                    .child(soft_pill(
-                                                        t.scope,
-                                                        tokens.primary,
-                                                        tokens,
-                                                    ))
-                                                    .child(neutral_pill(t.backup_method, tokens)),
+                                                    .child(
+                                                        Button::new(("bk-edit", tid as usize))
+                                                            .ghost()
+                                                            .small()
+                                                            .icon(IconName::Pencil)
+                                                            .label("编辑")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.begin_edit_task(
+                                                                        &t_edit, window, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(more_btn),
                                             )
-                                            .child(
-                                                div()
-                                                    .text_size(px(FONT_SM))
-                                                    .text_color(ThemeTokens::color(
-                                                        tokens.text_secondary,
-                                                    ))
-                                                    .child(format!(
-                                                        "Cron: {} · 保留 {} 份{days_text} · 上次状态: {}",
-                                                        t.cron.as_deref().unwrap_or("手动"),
-                                                        t.retention_count.unwrap_or(10),
-                                                        t.last_status
-                                                            .as_deref()
-                                                            .unwrap_or("未运行")
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(SPACE_XS))
-                                            .flex_shrink_0()
-                                            .child(
-                                                Button::new(("bk-toggle", tid as usize))
-                                                    .ghost()
-                                                    .small()
-                                                    .label(if enabled { "停用" } else { "启用" })
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.toggle_task_enabled(
-                                                                &t_toggle, window, cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new(("bk-edit", tid as usize))
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(IconName::Pencil)
-                                                    .label("编辑")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.begin_edit_task(
-                                                                &t_edit, window, cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new(("bk-prune", tid as usize))
-                                                    .ghost()
-                                                    .small()
-                                                    .label("清理过期")
-                                                    .disabled(self.busy)
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.prune_task_retention(
-                                                                &t_prune, window, cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new(("bk-run", tid as usize))
-                                                    .secondary()
-                                                    .small()
-                                                    .icon(IconName::Play)
-                                                    .label("立即备份")
-                                                    .loading(self.busy)
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.run_backup_now(tid, window, cx);
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new(("bk-del", tid as usize))
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(IconName::Trash)
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            let _ = this
-                                                                .services
-                                                                .ops
-                                                                .backup
-                                                                .delete_task(tid, "desktop");
-                                                            this.reload_all(window, cx);
-                                                        },
-                                                    )),
-                                            ),
-                                    )
-                            }))
-                            .into_any_element()
-                    }),
+                                    }))
+                                    .into_any_element()
+                            }),
+                    ),
             )
     }
 
@@ -1561,16 +1772,23 @@ impl BackupPanelView {
     ) -> impl IntoElement + use<> {
         let history = self.history.clone();
         let verify = self.last_verify.clone();
+        let entity = cx.entity().clone();
         div()
             .id("bk-hist-scroll")
             .size_full()
             .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
+            .px(px(SPACE_XL))
+            .py(px(SPACE_LG))
             .child(
                 centered_content()
                     .when_some(verify, |d, v| {
-                        let c = if v.valid { tokens.success } else { tokens.danger };
+                        let c = if v.valid {
+                            tokens.success
+                        } else {
+                            tokens.danger
+                        };
                         d.child(
                             callout_box(c)
                                 .gap(px(SPACE_XS))
@@ -1598,7 +1816,14 @@ impl BackupPanelView {
                         )
                     })
                     .child(if history.is_empty() {
-                        PanelEmpty::render(IconName::FileText, "暂无备份历史记录", None, tokens)
+                        div()
+                            .py(px(SPACE_XL))
+                            .child(PanelEmpty::render(
+                                IconName::FileText,
+                                "暂无备份历史记录",
+                                Some("在「备份任务」中创建并执行备份后，产物将在此列出并支持 SHA-256 完整性校验。".into()),
+                                tokens,
+                            ))
                             .into_any_element()
                     } else {
                         section_stack()
@@ -1612,10 +1837,49 @@ impl BackupPanelView {
                                 let hid = h.id;
                                 let h_verify = h.clone();
                                 let h_cancel = h.clone();
-                                let is_running = matches!(h.status.as_str(), "RUNNING" | "PENDING");
+                                let is_running =
+                                    matches!(h.status.as_str(), "RUNNING" | "PENDING");
                                 let fp = h.file_path.clone().unwrap_or_default();
                                 let fp_copy = fp.clone();
                                 let fp_restore = fp.clone();
+                                let e_menu = entity.clone();
+
+                                let more_btn = Button::new(("bkh-more", hid as usize))
+                                    .ghost()
+                                    .small()
+                                    .compact()
+                                    .icon(IconName::Ellipsis)
+                                    .tooltip("更多操作")
+                                    .dropdown_menu(move |menu: PopupMenu, _, _| {
+                                        let fp_c = fp_copy.clone();
+                                        let e_del = e_menu.clone();
+                                        menu.min_w(px(160.0))
+                                            .item(
+                                                PopupMenuItem::new("复制产物路径")
+                                                    .icon(IconName::Copy)
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(fp_c.clone()),
+                                                        );
+                                                    }),
+                                            )
+                                            .separator()
+                                            .item(
+                                                PopupMenuItem::new("删除历史记录")
+                                                    .icon(IconName::Trash)
+                                                    .danger()
+                                                    .on_click(move |_, window, cx| {
+                                                        e_del.update(cx, |this, cx| {
+                                                            let _ = delete_backup_history(
+                                                                &this.services.store,
+                                                                hid,
+                                                            );
+                                                            this.reload_all(window, cx);
+                                                        });
+                                                    }),
+                                            )
+                                    });
+
                                 flat_row(tokens)
                                     .child(
                                         div()
@@ -1634,6 +1898,8 @@ impl BackupPanelView {
                                                         h.status.clone(),
                                                         if h.status == "SUCCESS" {
                                                             tokens.success
+                                                        } else if is_running {
+                                                            tokens.primary
                                                         } else {
                                                             tokens.danger
                                                         },
@@ -1643,22 +1909,29 @@ impl BackupPanelView {
                                                         div()
                                                             .min_w_0()
                                                             .flex_1()
+                                                            .overflow_hidden()
+                                                            .truncate()
                                                             .text_size(px(FONT_MD))
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::MEDIUM,
+                                                            )
                                                             .text_color(ThemeTokens::color(
                                                                 tokens.text,
                                                             ))
-                                                            .truncate()
                                                             .child(fp),
                                                     ),
                                             )
                                             .child(
                                                 div()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .truncate()
                                                     .text_size(px(FONT_SM))
                                                     .text_color(ThemeTokens::color(
                                                         tokens.text_secondary,
                                                     ))
                                                     .child(format!(
-                                                        "大小: {} B · 时间: {} · SHA256: {}",
+                                                        "大小: {} B · 时间: {} · SHA-256: {}",
                                                         h.file_size.unwrap_or(0),
                                                         h.started_at,
                                                         h.checksum_sha256
@@ -1735,34 +2008,7 @@ impl BackupPanelView {
                                                         },
                                                     )),
                                             )
-                                            .child(
-                                                Button::new(("bkh-copy", hid as usize))
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(IconName::Copy)
-                                                    .on_click(move |_, _, cx| {
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(
-                                                                fp_copy.clone(),
-                                                            ),
-                                                        );
-                                                    }),
-                                            )
-                                            .child(
-                                                Button::new(("bkh-del", hid as usize))
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(IconName::Trash)
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            let _ = delete_backup_history(
-                                                                &this.services.store,
-                                                                hid,
-                                                            );
-                                                            this.reload_all(window, cx);
-                                                        },
-                                                    )),
-                                            ),
+                                            .child(more_btn),
                                     )
                             }))
                             .into_any_element()
@@ -1781,198 +2027,229 @@ impl BackupPanelView {
         let detected_fmt =
             resolve_restore_file_format(&current_path, self.restore_format_override.as_deref());
         let is_binary_native = matches!(detected_fmt.as_str(), "PG_DUMP" | "ORACLE_DMP");
+
+        let file_picker_control = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_SM))
+            .child(div().flex_1().min_w_0().child(Input::new(&self.restore_file_input)))
+            .child(
+                Button::new("rst-browse-file")
+                    .secondary()
+                    .icon(IconName::FolderOpen)
+                    .label("选择文件…")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let rx = cx.prompt_for_paths(PathPromptOptions {
+                            files: true,
+                            directories: false,
+                            multiple: false,
+                            prompt: Some("选择待恢复的备份文件 (.sql/.dump/.dmp)".into()),
+                        });
+                        let inp = this.restore_file_input.clone();
+                        let weak = cx.entity().downgrade();
+                        cx.spawn_in(window, async move |_, cx| {
+                            if let Ok(Ok(Some(paths))) = rx.await
+                                && let Some(first) = paths.into_iter().next()
+                            {
+                                let p = first.to_string_lossy().to_string();
+                                let _ = inp.update_in(cx, |st, window, cx| {
+                                    st.set_value(p, window, cx);
+                                });
+                                update_weak(&weak, cx, |this, _, cx| {
+                                    this.restore_source_kind = "UPLOAD".into();
+                                    this.restore_source_id = 0;
+                                    this.restore_format_override = None;
+                                    this.restore_preflight = None;
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .detach();
+                    })),
+            );
+
+        let format_trough = segmented_trough(tokens).w_full().children(
+            [
+                (None, "自动检测"),
+                (Some("SQL"), "SQL"),
+                (Some("PG_DUMP"), "PG_DUMP"),
+                (Some("ORACLE_DMP"), "ORACLE_DMP"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (fmt, lbl))| {
+                let active = self.restore_format_override.as_deref() == fmt;
+                let fmt_owned = fmt.map(ToString::to_string);
+                segmented_text_item(("rst-fmt-seg", i), lbl, active, false, tokens)
+                    .flex_1()
+                    .px(px(SPACE_SM))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.restore_format_override = fmt_owned.clone();
+                        cx.notify();
+                    }))
+            }),
+        );
+
+        let conflict_trough = segmented_trough(tokens).w_full().children(
+            [
+                (RestoreConflictMode::Safe, "安全 SAFE", false),
+                (RestoreConflictMode::Append, "追加 APPEND", false),
+                (RestoreConflictMode::Overwrite, "覆盖 OVERWRITE", true),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (cm, lbl, is_danger))| {
+                segmented_text_item(
+                    ("rst-cm-seg", i),
+                    lbl,
+                    self.restore_conflict_mode == cm,
+                    is_danger,
+                    tokens,
+                )
+                .flex_1()
+                .px(px(SPACE_SM))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.restore_conflict_mode = cm;
+                    cx.notify();
+                }))
+            }),
+        );
+
+        let native_engine_control = div()
+            .h(px(CONTROL_MD))
+            .px(px(SPACE_MD))
+            .rounded(ThemeTokens::radius_md())
+            .bg(ThemeTokens::color(tokens.surface_subtle))
+            .border_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .flex()
+            .items_center()
+            .child(if is_binary_native {
+                div()
+                    .text_size(px(FONT_SM))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child("二进制归档格式将自动调用对应本地原生 CLI 工具")
+                    .into_any_element()
+            } else {
+                Switch::new("rst-use-native-switch")
+                    .checked(self.restore_use_native_tool)
+                    .label("优先使用本地原生 CLI 工具")
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        this.restore_use_native_tool = *checked;
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            });
+
         div()
             .id("bk-restore-scroll")
             .size_full()
             .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
+            .px(px(SPACE_XL))
+            .py(px(SPACE_LG))
             .child(
                 centered_content()
                     .child(
-                        section_stack()
-                            .child(group_header(
-                                "恢复中心 — 本地备份文件或历史备份恢复",
-                                None,
-                                Some(
-                                    soft_pill(
-                                        format!("格式：{detected_fmt}"),
-                                        if is_binary_native {
-                                            tokens.warning
-                                        } else {
-                                            tokens.primary
-                                        },
-                                        tokens,
-                                    )
-                                    .into_any_element(),
-                                ),
+                        form_section(
+                            "恢复配置",
+                            Some("建议在执行恢复前先运行「恢复预检」，核对语句数量、冲突表与隐式提交风险。".into()),
+                            tokens,
+                        )
+                        .child(labeled_field_with_action(
+                            "待恢复备份文件路径 *",
+                            soft_pill(
+                                format!("识别格式：{detected_fmt}"),
+                                if is_binary_native {
+                                    tokens.warning
+                                } else {
+                                    tokens.primary
+                                },
                                 tokens,
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_SM))
-                                    .child(div().flex_1().min_w_0().child(Input::new(&self.restore_file_input)))
-                                    .child(
-                                        Button::new("rst-browse-file")
-                                            .secondary()
-                                            .icon(IconName::FolderOpen)
-                                            .label("选择文件…")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                let rx = cx.prompt_for_paths(PathPromptOptions {
-                                                    files: true,
-                                                    directories: false,
-                                                    multiple: false,
-                                                    prompt: Some("选择待恢复的备份文件 (.sql/.dump/.dmp)".into()),
-                                                });
-                                                let inp = this.restore_file_input.clone();
-                                                let weak = cx.entity().downgrade();
-                                                cx.spawn_in(window, async move |_, cx| {
-                                                    if let Ok(Ok(Some(paths))) = rx.await
-                                                        && let Some(first) = paths.into_iter().next()
-                                                    {
-                                                        let p = first.to_string_lossy().to_string();
-                                                        let _ = inp.update_in(cx, |st, window, cx| {
-                                                            st.set_value(p, window, cx);
-                                                        });
-                                                        update_weak(&weak, cx, |this, _, cx| {
-                                                            this.restore_source_kind = "UPLOAD".into();
-                                                            this.restore_source_id = 0;
-                                                            this.restore_format_override = None;
-                                                            this.restore_preflight = None;
-                                                            cx.notify();
-                                                        });
-                                                    }
-                                                })
-                                                .detach();
-                                            })),
-                                    ),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_SM))
-                                    .flex_wrap()
-                                    .child(field_label("文件格式：", tokens))
-                                    .children(
-                                        [
-                                            (None, "自动检测 (.sql/.dump/.dmp)"),
-                                            (Some("SQL"), "SQL"),
-                                            (Some("PG_DUMP"), "PG_DUMP"),
-                                            (Some("ORACLE_DMP"), "ORACLE_DMP"),
-                                        ]
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(i, (fmt, lbl))| {
-                                            let active = self.restore_format_override.as_deref() == fmt;
-                                            let fmt_owned = fmt.map(ToString::to_string);
-                                            Button::new(("rst-fmt", i))
-                                                .small()
-                                                .label(lbl)
-                                                .when(active, |b| b.secondary())
-                                                .when(!active, |b| b.ghost())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.restore_format_override = fmt_owned.clone();
-                                                    cx.notify();
-                                                }))
-                                        }),
-                                    )
-                                    .when(!is_binary_native, |d| {
-                                        d.child(
-                                            Button::new("rst-use-native")
-                                                .ghost()
-                                                .small()
-                                                .icon(if self.restore_use_native_tool {
-                                                    IconName::CircleCheck
-                                                } else {
-                                                    IconName::Square
-                                                })
-                                                .label("优先使用原生 CLI 工具")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.restore_use_native_tool =
-                                                        !this.restore_use_native_tool;
-                                                    cx.notify();
+                            .into_any_element(),
+                            file_picker_control.into_any_element(),
+                            None,
+                            tokens,
+                        ))
+                        .child(
+                            form_row()
+                                .child(labeled_field(
+                                    "文件格式覆盖",
+                                    format_trough.into_any_element(),
+                                    None,
+                                    tokens,
+                                ))
+                                .child(labeled_field(
+                                    "表冲突处理策略",
+                                    conflict_trough.into_any_element(),
+                                    None,
+                                    tokens,
+                                )),
+                        )
+                        .child(
+                            form_row()
+                                .child(labeled_field(
+                                    "命名空间映射（可选）",
+                                    Input::new(&self.restore_ns_map_input).into_any_element(),
+                                    None,
+                                    tokens,
+                                ))
+                                .child(labeled_field(
+                                    "执行引擎",
+                                    native_engine_control.into_any_element(),
+                                    None,
+                                    tokens,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .pt(px(SPACE_XS))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(SPACE_MD))
+                                .child(
+                                    Button::new("rst-preflight-btn")
+                                        .outline()
+                                        .icon(IconName::Eye)
+                                        .label("恢复预检 (Preflight)")
+                                        .loading(self.busy)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.run_preflight(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(SPACE_SM))
+                                        .child(
+                                            Button::new("rst-submit-bg-btn")
+                                                .secondary()
+                                                .icon(IconName::Clock)
+                                                .label("后台提交恢复")
+                                                .loading(self.busy)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.start_restore(true, window, cx);
                                                 })),
                                         )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_MD))
-                                    .flex_wrap()
-                                    .child(div().flex_1().min_w(px(180.0)).child(Input::new(&self.restore_ns_map_input).small()))
-                                    .child(field_label("冲突策略：", tokens))
-                                    .children(
-                                        [
-                                            (RestoreConflictMode::Safe, "SAFE 安全"),
-                                            (RestoreConflictMode::Append, "APPEND 追加"),
-                                            (RestoreConflictMode::Overwrite, "OVERWRITE 覆盖"),
-                                        ]
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(i, (cm, lbl))| {
-                                            let active = self.restore_conflict_mode == cm;
-                                            Button::new(("rst-cm", i))
-                                                .small()
-                                                .label(lbl)
-                                                .when(
-                                                    active && cm == RestoreConflictMode::Overwrite,
-                                                    |b| b.warning(),
-                                                )
-                                                .when(
-                                                    active && cm != RestoreConflictMode::Overwrite,
-                                                    |b| b.secondary(),
-                                                )
-                                                .when(!active, |b| b.ghost())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.restore_conflict_mode = cm;
-                                                    cx.notify();
-                                                }))
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .pt(px(SPACE_XS))
-                                    .flex()
-                                    .items_center()
-                                    .justify_end()
-                                    .gap(px(SPACE_MD))
-                                    .child(
-                                        Button::new("rst-preflight-btn")
-                                            .secondary()
-                                            .icon(IconName::Eye)
-                                            .label("恢复预检 (Preflight)")
-                                            .loading(self.busy)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.run_preflight(window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("rst-submit-bg-btn")
-                                            .secondary()
-                                            .icon(IconName::Clock)
-                                            .label("后台提交恢复")
-                                            .loading(self.busy)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.start_restore(true, window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("rst-start-btn")
-                                            .danger()
-                                            .icon(IconName::Play)
-                                            .label("开始执行恢复")
-                                            .loading(self.busy)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.start_restore(false, window, cx);
-                                            })),
-                                    ),
-                            ),
+                                        .child(
+                                            Button::new("rst-start-btn")
+                                                .danger()
+                                                .icon(IconName::Play)
+                                                .label("开始执行恢复")
+                                                .loading(self.busy)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.start_restore(false, window, cx);
+                                                })),
+                                        ),
+                                ),
+                        ),
                     )
                     .when_some(pf, |d, p| {
                         let has_conflicts = !p.conflicting_tables.is_empty();
@@ -2056,7 +2333,7 @@ impl BackupPanelView {
                                             .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(tokens.danger))
                                             .child(format!(
-                                                "⚠ 冲突表清单 ({})：{}",
+                                                "冲突表清单 ({})：{}",
                                                 p.conflicting_tables.len(),
                                                 conflict_tables_preview
                                             )),
@@ -2067,7 +2344,7 @@ impl BackupPanelView {
                                         div()
                                             .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(tokens.warning))
-                                            .child("⚠ 目标数据库方言中 DDL 会触发隐式事务提交，失败后可能无法完全回滚！"),
+                                            .child("目标数据库方言中 DDL 会触发隐式事务提交，失败后可能无法完全回滚。"),
                                     )
                                 })
                                 .children(p.warnings.into_iter().map(|w| {
@@ -2086,34 +2363,50 @@ impl BackupPanelView {
                                 None,
                                 tokens,
                             ))
-                            .children(jobs.into_iter().map(|j| {
-                                flat_row(tokens)
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .flex_1()
-                                            .truncate()
-                                            .text_size(px(FONT_SM))
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child(format!(
-                                                "#{} {} → {} ({}/{})",
-                                                j.id,
-                                                j.source_name,
-                                                j.target_db_type,
-                                                j.progress_current,
-                                                j.progress_total
-                                            )),
-                                    )
-                                    .child(soft_pill(
-                                        j.status.clone(),
-                                        if j.status == "SUCCESS" {
-                                            tokens.success
-                                        } else {
-                                            tokens.warning
-                                        },
-                                        tokens,
-                                    ))
-                            })),
+                            .child(if jobs.is_empty() {
+                                div()
+                                    .py(px(SPACE_MD))
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                    .child("暂无恢复任务执行记录。")
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .children(jobs.into_iter().map(|j| {
+                                        flat_row(tokens)
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .overflow_hidden()
+                                                    .truncate()
+                                                    .text_size(px(FONT_MD))
+                                                    .text_color(ThemeTokens::color(tokens.text))
+                                                    .child(format!(
+                                                        "#{} {} → {} ({}/{})",
+                                                        j.id,
+                                                        j.source_name,
+                                                        j.target_db_type,
+                                                        j.progress_current,
+                                                        j.progress_total
+                                                    )),
+                                            )
+                                            .child(soft_pill(
+                                                j.status.clone(),
+                                                if j.status == "SUCCESS" {
+                                                    tokens.success
+                                                } else if j.status == "FAILED" {
+                                                    tokens.danger
+                                                } else {
+                                                    tokens.warning
+                                                },
+                                                tokens,
+                                            ))
+                                    }))
+                                    .into_any_element()
+                            }),
                     ),
             )
     }
@@ -2124,211 +2417,411 @@ impl BackupPanelView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let profiles = self.storage_profiles.clone();
+        let entity = cx.entity().clone();
+
+        let protocol_trough = segmented_trough(tokens).w_full().children(
+            ["SFTP", "FTP", "SMB", "NFS"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, st)| {
+                    segmented_text_item(
+                        ("sp-type-seg", i),
+                        st,
+                        self.sp_type == st,
+                        false,
+                        tokens,
+                    )
+                    .flex_1()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.sp_type == st {
+                            return;
+                        }
+                        this.sp_type = st.into();
+                        this.sp_port_input
+                            .update(cx, |i, cx| i.set_value("", window, cx));
+                        this.sp_pass_input
+                            .update(cx, |i, cx| i.set_value("", window, cx));
+                        cx.notify();
+                    }))
+                }),
+        );
+
+        let sftp_auth_trough = segmented_trough(tokens).w_full().children(
+            [("PASSWORD", "密码认证"), ("PRIVATE_KEY", "私钥 + 密语")]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (mode, lbl))| {
+                    segmented_text_item(
+                        ("sp-sftp-auth-seg", i),
+                        lbl,
+                        self.sp_sftp_auth_mode == mode,
+                        false,
+                        tokens,
+                    )
+                    .flex_1()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.sp_sftp_auth_mode = mode.into();
+                        cx.notify();
+                    }))
+                }),
+        );
+
+        let ftp_tls_trough = segmented_trough(tokens).w_full().children(
+            [
+                ("NONE", "明文 FTP"),
+                ("EXPLICIT", "显式 FTPS"),
+                ("IMPLICIT", "隐式 FTPS"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (mode, lbl))| {
+                segmented_text_item(
+                    ("sp-ftp-tls-seg", i),
+                    lbl,
+                    self.sp_ftp_tls_mode == mode,
+                    false,
+                    tokens,
+                )
+                .flex_1()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.sp_ftp_tls_mode = mode.into();
+                    cx.notify();
+                }))
+            }),
+        );
+
+        let skip_verify_box = |id: &'static str, label: &'static str| {
+            div()
+                .h(px(CONTROL_MD))
+                .px(px(SPACE_MD))
+                .rounded(ThemeTokens::radius_md())
+                .bg(ThemeTokens::color(tokens.surface_subtle))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .flex()
+                .items_center()
+                .child(
+                    Switch::new(id)
+                        .checked(self.sp_skip_verify)
+                        .color(ThemeTokens::color(tokens.warning))
+                        .label(label)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            this.sp_skip_verify = *checked;
+                            cx.notify();
+                        })),
+                )
+        };
+
+        let protocol_desc = match self.sp_type.as_str() {
+            "SMB" => Some(
+                "SMB 默认端口 445。填写共享名后直连对应共享；留空时仅访问本机已挂载目录。".into(),
+            ),
+            "NFS" => Some(
+                "NFSv3 默认端口 2049。填写导出路径后直连对应导出；留空时仅访问本机已挂载目录。"
+                    .into(),
+            ),
+            _ => None,
+        };
+
         div()
             .id("bk-sp-scroll")
             .size_full()
             .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
+            .px(px(SPACE_XL))
+            .py(px(SPACE_LG))
             .child(
                 centered_content()
                     .child(
-                        section_stack()
-                            .child(group_header(
-                                if self.editing_sp_id.is_some() {
-                                    "编辑文件服务配置"
-                                } else {
-                                    "添加远程文件服务"
-                                },
+                        form_section(
+                            if self.editing_sp_id.is_some() {
+                                "编辑远程文件服务"
+                            } else {
+                                "添加远程文件服务"
+                            },
+                            protocol_desc,
+                            tokens,
+                        )
+                        .child(
+                            form_row()
+                                .child(labeled_field(
+                                    "存储协议",
+                                    protocol_trough.into_any_element(),
+                                    None,
+                                    tokens,
+                                ))
+                                .child(labeled_field(
+                                    "文件服务名称 *",
+                                    Input::new(&self.sp_name_input).into_any_element(),
+                                    None,
+                                    tokens,
+                                )),
+                        )
+                        .child(
+                            form_row()
+                                .child(labeled_field(
+                                    "主机地址 *",
+                                    Input::new(&self.sp_host_input).into_any_element(),
+                                    None,
+                                    tokens,
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_start()
+                                        .gap(px(SPACE_MD))
+                                        .child(
+                                            div()
+                                                .w(px(108.0))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(SPACE_XS))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(FONT_SM))
+                                                        .text_color(ThemeTokens::color(
+                                                            tokens.text_secondary,
+                                                        ))
+                                                        .child("端口"),
+                                                )
+                                                .child(Input::new(&self.sp_port_input)),
+                                        )
+                                        .child(labeled_field(
+                                            "基础路径",
+                                            Input::new(&self.sp_base_path_input)
+                                                .into_any_element(),
+                                            None,
+                                            tokens,
+                                        )),
+                                ),
+                        )
+                        .when(self.sp_type == "SFTP", |form| {
+                            form.child(
+                                form_row()
+                                    .child(labeled_field(
+                                        "用户名",
+                                        Input::new(&self.sp_user_input).into_any_element(),
+                                        None,
+                                        tokens,
+                                    ))
+                                    .child(labeled_field(
+                                        "SFTP 认证方式",
+                                        sftp_auth_trough.into_any_element(),
+                                        None,
+                                        tokens,
+                                    )),
+                            )
+                            .when(self.sp_sftp_auth_mode == "PASSWORD", |f2| {
+                                f2.child(
+                                    form_row()
+                                        .child(labeled_field(
+                                            "密码",
+                                            Input::new(&self.sp_pass_input).into_any_element(),
+                                            None,
+                                            tokens,
+                                        ))
+                                        .child(labeled_field(
+                                            "主机指纹 (SHA256)",
+                                            Input::new(&self.sp_fingerprint_input)
+                                                .into_any_element(),
+                                            None,
+                                            tokens,
+                                        )),
+                                )
+                            })
+                            .when(self.sp_sftp_auth_mode == "PRIVATE_KEY", |f2| {
+                                f2.child(labeled_field(
+                                    "SSH 私钥 (PEM)",
+                                    Textarea::new(&self.sp_private_key_input)
+                                        .h(px(76.0))
+                                        .into_any_element(),
+                                    None,
+                                    tokens,
+                                ))
+                                .child(
+                                    form_row()
+                                        .child(labeled_field(
+                                            "私钥密语（可选）",
+                                            Input::new(&self.sp_passphrase_input)
+                                                .into_any_element(),
+                                            None,
+                                            tokens,
+                                        ))
+                                        .child(labeled_field(
+                                            "主机指纹 (SHA256)",
+                                            Input::new(&self.sp_fingerprint_input)
+                                                .into_any_element(),
+                                            None,
+                                            tokens,
+                                        )),
+                                )
+                            })
+                            .child(labeled_field(
+                                "主机安全校验",
+                                skip_verify_box("sp-skip-verify-sftp", "跳过 SSH 主机指纹校验")
+                                    .into_any_element(),
                                 None,
-                                self.editing_sp_id.map(|_| {
-                                    Button::new("sp-cancel-edit")
-                                        .ghost()
-                                        .small()
-                                        .label("取消编辑")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.reset_storage_form(window, cx);
-                                        }))
-                                        .into_any_element()
-                                }),
                                 tokens,
                             ))
-                            .child(
-                                div().flex().items_center().gap(px(SPACE_XS)).children(
-                                    ["SFTP", "FTP", "SMB", "NFS"].into_iter().enumerate().map(
-                                        |(i, st)| {
-                                            let active = self.sp_type == st;
-                                            Button::new(("sp-type", i))
-                                                .small()
-                                                .label(st)
-                                                .when(active, |b| b.secondary())
-                                                .when(!active, |b| b.ghost())
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    if this.sp_type == st {
-                                                        return;
-                                                    }
-                                                    this.sp_type = st.into();
-                                                    this.sp_port_input.update(cx, |i, cx| {
-                                                        i.set_value("", window, cx)
-                                                    });
-                                                    this.sp_pass_input.update(cx, |i, cx| {
-                                                        i.set_value("", window, cx)
-                                                    });
-                                                    cx.notify();
-                                                }))
-                                        },
-                                    ),
-                                ),
+                        })
+                        .when(self.sp_type == "FTP", |form| {
+                            form.child(
+                                form_row()
+                                    .child(labeled_field(
+                                        "用户名",
+                                        Input::new(&self.sp_user_input).into_any_element(),
+                                        None,
+                                        tokens,
+                                    ))
+                                    .child(labeled_field(
+                                        "密码",
+                                        Input::new(&self.sp_pass_input).into_any_element(),
+                                        None,
+                                        tokens,
+                                    )),
                             )
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_MD))
-                                    .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(&self.sp_name_input).small()))
-                                    .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(&self.sp_host_input).small()))
-                                    .child(div().w(px(80.0)).child(Input::new(&self.sp_port_input).small())),
+                                form_row()
+                                    .child(labeled_field(
+                                        "FTPS TLS 模式",
+                                        ftp_tls_trough.into_any_element(),
+                                        None,
+                                        tokens,
+                                    ))
+                                    .child(labeled_field(
+                                        "证书校验",
+                                        skip_verify_box(
+                                            "sp-skip-verify-ftp",
+                                            "跳过 TLS 服务器证书校验",
+                                        )
+                                        .into_any_element(),
+                                        None,
+                                        tokens,
+                                    )),
+                            )
+                        })
+                        .when(self.sp_type == "SMB", |form| {
+                            form.child(
+                                form_row()
+                                    .child(labeled_field(
+                                        "用户名",
+                                        Input::new(&self.sp_user_input).into_any_element(),
+                                        None,
+                                        tokens,
+                                    ))
+                                    .child(labeled_field(
+                                        "密码",
+                                        Input::new(&self.sp_pass_input).into_any_element(),
+                                        None,
+                                        tokens,
+                                    )),
                             )
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_MD))
-                                    .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(&self.sp_base_path_input).small()))
-                                    .when(self.sp_type == "NFS", |row| row
-                                        .child(div().w(px(120.0)).child(Input::new(&self.sp_uid).small()))
-                                        .child(div().w(px(120.0)).child(Input::new(&self.sp_gid).small()))
-                                        .child(div().w(px(160.0)).child(Input::new(&self.sp_groups).small())))
-                                    .when(self.sp_type != "NFS", |row| row
-                                        .child(div().w(px(140.0)).child(Input::new(&self.sp_user_input).small()))
-                                        .when(self.sp_type != "SFTP" || self.sp_sftp_auth_mode == "PASSWORD", |r2| {
-                                            r2.child(div().w(px(160.0)).child(Input::new(&self.sp_pass_input).small()))
+                                form_row()
+                                    .child(labeled_field(
+                                        "SMB 共享名",
+                                        Input::new(&self.sp_share).into_any_element(),
+                                        None,
+                                        tokens,
+                                    ))
+                                    .child(labeled_field(
+                                        "域 (Domain，可选)",
+                                        Input::new(&self.sp_domain).into_any_element(),
+                                        None,
+                                        tokens,
+                                    )),
+                            )
+                        })
+                        .when(self.sp_type == "NFS", |form| {
+                            form.child(
+                                form_row()
+                                    .child(labeled_field(
+                                        "NFS 导出路径",
+                                        Input::new(&self.sp_export).into_any_element(),
+                                        None,
+                                        tokens,
+                                    ))
+                                    .child(labeled_field(
+                                        "附加组（逗号分隔，可选）",
+                                        Input::new(&self.sp_groups).into_any_element(),
+                                        None,
+                                        tokens,
+                                    )),
+                            )
+                            .child(
+                                form_row()
+                                    .child(labeled_field(
+                                        "UID",
+                                        Input::new(&self.sp_uid).into_any_element(),
+                                        None,
+                                        tokens,
+                                    ))
+                                    .child(labeled_field(
+                                        "GID",
+                                        Input::new(&self.sp_gid).into_any_element(),
+                                        None,
+                                        tokens,
+                                    )),
+                            )
+                        })
+                        .child(
+                            div()
+                                .w_full()
+                                .pt(px(SPACE_XS))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(SPACE_MD))
+                                .child(
+                                    Button::new("sp-test-draft-btn")
+                                        .outline()
+                                        .icon(IconName::Plug)
+                                        .label("测试连接")
+                                        .loading(self.busy)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.test_draft_storage_profile(window, cx);
                                         })),
-                            )
-                            .when(self.sp_type == "SFTP", |form| {
-                                form.child(
+                                )
+                                .child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .gap(px(SPACE_SM))
-                                        .flex_wrap()
-                                        .child(field_label("SFTP 认证：", tokens))
-                                        .children([("PASSWORD", "密码"), ("PRIVATE_KEY", "私钥 + 密语")].into_iter().enumerate().map(|(i, (mode, lbl))| {
-                                            let active = self.sp_sftp_auth_mode == mode;
-                                            Button::new(("sp-sftp-auth", i))
-                                                .small()
-                                                .label(lbl)
-                                                .when(active, |b| b.secondary())
-                                                .when(!active, |b| b.ghost())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.sp_sftp_auth_mode = mode.into();
-                                                    cx.notify();
-                                                }))
-                                        }))
-                                        .child(div().flex_1().min_w(px(180.0)).child(Input::new(&self.sp_fingerprint_input).small()))
+                                        .when(self.editing_sp_id.is_some(), |d| {
+                                            d.child(
+                                                Button::new("sp-cancel-edit")
+                                                    .ghost()
+                                                    .label("取消编辑")
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.reset_storage_form(window, cx);
+                                                        },
+                                                    )),
+                                            )
+                                        })
                                         .child(
-                                            Button::new("sp-skip-verify-sftp")
-                                                .ghost()
-                                                .small()
-                                                .icon(if self.sp_skip_verify { IconName::CircleCheck } else { IconName::Square })
-                                                .label("跳过主机校验")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.sp_skip_verify = !this.sp_skip_verify;
-                                                    cx.notify();
+                                            Button::new("sp-add-btn")
+                                                .primary()
+                                                .icon(if self.editing_sp_id.is_some() {
+                                                    IconName::Save
+                                                } else {
+                                                    IconName::Plus
+                                                })
+                                                .label(if self.editing_sp_id.is_some() {
+                                                    "更新文件服务"
+                                                } else {
+                                                    "保存文件服务"
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.save_storage_profile(window, cx);
                                                 })),
                                         ),
-                                )
-                                .when(self.sp_sftp_auth_mode == "PRIVATE_KEY", |f2| {
-                                    f2.child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(SPACE_SM))
-                                            .child(Textarea::new(&self.sp_private_key_input).h(px(72.0)))
-                                            .child(div().w(px(240.0)).child(Input::new(&self.sp_passphrase_input).small())),
-                                    )
-                                })
-                            })
-                            .when(self.sp_type == "FTP", |form| {
-                                form.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_SM))
-                                        .flex_wrap()
-                                        .child(field_label("FTPS TLS 模式：", tokens))
-                                        .children([("NONE", "明文 FTP"), ("EXPLICIT", "显式 FTPS"), ("IMPLICIT", "隐式 FTPS")].into_iter().enumerate().map(|(i, (mode, lbl))| {
-                                            let active = self.sp_ftp_tls_mode == mode;
-                                            Button::new(("sp-ftp-tls", i))
-                                                .small()
-                                                .label(lbl)
-                                                .when(active, |b| b.secondary())
-                                                .when(!active, |b| b.ghost())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.sp_ftp_tls_mode = mode.into();
-                                                    cx.notify();
-                                                }))
-                                        }))
-                                        .child(
-                                            Button::new("sp-skip-verify-ftp")
-                                                .ghost()
-                                                .small()
-                                                .icon(if self.sp_skip_verify { IconName::CircleCheck } else { IconName::Square })
-                                                .label("跳过 TLS 证书校验")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.sp_skip_verify = !this.sp_skip_verify;
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_MD))
-                                    .when(self.sp_type == "SMB", |row| row
-                                        .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(&self.sp_share).small()))
-                                        .child(div().w(px(140.0)).child(Input::new(&self.sp_domain).small())))
-                                    .when(self.sp_type == "NFS", |row| row
-                                        .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(&self.sp_export).small())))
-                                    .child(
-                                        Button::new("sp-test-draft-btn")
-                                            .secondary()
-                                            .icon(IconName::Plug)
-                                            .label("保存前测试连接")
-                                            .loading(self.busy)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.test_draft_storage_profile(window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("sp-add-btn")
-                                            .primary()
-                                            .icon(if self.editing_sp_id.is_some() { IconName::Save } else { IconName::Plus })
-                                            .label(if self.editing_sp_id.is_some() {
-                                                "更新文件服务"
-                                            } else {
-                                                "添加文件服务"
-                                            })
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.save_storage_profile(window, cx);
-                                            })),
-                                    ),
-                            )
-                            .when(matches!(self.sp_type.as_str(), "SMB" | "NFS"), |form| {
-                                let hint = if self.sp_type == "SMB" {
-                                    "SMB 默认端口 445。填写共享名后，基础路径指共享内目录。共享名留空时仅访问本机挂载目录。"
-                                } else {
-                                    "NFSv3 默认端口 2049。填写导出路径后，基础路径指导出内目录。导出路径留空时仅访问本机挂载目录。"
-                                };
-                                form.child(
-                                    div()
-                                        .text_size(px(FONT_SM))
-                                        .text_color(ThemeTokens::color(tokens.text_muted))
-                                        .child(hint),
-                                )
-                            }),
+                                ),
+                        ),
                     )
                     .child(
                         section_stack()
@@ -2338,84 +2831,124 @@ impl BackupPanelView {
                                 None,
                                 tokens,
                             ))
-                            .children(profiles.into_iter().map(|sp| {
-                                let spid = sp.id;
-                                let sp_edit = sp.clone();
-                                flat_row(tokens)
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(SPACE_MD))
-                                            .min_w_0()
-                                            .flex_1()
-                                            .child(soft_pill(sp.storage_type, tokens.primary, tokens))
+                            .child(if profiles.is_empty() {
+                                div()
+                                    .py(px(SPACE_MD))
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                    .child("尚未配置远端文件存储服务，备份产物默认保存于本地数据目录。")
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .children(profiles.into_iter().map(|sp| {
+                                        let spid = sp.id;
+                                        let sp_edit = sp.clone();
+                                        let e_del = entity.clone();
+
+                                        let more_btn = Button::new(("sp-more", spid as usize))
+                                            .ghost()
+                                            .small()
+                                            .compact()
+                                            .icon(IconName::Ellipsis)
+                                            .tooltip("更多操作")
+                                            .dropdown_menu(move |menu: PopupMenu, _, _| {
+                                                let e_d = e_del.clone();
+                                                menu.min_w(px(148.0)).item(
+                                                    PopupMenuItem::new("删除文件服务")
+                                                        .icon(IconName::Trash)
+                                                        .danger()
+                                                        .on_click(move |_, window, cx| {
+                                                            e_d.update(cx, |this, cx| {
+                                                                let _ = this
+                                                                    .services
+                                                                    .store
+                                                                    .delete_storage_profile(spid);
+                                                                this.reload_all(window, cx);
+                                                            });
+                                                        }),
+                                                )
+                                            });
+
+                                        flat_row(tokens)
                                             .child(
                                                 div()
-                                                    .truncate()
-                                                    .text_size(px(FONT_MD))
-                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                    .text_color(ThemeTokens::color(tokens.text))
-                                                    .child(format!(
-                                                        "{} ({}:{})",
-                                                        sp.name,
-                                                        sp.host,
-                                                        sp.port.unwrap_or(22)
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(SPACE_XS))
-                                            .flex_shrink_0()
-                                            .child(
-                                                Button::new(("sp-edit", spid as usize))
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(IconName::Pencil)
-                                                    .label("编辑")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.begin_edit_storage_profile(
-                                                                &sp_edit, window, cx,
-                                                            );
-                                                        },
-                                                    )),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(SPACE_MD))
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .overflow_hidden()
+                                                    .child(soft_pill(
+                                                        sp.storage_type,
+                                                        tokens.primary,
+                                                        tokens,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .truncate()
+                                                            .text_size(px(FONT_MD))
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::MEDIUM,
+                                                            )
+                                                            .text_color(ThemeTokens::color(
+                                                                tokens.text,
+                                                            ))
+                                                            .child(match sp.port {
+                                                                Some(p) => format!(
+                                                                    "{} · {}:{}",
+                                                                    sp.name, sp.host, p
+                                                                ),
+                                                                None => format!(
+                                                                    "{} · {}",
+                                                                    sp.name, sp.host
+                                                                ),
+                                                            }),
+                                                    ),
                                             )
                                             .child(
-                                                Button::new(("sp-test", spid as usize))
-                                                    .secondary()
-                                                    .small()
-                                                    .icon(IconName::Plug)
-                                                    .label("测试连接")
-                                                    .loading(self.busy)
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.test_storage_profile(
-                                                                spid, window, cx,
-                                                            );
-                                                        },
-                                                    )),
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(SPACE_XS))
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        Button::new(("sp-test", spid as usize))
+                                                            .secondary()
+                                                            .small()
+                                                            .icon(IconName::Plug)
+                                                            .label("测试连接")
+                                                            .loading(self.busy)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.test_storage_profile(
+                                                                        spid, window, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new(("sp-edit", spid as usize))
+                                                            .ghost()
+                                                            .small()
+                                                            .icon(IconName::Pencil)
+                                                            .label("编辑")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.begin_edit_storage_profile(
+                                                                        &sp_edit, window, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(more_btn),
                                             )
-                                            .child(
-                                                Button::new(("sp-del", spid as usize))
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(IconName::Trash)
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            let _ = this
-                                                                .services
-                                                                .store
-                                                                .delete_storage_profile(spid);
-                                                            this.reload_all(window, cx);
-                                                        },
-                                                    )),
-                                            ),
-                                    )
-                            })),
+                                    }))
+                                    .into_any_element()
+                            }),
                     ),
             )
     }
@@ -2425,112 +2958,187 @@ impl BackupPanelView {
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let tools = self
-            .native_tools
-            .as_ref()
-            .map(|r| r.tools.clone())
-            .unwrap_or_default();
+        let Some(ref resp) = self.native_tools else {
+            return PanelLoading::render("正在探测本地原生备份与恢复工具…", tokens)
+                .into_any_element();
+        };
+        let tools = resp.tools.clone();
         div()
             .id("bk-tools-scroll")
             .size_full()
             .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
+            .px(px(SPACE_XL))
+            .py(px(SPACE_LG))
             .child(
                 centered_content().child(
-                    section_stack()
-                        .child(group_header(
-                            "本地原生备份/恢复 CLI 工具探测",
-                            None,
-                            Some(
+                    form_section(
+                        "本地原生 CLI 工具探测",
+                        Some("自动扫描本机 PATH 中的 mysqldump、pg_dump、pg_restore、expdp/impdp 等工具版本。".into()),
+                        tokens,
+                    )
+                    .child(
+                        panel_toolbar()
+                            .child(neutral_pill(
+                                format!(
+                                    "已就绪 {} / {}",
+                                    tools.iter().filter(|t| t.available).count(),
+                                    tools.len()
+                                ),
+                                tokens,
+                            ))
+                            .child(
                                 Button::new("bk-redetect")
-                                    .ghost()
+                                    .secondary()
                                     .small()
                                     .icon(IconName::RefreshCw)
                                     .label("重新探测")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.detect_native_tools(window, cx);
-                                    }))
-                                    .into_any_element(),
+                                    })),
                             ),
-                            tokens,
-                        ))
-                        .children(tools.into_iter().map(|t| {
-                            flat_row(tokens)
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(SPACE_2XS))
-                                        .min_w_0()
-                                        .flex_1()
-                                        .child(
-                                            div()
-                                                .text_size(px(FONT_MD))
-                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                .text_color(ThemeTokens::color(tokens.text))
-                                                .child(t.display_name),
-                                        )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(FONT_SM))
-                                                .text_color(ThemeTokens::color(
-                                                    tokens.text_secondary,
-                                                ))
-                                                .child(format!(
-                                                    "路径: {} · 版本: {}",
-                                                    t.resolved_path.as_deref().unwrap_or("未找到"),
-                                                    t.version.as_deref().unwrap_or("-")
-                                                )),
-                                        ),
-                                )
-                                .child(if t.available {
-                                    soft_pill("可用", tokens.success, tokens)
-                                } else {
-                                    neutral_pill("未安装", tokens)
-                                })
-                        })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .children(tools.into_iter().map(|t| {
+                                flat_row(tokens)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(SPACE_2XS))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_MD))
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(ThemeTokens::color(tokens.text))
+                                                    .child(t.display_name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .truncate()
+                                                    .text_size(px(FONT_SM))
+                                                    .text_color(ThemeTokens::color(
+                                                        tokens.text_secondary,
+                                                    ))
+                                                    .child(format!(
+                                                        "路径: {} · 版本: {}",
+                                                        t.resolved_path
+                                                            .as_deref()
+                                                            .unwrap_or("未检测到"),
+                                                        t.version.as_deref().unwrap_or("-")
+                                                    )),
+                                            ),
+                                    )
+                                    .child(if t.available {
+                                        soft_pill("可用", tokens.success, tokens)
+                                    } else {
+                                        neutral_pill("未安装", tokens)
+                                    })
+                            })),
+                    ),
                 ),
             )
+            .into_any_element()
     }
 }
 
 impl Render for BackupPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
-        let tab_idx = match self.sub_tab {
-            BackupSubTab::Tasks => 0,
-            BackupSubTab::History => 1,
-            BackupSubTab::Restore => 2,
-            BackupSubTab::Storage => 3,
-            BackupSubTab::NativeTools => 4,
-        };
-        let sub_bar = TabBar::new("bk-sub-tabs")
-            .underline()
-            .selected_index(tab_idx)
-            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                this.sub_tab = match *ix {
-                    1 => BackupSubTab::History,
-                    2 => BackupSubTab::Restore,
-                    3 => BackupSubTab::Storage,
-                    4 => BackupSubTab::NativeTools,
-                    _ => BackupSubTab::Tasks,
-                };
-                cx.notify();
-            }))
-            .child(Tab::new().label("备份任务"))
-            .child(Tab::new().label("备份历史"))
-            .child(Tab::new().label("恢复中心"))
-            .child(Tab::new().label("文件服务"))
-            .child(Tab::new().label("原生工具"));
+
+        // Full-width Winc neutral capsule sub-tab strip matching `drawer.rs` merged sub-tabs
+        let sub_tabs_strip = div()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .px(px(SPACE_XL))
+            .pb(px(SPACE_MD))
+            .bg(ThemeTokens::color(tokens.surface))
+            .border_b_1()
+            .border_color(ThemeTokens::color(tokens.border))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(SPACE_MD))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
+                    .flex_wrap()
+                    .children(BackupSubTab::ALL.into_iter().enumerate().map(|(i, tab)| {
+                        let is_active = self.sub_tab == tab;
+                        div()
+                            .id(("bk-sub-pill", i))
+                            .h(px(ROW_MENU))
+                            .px(px(SPACE_LG))
+                            .rounded(ThemeTokens::radius_md())
+                            .bg(if is_active {
+                                ThemeTokens::color(tokens.surface_active)
+                            } else {
+                                ThemeTokens::transparent()
+                            })
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(FONT_MD))
+                            .font_weight(if is_active {
+                                gpui_kit::FontWeight::MEDIUM
+                            } else {
+                                gpui_kit::FontWeight::NORMAL
+                            })
+                            .text_color(ThemeTokens::color(if is_active {
+                                tokens.text
+                            } else {
+                                tokens.text_secondary
+                            }))
+                            .hover(|s| {
+                                if is_active {
+                                    s
+                                } else {
+                                    s.bg(ThemeTokens::color(tokens.surface_hover))
+                                        .text_color(ThemeTokens::color(tokens.text))
+                                }
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.sub_tab = tab;
+                                    this.status_msg = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(tab.label())
+                    })),
+            )
+            .child(
+                Button::new("bk-refresh-all")
+                    .ghost()
+                    .small()
+                    .icon(IconName::RefreshCw)
+                    .label("刷新")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.reload_all(window, cx);
+                    })),
+            );
 
         let content = match self.sub_tab {
             BackupSubTab::Tasks => self.render_tasks_tab(&tokens, cx).into_any_element(),
             BackupSubTab::History => self.render_history_tab(&tokens, cx).into_any_element(),
             BackupSubTab::Restore => self.render_restore_tab(&tokens, cx).into_any_element(),
             BackupSubTab::Storage => self.render_storage_tab(&tokens, cx).into_any_element(),
-            BackupSubTab::NativeTools => self.render_native_tools_tab(&tokens, cx).into_any_element(),
+            BackupSubTab::NativeTools => {
+                self.render_native_tools_tab(&tokens, cx).into_any_element()
+            }
         };
 
         div()
@@ -2540,26 +3148,31 @@ impl Render for BackupPanelView {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .gap(px(SPACE_LG))
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(MGMT_CONTENT_MAX_W))
-                    .mx_auto()
-                    .flex_shrink_0()
-                    .child(sub_bar),
-            )
+            .child(sub_tabs_strip)
             .when_some(self.status_msg.clone(), |d, (ok, msg)| {
                 d.child(
                     div()
                         .w_full()
-                        .max_w(px(MGMT_CONTENT_MAX_W))
-                        .mx_auto()
+                        .px(px(SPACE_XL))
+                        .pt(px(SPACE_MD))
                         .flex_shrink_0()
-                        .child(inline_feedback_banner(ok, msg, &tokens)),
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(MGMT_CONTENT_MAX_W))
+                                .mx_auto()
+                                .child(inline_feedback_banner(ok, msg, &tokens)),
+                        ),
                 )
             })
-            .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().child(content))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(content),
+            )
     }
 }
 
@@ -2576,6 +3189,7 @@ trait BkWhenExt: Sized {
 }
 
 impl BkWhenExt for gpui_kit::Div {}
+impl BkWhenExt for gpui_kit::Stateful<gpui_kit::Div> {}
 impl BkWhenExt for Button {}
 
 #[cfg(test)]
@@ -2585,18 +3199,36 @@ mod tests {
     #[test]
     fn native_backup_method_maps_supported_dialects_cleanly() {
         assert_eq!(native_backup_method_for_db(DbType::MySql), Some("MYSQLDUMP"));
-        assert_eq!(native_backup_method_for_db(DbType::MariaDb), Some("MYSQLDUMP"));
-        assert_eq!(native_backup_method_for_db(DbType::PostgreSql), Some("PG_DUMP"));
-        assert_eq!(native_backup_method_for_db(DbType::Oracle), Some("ORACLE_EXP"));
-        assert_eq!(native_backup_method_for_db(DbType::Dameng), Some("ORACLE_EXP"));
+        assert_eq!(
+            native_backup_method_for_db(DbType::MariaDb),
+            Some("MYSQLDUMP")
+        );
+        assert_eq!(
+            native_backup_method_for_db(DbType::PostgreSql),
+            Some("PG_DUMP")
+        );
+        assert_eq!(
+            native_backup_method_for_db(DbType::Oracle),
+            Some("ORACLE_EXP")
+        );
+        assert_eq!(
+            native_backup_method_for_db(DbType::Dameng),
+            Some("ORACLE_EXP")
+        );
         assert_eq!(native_backup_method_for_db(DbType::Sqlite), None);
     }
 
     #[test]
     fn restore_format_detection_and_retention_days_parsing_work() {
         assert_eq!(resolve_restore_file_format("/backups/daily.sql", None), "SQL");
-        assert_eq!(resolve_restore_file_format("/backups/pg.dump", None), "PG_DUMP");
-        assert_eq!(resolve_restore_file_format("/backups/ora.dmp", None), "ORACLE_DMP");
+        assert_eq!(
+            resolve_restore_file_format("/backups/pg.dump", None),
+            "PG_DUMP"
+        );
+        assert_eq!(
+            resolve_restore_file_format("/backups/ora.dmp", None),
+            "ORACLE_DMP"
+        );
         assert_eq!(
             resolve_restore_file_format("/backups/daily.sql", Some("PG_DUMP")),
             "PG_DUMP"

@@ -2,8 +2,9 @@ use crate::runtime::{
     ensure_production_confirmation, request_confirmation, run_on_tokio, update_weak,
 };
 use crate::style::{
-    callout_row, centered_content, flat_row, full_width_content, group_header, inline_field,
-    neutral_pill, section_stack, soft_pill, subtle_card,
+    MGMT_CONTENT_MAX_W, callout_row, centered_content, flat_row, form_cell, form_row,
+    form_section, full_width_content, group_header, inline_field, neutral_pill, panel_toolbar,
+    section_stack, soft_pill,
 };
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
@@ -180,16 +181,16 @@ impl SessionsPanelView {
                 div()
                     .pl(px(indent + SPACE_MD))
                     .pr(px(SPACE_MD))
-                    .py(px(SPACE_SM))
+                    .py(px(SPACE_MD))
                     .rounded(ThemeTokens::radius_md())
                     .bg(if is_root {
                         ThemeTokens::color_alpha(tokens.danger, 0.08)
                     } else {
                         ThemeTokens::color(tokens.surface_subtle)
                     })
-                    .border_1()
+                    .border_b_1()
                     .border_color(if is_root {
-                        ThemeTokens::color_alpha(tokens.danger, 0.35)
+                        ThemeTokens::color_alpha(tokens.danger, 0.28)
                     } else {
                         ThemeTokens::color(tokens.border_subtle)
                     })
@@ -233,6 +234,7 @@ impl SessionsPanelView {
                                     div()
                                         .min_w_0()
                                         .flex_1()
+                                        .overflow_hidden()
                                         .truncate()
                                         .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text))
@@ -249,20 +251,57 @@ impl SessionsPanelView {
 impl Render for SessionsPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
-        let header = group_header(
-            "活动会话与锁阻塞链分析",
-            None,
-            Some(
+        let toolbar_left = if let Some(ref ov) = self.overview
+            && ov.page.supported
+        {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_SM))
+                .min_w_0()
+                .overflow_hidden()
+                .child(soft_pill(
+                    format!("活动会话 {}", ov.page.sessions.len()),
+                    tokens.primary,
+                    &tokens,
+                ))
+                .child(neutral_pill(
+                    format!("阻塞根 {}", ov.blocking.trees.len()),
+                    &tokens,
+                ))
+                .when(ov.blocking.blocked_sessions > 0, |d| {
+                    d.child(soft_pill(
+                        format!("被阻塞 {}", ov.blocking.blocked_sessions),
+                        tokens.danger,
+                        &tokens,
+                    ))
+                })
+                .into_any_element()
+        } else {
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .truncate()
+                .text_size(px(FONT_SM))
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child("按当前连接实时采集活动会话、长耗时语句与锁等待拓扑")
+                .into_any_element()
+        };
+
+        let toolbar = panel_toolbar()
+            .pb(px(SPACE_SM))
+            .border_b_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .child(toolbar_left)
+            .child(
                 Button::new("sess-refresh")
-                    .ghost()
+                    .secondary()
                     .small()
                     .icon(IconName::RefreshCw)
                     .label("刷新会话")
-                    .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx)))
-                    .into_any_element(),
-            ),
-            &tokens,
-        );
+                    .loading(self.loading)
+                    .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
+            );
 
         let body = if self.loading {
             PanelLoading::render("正在采集活动会话与锁等待图...", &tokens).into_any_element()
@@ -390,14 +429,37 @@ impl Render for SessionsPanelView {
                                                             .child(
                                                                 div()
                                                                     .min_w_0()
+                                                                    .overflow_hidden()
                                                                     .truncate()
-                                                                    .text_size(px(FONT_SM))
-                                                                    .text_color(ThemeTokens::color(tokens.text))
+                                                                    .text_size(px(FONT_MD))
+                                                                    .font_weight(
+                                                                        gpui_kit::FontWeight::MEDIUM,
+                                                                    )
+                                                                    .text_color(ThemeTokens::color(
+                                                                        tokens.text,
+                                                                    ))
                                                                     .child(format!(
-                                                                        "{}@{} · {} · {}",
-                                                                        s.user.as_deref().unwrap_or("-"),
-                                                                        s.host.as_deref().unwrap_or("-"),
-                                                                        s.state.as_deref().unwrap_or("-"),
+                                                                        "{}@{}",
+                                                                        s.user
+                                                                            .as_deref()
+                                                                            .unwrap_or("-"),
+                                                                        s.host
+                                                                            .as_deref()
+                                                                            .unwrap_or("-"),
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .text_size(px(FONT_SM))
+                                                                    .text_color(ThemeTokens::color(
+                                                                        tokens.text_muted,
+                                                                    ))
+                                                                    .child(format!(
+                                                                        "{} · {}",
+                                                                        s.state
+                                                                            .as_deref()
+                                                                            .unwrap_or("-"),
                                                                         dur
                                                                     )),
                                                             ),
@@ -406,6 +468,7 @@ impl Render for SessionsPanelView {
                                                         d.child(
                                                             div()
                                                                 .min_w_0()
+                                                                .overflow_hidden()
                                                                 .truncate()
                                                                 .text_size(px(FONT_SM))
                                                                 .text_color(ThemeTokens::color(
@@ -420,7 +483,7 @@ impl Render for SessionsPanelView {
                                                     Button::new(("sess-kill", i))
                                                         .danger()
                                                         .small()
-                                                        .label("终止")
+                                                        .label("终止会话")
                                                         .on_click(cx.listener(
                                                             move |this, _, window, cx| {
                                                                 this.kill_session(
@@ -450,7 +513,7 @@ impl Render for SessionsPanelView {
             .flex()
             .flex_col()
             .gap(px(SPACE_LG))
-            .child(header)
+            .child(toolbar)
             .when_some(self.status_msg.clone(), |d, (ok, msg)| {
                 d.child(inline_feedback_banner(ok, msg, &tokens))
             })
@@ -530,6 +593,36 @@ impl ServerInfoPanelView {
 impl Render for ServerInfoPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
+        let toolbar = div()
+            .w_full()
+            .max_w(px(MGMT_CONTENT_MAX_W))
+            .mx_auto()
+            .flex_shrink_0()
+            .child(
+                panel_toolbar()
+                    .pb(px(SPACE_SM))
+                    .border_b_1()
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .truncate()
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child("实时探测当前活动连接的实例版本、驱动运行时与方言能力矩阵"),
+                    )
+                    .child(
+                        Button::new("si-refresh")
+                            .secondary()
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .label("刷新")
+                            .loading(self.loading)
+                            .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
+                    ),
+            );
+
         let body = if self.loading {
             PanelLoading::render("正在探测服务器版本与能力矩阵...", &tokens).into_any_element()
         } else if let Some(ref err) = self.error {
@@ -545,10 +638,29 @@ impl Render for ServerInfoPanelView {
             let caps = &rep.capabilities;
             let bool_pill = |label: &'static str, ok: bool| {
                 if ok {
-                    soft_pill(format!("{label}: 支持"), tokens.success, &tokens)
+                    soft_pill(format!("{label} · 支持"), tokens.success, &tokens)
                 } else {
-                    neutral_pill(format!("{label}: 不支持"), &tokens)
+                    neutral_pill(format!("{label} · 不支持"), &tokens)
                 }
+            };
+            let kv_cell = |label: &'static str, value: String| {
+                form_cell()
+                    .child(
+                        div()
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .truncate()
+                            .text_size(px(FONT_MD))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(ThemeTokens::color(tokens.text))
+                            .child(value),
+                    )
             };
 
             div()
@@ -560,62 +672,108 @@ impl Render for ServerInfoPanelView {
                 .child(
                     centered_content()
                         .child(
-                            subtle_card(&tokens)
-                                .gap(px(SPACE_SM))
+                            form_section("实例与驱动概览", None, &tokens)
                                 .child(
-                                    div()
-                                        .text_size(px(FONT_MD))
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(ThemeTokens::color(tokens.text))
-                                        .child(format!("数据库方言：{}", rep.db_type.label())),
+                                    form_row()
+                                        .child(kv_cell(
+                                            "数据库方言",
+                                            rep.db_type.label().to_string(),
+                                        ))
+                                        .child(kv_cell(
+                                            "产品名称",
+                                            si.map(|s| s.product_name.clone())
+                                                .filter(|s| !s.is_empty())
+                                                .unwrap_or_else(|| "-".into()),
+                                        )),
                                 )
                                 .child(
-                                    div()
-                                        .text_size(px(FONT_SM))
-                                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child(format!(
-                                            "产品名称：{} · 版本：{} · 驱动：{}",
-                                            si.map(|s| s.product_name.as_str()).unwrap_or("-"),
-                                            si.map(|s| s.product_version.as_str()).unwrap_or("-"),
-                                            si.map(|s| s.driver_name.as_str()).unwrap_or("-"),
+                                    form_row()
+                                        .child(kv_cell(
+                                            "服务器版本",
+                                            si.map(|s| s.product_version.clone())
+                                                .filter(|s| !s.is_empty())
+                                                .unwrap_or_else(|| "-".into()),
+                                        ))
+                                        .child(kv_cell(
+                                            "驱动运行时",
+                                            si.map(|s| s.driver_name.clone())
+                                                .filter(|s| !s.is_empty())
+                                                .unwrap_or_else(|| "-".into()),
                                         )),
                                 )
                                 .child(
                                     div()
-                                        .pt(px(SPACE_XS))
                                         .flex()
-                                        .flex_wrap()
-                                        .gap(px(SPACE_SM))
-                                        .child(bool_pill("表浏览", caps.table_browse))
-                                        .child(bool_pill("行内编辑", caps.table_edit))
-                                        .child(bool_pill("表设计器", caps.table_design))
-                                        .child(bool_pill("EXPLAIN 计划", caps.explain)),
-                                ),
-                        )
-                        .child(
-                            section_stack()
-                                .child(group_header(
-                                    format!("可编程对象能力矩阵 ({})", caps.schema_objects.len()),
-                                    None,
-                                    None,
-                                    &tokens,
-                                ))
-                                .children(caps.schema_objects.iter().map(|so| {
-                                    let ops = so
-                                        .operations
-                                        .iter()
-                                        .map(|o| format!("{o:?}"))
-                                        .collect::<Vec<_>>()
-                                        .join(", ");
-                                    flat_row(&tokens)
-                                        .child(soft_pill(so.kind.label(), tokens.primary, &tokens))
+                                        .flex_col()
+                                        .gap(px(SPACE_XS))
                                         .child(
                                             div()
                                                 .text_size(px(FONT_SM))
-                                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                                .child(ops),
+                                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                                .child("核心工作区能力"),
                                         )
-                                })),
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(SPACE_SM))
+                                                .child(bool_pill("表数据浏览", caps.table_browse))
+                                                .child(bool_pill("行内数据编辑", caps.table_edit))
+                                                .child(bool_pill("可视化表设计", caps.table_design))
+                                                .child(bool_pill("EXPLAIN 执行计划", caps.explain)),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            form_section(
+                                format!("可编程对象能力矩阵 ({})", caps.schema_objects.len()),
+                                None,
+                                &tokens,
+                            )
+                            .child(if caps.schema_objects.is_empty() {
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                    .child("当前数据库方言未声明可编程对象能力。")
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .children(caps.schema_objects.iter().map(|so| {
+                                        let op_pills = so.operations.iter().map(|o| {
+                                            let raw = format!("{o:?}");
+                                            let label = match raw.as_str() {
+                                                "List" => "列表",
+                                                "Detail" => "详情",
+                                                "Source" => "源码",
+                                                "Create" => "新建",
+                                                "Alter" | "Replace" => "修改",
+                                                "Drop" => "删除",
+                                                "Invoke" | "Execute" => "调用",
+                                                other => other,
+                                            };
+                                            neutral_pill(label.to_string(), &tokens)
+                                        });
+                                        flat_row(&tokens)
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_MD))
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(ThemeTokens::color(tokens.text))
+                                                    .child(so.kind.label()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap(px(SPACE_XS))
+                                                    .children(op_pills),
+                                            )
+                                    }))
+                                    .into_any_element()
+                            }),
                         ),
                 )
                 .into_any_element()
@@ -632,24 +790,7 @@ impl Render for ServerInfoPanelView {
             .flex()
             .flex_col()
             .gap(px(SPACE_LG))
-            .child(
-                div().w_full().max_w(px(880.0)).mx_auto().flex_shrink_0().child(
-                    group_header(
-                        "数据库服务器信息与能力报告",
-                        None,
-                        Some(
-                            Button::new("si-refresh")
-                                .ghost()
-                                .small()
-                                .icon(IconName::RefreshCw)
-                                .label("刷新")
-                                .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx)))
-                                .into_any_element(),
-                        ),
-                        &tokens,
-                    ),
-                ),
-            )
+            .child(toolbar)
             .child(
                 div()
                     .flex_1()
@@ -779,6 +920,76 @@ impl Render for PoolPanelView {
             .map(|o| (o.active_pools, o.max_pools, o.pools.clone()))
             .unwrap_or((0, 50, Vec::new()));
 
+        let toolbar = div()
+            .w_full()
+            .max_w(px(MGMT_CONTENT_MAX_W))
+            .mx_auto()
+            .flex_shrink_0()
+            .child(
+                panel_toolbar()
+                    .pb(px(SPACE_SM))
+                    .border_b_1()
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_MD))
+                            .min_w_0()
+                            .flex_1()
+                            .overflow_hidden()
+                            .child(soft_pill(
+                                format!("活跃连接池 {active_pools} / {max_pools}"),
+                                tokens.primary,
+                                &tokens,
+                            ))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .truncate()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                    .child("新上限对后续新建或重建的连接池生效"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_SM))
+                            .flex_shrink_0()
+                            .child(inline_field(
+                                "全局单池上限",
+                                div()
+                                    .w(px(72.0))
+                                    .child(Input::new(&self.max_pool_input).small())
+                                    .into_any_element(),
+                                &tokens,
+                            ))
+                            .child(
+                                Button::new("pool-save-max")
+                                    .primary()
+                                    .small()
+                                    .label("保存")
+                                    .loading(self.busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_pool_settings(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("pool-refresh")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .label("刷新")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.reload(window, cx);
+                                    })),
+                            ),
+                    ),
+            );
+
         div()
             .size_full()
             .min_w_0()
@@ -786,6 +997,8 @@ impl Render for PoolPanelView {
             .overflow_hidden()
             .flex()
             .flex_col()
+            .gap(px(SPACE_LG))
+            .child(toolbar)
             .child(
                 div()
                     .id("pool-list-scroll")
@@ -795,70 +1008,6 @@ impl Render for PoolPanelView {
                     .overflow_y_scrollbar()
                     .child(
                         centered_content()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .pb(px(SPACE_MD))
-                                    .border_b_1()
-                                    .border_color(ThemeTokens::color(tokens.border_subtle))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(SPACE_MD))
-                                    .flex_wrap()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(SPACE_MD))
-                                            .child(
-                                                div()
-                                                    .text_size(px(FONT_MD))
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .text_color(ThemeTokens::color(tokens.text))
-                                                    .child("远程连接池状态监控"),
-                                            )
-                                            .child(soft_pill(
-                                                format!("活跃池 {active_pools} / {max_pools}"),
-                                                tokens.primary,
-                                                &tokens,
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(SPACE_SM))
-                                            .child(inline_field(
-                                                "单池上限：",
-                                                div()
-                                                    .w(px(72.0))
-                                                    .child(Input::new(&self.max_pool_input).small())
-                                                    .into_any_element(),
-                                                &tokens,
-                                            ))
-                                            .child(
-                                                Button::new("pool-save-max")
-                                                    .primary()
-                                                    .small()
-                                                    .label("保存")
-                                                    .loading(self.busy)
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.save_pool_settings(window, cx);
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new("pool-refresh")
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(IconName::RefreshCw)
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.reload(window, cx);
-                                                    })),
-                                            ),
-                                    ),
-                            )
                             .when_some(self.status_msg.clone(), |d, (ok, msg)| {
                                 d.child(inline_feedback_banner(ok, msg, &tokens))
                             })
@@ -868,7 +1017,7 @@ impl Render for PoolPanelView {
                                     .child(PanelEmpty::render(
                                         IconName::Database,
                                         "当前没有已建立的活跃连接池",
-                                        None,
+                                        Some("本地 SQLite 连接按需即时打开，远程连接在首次查询后自动建池。".into()),
                                         &tokens,
                                     ))
                                     .into_any_element()
@@ -887,6 +1036,7 @@ impl Render for PoolPanelView {
                                                     .gap(px(SPACE_2XS))
                                                     .min_w_0()
                                                     .flex_1()
+                                                    .overflow_hidden()
                                                     .child(
                                                         div()
                                                             .flex()
@@ -895,6 +1045,7 @@ impl Render for PoolPanelView {
                                                             .child(
                                                                 div()
                                                                     .min_w_0()
+                                                                    .overflow_hidden()
                                                                     .truncate()
                                                                     .text_size(px(FONT_MD))
                                                                     .font_weight(
@@ -915,6 +1066,9 @@ impl Render for PoolPanelView {
                                                     )
                                                     .child(
                                                         div()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .truncate()
                                                             .text_size(px(FONT_SM))
                                                             .text_color(ThemeTokens::color(
                                                                 tokens.text_secondary,
@@ -932,7 +1086,7 @@ impl Render for PoolPanelView {
                                             )
                                             .child(
                                                 Button::new(("pool-evict", cid as usize))
-                                                    .danger()
+                                                    .outline()
                                                     .small()
                                                     .label("关闭连接池")
                                                     .on_click(cx.listener(
