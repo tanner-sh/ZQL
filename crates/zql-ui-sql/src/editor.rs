@@ -1,14 +1,17 @@
 use crate::style::tool_button;
+mod popup;
 use gpui_kit::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement as _, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, Render, ScrollHandle, Styled as _, Subscription, Window,
     assets::IconName,
     base::input::{Diagnostic, DiagnosticSeverity, Position},
     component::{
         Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::{Editor, EditorState, GutterStyle, InputEvent},
+        input::{
+            Editor, EditorState, Enter, Escape, GutterStyle, IndentInline, InputEvent, MoveDown,
+            MoveUp,
+        },
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     },
     div, px,
@@ -28,8 +31,8 @@ use zql_dialects::{SqlFormatter, SqlSplitter};
 use zql_engine::{EngineHub, TableRelationsView};
 use zql_ui_shell::{
     AppState, BREADCRUMB_HEIGHT, CONTROL_SM, CatalogObjectItem, DocumentTab, DocumentTabId,
-    EditorCursorStatus, FONT_MD, FONT_SM, FONT_XS, ICON_SM, ICON_XS, ROW_MENU, SPACE_2XS, SPACE_LG,
-    SPACE_MD, SPACE_SM, SPACE_XS, STATUS_BAR_HEIGHT, SchemaCatalog, ThemeTokens, WorkbenchEvent,
+    EditorCursorStatus, FONT_SM, FONT_XS, ICON_SM, ICON_XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
+    SchemaCatalog, ThemeTokens, WorkbenchEvent,
     shortcuts::{GoToDefinition, TriggerCompletion},
 };
 
@@ -42,55 +45,188 @@ pub struct CompletionItem {
 }
 
 const SQL_KEYWORDS: &[&str] = &[
-    "SELECT", "FROM", "WHERE", "JOIN", "LEFT JOIN", "INNER JOIN", "RIGHT JOIN", "FULL JOIN",
-    "CROSS JOIN", "ON", "GROUP BY", "ORDER BY", "HAVING", "LIMIT", "OFFSET", "FETCH FIRST",
-    "INSERT INTO", "VALUES", "UPDATE", "SET", "DELETE FROM", "CREATE TABLE", "ALTER TABLE",
-    "DROP TABLE", "CREATE INDEX", "DISTINCT", "UNION", "UNION ALL", "CASE WHEN", "THEN", "ELSE",
-    "END", "AS", "AND", "OR", "NOT", "IN", "EXISTS", "BETWEEN", "LIKE", "IS NULL", "IS NOT NULL",
-    "WITH", "RECURSIVE", "OVER", "PARTITION BY",
+    "SELECT",
+    "FROM",
+    "WHERE",
+    "JOIN",
+    "LEFT JOIN",
+    "INNER JOIN",
+    "RIGHT JOIN",
+    "FULL JOIN",
+    "CROSS JOIN",
+    "ON",
+    "GROUP BY",
+    "ORDER BY",
+    "HAVING",
+    "LIMIT",
+    "OFFSET",
+    "FETCH FIRST",
+    "INSERT INTO",
+    "VALUES",
+    "UPDATE",
+    "SET",
+    "DELETE FROM",
+    "CREATE TABLE",
+    "ALTER TABLE",
+    "DROP TABLE",
+    "CREATE INDEX",
+    "DISTINCT",
+    "UNION",
+    "UNION ALL",
+    "CASE WHEN",
+    "THEN",
+    "ELSE",
+    "END",
+    "AS",
+    "AND",
+    "OR",
+    "NOT",
+    "IN",
+    "EXISTS",
+    "BETWEEN",
+    "LIKE",
+    "IS NULL",
+    "IS NOT NULL",
+    "WITH",
+    "RECURSIVE",
+    "OVER",
+    "PARTITION BY",
 ];
 
 const COMMON_SQL_FUNCTIONS: &[&str] = &[
-    "COUNT(*)", "SUM()", "AVG()", "MIN()", "MAX()", "COALESCE()", "NULLIF()", "CAST()",
-    "LOWER()", "UPPER()", "TRIM()", "SUBSTR()", "LENGTH()", "ROUND()", "ABS()", "ROW_NUMBER()",
-    "RANK()", "DENSE_RANK()", "LAG()", "LEAD()",
+    "COUNT(*)",
+    "SUM()",
+    "AVG()",
+    "MIN()",
+    "MAX()",
+    "COALESCE()",
+    "NULLIF()",
+    "CAST()",
+    "LOWER()",
+    "UPPER()",
+    "TRIM()",
+    "SUBSTR()",
+    "LENGTH()",
+    "ROUND()",
+    "ABS()",
+    "ROW_NUMBER()",
+    "RANK()",
+    "DENSE_RANK()",
+    "LAG()",
+    "LEAD()",
 ];
 
 /// Dialect-specific SQL functions offered alongside common SQL functions in autocomplete.
 pub fn dialect_sql_functions(db_type: DbType) -> &'static [&'static str] {
     match db_type {
         DbType::PostgreSql => &[
-            "NOW()", "CURRENT_TIMESTAMP", "DATE_TRUNC()", "TO_CHAR()", "TO_TIMESTAMP()",
-            "STRING_AGG()", "ARRAY_AGG()", "JSONB_EXTRACT_PATH_TEXT()", "JSONB_BUILD_OBJECT()",
-            "UNNEST()", "GENERATE_SERIES()", "ILIKE", "EXTRACT()", "AGE()",
+            "NOW()",
+            "CURRENT_TIMESTAMP",
+            "DATE_TRUNC()",
+            "TO_CHAR()",
+            "TO_TIMESTAMP()",
+            "STRING_AGG()",
+            "ARRAY_AGG()",
+            "JSONB_EXTRACT_PATH_TEXT()",
+            "JSONB_BUILD_OBJECT()",
+            "UNNEST()",
+            "GENERATE_SERIES()",
+            "ILIKE",
+            "EXTRACT()",
+            "AGE()",
         ],
         DbType::MySql | DbType::MariaDb | DbType::OceanBaseMySql => &[
-            "NOW()", "CURDATE()", "DATE_FORMAT()", "STR_TO_DATE()", "DATEDIFF()", "DATE_ADD()",
-            "IFNULL()", "IF()", "GROUP_CONCAT()", "CONCAT()", "CONCAT_WS()", "JSON_EXTRACT()",
-            "JSON_OBJECT()", "SUBSTRING_INDEX()", "FIND_IN_SET()",
+            "NOW()",
+            "CURDATE()",
+            "DATE_FORMAT()",
+            "STR_TO_DATE()",
+            "DATEDIFF()",
+            "DATE_ADD()",
+            "IFNULL()",
+            "IF()",
+            "GROUP_CONCAT()",
+            "CONCAT()",
+            "CONCAT_WS()",
+            "JSON_EXTRACT()",
+            "JSON_OBJECT()",
+            "SUBSTRING_INDEX()",
+            "FIND_IN_SET()",
         ],
         DbType::Oracle | DbType::Dameng | DbType::OceanBaseOracle => &[
-            "SYSDATE", "SYSTIMESTAMP", "NVL()", "NVL2()", "DECODE()", "TO_DATE()", "TO_CHAR()",
-            "TO_NUMBER()", "TRUNC()", "ADD_MONTHS()", "MONTHS_BETWEEN()", "LISTAGG()",
-            "REGEXP_LIKE()", "INSTR()", "WM_CONCAT()",
+            "SYSDATE",
+            "SYSTIMESTAMP",
+            "NVL()",
+            "NVL2()",
+            "DECODE()",
+            "TO_DATE()",
+            "TO_CHAR()",
+            "TO_NUMBER()",
+            "TRUNC()",
+            "ADD_MONTHS()",
+            "MONTHS_BETWEEN()",
+            "LISTAGG()",
+            "REGEXP_LIKE()",
+            "INSTR()",
+            "WM_CONCAT()",
         ],
         DbType::SqlServer => &[
-            "GETDATE()", "SYSDATETIME()", "ISNULL()", "IIF()", "DATEADD()", "DATEDIFF()",
-            "FORMAT()", "CONVERT()", "STRING_AGG()", "STUFF()", "CHARINDEX()", "PATINDEX()",
-            "JSON_VALUE()", "OPENJSON()",
+            "GETDATE()",
+            "SYSDATETIME()",
+            "ISNULL()",
+            "IIF()",
+            "DATEADD()",
+            "DATEDIFF()",
+            "FORMAT()",
+            "CONVERT()",
+            "STRING_AGG()",
+            "STUFF()",
+            "CHARINDEX()",
+            "PATINDEX()",
+            "JSON_VALUE()",
+            "OPENJSON()",
         ],
         DbType::Sqlite => &[
-            "DATETIME()", "DATE()", "STRFTIME()", "IFNULL()", "GROUP_CONCAT()", "JSON_EXTRACT()",
-            "JSON_GROUP_ARRAY()", "PRINTF()", "INSTR()", "SUBSTR()", "TYPEOF()", "TOTAL()",
+            "DATETIME()",
+            "DATE()",
+            "STRFTIME()",
+            "IFNULL()",
+            "GROUP_CONCAT()",
+            "JSON_EXTRACT()",
+            "JSON_GROUP_ARRAY()",
+            "PRINTF()",
+            "INSTR()",
+            "SUBSTR()",
+            "TYPEOF()",
+            "TOTAL()",
         ],
         DbType::ClickHouse => &[
-            "now()", "today()", "toStartOfDay()", "toStartOfHour()", "toDateTime()", "toDate()",
-            "uniqExact()", "quantile()", "argMax()", "argMin()", "groupArray()", "arrayJoin()",
-            "multiIf()", "JSONExtractString()", "formatDateTime()",
+            "now()",
+            "today()",
+            "toStartOfDay()",
+            "toStartOfHour()",
+            "toDateTime()",
+            "toDate()",
+            "uniqExact()",
+            "quantile()",
+            "argMax()",
+            "argMin()",
+            "groupArray()",
+            "arrayJoin()",
+            "multiIf()",
+            "JSONExtractString()",
+            "formatDateTime()",
         ],
         DbType::H2 => &[
-            "CURRENT_TIMESTAMP", "FORMATDATETIME()", "PARSEDATETIME()", "DATEADD()", "DATEDIFF()",
-            "IFNULL()", "GROUP_CONCAT()", "STRINGDECODE()", "CONCAT_WS()", "REGEXP_REPLACE()",
+            "CURRENT_TIMESTAMP",
+            "FORMATDATETIME()",
+            "PARSEDATETIME()",
+            "DATEADD()",
+            "DATEDIFF()",
+            "IFNULL()",
+            "GROUP_CONCAT()",
+            "STRINGDECODE()",
+            "CONCAT_WS()",
+            "REGEXP_REPLACE()",
         ],
     }
 }
@@ -187,6 +323,13 @@ pub fn compute_sql_completions_rich(
     prefix: &str,
 ) -> Vec<CompletionItem> {
     let needle = prefix.trim().to_ascii_lowercase();
+    let object_context = needle.is_empty()
+        && ["FROM", "JOIN", "UPDATE", "INTO"].iter().any(|keyword| {
+            sql_before_cursor
+                .trim_end()
+                .to_ascii_uppercase()
+                .ends_with(keyword)
+        });
     let mut out = Vec::new();
     let mut seen_labels: HashSet<String> = HashSet::new();
 
@@ -221,10 +364,7 @@ pub fn compute_sql_completions_rich(
         }
         // Also check schema.<object>
         if let Some(cat) = catalog
-            && cat
-                .schemas
-                .iter()
-                .any(|sc| sc.eq_ignore_ascii_case(&qual))
+            && cat.schemas.iter().any(|sc| sc.eq_ignore_ascii_case(&qual))
         {
             for item in cat.all_items() {
                 if needle.is_empty() || item.name.to_ascii_lowercase().contains(&needle) {
@@ -301,15 +441,17 @@ pub fn compute_sql_completions_rich(
     }
 
     // 3. Referenced table columns
-    for (tbl, cols) in table_columns {
-        for c in cols {
-            if needle.is_empty() || c.name.to_ascii_lowercase().contains(&needle) {
-                push_unique(CompletionItem {
-                    label: c.name.clone(),
-                    insert_text: c.name.clone(),
-                    kind: "COL",
-                    detail: Some(format!("{tbl}.{}", c.col_type.as_deref().unwrap_or(""))),
-                });
+    if !object_context {
+        for (tbl, cols) in table_columns {
+            for c in cols {
+                if needle.is_empty() || c.name.to_ascii_lowercase().contains(&needle) {
+                    push_unique(CompletionItem {
+                        label: c.name.clone(),
+                        insert_text: c.name.clone(),
+                        kind: "COL",
+                        detail: Some(format!("{tbl}.{}", c.col_type.as_deref().unwrap_or(""))),
+                    });
+                }
             }
         }
     }
@@ -322,7 +464,10 @@ pub fn compute_sql_completions_rich(
                     label: item.name.clone(),
                     insert_text: item.name.clone(),
                     kind: if item.kind.is_some() { "OBJ" } else { "TABLE" },
-                    detail: item.comment.clone().or_else(|| Some(item.object_type.clone())),
+                    detail: item
+                        .comment
+                        .clone()
+                        .or_else(|| Some(item.object_type.clone())),
                 });
             }
         }
@@ -339,29 +484,33 @@ pub fn compute_sql_completions_rich(
     }
 
     // 5. SQL Keywords
-    for &kw in SQL_KEYWORDS {
-        if needle.is_empty() || kw.to_ascii_lowercase().starts_with(&needle) {
-            push_unique(CompletionItem {
-                label: kw.to_string(),
-                insert_text: kw.to_string(),
-                kind: "KW",
-                detail: Some("关键字".to_string()),
-            });
+    if !object_context {
+        for &kw in SQL_KEYWORDS {
+            if needle.is_empty() || kw.to_ascii_lowercase().starts_with(&needle) {
+                push_unique(CompletionItem {
+                    label: kw.to_string(),
+                    insert_text: kw.to_string(),
+                    kind: "KW",
+                    detail: Some("关键字".to_string()),
+                });
+            }
         }
     }
 
     // 6. Dialect-specific + Common SQL Functions
-    for &func in dialect_sql_functions(db_type)
-        .iter()
-        .chain(COMMON_SQL_FUNCTIONS.iter())
-    {
-        if !needle.is_empty() && func.to_ascii_lowercase().contains(&needle) {
-            push_unique(CompletionItem {
-                label: func.to_string(),
-                insert_text: func.to_string(),
-                kind: "FN",
-                detail: Some(format!("{} 函数", db_type.label())),
-            });
+    if !object_context {
+        for &func in dialect_sql_functions(db_type)
+            .iter()
+            .chain(COMMON_SQL_FUNCTIONS.iter())
+        {
+            if !needle.is_empty() && func.to_ascii_lowercase().contains(&needle) {
+                push_unique(CompletionItem {
+                    label: func.to_string(),
+                    insert_text: func.to_string(),
+                    kind: "FN",
+                    detail: Some(format!("{} 函数", db_type.label())),
+                });
+            }
         }
     }
 
@@ -369,8 +518,10 @@ pub fn compute_sql_completions_rich(
     out.sort_by(|a, b| {
         let a_join = u8::from(a.kind != "JOIN");
         let b_join = u8::from(b.kind != "JOIN");
-        let a_pre = u8::from(!needle.is_empty() && !a.label.to_ascii_lowercase().starts_with(&needle));
-        let b_pre = u8::from(!needle.is_empty() && !b.label.to_ascii_lowercase().starts_with(&needle));
+        let a_pre =
+            u8::from(!needle.is_empty() && !a.label.to_ascii_lowercase().starts_with(&needle));
+        let b_pre =
+            u8::from(!needle.is_empty() && !b.label.to_ascii_lowercase().starts_with(&needle));
         a_join.cmp(&b_join).then_with(|| a_pre.cmp(&b_pre))
     });
     out.truncate(18);
@@ -450,9 +601,26 @@ fn extract_qualifier_by_table(sql: &str) -> HashMap<String, String> {
 fn is_clause_keyword(w: &str) -> bool {
     matches!(
         w.to_ascii_uppercase().as_str(),
-        "ON" | "WHERE" | "JOIN" | "LEFT" | "RIGHT" | "INNER" | "OUTER" | "FULL" | "CROSS"
-            | "GROUP" | "ORDER" | "HAVING" | "LIMIT" | "OFFSET" | "SET" | "VALUES" | "UNION"
-            | "USING" | "SELECT" | "FROM" | "AS"
+        "ON" | "WHERE"
+            | "JOIN"
+            | "LEFT"
+            | "RIGHT"
+            | "INNER"
+            | "OUTER"
+            | "FULL"
+            | "CROSS"
+            | "GROUP"
+            | "ORDER"
+            | "HAVING"
+            | "LIMIT"
+            | "OFFSET"
+            | "SET"
+            | "VALUES"
+            | "UNION"
+            | "USING"
+            | "SELECT"
+            | "FROM"
+            | "AS"
     )
 }
 
@@ -476,6 +644,24 @@ pub fn trailing_identifier(sql: &str) -> String {
         .chars()
         .rev()
         .collect()
+}
+
+/// Open completion for clause boundaries even when the user has not typed a prefix yet.
+/// This makes `FROM `, `JOIN `, and `SELECT ` useful entry points instead of requiring Ctrl-Space.
+fn completion_context_trigger(sql_before_cursor: &str) -> bool {
+    if !sql_before_cursor
+        .chars()
+        .last()
+        .is_some_and(char::is_whitespace)
+    {
+        return false;
+    }
+    let upper = sql_before_cursor.trim_end().to_ascii_uppercase();
+    [
+        "SELECT", "FROM", "JOIN", "UPDATE", "INTO", "WHERE", "ON", "SET", "AND", "OR",
+    ]
+    .iter()
+    .any(|keyword| upper.ends_with(keyword))
 }
 
 /// Extract the full identifier token spanning `cursor_byte` (scanning both left and right),
@@ -622,8 +808,17 @@ pub fn extract_referenced_tables(sql: &str) -> Vec<String> {
             if !bare.is_empty()
                 && !matches!(
                     bare_up.as_str(),
-                    "SELECT" | "WHERE" | "SET" | "VALUES" | "ON" | "LEFT" | "RIGHT" | "INNER"
-                        | "OUTER" | "CROSS" | "LATERAL"
+                    "SELECT"
+                        | "WHERE"
+                        | "SET"
+                        | "VALUES"
+                        | "ON"
+                        | "LEFT"
+                        | "RIGHT"
+                        | "INNER"
+                        | "OUTER"
+                        | "CROSS"
+                        | "LATERAL"
                 )
             {
                 let low = bare.to_ascii_lowercase();
@@ -673,6 +868,15 @@ pub fn resolve_editor_catalog<'a>(
     explorer_catalog: Option<&'a SchemaCatalog>,
     tab_catalog: Option<&'a SchemaCatalog>,
 ) -> Option<&'a SchemaCatalog> {
+    // A sidebar catalog can be intentionally paged (for example 200 / 550 objects).
+    // Prefer the tab-local full catalog when it matches the execution Schema so completion
+    // does not silently omit objects beyond the explorer's first page.
+    if let Some(cat) = tab_catalog
+        && cat.matches_schema(execution_schema)
+        && !cat.has_more
+    {
+        return Some(cat);
+    }
     if let Some(cat) = explorer_catalog
         && cat.matches_schema(execution_schema)
     {
@@ -718,6 +922,16 @@ pub struct SqlEditorView {
 }
 
 impl SqlEditorView {
+    fn completion_keyboard_active(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.show_completions
+            && !self.completions.is_empty()
+            && self
+                .editor_state
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+    }
+
     pub fn new(
         connection_id: i64,
         execution_schema: Option<String>,
@@ -739,14 +953,15 @@ impl SqlEditorView {
             }
             st
         });
-        let input_sub = cx.subscribe_in(&editor_state, window, |this, _, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Change) {
-                this.completion_dismissed_sql_len = None;
-                this.recompute_intelligence(true, cx);
-                this.sync_cursor_to_status_bar(cx);
-                cx.notify();
-            }
-        });
+        let input_sub =
+            cx.subscribe_in(&editor_state, window, |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.completion_dismissed_sql_len = None;
+                    this.recompute_intelligence(true, cx);
+                    this.sync_cursor_to_status_bar(cx);
+                    cx.notify();
+                }
+            });
         let app_obs = cx.observe(&app_state, |this, _, cx| {
             this.recompute_intelligence(false, cx);
             cx.notify();
@@ -796,14 +1011,9 @@ impl SqlEditorView {
     }
 
     pub fn reload_table_relations(&mut self, cx: &mut Context<Self>) {
-        self.relations_view_cache = self
-            .engine
-            .table_relations_view(self.connection_id)
-            .ok();
-        self.relation_knowledge = build_relation_knowledge(
-            self.relations_view_cache.as_ref(),
-            &self.known_fk_pairs,
-        );
+        self.relations_view_cache = self.engine.table_relations_view(self.connection_id).ok();
+        self.relation_knowledge =
+            build_relation_knowledge(self.relations_view_cache.as_ref(), &self.known_fk_pairs);
         self.recompute_intelligence(false, cx);
         cx.notify();
     }
@@ -868,8 +1078,7 @@ impl SqlEditorView {
         }
         let full = st.value().to_string();
         let cursor = st.cursor();
-        statement_at_cursor(&full, cursor, db_type, self.delimiter.as_deref())
-            .unwrap_or(full)
+        statement_at_cursor(&full, cursor, db_type, self.delimiter.as_deref()).unwrap_or(full)
     }
 
     pub fn set_sql(&mut self, sql: impl Into<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -1041,12 +1250,21 @@ impl SqlEditorView {
             );
 
             // Unknown-table diagnostics strictly using complete objects for THIS tab's execution_schema
+            let needs_full_catalog = explorer_cat.is_some_and(|cat| cat.has_more)
+                && self
+                    .tab_schema_catalog
+                    .as_ref()
+                    .is_none_or(|cat| cat.has_more);
+
             if let Some(cat) = effective_cat
                 && !cat.loading
                 && (!cat.tables.is_empty() || !cat.views.is_empty())
             {
-                let names: Vec<String> =
-                    cat.all_items().into_iter().map(|i| i.name.clone()).collect();
+                let names: Vec<String> = cat
+                    .all_items()
+                    .into_iter()
+                    .map(|i| i.name.clone())
+                    .collect();
                 let known = KnownSchemaObjects {
                     has_more: cat.has_more,
                     loaded_keyword: cat.loaded_keyword.clone(),
@@ -1071,11 +1289,25 @@ impl SqlEditorView {
                         .as_deref()
                         .is_none_or(|k| !k.eq_ignore_ascii_case(exec_sc))
                 {
-                    let known_schemas = explorer_cat
-                        .map(|c| c.schemas.clone())
-                        .unwrap_or_default();
+                    let known_schemas = explorer_cat.map(|c| c.schemas.clone()).unwrap_or_default();
                     schema_to_fetch = Some((exec_sc.to_string(), known_schemas));
                 }
+            }
+
+            if let Some(exec_sc) = self
+                .execution_schema
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && needs_full_catalog
+                && !self.tab_schema_catalog_loading
+                && self
+                    .tab_schema_catalog_key
+                    .as_deref()
+                    .is_none_or(|k| !k.eq_ignore_ascii_case(exec_sc))
+            {
+                let known_schemas = explorer_cat.map(|c| c.schemas.clone()).unwrap_or_default();
+                schema_to_fetch = Some((exec_sc.to_string(), known_schemas));
             }
 
             let mut safe_cursor = cursor.min(sql.len());
@@ -1099,7 +1331,10 @@ impl SqlEditorView {
             should_auto_open = from_user_edit
                 && self.completion_dismissed_sql_len != Some(sql.len())
                 && !self.completions.is_empty()
-                && (!prefix.is_empty() || ends_with_dot || ends_with_on);
+                && (!prefix.is_empty()
+                    || ends_with_dot
+                    || ends_with_on
+                    || completion_context_trigger(prefix_src));
 
             // Queue metadata column/PK/FK fetch for referenced tables
             for tbl in &referenced {
@@ -1237,7 +1472,8 @@ impl SqlEditorView {
                                 .collect();
                             let tbl_name = detail.name.clone();
                             this.loaded_column_tables.insert(low.clone());
-                            this.known_primary_keys.insert(low.clone(), detail.primary_keys);
+                            this.known_primary_keys
+                                .insert(low.clone(), detail.primary_keys);
                             for fk in detail.foreign_keys {
                                 this.known_fk_pairs.push(TableRelationPair {
                                     left_table: tbl_name.clone(),
@@ -1375,7 +1611,12 @@ impl SqlEditorView {
     }
 
     /// Insert an identifier/snippet directly at the editor's current cursor offset.
-    pub fn append_text_at_cursor(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn append_text_at_cursor(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.editor_state.update(cx, |st, cx| {
             st.insert(text.to_string(), window, cx);
             st.focus(window, cx);
@@ -1527,7 +1768,11 @@ impl Render for SqlEditorView {
             );
         }
 
-        let mut crumb_right = div().flex().items_center().gap(px(SPACE_SM)).flex_shrink_0();
+        let mut crumb_right = div()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_SM))
+            .flex_shrink_0();
         if let Some(first) = self.diagnostics.first() {
             let line_num = byte_offset_to_lsp_position(&sql_snapshot, first.start).line + 1;
             let hover_bg = ThemeTokens::color_alpha(tokens.warning, 0.18);
@@ -1557,17 +1802,12 @@ impl Render for SqlEditorView {
                             .flex_shrink_0()
                             .text_color(ThemeTokens::color(tokens.warning)),
                     )
-                    .child(
-                        div()
-                            .max_w(px(320.0))
-                            .truncate()
-                            .child(format!(
-                                "未知对象: {} (L{} · 共 {} 处，点击定位)",
-                                first.name,
-                                line_num,
-                                self.diagnostics.len()
-                            )),
-                    ),
+                    .child(div().max_w(px(320.0)).truncate().child(format!(
+                        "未知对象: {} (L{} · 共 {} 处，点击定位)",
+                        first.name,
+                        line_num,
+                        self.diagnostics.len()
+                    ))),
             );
         }
         if let Some(ref delim) = self.delimiter {
@@ -1612,137 +1852,26 @@ impl Render for SqlEditorView {
             self.completion_scroll_handle.scroll_to_item(selected_ix);
         }
 
-        // Floating autocomplete popover with keyboard selection + auto-scroll + kind badges
-        let completion_popover = (self.show_completions && !self.completions.is_empty()).then(|| {
-            div()
-                .id("sql-completion-popover")
-                .absolute()
-                .left(px(56.0))
-                .top(px(BREADCRUMB_HEIGHT + SPACE_LG))
-                .w(px(420.0))
-                .max_h(px(280.0))
-                .rounded(ThemeTokens::radius_lg())
-                .bg(ThemeTokens::color(tokens.surface_raised))
-                .border_1()
-                .border_color(ThemeTokens::color(tokens.border))
-                .shadow(tokens.popover_shadow())
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .h(px(STATUS_BAR_HEIGHT))
-                        .flex_shrink_0()
-                        .px(px(SPACE_LG))
-                        .bg(ThemeTokens::color(tokens.surface_subtle))
-                        .border_b_1()
-                        .border_color(ThemeTokens::color(tokens.border_subtle))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_size(px(FONT_SM))
-                        .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child(format!("智能补全 ({} 项)", self.completions.len()))
-                        .child("↑↓ · Tab/↵ · Esc"),
-                )
-                .child(
-                    div()
-                        .id("sql-completion-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.completion_scroll_handle)
-                        .flex()
-                        .flex_col()
-                        .p(px(SPACE_XS))
-                        .gap(px(SPACE_2XS))
-                        .children(self.completions.iter().enumerate().map(|(ix, item)| {
-                                    let comp_item = item.clone();
-                                    let is_sel = ix == selected_ix;
-                                    let hover_bg = ThemeTokens::color(tokens.surface_hover);
-                                    let (kind_tag, kind_color) = match item.kind {
-                                        "TABLE" => ("TBL", tokens.success),
-                                        "OBJ" => ("OBJ", tokens.object_routine),
-                                        "SCHEMA" => ("SCH", tokens.object_view),
-                                        "COL" => ("COL", tokens.primary),
-                                        "JOIN" => ("JOIN", tokens.warning),
-                                        "FN" => ("FN", tokens.code_function),
-                                        _ => ("KW", tokens.text_muted),
-                                    };
-                                    let mut row = div()
-                                        .id(SharedString::from(format!("sql-comp-{ix}")))
-                                        .h(px(ROW_MENU))
-                                        .px(px(SPACE_MD))
-                                        .rounded(ThemeTokens::radius_md())
-                                        .bg(if is_sel {
-                                            ThemeTokens::color(tokens.surface_active)
-                                        } else {
-                                            ThemeTokens::transparent()
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(SPACE_MD))
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(hover_bg))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                this.accept_completion(&comp_item, window, cx);
-                                            }),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(SPACE_SM))
-                                                .min_w_0()
-                                                .flex_1()
-                                                .overflow_hidden()
-                                                .child(
-                                                    div()
-                                                        .w(px(40.0))
-                                                        .py(px(1.0))
-                                                        .rounded(ThemeTokens::radius_xs())
-                                                        .bg(ThemeTokens::color_alpha(
-                                                            kind_color, 0.14,
-                                                        ))
-                                                        .flex_shrink_0()
-                                                        .text_center()
-                                                        .text_size(px(FONT_XS))
-                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                        .text_color(ThemeTokens::color(kind_color))
-                                                        .child(kind_tag),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .truncate()
-                                                        .text_size(px(FONT_MD))
-                                                        .font_weight(if is_sel {
-                                                            gpui_kit::FontWeight::MEDIUM
-                                                        } else {
-                                                            gpui_kit::FontWeight::NORMAL
-                                                        })
-                                                        .text_color(ThemeTokens::color(tokens.text))
-                                                        .child(item.label.clone()),
-                                                ),
-                                        );
-                                    if let Some(ref detail) = item.detail {
-                                        row = row.child(
-                                            div()
-                                                .max_w(px(150.0))
-                                                .truncate()
-                                                .flex_shrink_0()
-                                                .text_size(px(FONT_SM))
-                                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                                .child(detail.clone()),
-                                        );
-                                    }
-                                    row
-                                })),
-                )
-        });
+        let completion_popover = if self.show_completions && !self.completions.is_empty() {
+            let editor = self.editor_state.downgrade();
+            let completions = self.completions.clone();
+            let scroll = self.completion_scroll_handle.clone();
+            let tokens_for_popup = tokens.clone();
+            let on_accept =
+                std::rc::Rc::new(cx.listener(|this, item: &CompletionItem, window, cx| {
+                    this.accept_completion(item, window, cx);
+                }));
+            Some(popup::completion_popover(
+                editor,
+                completions,
+                selected_ix,
+                scroll,
+                tokens_for_popup,
+                on_accept,
+            ))
+        } else {
+            None
+        };
 
         div()
             .id("sql-editor-view-root")
@@ -1760,40 +1889,51 @@ impl Render for SqlEditorView {
             .on_action(cx.listener(|this, _: &TriggerCompletion, _, cx| {
                 this.trigger_completion_popup(cx);
             }))
-            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if !this.show_completions || this.completions.is_empty() {
-                    return;
+            // EditorState binds arrows, Tab, Enter and Escape to actions before raw key events
+            // reach the view. Intercept those actions during capture so a completion popup can
+            // consume them without moving the SQL cursor, inserting a tab, or creating a newline.
+            .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                if this.completion_keyboard_active(window, cx) {
+                    cx.stop_propagation();
+                    this.selected_completion_idx =
+                        (this.selected_completion_idx + 1) % this.completions.len();
+                    cx.notify();
                 }
-                match ev.keystroke.key.as_str() {
-                    "escape" => {
-                        cx.stop_propagation();
-                        this.dismiss_completions(cx);
+            }))
+            .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                if this.completion_keyboard_active(window, cx) {
+                    cx.stop_propagation();
+                    this.selected_completion_idx = if this.selected_completion_idx == 0 {
+                        this.completions.len() - 1
+                    } else {
+                        this.selected_completion_idx - 1
+                    };
+                    cx.notify();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                if this.completion_keyboard_active(window, cx) {
+                    cx.stop_propagation();
+                    let idx = this.selected_completion_idx.min(this.completions.len() - 1);
+                    if let Some(item) = this.completions.get(idx).cloned() {
+                        this.accept_completion(&item, window, cx);
                     }
-                    "down" => {
-                        cx.stop_propagation();
-                        this.selected_completion_idx =
-                            (this.selected_completion_idx + 1) % this.completions.len();
-                        cx.notify();
+                }
+            }))
+            .capture_action(cx.listener(|this, action: &Enter, window, cx| {
+                if this.completion_keyboard_active(window, cx) && !action.secondary && !action.shift
+                {
+                    cx.stop_propagation();
+                    let idx = this.selected_completion_idx.min(this.completions.len() - 1);
+                    if let Some(item) = this.completions.get(idx).cloned() {
+                        this.accept_completion(&item, window, cx);
                     }
-                    "up" => {
-                        cx.stop_propagation();
-                        this.selected_completion_idx = if this.selected_completion_idx == 0 {
-                            this.completions.len() - 1
-                        } else {
-                            this.selected_completion_idx - 1
-                        };
-                        cx.notify();
-                    }
-                    "tab" | "enter" if !ev.keystroke.modifiers.platform && !ev.keystroke.modifiers.control => {
-                        let idx = this
-                            .selected_completion_idx
-                            .min(this.completions.len() - 1);
-                        if let Some(item) = this.completions.get(idx).cloned() {
-                            cx.stop_propagation();
-                            this.accept_completion(&item, window, cx);
-                        }
-                    }
-                    _ => {}
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                if this.completion_keyboard_active(window, cx) {
+                    cx.stop_propagation();
+                    this.dismiss_completions(cx);
                 }
             }))
             .on_mouse_up(
@@ -1807,24 +1947,18 @@ impl Render for SqlEditorView {
             }))
             .child(breadcrumb_bar)
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(
-                        Editor::new(&self.editor_state)
-                            .h_full()
-                            .bordered(false)
-                            .gutter_style(
-                                GutterStyle::default()
-                                    .with_line_number_color(ThemeTokens::color(
-                                        tokens.text_disabled,
-                                    ))
-                                    .with_active_line_number_color(ThemeTokens::color(
-                                        tokens.text_secondary,
-                                    )),
-                            ),
-                    ),
+                div().flex_1().min_h_0().w_full().child(
+                    Editor::new(&self.editor_state)
+                        .h_full()
+                        .bordered(false)
+                        .gutter_style(
+                            GutterStyle::default()
+                                .with_line_number_color(ThemeTokens::color(tokens.text_disabled))
+                                .with_active_line_number_color(ThemeTokens::color(
+                                    tokens.text_secondary,
+                                )),
+                        ),
+                ),
             )
             .children(completion_popover)
     }
@@ -1996,7 +2130,11 @@ mod tests {
             DbType::PostgreSql,
             "date_tr",
         );
-        assert!(pg_fns.iter().any(|c| c.kind == "FN" && c.label == "DATE_TRUNC()"));
+        assert!(
+            pg_fns
+                .iter()
+                .any(|c| c.kind == "FN" && c.label == "DATE_TRUNC()")
+        );
 
         let ora_fns = compute_sql_completions_rich(
             "SELECT nv",
@@ -2029,7 +2167,11 @@ mod tests {
             DbType::PostgreSql,
             "",
         );
-        assert!(dot_cols_exact.iter().any(|c| c.kind == "COL" && c.label == "pk_org"));
+        assert!(
+            dot_cols_exact
+                .iter()
+                .any(|c| c.kind == "COL" && c.label == "pk_org")
+        );
         let _ = dot_cols;
     }
 
