@@ -22,6 +22,7 @@ use zql_core::{
     StatusKind, WorkspaceStatus,
 };
 use zql_engine::TestConnectionRequest;
+use zql_engine::drivers::components::import_jdbc_jar;
 use zql_ops::{
     AppServices, ConfigArchiveConflictStrategy, ConfigArchiveExportOptions,
     ConfigArchiveImportOptions,
@@ -186,6 +187,7 @@ pub struct ConnectionsPanelView {
     archive_selected_ids: HashSet<i64>,
     archive_passphrase_input: Entity<InputState>,
     archive_path_input: Entity<InputState>,
+    driver_import_path_input: Entity<InputState>,
     archive_include_mcp: bool,
     archive_conflict_strategy: ConfigArchiveConflictStrategy,
 
@@ -291,6 +293,9 @@ impl ConnectionsPanelView {
                     .placeholder("归档文件路径 (.json)")
                     .default_value(default_archive_path.display().to_string())
             }),
+            driver_import_path_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("厂商 JDBC JAR 路径（可选导入）")
+            }),
             archive_include_mcp: false,
             archive_conflict_strategy: ConfigArchiveConflictStrategy::Skip,
             busy: false,
@@ -308,6 +313,47 @@ impl ConnectionsPanelView {
     fn refresh_driver_overview(&mut self, cx: &mut Context<Self>) {
         self.driver_overview = self.services.engine.driver_overview();
         cx.notify();
+    }
+
+    fn import_driver_jar(&mut self, cx: &mut Context<Self>) {
+        let raw = self.driver_import_path_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            self.status_msg = Some((false, "请填写 JDBC JAR 文件路径".into()));
+            return;
+        }
+        let path = PathBuf::from(&raw);
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            self.status_msg = Some((false, "JDBC JAR 文件路径无效".into()));
+            return;
+        };
+        let lower = name.to_ascii_lowercase();
+        let Some(db_type) = (if lower.contains("h2") {
+            Some(DbType::H2)
+        } else if lower.contains("ojdbc") || lower.contains("oracle") {
+            Some(DbType::Oracle)
+        } else if lower.contains("oceanbase") {
+            Some(DbType::OceanBaseOracle)
+        } else if lower.contains("dmjdbc") || lower.contains("dameng") {
+            Some(DbType::Dameng)
+        } else if lower.contains("mssql") || lower.contains("sqljdbc") || lower.contains("jtds") {
+            Some(DbType::SqlServer)
+        } else {
+            None
+        }) else {
+            self.status_msg = Some((
+                false,
+                "无法从文件名识别数据库类型，请使用 API 导入并指定 dbType".into(),
+            ));
+            return;
+        };
+        match import_jdbc_jar(&path, &self.services.store.home().drivers_dir(), db_type, None) {
+            Ok(state) => {
+                self.status_msg = Some((true, state.detail.unwrap_or_else(|| "JDBC 驱动已导入".into())));
+                self.driver_overview = self.services.engine.driver_overview();
+                cx.notify();
+            }
+            Err(err) => self.status_msg = Some((false, err.message)),
+        }
     }
 
     fn start_new_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1805,6 +1851,26 @@ impl ConnectionsPanelView {
                                                 this.status_msg =
                                                     Some((true, "已复制 JDBC 驱动目录路径".into()));
                                                 cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_SM))
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Input::new(&self.driver_import_path_input).small(),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new("drv-import-jdbc")
+                                            .secondary()
+                                            .small()
+                                            .label("导入 JAR")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.import_driver_jar(cx);
                                             })),
                                     ),
                             )
