@@ -78,7 +78,7 @@ pub fn spawn_from_env<V: 'static>(app_state: Entity<AppState>, cx: &mut Context<
                 _ => step_ms,
             };
             cx.background_executor().timer(Duration::from_millis(delay)).await;
-            let _ = app_state.update(cx, |s, cx| apply_step(s, &step, cx));
+            app_state.update(cx, |s, cx| apply_step(s, &step, cx));
         }
     })
     .detach();
