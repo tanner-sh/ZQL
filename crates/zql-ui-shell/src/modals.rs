@@ -2,7 +2,10 @@ use crate::{
     primitives::PanelEmpty,
     shortcuts::CloseModal,
     state::{AppState, ConfirmationPrompt, ConfirmationResult, PendingConfirmation, WorkbenchEvent},
-    theme::{FONT_LG, FONT_MD, FONT_SM, FONT_XS, MODAL_FORM_WIDTH, ThemeTokens},
+    theme::{
+        FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_MD, ICON_SM, MODAL_FORM_WIDTH, SPACE_2XS,
+        SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
+    },
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
@@ -15,7 +18,9 @@ use gpui_kit::{
         input::{Input, InputEvent, InputState},
         scroll::ScrollableElement as _,
     },
-    div, px,
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
 
 /// Modal overlay for Production exact-name confirmation, Unscoped UPDATE/DELETE confirmation,
@@ -181,7 +186,7 @@ impl Render for TypedConfirmationModal {
         let mut body = div()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(SPACE_LG))
             .child(
                 div()
                     .text_size(px(FONT_MD))
@@ -195,15 +200,16 @@ impl Render for TypedConfirmationModal {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(SPACE_XS))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(SPACE_MD))
                             .child(
                                 div()
-                                    .text_size(px(FONT_XS))
+                                    .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .child(format!("待确认高危语句 ({} 条)", statements.len())),
                             )
@@ -225,7 +231,7 @@ impl Render for TypedConfirmationModal {
                             .id("unscoped-sql-preview")
                             .max_h(px(220.0))
                             .min_h_0()
-                            .p(px(10.0))
+                            .p(px(SPACE_LG))
                             .rounded(ThemeTokens::radius_md())
                             .bg(ThemeTokens::color(tokens.surface_inset))
                             .border_1()
@@ -235,19 +241,21 @@ impl Render for TypedConfirmationModal {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(6.0))
+                                    .gap(px(SPACE_SM))
                                     .children(statements.into_iter().enumerate().map(|(i, s)| {
                                         div()
                                             .flex()
                                             .items_start()
-                                            .gap(px(8.0))
+                                            .gap(px(SPACE_MD))
                                             .child(
                                                 div()
                                                     .w(px(20.0))
                                                     .flex_shrink_0()
                                                     .text_right()
                                                     .text_size(px(FONT_XS))
-                                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                                    .text_color(ThemeTokens::color(
+                                                        tokens.text_disabled,
+                                                    ))
                                                     .child(format!("{}", i + 1)),
                                             )
                                             .child(
@@ -269,29 +277,35 @@ impl Render for TypedConfirmationModal {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(SPACE_SM))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_MD))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(SPACE_SM))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .overflow_hidden()
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child("请输入精确确认词："),
+                                            .child("请输入精确确认词"),
                                     )
                                     .child(
                                         div()
-                                            .px(px(6.0))
-                                            .py(px(2.0))
-                                            .rounded(ThemeTokens::radius_xs())
+                                            .min_w_0()
+                                            .truncate()
+                                            .px(px(SPACE_SM))
+                                            .py(px(SPACE_2XS))
+                                            .rounded(ThemeTokens::radius_sm())
                                             .bg(ThemeTokens::color_alpha(tokens.danger, 0.14))
                                             .border_1()
                                             .border_color(ThemeTokens::color_alpha(
@@ -306,18 +320,17 @@ impl Render for TypedConfirmationModal {
                             )
                             .child(
                                 div()
-                                    .px(px(5.0))
+                                    .flex_shrink_0()
+                                    .px(px(SPACE_SM))
                                     .py(px(1.0))
                                     .rounded(ThemeTokens::radius_xs())
-                                    .bg(ThemeTokens::color_alpha(
-                                        if can_submit {
-                                            tokens.success
-                                        } else {
-                                            tokens.text_muted
-                                        },
-                                        0.14,
-                                    ))
+                                    .bg(if can_submit {
+                                        ThemeTokens::color_alpha(tokens.success, 0.14)
+                                    } else {
+                                        ThemeTokens::color(tokens.surface_inset)
+                                    })
                                     .text_size(px(FONT_XS))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .text_color(ThemeTokens::color(if can_submit {
                                         tokens.success
                                     } else {
@@ -326,7 +339,7 @@ impl Render for TypedConfirmationModal {
                                     .child(if can_submit { "已匹配 ✓" } else { "待核对" }),
                             ),
                     )
-                    .child(Input::new(&self.confirm_input)),
+                    .child(Input::new(&self.confirm_input).small()),
             );
         }
 
@@ -342,7 +355,7 @@ impl Render for TypedConfirmationModal {
                     this.cancel(cx);
                 }
             }))
-            .bg(ThemeTokens::color_alpha(0x000000, 0.48))
+            .bg(tokens.overlay_scrim())
             .flex()
             .items_center()
             .justify_center()
@@ -358,7 +371,7 @@ impl Render for TypedConfirmationModal {
                     .bg(ThemeTokens::color(tokens.surface_raised))
                     .border_1()
                     .border_color(ThemeTokens::color_alpha(tokens.danger, 0.45))
-                    .shadow_lg()
+                    .shadow(tokens.popover_shadow())
                     .overflow_hidden()
                     .flex()
                     .flex_col()
@@ -367,69 +380,81 @@ impl Render for TypedConfirmationModal {
                         div()
                             .w_full()
                             .h(px(3.0))
+                            .flex_shrink_0()
                             .bg(ThemeTokens::color(tokens.danger)),
                     )
                     .child(
                         div()
-                            .p(px(18.0))
+                            .px(px(SPACE_XL))
+                            .py(px(SPACE_LG))
+                            .flex_shrink_0()
+                            .border_b_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
                             .flex()
-                            .flex_col()
-                            .gap(px(14.0))
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SPACE_MD))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .justify_between()
+                                    .gap(px(SPACE_MD))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .child(
+                                        Icon::new(IconName::TriangleAlert)
+                                            .size(px(ICON_MD))
+                                            .flex_shrink_0()
+                                            .text_color(ThemeTokens::color(tokens.danger)),
+                                    )
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .child(
-                                                Icon::new(IconName::TriangleAlert)
-                                                    .size(px(16.0))
-                                                    .text_color(ThemeTokens::color(tokens.danger)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(FONT_LG))
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .text_color(ThemeTokens::color(tokens.text))
-                                                    .child(title),
-                                            ),
-                                    )
-                                    .child(
-                                        Button::new("confirm-close-x")
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(ComponentIconName::Close)
-                                            .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_size(px(FONT_LG))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child(title),
                                     ),
                             )
-                            .child(body)
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_end()
-                                    .gap(px(8.0))
-                                    .child(
-                                        Button::new("confirm-cancel-btn")
-                                            .ghost()
-                                            .small()
-                                            .label("取消")
-                                            .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
-                                    )
-                                    .child(
-                                        Button::new("confirm-ok-btn")
-                                            .danger()
-                                            .small()
-                                            .label("确认执行")
-                                            .disabled(!can_submit)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.try_confirm(window, cx);
-                                            })),
-                                    ),
+                                Button::new("confirm-close-x")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(ComponentIconName::Close)
+                                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                            ),
+                    )
+                    .child(div().p(px(SPACE_XL)).child(body))
+                    .child(
+                        div()
+                            .px(px(SPACE_XL))
+                            .py(px(SPACE_LG))
+                            .flex_shrink_0()
+                            .border_t_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(SPACE_MD))
+                            .child(
+                                Button::new("confirm-cancel-btn")
+                                    .ghost()
+                                    .small()
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                            )
+                            .child(
+                                Button::new("confirm-ok-btn")
+                                    .danger()
+                                    .small()
+                                    .label("确认执行")
+                                    .disabled(!can_submit)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.try_confirm(window, cx);
+                                    })),
                             ),
                     ),
             )
@@ -497,6 +522,7 @@ impl Render for ErrorCenterModal {
             .collect::<Vec<_>>()
             .join("\n");
 
+        let total_logs = logs.len();
         let list_body = if logs.is_empty() {
             PanelEmpty::render(IconName::CircleCheck, "暂无错误记录", None, &tokens)
                 .into_any_element()
@@ -507,12 +533,10 @@ impl Render for ErrorCenterModal {
                 .min_h_0()
                 .overflow_y_scrollbar()
                 .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .p(px(2.0))
-                        .children(logs.into_iter().enumerate().map(|(ix, entry)| {
+                    div().flex().flex_col().children(logs.into_iter().enumerate().map(
+                        |(ix, entry)| {
+                            let is_last = ix + 1 == total_logs;
+                            let hover_bg = ThemeTokens::color(tokens.surface_hover);
                             let code_prefix = entry
                                 .code
                                 .as_deref()
@@ -523,30 +547,70 @@ impl Render for ErrorCenterModal {
                                 entry.timestamp, entry.source, code_prefix, entry.message
                             );
                             div()
-                                .p(px(10.0))
-                                .rounded(ThemeTokens::radius_md())
-                                .bg(ThemeTokens::color(tokens.surface_subtle))
-                                .border_1()
-                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .px(px(SPACE_XL))
+                                .py(px(SPACE_MD))
+                                .when(!is_last, |d| {
+                                    d.border_b_1()
+                                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                                })
+                                .hover(move |s| s.bg(hover_bg))
                                 .flex()
-                                .flex_col()
-                                .gap(px(4.0))
+                                .items_start()
+                                .gap(px(SPACE_MD))
+                                .child(
+                                    div().pt(px(SPACE_2XS)).flex_shrink_0().child(
+                                        Icon::new(IconName::CircleAlert)
+                                            .size(px(ICON_SM))
+                                            .text_color(ThemeTokens::color(tokens.danger)),
+                                    ),
+                                )
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
                                         .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(6.0))
-                                        .text_size(px(FONT_XS))
-                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .flex_col()
+                                        .gap(px(SPACE_XS))
                                         .child(
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(6.0))
-                                                .child(entry.source)
+                                                .gap(px(SPACE_SM))
+                                                .min_w_0()
+                                                .overflow_hidden()
                                                 .child(
                                                     div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(FONT_SM))
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .text_color(ThemeTokens::color(
+                                                            tokens.text_secondary,
+                                                        ))
+                                                        .child(entry.source),
+                                                )
+                                                .children(entry.code.map(|code| {
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(SPACE_XS))
+                                                        .py(px(1.0))
+                                                        .rounded(ThemeTokens::radius_xs())
+                                                        .bg(ThemeTokens::color_alpha(
+                                                            tokens.danger,
+                                                            0.10,
+                                                        ))
+                                                        .text_size(px(FONT_XS))
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .text_color(ThemeTokens::color(
+                                                            tokens.danger,
+                                                        ))
+                                                        .child(code)
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(px(FONT_XS))
                                                         .text_color(ThemeTokens::color(
                                                             tokens.text_muted,
                                                         ))
@@ -554,28 +618,30 @@ impl Render for ErrorCenterModal {
                                                 ),
                                         )
                                         .child(
-                                            Button::new(("err-copy-single", ix))
-                                                .ghost()
-                                                .xsmall()
-                                                .compact()
-                                                .icon(IconName::Copy)
-                                                .tooltip("复制此条错误")
-                                                .on_click(move |_, _, cx| {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(
-                                                            entry_copy.clone(),
-                                                        ),
-                                                    );
-                                                }),
+                                            div()
+                                                .min_w_0()
+                                                .text_size(px(FONT_MD))
+                                                .text_color(ThemeTokens::color(tokens.text))
+                                                .child(entry.message),
                                         ),
                                 )
                                 .child(
-                                    div()
-                                        .text_size(px(FONT_SM))
-                                        .text_color(ThemeTokens::color(tokens.danger))
-                                        .child(format!("{code_prefix}{}", entry.message)),
+                                    div().flex_shrink_0().child(
+                                        Button::new(("err-copy-single", ix))
+                                            .ghost()
+                                            .xsmall()
+                                            .compact()
+                                            .icon(IconName::Copy)
+                                            .tooltip("复制此条错误")
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    entry_copy.clone(),
+                                                ));
+                                            }),
+                                    ),
                                 )
-                        })),
+                        },
+                    )),
                 )
                 .into_any_element()
         };
@@ -592,7 +658,7 @@ impl Render for ErrorCenterModal {
                     this.close(cx);
                 }
             }))
-            .bg(ThemeTokens::color_alpha(0x000000, 0.45))
+            .bg(tokens.overlay_scrim())
             .flex()
             .items_center()
             .justify_center()
@@ -609,25 +675,31 @@ impl Render for ErrorCenterModal {
                     .bg(ThemeTokens::color(tokens.surface_raised))
                     .border_1()
                     .border_color(ThemeTokens::color(tokens.border))
-                    .shadow_lg()
-                    .p(px(18.0))
+                    .shadow(tokens.popover_shadow())
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .gap(px(12.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
+                            .px(px(SPACE_XL))
+                            .py(px(SPACE_LG))
+                            .flex_shrink_0()
+                            .border_b_1()
+                            .border_color(ThemeTokens::color(tokens.border))
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(SPACE_MD))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
                                     .child(
                                         Icon::new(IconName::CircleAlert)
-                                            .size(px(16.0))
+                                            .size(px(ICON_MD))
+                                            .flex_shrink_0()
                                             .text_color(ThemeTokens::color(tokens.danger)),
                                     )
                                     .child(
@@ -636,13 +708,25 @@ impl Render for ErrorCenterModal {
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(ThemeTokens::color(tokens.text))
                                             .child("错误中心"),
-                                    ),
+                                    )
+                                    .when(total_logs > 0, |d| {
+                                        d.child(
+                                            div()
+                                                .px(px(SPACE_SM))
+                                                .py(px(1.0))
+                                                .rounded(ThemeTokens::radius_xs())
+                                                .bg(ThemeTokens::color(tokens.surface_inset))
+                                                .text_size(px(FONT_XS))
+                                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                                .child(format!("{total_logs} 条")),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(SPACE_XS))
                                     .child(
                                         Button::new("err-copy-all")
                                             .ghost()

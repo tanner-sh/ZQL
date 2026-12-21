@@ -1,11 +1,14 @@
 use crate::{
-    primitives::{PanelEmpty, kbd_chip, matched_text},
+    primitives::{PanelEmpty, kbd_chip, matched_text, type_chip},
     shortcuts::CloseModal,
     state::{AppState, CatalogObjectItem, DocumentTab, DocumentTabId, WorkbenchEvent},
-    theme::{FONT_SM, FONT_XS, MODAL_FORM_WIDTH, ThemeTokens},
+    theme::{
+        FONT_MD, FONT_SM, FONT_XS, FOOTER_BAR_HEIGHT, ICON_MD, ICON_SM, ROW_LIST, ROW_MENU,
+        SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens,
+    },
 };
 use gpui_kit::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyDownEvent,
+    AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement, KeyDownEvent,
     MouseButton, ParentElement as _, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
@@ -23,6 +26,43 @@ use zql_core::command_palette::{
 };
 use zql_core::{ManagementSection, SchemaObjectKind};
 use zql_store::ObjectRef;
+
+const PALETTE_WIDTH: f32 = 560.0;
+const PALETTE_INPUT_HEIGHT: f32 = 40.0;
+const PALETTE_TOP_OFFSET: f32 = 64.0;
+const CMD_PALETTE_HEIGHT: f32 = 430.0;
+const OBJ_SEARCH_HEIGHT: f32 = 450.0;
+
+fn palette_footer_hint(key: &'static str, label: &'static str, tokens: &ThemeTokens) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(SPACE_XS))
+        .flex_shrink_0()
+        .child(kbd_chip(key, tokens))
+        .child(
+            div()
+                .text_size(px(FONT_XS))
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child(label),
+        )
+}
+
+fn object_kind_icon_and_color(
+    kind: Option<SchemaObjectKind>,
+    tokens: &ThemeTokens,
+) -> (IconName, u32) {
+    match kind {
+        None => (IconName::Table2, tokens.text_secondary),
+        Some(SchemaObjectKind::View) => (IconName::Eye, tokens.object_view),
+        Some(SchemaObjectKind::MaterializedView) => (IconName::Eye, tokens.object_matview),
+        Some(SchemaObjectKind::Function | SchemaObjectKind::Procedure) => {
+            (IconName::Code, tokens.object_routine)
+        }
+        Some(SchemaObjectKind::Trigger) => (IconName::Zap, tokens.object_trigger),
+        Some(SchemaObjectKind::Sequence) => (IconName::Hash, tokens.object_sequence),
+    }
+}
 
 /// Shortcut reference item rendered in the Command Palette's Shortcuts Guide view.
 #[derive(Clone, Copy, Debug)]
@@ -609,7 +649,7 @@ impl CommandPaletteModal {
 
     fn render_shortcuts_guide(&self, tokens: &ThemeTokens) -> gpui_kit::AnyElement {
         let categories = ["SQL 编辑器", "表数据编辑", "工作台导航"];
-        let mut body = div().flex().flex_col().gap(px(8.0)).p(px(12.0));
+        let mut body = div().flex().flex_col().gap(px(SPACE_LG)).p(px(SPACE_LG));
         for cat in categories {
             let entries: Vec<&ShortcutGuideEntry> = SHORTCUT_GUIDE_ENTRIES
                 .iter()
@@ -618,31 +658,39 @@ impl CommandPaletteModal {
             if entries.is_empty() {
                 continue;
             }
+            let total = entries.len();
             body = body.child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
                     .child(
                         div()
-                            .pb(px(3.0))
+                            .px(px(SPACE_SM))
+                            .pb(px(SPACE_XS))
                             .text_size(px(FONT_XS))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(ThemeTokens::color(tokens.text_muted))
                             .child(cat),
                     )
-                    .children(entries.into_iter().map(|entry| {
+                    .children(entries.into_iter().enumerate().map(|(ix, entry)| {
+                        let is_last = ix + 1 == total;
                         div()
-                            .h(px(28.0))
-                            .px(px(8.0))
-                            .rounded(ThemeTokens::radius_sm())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .h(px(ROW_LIST))
+                            .px(px(SPACE_SM))
+                            .when(!is_last, |d| {
+                                d.border_b_1()
+                                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                            })
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(SPACE_MD))
                             .child(
                                 div()
-                                    .text_size(px(FONT_SM))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_size(px(FONT_MD))
                                     .text_color(ThemeTokens::color(tokens.text))
                                     .child(entry.label),
                             )
@@ -709,14 +757,14 @@ impl Render for CommandPaletteModal {
                     .track_scroll(&self.scroll_handle)
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
-                    .py(px(4.0));
+                    .gap(px(SPACE_2XS))
+                    .py(px(SPACE_XS));
                 for grp in groups {
                     body = body.child(
                         div()
-                            .px(px(12.0))
-                            .pt(px(6.0))
-                            .pb(px(2.0))
+                            .px(px(SPACE_LG))
+                            .pt(px(SPACE_MD))
+                            .pb(px(SPACE_2XS))
                             .text_size(px(FONT_XS))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(ThemeTokens::color(tokens.text_muted))
@@ -738,21 +786,22 @@ impl Render for CommandPaletteModal {
 
                         let mut row = div()
                             .id(SharedString::from(format!("palette-cmd-{}", cmd.id)))
-                            .relative()
-                            .h(px(30.0))
-                            .px(px(12.0))
+                            .h(px(ROW_LIST))
+                            .mx(px(SPACE_SM))
+                            .px(px(SPACE_MD))
+                            .rounded(ThemeTokens::radius_md())
                             .bg(if is_sel && !disabled {
                                 ThemeTokens::color(tokens.surface_active)
                             } else {
-                                ThemeTokens::color_alpha(0x000000, 0.0)
+                                ThemeTokens::transparent()
                             })
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(SPACE_MD))
                             .when(!disabled, |d| {
                                 d.cursor_pointer()
-                                    .hover(move |s| s.bg(hover_bg))
+                                    .hover(move |s| if is_sel { s } else { s.bg(hover_bg) })
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
@@ -764,17 +813,18 @@ impl Render for CommandPaletteModal {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
                                     .min_w_0()
                                     .flex_1()
+                                    .overflow_hidden()
                                     .child(
                                         Icon::new(cmd_icon)
-                                            .size(px(13.0))
+                                            .size(px(ICON_SM))
                                             .flex_shrink_0()
                                             .text_color(ThemeTokens::color(if disabled {
-                                                tokens.text_muted
+                                                tokens.text_disabled
                                             } else if is_sel {
-                                                tokens.primary
+                                                tokens.text
                                             } else {
                                                 tokens.text_secondary
                                             })),
@@ -783,38 +833,26 @@ impl Render for CommandPaletteModal {
                                         &cmd.title,
                                         &query_str,
                                         if disabled {
-                                            tokens.text_muted
+                                            tokens.text_disabled
                                         } else {
                                             tokens.text
                                         },
                                         &tokens,
-                                        FONT_SM,
+                                        FONT_MD,
                                         is_sel && !disabled,
                                     ))
                                     .children(is_recent.then(|| {
                                         div()
-                                            .px(px(4.0))
+                                            .px(px(SPACE_XS))
                                             .py(px(1.0))
                                             .rounded(ThemeTokens::radius_xs())
-                                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                                            .bg(ThemeTokens::color(tokens.surface_inset))
                                             .text_size(px(FONT_XS))
                                             .text_color(ThemeTokens::color(tokens.text_muted))
                                             .flex_shrink_0()
                                             .child("最近")
                                     })),
                             );
-
-                        if is_sel && !disabled {
-                            row = row.child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .top(px(3.0))
-                                    .bottom(px(3.0))
-                                    .w(px(2.0))
-                                    .bg(ThemeTokens::color(tokens.primary)),
-                            );
-                        }
 
                         if let Some(reason) = cmd.disabled_reason {
                             row = row.child(
@@ -842,10 +880,10 @@ impl Render for CommandPaletteModal {
             .absolute()
             .inset_0()
             .on_action(cx.listener(|this, _: &CloseModal, _, cx| this.close(cx)))
-            .bg(ThemeTokens::color_alpha(0x000000, 0.36))
+            .bg(tokens.overlay_scrim())
             .flex()
             .justify_center()
-            .pt(px(64.0))
+            .pt(px(PALETTE_TOP_OFFSET))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.close(cx)),
@@ -872,37 +910,37 @@ impl Render for CommandPaletteModal {
             .child(
                 div()
                     .id("cmd-palette-card")
-                    .w(px(MODAL_FORM_WIDTH.min(580.0)))
-                    .h(px(430.0))
+                    .w(px(PALETTE_WIDTH))
+                    .h(px(CMD_PALETTE_HEIGHT))
                     .rounded(ThemeTokens::radius_lg())
                     .bg(ThemeTokens::color(tokens.surface_raised))
                     .border_1()
                     .border_color(ThemeTokens::color(tokens.border))
-                    .shadow_lg()
+                    .shadow(tokens.popover_shadow())
                     .overflow_hidden()
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .px(px(10.0))
-                            .py(px(8.0))
+                            .h(px(PALETTE_INPUT_HEIGHT))
+                            .flex_shrink_0()
+                            .px(px(SPACE_LG))
                             .border_b_1()
                             .border_color(ThemeTokens::color(tokens.border))
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(SPACE_MD))
                             .child(
-                                div().flex_1().child(
+                                Icon::new(IconName::Search)
+                                    .size(px(ICON_MD))
+                                    .flex_shrink_0()
+                                    .text_color(ThemeTokens::color(tokens.text_muted)),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().overflow_hidden().child(
                                     Input::new(&self.query_input)
-                                        .small()
-                                        .prefix(
-                                            Icon::new(IconName::Search)
-                                                .size(px(13.0))
-                                                .text_color(ThemeTokens::color(
-                                                    tokens.text_muted,
-                                                )),
-                                        )
+                                        .appearance(false)
                                         .cleanable(true),
                                 ),
                             )
@@ -923,24 +961,30 @@ impl Render for CommandPaletteModal {
                                         cx.notify();
                                     })),
                             )
-                            .child(kbd_chip("ESC", &tokens)),
+                            .child(kbd_chip("Esc", &tokens)),
                     )
                     .child(content_view)
                     .child(
                         div()
-                            .h(px(26.0))
+                            .h(px(FOOTER_BAR_HEIGHT))
                             .flex_shrink_0()
-                            .px(px(12.0))
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .px(px(SPACE_LG))
                             .border_t_1()
                             .border_color(ThemeTokens::color(tokens.border_subtle))
                             .flex()
                             .items_center()
                             .justify_between()
-                            .text_size(px(FONT_XS))
-                            .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child("↑↓ 选择 · ↵ 执行 · Esc 关闭")
-                            .child("⌘P 快速跳转数据库对象"),
+                            .gap(px(SPACE_MD))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_LG))
+                                    .child(palette_footer_hint("↑↓", "选择", &tokens))
+                                    .child(palette_footer_hint("↵", "执行", &tokens))
+                                    .child(palette_footer_hint("Esc", "关闭", &tokens)),
+                            )
+                            .child(palette_footer_hint("⌘P", "对象检索", &tokens)),
                     ),
             )
             .into_any_element()
@@ -1166,75 +1210,76 @@ impl Render for ObjectSearchModal {
                 .track_scroll(&self.scroll_handle)
                 .flex()
                 .flex_col()
-                .py(px(4.0))
+                .gap(px(SPACE_2XS))
+                .py(px(SPACE_XS))
                 .children(items.iter().enumerate().map(|(ix, item)| {
-                            let is_sel = ix == self.selected_idx;
-                            let it_open = item.clone();
-                            let it_struct = item.clone();
-                            let hover_bg = ThemeTokens::color(tokens.surface_hover);
+                    let is_sel = ix == self.selected_idx;
+                    let it_open = item.clone();
+                    let it_struct = item.clone();
+                    let hover_bg = ThemeTokens::color(tokens.surface_hover);
+                    let (obj_icon, obj_color) = object_kind_icon_and_color(item.kind, &tokens);
 
-                            let mut row = div()
-                                .id(("obj-search-row", ix))
-                                .relative()
-                                .h(px(30.0))
-                                .px(px(12.0))
-                                .bg(if is_sel {
-                                    ThemeTokens::color(tokens.surface_active)
-                                } else {
-                                    ThemeTokens::color_alpha(0x000000, 0.0)
-                                })
+                    div()
+                        .id(("obj-search-row", ix))
+                        .h(px(ROW_LIST))
+                        .mx(px(SPACE_SM))
+                        .px(px(SPACE_MD))
+                        .rounded(ThemeTokens::radius_md())
+                        .bg(if is_sel {
+                            ThemeTokens::color(tokens.surface_active)
+                        } else {
+                            ThemeTokens::transparent()
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(SPACE_MD))
+                        .cursor_pointer()
+                        .hover(move |s| if is_sel { s } else { s.bg(hover_bg) })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.open_item(&it_open, false, cx);
+                            }),
+                        )
+                        .child(
+                            div()
                                 .flex()
                                 .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hover_bg))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.open_item(&it_open, false, cx);
-                                    }),
-                                )
+                                .gap(px(SPACE_MD))
+                                .min_w_0()
+                                .flex_1()
+                                .overflow_hidden()
                                 .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .min_w_0()
-                                        .flex_1()
-                                        .child(
-                                            div()
-                                                .px(px(4.5))
-                                                .py(px(1.0))
-                                                .rounded(ThemeTokens::radius_xs())
-                                                .bg(ThemeTokens::color(tokens.surface_subtle))
-                                                .border_1()
-                                                .border_color(ThemeTokens::color(tokens.border))
-                                                .text_size(px(FONT_XS))
-                                                .text_color(ThemeTokens::color(
-                                                    tokens.text_secondary,
-                                                ))
-                                                .flex_shrink_0()
-                                                .child(item.object_type.clone()),
-                                        )
-                                        .child(matched_text(
-                                            &item.name,
-                                            &query_str,
-                                            tokens.text,
-                                            &tokens,
-                                            FONT_SM,
-                                            is_sel,
-                                        ))
-                                        .children(item.comment.clone().map(|c| {
-                                            div()
-                                                .text_size(px(FONT_XS))
-                                                .text_color(ThemeTokens::color(
-                                                    tokens.text_muted,
-                                                ))
-                                                .truncate()
-                                                .child(c)
-                                        })),
+                                    Icon::new(obj_icon)
+                                        .size(px(ICON_SM))
+                                        .flex_shrink_0()
+                                        .text_color(ThemeTokens::color(obj_color)),
                                 )
+                                .child(matched_text(
+                                    &item.name,
+                                    &query_str,
+                                    tokens.text,
+                                    &tokens,
+                                    FONT_MD,
+                                    is_sel,
+                                ))
+                                .children(item.comment.clone().map(|c| {
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(FONT_SM))
+                                        .text_color(ThemeTokens::color(tokens.text_muted))
+                                        .child(c)
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_SM))
+                                .flex_shrink_0()
+                                .child(type_chip(item.object_type.clone(), &tokens))
                                 .child(
                                     Button::new(("obj-search-struct", ix))
                                         .ghost()
@@ -1244,20 +1289,9 @@ impl Render for ObjectSearchModal {
                                             cx.stop_propagation();
                                             this.open_item(&it_struct, true, cx);
                                         })),
-                                );
-                            if is_sel {
-                                row = row.child(
-                                    div()
-                                        .absolute()
-                                        .left_0()
-                                        .top(px(3.0))
-                                        .bottom(px(3.0))
-                                        .w(px(2.0))
-                                        .bg(ThemeTokens::color(tokens.primary)),
-                                );
-                            }
-                            row
-                        }))
+                                ),
+                        )
+                }))
                 .into_any_element()
         };
 
@@ -1270,15 +1304,15 @@ impl Render for ObjectSearchModal {
             let hover_bg = ThemeTokens::color(tokens.surface_hover);
             div()
                 .id(SharedString::from(id))
-                .px(px(7.0))
-                .py(px(2.0))
-                .rounded(ThemeTokens::radius_xs())
+                .px(px(SPACE_MD))
+                .py(px(SPACE_2XS))
+                .rounded(ThemeTokens::radius_sm())
                 .bg(if active {
                     ThemeTokens::color(tokens.surface_active)
                 } else {
-                    ThemeTokens::color_alpha(0x000000, 0.0)
+                    ThemeTokens::transparent()
                 })
-                .text_size(px(FONT_XS))
+                .text_size(px(FONT_SM))
                 .font_weight(if active {
                     gpui_kit::FontWeight::MEDIUM
                 } else {
@@ -1303,19 +1337,20 @@ impl Render for ObjectSearchModal {
         };
 
         let filter_strip = div()
-            .px(px(10.0))
-            .py(px(5.0))
-            .bg(ThemeTokens::color(tokens.surface_subtle))
+            .h(px(ROW_MENU))
+            .flex_shrink_0()
+            .px(px(SPACE_LG))
             .border_b_1()
             .border_color(ThemeTokens::color(tokens.border_subtle))
             .flex()
             .items_center()
             .justify_between()
+            .gap(px(SPACE_MD))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(SPACE_XS))
                     .child(filter_pill(
                         "obj-filter-all",
                         "全部",
@@ -1353,6 +1388,7 @@ impl Render for ObjectSearchModal {
                 div()
                     .text_size(px(FONT_XS))
                     .text_color(ThemeTokens::color(tokens.text_muted))
+                    .flex_shrink_0()
                     .child(format!("{} 项", items.len())),
             );
 
@@ -1361,10 +1397,10 @@ impl Render for ObjectSearchModal {
             .absolute()
             .inset_0()
             .on_action(cx.listener(|this, _: &CloseModal, _, cx| this.close(cx)))
-            .bg(ThemeTokens::color_alpha(0x000000, 0.36))
+            .bg(tokens.overlay_scrim())
             .flex()
             .justify_center()
-            .pt(px(64.0))
+            .pt(px(PALETTE_TOP_OFFSET))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.close(cx)),
@@ -1398,59 +1434,65 @@ impl Render for ObjectSearchModal {
             .child(
                 div()
                     .id("obj-search-card")
-                    .w(px(MODAL_FORM_WIDTH.min(580.0)))
-                    .h(px(450.0))
+                    .w(px(PALETTE_WIDTH))
+                    .h(px(OBJ_SEARCH_HEIGHT))
                     .rounded(ThemeTokens::radius_lg())
                     .bg(ThemeTokens::color(tokens.surface_raised))
                     .border_1()
                     .border_color(ThemeTokens::color(tokens.border))
-                    .shadow_lg()
+                    .shadow(tokens.popover_shadow())
                     .overflow_hidden()
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .px(px(10.0))
-                            .py(px(8.0))
+                            .h(px(PALETTE_INPUT_HEIGHT))
+                            .flex_shrink_0()
+                            .px(px(SPACE_LG))
                             .border_b_1()
                             .border_color(ThemeTokens::color(tokens.border))
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(SPACE_MD))
                             .child(
-                                div().flex_1().child(
+                                Icon::new(IconName::Search)
+                                    .size(px(ICON_MD))
+                                    .flex_shrink_0()
+                                    .text_color(ThemeTokens::color(tokens.text_muted)),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().overflow_hidden().child(
                                     Input::new(&self.query_input)
-                                        .small()
-                                        .prefix(
-                                            Icon::new(IconName::Search)
-                                                .size(px(13.0))
-                                                .text_color(ThemeTokens::color(
-                                                    tokens.text_muted,
-                                                )),
-                                        )
+                                        .appearance(false)
                                         .cleanable(true),
                                 ),
                             )
-                            .child(kbd_chip("ESC", &tokens)),
+                            .child(kbd_chip("Esc", &tokens)),
                     )
                     .child(filter_strip)
                     .child(list_body)
                     .child(
                         div()
-                            .h(px(26.0))
+                            .h(px(FOOTER_BAR_HEIGHT))
                             .flex_shrink_0()
-                            .px(px(12.0))
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .px(px(SPACE_LG))
                             .border_t_1()
                             .border_color(ThemeTokens::color(tokens.border_subtle))
                             .flex()
                             .items_center()
                             .justify_between()
-                            .text_size(px(FONT_XS))
-                            .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child("↑↓ 选择 · ↵ 打开数据 · ⌘↵ 打开结构/源码")
-                            .child("Esc 关闭"),
+                            .gap(px(SPACE_MD))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_LG))
+                                    .child(palette_footer_hint("↑↓", "选择", &tokens))
+                                    .child(palette_footer_hint("↵", "打开", &tokens))
+                                    .child(palette_footer_hint("⌘↵", "结构/源码", &tokens)),
+                            )
+                            .child(palette_footer_hint("Esc", "关闭", &tokens)),
                     ),
             )
             .into_any_element()
