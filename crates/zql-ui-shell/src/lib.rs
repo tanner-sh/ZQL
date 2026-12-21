@@ -30,22 +30,24 @@ pub use palettes::{
 };
 pub use primitives::{
     ErrorBanner, PaneResizer, PanelEmpty, PanelLoading, SectionHeader, db_type_badge, env_badge,
-    hairline_v, kbd_chip, pill_badge, readonly_badge, status_dot,
+    hairline_v, inline_feedback_banner, kbd_chip, key_badge, matched_text, null_pill, pill_badge,
+    readonly_badge, status_dot, type_chip, workspace_footer_bar,
 };
 pub use shortcuts::register_keybindings;
 pub use state::{
-    ActiveOperations, AppState, BackgroundTaskSummary, CatalogObjectItem, ConfirmationPrompt,
-    ConfirmationResult, DocumentTab, DocumentTabId, ErrorLogEntry, HeaderDockAction,
-    HeaderDockState, LeftDockMode, PendingConfirmation, SchemaCatalog, WorkbenchEvent,
+    ActiveOperations, ActiveTxStatus, AppState, BackgroundTaskSummary, CatalogObjectItem,
+    ConfirmationPrompt, ConfirmationResult, DocumentTab, DocumentTabId, EditorCursorStatus,
+    ErrorLogEntry, ExplorerColumnItem, HeaderDockAction, HeaderDockState, LeftDockMode,
+    PendingConfirmation, SchemaCatalog, TableColumnCacheKey, TableColumnsEntry, WorkbenchEvent,
     management_tab_title,
 };
 pub use status_bar::{BackgroundTasksPopoverView, WorkspaceStatusBarView};
 pub use tab_strip::DocumentTabStripView;
 pub use theme::{
     ACTIVITY_RAIL_WIDTH, BREADCRUMB_HEIGHT, DRAWER_BROWSE_WIDTH, DRAWER_FORM_WIDTH,
-    DRAWER_WORKSPACE_WIDTH, FONT_LG, FONT_MD, FONT_SM, FONT_XL, FONT_XS, HEADER_HEIGHT,
-    MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, STATUS_BAR_HEIGHT, TAB_STRIP_HEIGHT, ThemeMode,
-    ThemeTokens, WIDE_DOCK_BREAKPOINT, sync_gpui_theme,
+    DRAWER_WORKSPACE_WIDTH, FONT_LG, FONT_MD, FONT_SM, FONT_XL, FONT_XS, FOOTER_BAR_HEIGHT,
+    HEADER_HEIGHT, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, STATUS_BAR_HEIGHT, TAB_STRIP_HEIGHT,
+    ThemeMode, ThemeTokens, WIDE_DOCK_BREAKPOINT, sync_gpui_theme,
 };
 
 #[cfg(test)]
@@ -566,5 +568,45 @@ mod tests {
         assert!(!ids.contains("mgmt.users"));
         assert!(!ids.contains("mgmt.access"));
         assert!(!SHORTCUT_GUIDE_ENTRIES.is_empty());
+    }
+
+    #[test]
+    fn winc_polish_tokens_and_table_column_cache_key_normalize_cleanly() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let t = ThemeTokens::for_mode(mode);
+            assert_ne!(t.surface_inset, t.surface);
+            assert_ne!(t.border_strong, t.border_subtle);
+            assert_ne!(t.row_insert_bg, t.row_delete_bg);
+            assert_ne!(t.diff_add_bg, t.diff_del_bg);
+        }
+        assert_eq!(FOOTER_BAR_HEIGHT, 28.0);
+
+        let k1 = TableColumnCacheKey::new(1, Some("Public".into()), "Users");
+        let k2 = TableColumnCacheKey::new(1, Some("public".into()), "users");
+        assert_eq!(k1, k2);
+    }
+
+    #[test]
+    fn pinned_tabs_persist_across_reload_and_clear_on_close() {
+        let dir = std::env::temp_dir().join(format!("zql-shell-pin-{}", uuid::Uuid::new_v4()));
+        let prefs_store = PreferencesStore::new(dir.join("preferences.json"));
+        let mut state = AppState::new(Some(prefs_store.clone()));
+        let t1 = DocumentTabId::Sql("sql-pin-1".into());
+        state.tabs.push(DocumentTab {
+            id: t1.clone(),
+            title: "核心报表".into(),
+            connection_id: 1,
+            execution_schema: Some("public".into()),
+            dirty: false,
+            initial_sql: Some("SELECT 1".into()),
+        });
+        state.pinned_tab_ids.insert(t1.clone());
+        state.persist_preferences();
+
+        let mut reloaded = AppState::new(Some(prefs_store));
+        assert!(reloaded.is_tab_pinned(&t1));
+        let _ = reloaded.apply_close_tab(&t1);
+        assert!(!reloaded.is_tab_pinned(&t1));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

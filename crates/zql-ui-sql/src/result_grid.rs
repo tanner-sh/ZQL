@@ -1,8 +1,8 @@
 use crate::{chart::ResultChartView, explain::ExplainInsightsView, workspace::ResultsPaneMode};
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, SharedString, Styled as _,
-    Subscription, Window,
+    IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement as _,
+    Render, SharedString, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
@@ -24,7 +24,8 @@ use zql_engine::{
 };
 use zql_ui_shell::{
     AppState, ConfirmationPrompt, ErrorBanner, FONT_LG, FONT_SM, FONT_XS, MODAL_WIDE_WIDTH,
-    PanelEmpty, PanelLoading, ThemeTokens, pill_badge, shortcuts::CloseModal,
+    PaneResizer, PanelEmpty, PanelLoading, ThemeTokens, null_pill, pill_badge,
+    shortcuts::CloseModal, type_chip, workspace_footer_bar,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -496,39 +497,58 @@ impl TableDelegate for SqlResultTableDelegate {
         let is_edited = self.pending_edits.contains_key(&(raw_row, data_col));
         let val = self.effective_cell(raw_row, data_col);
 
-        if val.is_null() {
-            div()
-                .w_full()
-                .flex()
-                .items_center()
+        let mut cell_wrap = div()
+            .relative()
+            .w_full()
+            .h_full()
+            .flex()
+            .items_center();
+
+        if is_edited {
+            cell_wrap = cell_wrap
+                .bg(ThemeTokens::color(self.tokens.row_update_bg))
+                .pl(px(5.0))
                 .child(
                     div()
-                        .italic()
-                        .text_size(px(FONT_XS))
-                        .text_color(ThemeTokens::color(if is_edited {
-                            self.tokens.warning
-                        } else {
-                            self.tokens.text_muted
-                        }))
-                        .child("NULL"),
-                )
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(2.0))
+                        .bg(ThemeTokens::color(self.tokens.warning)),
+                );
+        }
+
+        if val.is_null() {
+            cell_wrap
+                .child(null_pill(is_edited, &self.tokens))
                 .into_any_element()
         } else {
             let is_numeric = matches!(val, CellValue::Int(_) | CellValue::Float(_));
+            let is_bool = matches!(val, CellValue::Bool(_));
             let text = val.as_display_string();
+            let text_color = if is_edited {
+                self.tokens.warning
+            } else if let CellValue::Bool(b) = val {
+                if b {
+                    self.tokens.success
+                } else {
+                    self.tokens.text_secondary
+                }
+            } else {
+                self.tokens.text
+            };
             let mut el = div()
                 .w_full()
                 .truncate()
                 .text_size(px(FONT_SM))
-                .text_color(ThemeTokens::color(if is_edited {
-                    self.tokens.warning
-                } else {
-                    self.tokens.text
-                }));
+                .text_color(ThemeTokens::color(text_color));
             if is_numeric {
                 el = el.text_right();
+            } else if is_bool {
+                el = el.font_weight(gpui_kit::FontWeight::MEDIUM);
             }
-            el.child(text).into_any_element()
+            cell_wrap.child(el.child(text)).into_any_element()
         }
     }
 
@@ -725,6 +745,10 @@ pub struct ResultGridView {
     draft_filter_col: usize,
     draft_filter_op: FilterOperator,
     draft_filter_val_input: Entity<InputState>,
+    // Collapsible right-side cell/row vertical inspector (Winc Side Inspector style)
+    inspector_open: bool,
+    inspector_width: f32,
+    resizing_inspector: bool,
     // Long-text / JSON cell viewer modal state
     cell_viewer: Option<ResultCellViewerState>,
     cell_viewer_focus: FocusHandle,
@@ -897,6 +921,9 @@ impl ResultGridView {
             draft_filter_col: 0,
             draft_filter_op: FilterOperator::Contains,
             draft_filter_val_input,
+            inspector_open: false,
+            inspector_width: 300.0,
+            resizing_inspector: false,
             cell_viewer: None,
             cell_viewer_focus: cx.focus_handle(),
             conflict_focus: cx.focus_handle(),
@@ -1877,18 +1904,36 @@ impl Render for ResultGridView {
             }
 
             let on_export = self.on_export.clone();
-            right_tools = right_tools.child(
-                Button::new("res-export-btn")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Download)
-                    .label("导出")
-                    .on_click(move |_, window, cx| {
-                        if let Some(ref cb) = on_export {
-                            cb(window, cx);
-                        }
-                    }),
-            );
+            right_tools = right_tools
+                .child(
+                    Button::new("res-toggle-inspector")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::PanelRight)
+                        .label("检视")
+                        .tooltip("切换右侧行/单元格垂直检视面板")
+                        .bg(if self.inspector_open {
+                            ThemeTokens::color(tokens.primary_soft)
+                        } else {
+                            ThemeTokens::color_alpha(0x000000, 0.0)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.inspector_open = !this.inspector_open;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("res-export-btn")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Download)
+                        .label("导出")
+                        .on_click(move |_, window, cx| {
+                            if let Some(ref cb) = on_export {
+                                cb(window, cx);
+                            }
+                        }),
+                );
         }
 
         right_tools = right_tools.child(pane_mode_controls);
@@ -1932,6 +1977,52 @@ impl Render for ResultGridView {
                     tokens.surface_raised,
                 ));
             }
+            // Live selected cell / column quick numeric stats in footer
+            if let Some((raw_row, data_col)) = selected_any_cell
+                && let Some(col_info) = res.columns.get(data_col)
+            {
+                let mut num_count = 0usize;
+                let mut num_sum = 0.0f64;
+                for row in &res.rows {
+                    if let Some(cell) = row.get(data_col) {
+                        match cell {
+                            CellValue::Int(n) => {
+                                num_count += 1;
+                                num_sum += *n as f64;
+                            }
+                            CellValue::Float(f) if f.is_finite() => {
+                                num_count += 1;
+                                num_sum += *f;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let stat_text = if num_count > 0 {
+                    let avg = num_sum / (num_count as f64);
+                    format!(
+                        "R{} · {} · 合计 {:.2} / 均值 {:.2}",
+                        raw_row + 1,
+                        col_info.label,
+                        num_sum,
+                        avg
+                    )
+                } else {
+                    format!("R{} · {}", raw_row + 1, col_info.label)
+                };
+                left_meta = left_meta.child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(ThemeTokens::radius_xs())
+                        .bg(ThemeTokens::color(tokens.surface))
+                        .border_1()
+                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                        .truncate()
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .child(stat_text),
+                );
+            }
 
             let right_pager = div()
                 .flex()
@@ -1973,22 +2064,11 @@ impl Render for ResultGridView {
                         })),
                 );
 
-            Some(
-                div()
-                    .w_full()
-                    .h(px(26.0))
-                    .flex_shrink_0()
-                    .px(px(10.0))
-                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                    .border_t_1()
-                    .border_color(ThemeTokens::color(tokens.border))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(left_meta)
-                    .child(right_pager),
-            )
+            Some(workspace_footer_bar(
+                left_meta.into_any_element(),
+                right_pager.into_any_element(),
+                &tokens,
+            ))
         });
 
         // Inline cell editor strip when user double-clicks or clicks "编辑单元格"
@@ -2165,15 +2245,352 @@ impl Render for ResultGridView {
                             )
                             .into_any_element()
                         } else {
-                            div()
-                                .size_full()
+                            let grid_pane = div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .overflow_hidden()
                                 .child(
                                     DataTable::new(&self.table_state)
                                         .stripe(true)
                                         .bordered(true)
                                         .scrollbar_visible(true, true),
-                                )
-                                .into_any_element()
+                                );
+
+                            if self.inspector_open {
+                                let inspect_target = selected_any_cell.or_else(|| {
+                                    (!res.rows.is_empty() && !res.columns.is_empty())
+                                        .then_some((0, 0))
+                                });
+                                let inspector_body = if let Some((raw_row, data_col)) = inspect_target
+                                {
+                                    let del = self.table_state.read(cx).delegate();
+                                    let sel_col = res.columns.get(data_col);
+                                    let sel_val = del.effective_cell(raw_row, data_col);
+                                    let raw_str = if sel_val.is_null() {
+                                        "NULL".to_string()
+                                    } else {
+                                        sel_val.as_display_string()
+                                    };
+                                    let formatted_preview = serde_json::from_str::<serde_json::Value>(
+                                        raw_str.trim(),
+                                    )
+                                    .ok()
+                                    .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                                    .unwrap_or_else(|| raw_str.clone());
+                                    let is_json = formatted_preview != raw_str;
+                                    let copy_val = formatted_preview.clone();
+
+                                    let mut kv_rows = div().flex().flex_col();
+                                    for (c_ix, col) in res.columns.iter().enumerate() {
+                                        let cv = del.effective_cell(raw_row, c_ix);
+                                        let is_cur_col = c_ix == data_col;
+                                        let cv_copy = if cv.is_null() {
+                                            "NULL".to_string()
+                                        } else {
+                                            cv.as_display_string()
+                                        };
+                                        let hover_bg = ThemeTokens::color(tokens.surface_hover);
+                                        kv_rows = kv_rows.child(
+                                            div()
+                                                .id(("res-insp-kv", c_ix))
+                                                .px(px(10.0))
+                                                .py(px(5.0))
+                                                .bg(if is_cur_col {
+                                                    ThemeTokens::color(tokens.surface_active)
+                                                } else {
+                                                    ThemeTokens::color_alpha(0x000000, 0.0)
+                                                })
+                                                .border_b_1()
+                                                .border_color(ThemeTokens::color(
+                                                    tokens.border_subtle,
+                                                ))
+                                                .hover(move |s| s.bg(hover_bg))
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    move |_, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                cv_copy.clone(),
+                                                            ),
+                                                        );
+                                                    },
+                                                )
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .truncate()
+                                                                .text_size(px(FONT_XS))
+                                                                .font_weight(
+                                                                    gpui_kit::FontWeight::MEDIUM,
+                                                                )
+                                                                .text_color(ThemeTokens::color(
+                                                                    if is_cur_col {
+                                                                        tokens.primary
+                                                                    } else {
+                                                                        tokens.text_secondary
+                                                                    },
+                                                                ))
+                                                                .child(col.label.clone()),
+                                                        )
+                                                        .children(col.type_name.clone().map(|t| {
+                                                            type_chip(t, &tokens)
+                                                        })),
+                                                )
+                                                .child(if cv.is_null() {
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .child(null_pill(false, &tokens))
+                                                } else {
+                                                    div()
+                                                        .text_size(px(FONT_SM))
+                                                        .text_color(ThemeTokens::color(tokens.text))
+                                                        .truncate()
+                                                        .child(cv.as_display_string())
+                                                }),
+                                        );
+                                    }
+
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .p(px(10.0))
+                                                .border_b_1()
+                                                .border_color(ThemeTokens::color(tokens.border))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(5.0))
+                                                                .min_w_0()
+                                                                .child(
+                                                                    div()
+                                                                        .truncate()
+                                                                        .text_size(px(FONT_SM))
+                                                                        .font_weight(
+                                                                            gpui_kit::FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(
+                                                                            ThemeTokens::color(
+                                                                                tokens.text,
+                                                                            ),
+                                                                        )
+                                                                        .child(
+                                                                            sel_col
+                                                                                .map(|c| {
+                                                                                    c.label.clone()
+                                                                                })
+                                                                                .unwrap_or_default(
+                                                                                ),
+                                                                        ),
+                                                                )
+                                                                .children(is_json.then(|| {
+                                                                    pill_badge(
+                                                                        "JSON",
+                                                                        tokens.primary,
+                                                                        tokens.primary_soft,
+                                                                    )
+                                                                })),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(2.0))
+                                                                .flex_shrink_0()
+                                                                .child(
+                                                                    Button::new("res-insp-copy")
+                                                                        .ghost()
+                                                                        .xsmall()
+                                                                        .compact()
+                                                                        .icon(IconName::Copy)
+                                                                        .tooltip("复制当前单元格")
+                                                                        .on_click(move |_, _, cx| {
+                                                                            cx.write_to_clipboard(
+                                                                                ClipboardItem::new_string(
+                                                                                    copy_val.clone(),
+                                                                                ),
+                                                                            );
+                                                                        }),
+                                                                )
+                                                                .child(
+                                                                    Button::new("res-insp-expand")
+                                                                        .ghost()
+                                                                        .xsmall()
+                                                                        .compact()
+                                                                        .icon(IconName::Maximize2)
+                                                                        .tooltip("弹窗完整查看")
+                                                                        .on_click(cx.listener(
+                                                                            move |this,
+                                                                                  _,
+                                                                                  window,
+                                                                                  cx| {
+                                                                                this.open_cell_viewer(
+                                                                                    raw_row,
+                                                                                    data_col,
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        )),
+                                                                ),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("res-insp-preview-box")
+                                                        .max_h(px(120.0))
+                                                        .p(px(8.0))
+                                                        .rounded(ThemeTokens::radius_sm())
+                                                        .bg(ThemeTokens::color(
+                                                            tokens.surface_inset,
+                                                        ))
+                                                        .border_1()
+                                                        .border_color(ThemeTokens::color(
+                                                            tokens.border_subtle,
+                                                        ))
+                                                        .overflow_y_scrollbar()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(FONT_XS))
+                                                                .text_color(ThemeTokens::color(
+                                                                    if sel_val.is_null() {
+                                                                        tokens.text_muted
+                                                                    } else {
+                                                                        tokens.text
+                                                                    },
+                                                                ))
+                                                                .child(formatted_preview),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .h(px(24.0))
+                                                .flex_shrink_0()
+                                                .px(px(10.0))
+                                                .bg(ThemeTokens::color(tokens.surface_subtle))
+                                                .border_b_1()
+                                                .border_color(ThemeTokens::color(
+                                                    tokens.border_subtle,
+                                                ))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .text_size(px(FONT_XS))
+                                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                                .child(format!(
+                                                    "第 {} 行 · {} 列",
+                                                    raw_row + 1,
+                                                    res.columns.len()
+                                                ))
+                                                .child("点击字段复制"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("res-insp-kv-scroll")
+                                                .flex_1()
+                                                .min_h_0()
+                                                .overflow_y_scrollbar()
+                                                .child(kv_rows),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    PanelEmpty::render(
+                                        IconName::Braces,
+                                        "点击任意单元格查看详情",
+                                        None,
+                                        &tokens,
+                                    )
+                                    .into_any_element()
+                                };
+
+                                let inspector_pane = div()
+                                    .w(px(self.inspector_width))
+                                    .h_full()
+                                    .flex_shrink_0()
+                                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h(px(26.0))
+                                            .flex_shrink_0()
+                                            .px(px(10.0))
+                                            .border_b_1()
+                                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_XS))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(ThemeTokens::color(
+                                                        tokens.text_secondary,
+                                                    ))
+                                                    .child("行与单元格检视器"),
+                                            )
+                                            .child(
+                                                Button::new("res-insp-close")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .compact()
+                                                    .icon(ComponentIconName::Close)
+                                                    .tooltip("关闭检视器")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.inspector_open = false;
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                    .child(inspector_body);
+
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .flex_row()
+                                    .overflow_hidden()
+                                    .child(grid_pane)
+                                    .child(PaneResizer::vertical_state(
+                                        "res-inspector-resizer",
+                                        &tokens,
+                                        self.resizing_inspector,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.resizing_inspector = true;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(inspector_pane)
+                                    .into_any_element()
+                            } else {
+                                grid_pane.into_any_element()
+                            }
                         }
                     } else {
                         PanelEmpty::render(
@@ -2814,7 +3231,9 @@ impl Render for ResultGridView {
                 )
         });
 
+        let viewport_w: f32 = window.viewport_size().width.into();
         div()
+            .id("res-grid-root")
             .relative()
             .size_full()
             .min_w_0()
@@ -2823,6 +3242,23 @@ impl Render for ResultGridView {
             .bg(ThemeTokens::color(tokens.surface))
             .flex()
             .flex_col()
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                if this.resizing_inspector {
+                    let x: f32 = ev.position.x.into();
+                    let next_w = (viewport_w - x).clamp(220.0, 520.0);
+                    this.inspector_width = next_w;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.resizing_inspector {
+                        this.resizing_inspector = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .child(tab_row)
             .children(col_filter_strip)
             .children(edit_strip)

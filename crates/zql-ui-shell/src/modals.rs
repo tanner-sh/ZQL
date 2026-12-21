@@ -188,28 +188,76 @@ impl Render for TypedConfirmationModal {
             );
 
         if !statements.is_empty() {
+            let full_sql_copy = statements.join(";\n");
             body = body.child(
                 div()
-                    .id("unscoped-sql-preview")
-                    .max_h(px(220.0))
-                    .min_h_0()
-                    .p(px(10.0))
-                    .rounded(ThemeTokens::radius_md())
-                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                    .border_1()
-                    .border_color(ThemeTokens::color_alpha(tokens.danger, 0.35))
-                    .overflow_y_scrollbar()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .children(statements.into_iter().map(|s| {
+                            .items_center()
+                            .justify_between()
+                            .child(
                                 div()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.danger))
-                                    .child(s)
-                            })),
+                                    .text_size(px(FONT_XS))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(format!("待确认高危语句 ({} 条)", statements.len())),
+                            )
+                            .child(
+                                Button::new("confirm-copy-sql")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Copy)
+                                    .label("复制 SQL")
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            full_sql_copy.clone(),
+                                        ));
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("unscoped-sql-preview")
+                            .max_h(px(220.0))
+                            .min_h_0()
+                            .p(px(10.0))
+                            .rounded(ThemeTokens::radius_md())
+                            .bg(ThemeTokens::color(tokens.surface_inset))
+                            .border_1()
+                            .border_color(ThemeTokens::color_alpha(tokens.danger, 0.35))
+                            .overflow_y_scrollbar()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .children(statements.into_iter().enumerate().map(|(i, s)| {
+                                        div()
+                                            .flex()
+                                            .items_start()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .w(px(20.0))
+                                                    .flex_shrink_0()
+                                                    .text_right()
+                                                    .text_size(px(FONT_XS))
+                                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                                    .child(format!("{}", i + 1)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_size(px(FONT_SM))
+                                                    .text_color(ThemeTokens::color(tokens.danger))
+                                                    .child(s),
+                                            )
+                                    })),
+                            ),
                     ),
             );
         }
@@ -224,25 +272,56 @@ impl Render for TypedConfirmationModal {
                         div()
                             .flex()
                             .items_center()
+                            .justify_between()
                             .gap(px(6.0))
                             .child(
                                 div()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("请输入精确确认词："),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child("请输入精确确认词："),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(ThemeTokens::radius_xs())
+                                            .bg(ThemeTokens::color_alpha(tokens.danger, 0.14))
+                                            .border_1()
+                                            .border_color(ThemeTokens::color_alpha(
+                                                tokens.danger,
+                                                0.40,
+                                            ))
+                                            .text_size(px(FONT_SM))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(ThemeTokens::color(tokens.danger))
+                                            .child(expected.clone()),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
+                                    .px(px(5.0))
+                                    .py(px(1.0))
                                     .rounded(ThemeTokens::radius_xs())
-                                    .bg(ThemeTokens::color_alpha(tokens.danger, 0.14))
-                                    .border_1()
-                                    .border_color(ThemeTokens::color_alpha(tokens.danger, 0.40))
-                                    .text_size(px(FONT_SM))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(ThemeTokens::color(tokens.danger))
-                                    .child(expected.clone()),
+                                    .bg(ThemeTokens::color_alpha(
+                                        if can_submit {
+                                            tokens.success
+                                        } else {
+                                            tokens.text_muted
+                                        },
+                                        0.14,
+                                    ))
+                                    .text_size(px(FONT_XS))
+                                    .text_color(ThemeTokens::color(if can_submit {
+                                        tokens.success
+                                    } else {
+                                        tokens.text_muted
+                                    }))
+                                    .child(if can_submit { "已匹配 ✓" } else { "待核对" }),
                             ),
                     )
                     .child(Input::new(&self.confirm_input)),
@@ -430,12 +509,16 @@ impl Render for ErrorCenterModal {
                         .flex_col()
                         .gap(px(8.0))
                         .p(px(2.0))
-                        .children(logs.into_iter().map(|entry| {
+                        .children(logs.into_iter().enumerate().map(|(ix, entry)| {
                             let code_prefix = entry
                                 .code
                                 .as_deref()
                                 .map(|c| format!("[{c}] "))
                                 .unwrap_or_default();
+                            let entry_copy = format!(
+                                "{} [{}] {}{}",
+                                entry.timestamp, entry.source, code_prefix, entry.message
+                            );
                             div()
                                 .p(px(10.0))
                                 .rounded(ThemeTokens::radius_md())
@@ -450,10 +533,38 @@ impl Render for ErrorCenterModal {
                                         .flex()
                                         .items_center()
                                         .justify_between()
+                                        .gap(px(6.0))
                                         .text_size(px(FONT_XS))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child(entry.source)
-                                        .child(entry.timestamp),
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(entry.source)
+                                                .child(
+                                                    div()
+                                                        .text_color(ThemeTokens::color(
+                                                            tokens.text_muted,
+                                                        ))
+                                                        .child(entry.timestamp),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new(("err-copy-single", ix))
+                                                .ghost()
+                                                .xsmall()
+                                                .compact()
+                                                .icon(IconName::Copy)
+                                                .tooltip("复制此条错误")
+                                                .on_click(move |_, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            entry_copy.clone(),
+                                                        ),
+                                                    );
+                                                }),
+                                        ),
                                 )
                                 .child(
                                     div()

@@ -15,16 +15,17 @@ use gpui_kit::{
     },
     div, px,
 };
-use zql_core::{ManagementSection, SchemaObjectKind, StatusKind, WorkspaceStatus};
+use zql_core::{Environment, ManagementSection, SchemaObjectKind, StatusKind, WorkspaceStatus};
 use zql_ops::{ActiveOperationItem, AppServices, BackendEvent, OperationKind};
 use zql_ui_mgmt::ManagementDrawerView;
 use zql_ui_shell::{
     ACTIVITY_RAIL_WIDTH, ActiveOperations, ActivityRailView, AppHeaderView, AppState,
     BackgroundTaskSummary, BackgroundTasksPopoverView, CatalogObjectItem, CommandPaletteModal,
     ConfirmationPrompt, DocumentTab, DocumentTabId, DocumentTabStripView, ErrorCenterModal,
-    FONT_MD, FONT_SM, FONT_XL, FONT_XS, HeaderDockState, ObjectSearchModal, PaneResizer,
-    ResourceExplorerView, SchemaCatalog, ThemeTokens, TypedConfirmationModal, WorkbenchEvent,
-    WorkspaceStatusBarView, kbd_chip, zql_brand_glyph,
+    ExplorerColumnItem, FONT_MD, FONT_SM, FONT_XL, FONT_XS, HeaderDockState, ObjectSearchModal,
+    PaneResizer, ResourceExplorerView, SchemaCatalog, ThemeTokens, TypedConfirmationModal,
+    WorkbenchEvent, WorkspaceStatusBarView, db_type_badge, env_badge, kbd_chip, readonly_badge,
+    status_dot, zql_brand_glyph,
     shortcuts::{
         ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
         ActivateTab7, ActivateTab8, ActivateTab9, CloseActiveTab, CloseModal, ExecuteScript,
@@ -714,6 +715,8 @@ impl WorkbenchRootView {
         schema: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.app_state
+            .update(cx, |s, _| s.invalidate_explorer_columns_for_connection(connection_id));
         let services = self.services.clone();
         let rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
@@ -728,6 +731,71 @@ impl WorkbenchRootView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.refresh_catalog(connection_id, schema, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn load_explorer_table_columns(
+        &mut self,
+        connection_id: i64,
+        schema: Option<String>,
+        table: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.app_state.update(cx, |s, cx| {
+            s.set_explorer_table_columns_loading(connection_id, schema.clone(), &table, cx);
+        });
+        let services = self.services.clone();
+        let app_state = self.app_state.clone();
+        let rt = self.tokio_rt.clone();
+        cx.spawn(async move |_, cx| {
+            let sc_req = schema.clone();
+            let tbl_req = table.clone();
+            let res = rt
+                .spawn(async move {
+                    services
+                        .engine
+                        .metadata
+                        .object_detail(connection_id, sc_req.as_deref(), &tbl_req)
+                        .await
+                })
+                .await;
+            app_state.update(cx, |s, cx| match res {
+                Ok(Ok(detail)) => {
+                    let fk_cols: std::collections::HashSet<String> = detail
+                        .foreign_keys
+                        .iter()
+                        .map(|fk| fk.column.to_ascii_lowercase())
+                        .collect();
+                    let cols: Vec<ExplorerColumnItem> = detail
+                        .columns
+                        .into_iter()
+                        .map(|c| {
+                            let is_fk = fk_cols.contains(&c.name.to_ascii_lowercase());
+                            ExplorerColumnItem {
+                                name: c.name,
+                                type_name: c.type_name,
+                                primary_key: c.primary_key,
+                                nullable: c.nullable,
+                                foreign_key: is_fk,
+                            }
+                        })
+                        .collect();
+                    s.set_explorer_table_columns(connection_id, schema, &table, cols, cx);
+                }
+                Ok(Err(e)) => {
+                    s.set_explorer_table_columns_error(connection_id, schema, &table, e.message, cx);
+                }
+                Err(e) => {
+                    s.set_explorer_table_columns_error(
+                        connection_id,
+                        schema,
+                        &table,
+                        format!("加载字段失败: {e}"),
+                        cx,
+                    );
+                }
             });
         })
         .detach();
@@ -924,6 +992,91 @@ impl WorkbenchRootView {
                     let _ = services.ops.coordinator.cancel(&tid).await;
                 });
             }
+            WorkbenchEvent::LoadExplorerTableColumns {
+                connection_id,
+                schema,
+                table,
+            } => {
+                self.load_explorer_table_columns(*connection_id, schema.clone(), table.clone(), cx);
+            }
+            WorkbenchEvent::DuplicateSqlTab(src_id) => {
+                let src = self
+                    .app_state
+                    .read(cx)
+                    .tabs
+                    .iter()
+                    .find(|t| &t.id == src_id)
+                    .cloned();
+                if let Some(tab) = src {
+                    let sql_text = match self.tab_views.get(src_id) {
+                        Some(TabView::Sql(sv)) => Some(sv.read(cx).current_sql(cx)),
+                        _ => tab.initial_sql.clone(),
+                    };
+                    let title = format!("{} (副本)", tab.title);
+                    self.app_state.update(cx, |s, cx| {
+                        s.open_new_sql_tab(
+                            tab.connection_id,
+                            tab.execution_schema.clone(),
+                            Some(title),
+                            sql_text,
+                            cx,
+                        );
+                    });
+                }
+            }
+            WorkbenchEvent::RequestCloseOtherTabs(keep_id) => {
+                let to_close: Vec<DocumentTabId> = {
+                    let s = self.app_state.read(cx);
+                    s.tabs
+                        .iter()
+                        .filter(|t| &t.id != keep_id && !s.is_tab_pinned(&t.id))
+                        .map(|t| t.id.clone())
+                        .collect()
+                };
+                for tid in to_close {
+                    self.request_close_tab_guarded(tid, cx);
+                }
+            }
+            WorkbenchEvent::RequestCloseRightTabs(anchor_id) => {
+                let to_close: Vec<DocumentTabId> = {
+                    let s = self.app_state.read(cx);
+                    let pos = s.tabs.iter().position(|t| &t.id == anchor_id);
+                    match pos {
+                        Some(ix) => s.tabs[ix + 1..]
+                            .iter()
+                            .filter(|t| !s.is_tab_pinned(&t.id))
+                            .map(|t| t.id.clone())
+                            .collect(),
+                        None => Vec::new(),
+                    }
+                };
+                for tid in to_close {
+                    self.request_close_tab_guarded(tid, cx);
+                }
+            }
+            WorkbenchEvent::InsertTextIntoActiveSql(text) => {
+                let active_id = self.app_state.read(cx).active_tab_id.clone();
+                let mut inserted = false;
+                if let Some(id) = active_id
+                    && let Some(TabView::Sql(sv)) = self.tab_views.get(&id).cloned()
+                {
+                    sv.update(cx, |ws, cx| ws.append_text_to_editor(text, window, cx));
+                    inserted = true;
+                }
+                if !inserted {
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
+                    self.app_state.update(cx, |s, cx| {
+                        s.set_status(
+                            WorkspaceStatus {
+                                kind: StatusKind::Info,
+                                text: format!("已复制「{text}」到剪贴板"),
+                                detail: None,
+                            },
+                            cx,
+                        );
+                    });
+                }
+            }
             WorkbenchEvent::OpenCreateTable {
                 connection_id,
                 schema,
@@ -1092,11 +1245,23 @@ impl WorkbenchRootView {
     }
 
     fn render_welcome_empty(&self, tokens: &ThemeTokens, cx: &mut Context<Self>) -> impl IntoElement {
+        let (quick_conns, fav_ids) = {
+            let s = self.app_state.read(cx);
+            (
+                s.sorted_connections()
+                    .into_iter()
+                    .take(6)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                s.favorite_connection_ids.clone(),
+            )
+        };
+
         let shortcut_row = |label: &'static str, keys: &'static str| {
             div()
-                .w(px(260.0))
+                .w(px(280.0))
                 .h(px(26.0))
-                .px(px(8.0))
+                .px(px(10.0))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -1109,14 +1274,110 @@ impl WorkbenchRootView {
                 .child(kbd_chip(keys, tokens))
         };
 
-        div()
+        let quick_connect_card = (!quick_conns.is_empty()).then(|| {
+            let mut list = div()
+                .w(px(360.0))
+                .rounded(ThemeTokens::radius_lg())
+                .bg(ThemeTokens::color(tokens.surface_subtle))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(28.0))
+                        .px(px(12.0))
+                        .border_b_1()
+                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(FONT_XS))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child("快速进入工作台"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(FONT_XS))
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child(format!("{} 个连接", quick_conns.len())),
+                        ),
+                );
+            for (ix, conn) in quick_conns.into_iter().enumerate() {
+                let cid = conn.id;
+                let is_fav = fav_ids.contains(&cid);
+                let dot_hex = match conn.environment {
+                    Environment::Prod => tokens.danger,
+                    Environment::Test => tokens.warning,
+                    Environment::Dev => tokens.success,
+                };
+                let hover_bg = ThemeTokens::color(tokens.surface_hover);
+                let mut row = div()
+                    .id(("welcome-quick-conn", ix))
+                    .h(px(32.0))
+                    .px(px(12.0))
+                    .border_b_1()
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.app_state
+                                .update(cx, |s, cx| s.select_connection(cid, cx));
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .min_w_0()
+                            .flex_1()
+                            .child(status_dot(dot_hex))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(FONT_SM))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(ThemeTokens::color(tokens.text))
+                                    .child(if is_fav {
+                                        format!("★ {}", conn.name)
+                                    } else {
+                                        conn.name
+                                    }),
+                            ),
+                    );
+                let mut badges = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
+                badges = badges.child(db_type_badge(conn.db_type, tokens));
+                if conn.environment != Environment::Dev {
+                    badges = badges.child(env_badge(conn.environment, tokens));
+                }
+                if conn.readonly {
+                    badges = badges.child(readonly_badge(tokens));
+                }
+                row = row.child(badges);
+                list = list.child(row);
+            }
+            list
+        });
+
+        let mut root = div()
             .size_full()
             .bg(ThemeTokens::color(tokens.surface))
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(18.0))
+            .gap(px(16.0))
             .p(px(24.0))
             .child(zql_brand_glyph(38.0, ThemeTokens::color(tokens.text_muted)))
             .child(
@@ -1167,28 +1428,33 @@ impl WorkbenchRootView {
                                     .update(cx, |s, cx| s.open_command_palette(cx));
                             })),
                     ),
-            )
-            .child(
-                div()
-                    .mt(px(4.0))
-                    .py(px(6.0))
-                    .rounded(ThemeTokens::radius_md())
-                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                    .border_1()
-                    .border_color(ThemeTokens::color(tokens.border_subtle))
-                    .flex()
-                    .flex_col()
-                    .child(shortcut_row("命令面板", "⌘K"))
-                    .child(shortcut_row("快速跳转对象", "⌘P"))
-                    .child(shortcut_row("切换侧栏", "⌘B"))
-                    .child(shortcut_row("新建 SQL 查询", "Alt+N")),
-            )
-            .child(
-                div()
-                    .text_size(px(FONT_XS))
-                    .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child(format!("Pure-Rust GPUI · {}", self.server_base_url)),
-            )
+            );
+
+        if let Some(card) = quick_connect_card {
+            root = root.child(card);
+        }
+
+        root.child(
+            div()
+                .mt(px(2.0))
+                .py(px(6.0))
+                .rounded(ThemeTokens::radius_md())
+                .bg(ThemeTokens::color(tokens.surface_subtle))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .flex()
+                .flex_col()
+                .child(shortcut_row("命令面板", "⌘K"))
+                .child(shortcut_row("快速跳转对象", "⌘P"))
+                .child(shortcut_row("切换侧栏", "⌘B"))
+                .child(shortcut_row("新建 SQL 查询", "Alt+N")),
+        )
+        .child(
+            div()
+                .text_size(px(FONT_XS))
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child(format!("Pure-Rust GPUI · {}", self.server_base_url)),
+        )
     }
 }
 
@@ -1250,9 +1516,10 @@ impl Render for WorkbenchRootView {
                         .flex_shrink_0()
                         .child(self.explorer.clone()),
                 )
-                .child(PaneResizer::vertical(
+                .child(PaneResizer::vertical_state(
                     "workbench-explorer-resizer",
                     &tokens,
+                    self.resizing_explorer,
                     cx.listener(|this, _, _, cx| {
                         this.resizing_explorer = true;
                         cx.notify();

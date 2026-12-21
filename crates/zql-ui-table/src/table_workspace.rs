@@ -34,6 +34,7 @@ use zql_ui_shell::{
     HeaderDockAction, HeaderDockState, MODAL_FORM_WIDTH, PanelLoading, ThemeTokens,
     WIDE_DOCK_BREAKPOINT, WorkbenchEvent, pill_badge,
     shortcuts::{CloseModal, SaveActiveTab, TableRedo, TableUndo},
+    workspace_footer_bar,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -2412,121 +2413,223 @@ impl Render for TableWorkspaceView {
             "统计总行数 COUNT(*)".into()
         };
 
-        let footer = div()
-            .w_full()
-            .min_w_0()
-            .h(px(28.0))
-            .flex_shrink_0()
-            .overflow_hidden()
-            .px(px(10.0))
-            .bg(ThemeTokens::color(tokens.surface_subtle))
-            .border_t_1()
-            .border_color(ThemeTokens::color(tokens.border))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
+        let footer = workspace_footer_bar(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    Button::new("tw-first-page")
+                        .ghost()
+                        .xsmall()
+                        .label("回到首页")
+                        .disabled(self.page_index <= 1 || self.loading)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.load_page(None, 1, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("tw-prev-page")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ChevronLeft)
+                        .label("上一页")
+                        .disabled(self.prev_cursor.is_none() || self.loading)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(prev) = this.prev_cursor.clone() {
+                                let idx = this.page_index.saturating_sub(1).max(1);
+                                this.load_page(Some(prev), idx, window, cx);
+                            }
+                        })),
+                )
+                .child(
+                    div()
+                        .text_size(px(FONT_XS))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(format!(
+                            "第 {} 页 · 本页 {} 行 ({} ms)",
+                            self.page_index, row_count_loaded, self.elapsed_ms
+                        )),
+                )
+                .child(
+                    Button::new("tw-next-page")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ChevronRight)
+                        .label("下一页")
+                        .disabled(!self.has_more || self.next_cursor.is_none() || self.loading)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(next) = this.next_cursor.clone() {
+                                let idx = this.page_index + 1;
+                                this.load_page(Some(next), idx, window, cx);
+                            }
+                        })),
+                )
+                .into_any_element(),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .when_some(self.row_count_error.clone(), |d, err| {
+                    d.child(
+                        div()
+                            .text_size(px(FONT_XS))
+                            .text_color(ThemeTokens::color(tokens.warning))
+                            .child(err),
+                    )
+                })
+                .child(
+                    Button::new("tw-count-rows")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Hash)
+                        .label(count_label)
+                        .loading(self.counting_rows)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.run_on_demand_count(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("tw-page-size")
+                        .ghost()
+                        .xsmall()
+                        .label(format!("每页 {} 行", self.page_size))
+                        .dropdown_caret(true)
+                        .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                            for &sz in PAGE_SIZE_OPTIONS {
+                                let e = entity.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(format!("每页 {sz} 行")).on_click(
+                                        move |_, window, cx| {
+                                            e.update(cx, |this, cx| {
+                                                this.page_size = sz;
+                                                this.load_page(None, 1, window, cx);
+                                            });
+                                        },
+                                    ),
+                                );
+                            }
+                            menu
+                        }),
+                )
+                .into_any_element(),
+            &tokens,
+        );
+
+        // Compact Winc-style active filter/sort pill strip when query constraints are active
+        let active_query_strip = (!self.query.filters.is_empty() || !self.query.sorts.is_empty())
+            .then(|| {
+                let mut pills = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.0))
+                    .flex_1()
+                    .min_w_0();
+                for (ix, rule) in self.query.filters.iter().enumerate() {
+                    let val_part = rule
+                        .value
+                        .as_deref()
+                        .map(|v| format!(" \"{v}\""))
+                        .unwrap_or_default();
+                    let label = format!("{} {:?}{val_part}", rule.column, rule.operator);
+                    pills = pills.child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(ThemeTokens::radius_xs())
+                            .bg(ThemeTokens::color(tokens.primary_soft))
+                            .border_1()
+                            .border_color(ThemeTokens::color_alpha(tokens.primary, 0.35))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_XS))
+                                    .text_color(ThemeTokens::color(tokens.text))
+                                    .child(label),
+                            )
+                            .child(
+                                Button::new(("tw-rm-filter", ix))
+                                    .ghost()
+                                    .xsmall()
+                                    .compact()
+                                    .icon(ComponentIconName::Close)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if ix < this.query.filters.len() {
+                                            this.query.filters.remove(ix);
+                                            this.sync_header_dock(cx);
+                                            this.load_page(None, 1, window, cx);
+                                        }
+                                    })),
+                            ),
+                    );
+                }
+                for (ix, sort) in self.query.sorts.iter().enumerate() {
+                    let dir_str = match sort.direction {
+                        zql_core::SortDirection::Asc => "ASC",
+                        zql_core::SortDirection::Desc => "DESC",
+                    };
+                    pills = pills.child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(ThemeTokens::radius_xs())
+                            .bg(ThemeTokens::color(tokens.surface))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_XS))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(format!("排序: {} {dir_str}", sort.column)),
+                            )
+                            .child(
+                                Button::new(("tw-rm-sort", ix))
+                                    .ghost()
+                                    .xsmall()
+                                    .compact()
+                                    .icon(ComponentIconName::Close)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if ix < this.query.sorts.len() {
+                                            this.query.sorts.remove(ix);
+                                            this.sync_header_dock(cx);
+                                            this.load_page(None, 1, window, cx);
+                                        }
+                                    })),
+                            ),
+                    );
+                }
                 div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                    .border_b_1()
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(pills)
                     .child(
-                        Button::new("tw-first-page")
+                        Button::new("tw-clear-all-query")
                             .ghost()
                             .xsmall()
-                            .label("回到首页")
-                            .disabled(self.page_index <= 1 || self.loading)
+                            .label("清空条件")
                             .on_click(cx.listener(|this, _, window, cx| {
+                                this.query.filters.clear();
+                                this.query.sorts.clear();
+                                this.sync_header_dock(cx);
                                 this.load_page(None, 1, window, cx);
                             })),
                     )
-                    .child(
-                        Button::new("tw-prev-page")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::ChevronLeft)
-                            .label("上一页")
-                            .disabled(self.prev_cursor.is_none() || self.loading)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(prev) = this.prev_cursor.clone() {
-                                    let idx = this.page_index.saturating_sub(1).max(1);
-                                    this.load_page(Some(prev), idx, window, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(FONT_XS))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child(format!(
-                                "第 {} 页 · 本页 {} 行 ({} ms)",
-                                self.page_index, row_count_loaded, self.elapsed_ms
-                            )),
-                    )
-                    .child(
-                        Button::new("tw-next-page")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::ChevronRight)
-                            .label("下一页")
-                            .disabled(!self.has_more || self.next_cursor.is_none() || self.loading)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(next) = this.next_cursor.clone() {
-                                    let idx = this.page_index + 1;
-                                    this.load_page(Some(next), idx, window, cx);
-                                }
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .when_some(self.row_count_error.clone(), |d, err| {
-                        d.child(
-                            div()
-                                .text_size(px(FONT_XS))
-                                .text_color(ThemeTokens::color(tokens.warning))
-                                .child(err),
-                        )
-                    })
-                    .child(
-                        Button::new("tw-count-rows")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Hash)
-                            .label(count_label)
-                            .loading(self.counting_rows)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.run_on_demand_count(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("tw-page-size")
-                            .ghost()
-                            .xsmall()
-                            .label(format!("每页 {} 行", self.page_size))
-                            .dropdown_caret(true)
-                            .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                                for &sz in PAGE_SIZE_OPTIONS {
-                                    let e = entity.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(format!("每页 {sz} 行")).on_click(
-                                            move |_, window, cx| {
-                                                e.update(cx, |this, cx| {
-                                                    this.page_size = sz;
-                                                    this.load_page(None, 1, window, cx);
-                                                });
-                                            },
-                                        ),
-                                    );
-                                }
-                                menu
-                            }),
-                    ),
-            );
+            });
 
         let body = if self.loading {
             PanelLoading::render("正在加载表数据...", &tokens).into_any_element()
@@ -2613,6 +2716,7 @@ impl Render for TableWorkspaceView {
             .flex_col()
             .bg(ThemeTokens::color(tokens.surface))
             .when_some(toolbar, |d, tb| d.child(tb))
+            .when_some(active_query_strip, |d, strip| d.child(strip))
             .child(body)
             .child(footer)
             .child(self.query_builder.clone())

@@ -10,7 +10,7 @@ use gpui_kit::{
     MouseMoveEvent, MouseUpEvent, ParentElement as _, Render, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        Disableable as _, Sizable as _,
+        Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
     },
     div, px,
@@ -24,9 +24,9 @@ use zql_engine::{
     EngineHub, SqlExecuteRequest, SqlPageRequest, SqlScriptRequest, SqlTransactionInfo,
 };
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, DocumentTab, DocumentTabId, FONT_SM, FONT_XS, HEADER_HEIGHT,
-    HeaderDockAction, HeaderDockState, PaneResizer, STATUS_BAR_HEIGHT, TAB_STRIP_HEIGHT,
-    ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent,
+    ActiveTxStatus, AppState, ConfirmationPrompt, DocumentTab, DocumentTabId, FONT_SM, FONT_XS,
+    HEADER_HEIGHT, HeaderDockAction, HeaderDockState, PaneResizer, STATUS_BAR_HEIGHT,
+    TAB_STRIP_HEIGHT, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent,
     shortcuts::{ExecuteScript, ExecuteSql, FormatSql},
 };
 use std::collections::HashMap;
@@ -174,8 +174,11 @@ impl SqlWorkspaceView {
                 }
                 WorkbenchEvent::ActivateTab(id) if id == &tid_for_sub => {
                     this.sync_header_dock(cx);
-                    this.editor
-                        .update(cx, |ed, cx| ed.recompute_intelligence(false, cx));
+                    this.sync_status_bar_tx(cx);
+                    this.editor.update(cx, |ed, cx| {
+                        ed.recompute_intelligence(false, cx);
+                        ed.sync_cursor_to_status_bar(cx);
+                    });
                     cx.notify();
                 }
                 WorkbenchEvent::HeaderDockActionClicked(action_id)
@@ -289,6 +292,28 @@ impl SqlWorkspaceView {
             cx.notify();
         });
         cx.notify();
+    }
+
+    pub fn current_sql(&self, cx: &gpui_kit::App) -> String {
+        self.editor.read(cx).sql_text(cx)
+    }
+
+    pub fn append_text_to_editor(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |ed, cx| ed.append_text_at_cursor(text, window, cx));
+    }
+
+    fn sync_status_bar_tx(&self, cx: &mut Context<Self>) {
+        if self.app_state.read(cx).active_tab_id.as_ref() != Some(&self.tab_id) {
+            return;
+        }
+        let badge = self.active_tx.as_ref().map(|tx| ActiveTxStatus {
+            connection_id: self.connection_id,
+            statement_count: tx.statement_count,
+            schema_name: tx.schema_name.clone(),
+        });
+        self.app_state
+            .update(cx, |s, cx| s.set_active_tx_badge(badge, cx));
     }
 
     fn db_type(&self, cx: &gpui_kit::App) -> DbType {
@@ -995,6 +1020,7 @@ impl SqlWorkspaceView {
                     let _ = this.update(cx, |this, cx| {
                         this.active_tx = Some(info);
                         this.sync_header_dock(cx);
+                        this.sync_status_bar_tx(cx);
                         cx.notify();
                     });
                 }
@@ -1052,6 +1078,7 @@ impl SqlWorkspaceView {
                     Ok(Ok(_)) => {
                         this.active_tx = None;
                         this.sync_header_dock(cx);
+                        this.sync_status_bar_tx(cx);
                         app_state.update(cx, |s, cx| {
                             s.set_status(
                                 WorkspaceStatus {
@@ -1374,9 +1401,10 @@ impl Render for SqlWorkspaceView {
                         .overflow_hidden()
                         .child(self.editor.clone()),
                 )
-                .child(PaneResizer::horizontal(
+                .child(PaneResizer::horizontal_state(
                     "sql-split-resizer",
                     &tokens,
+                    self.resizing_split,
                     cx.listener(|this, _, _, cx| {
                         this.resizing_split = true;
                         cx.notify();
@@ -1392,6 +1420,75 @@ impl Render for SqlWorkspaceView {
                 )
                 .into_any_element(),
         };
+
+        // Quiet 24px amber transaction protection banner when a manual transaction is active
+        let tx_banner = self.active_tx.as_ref().map(|tx| {
+            let schema_note = tx
+                .schema_name
+                .as_deref()
+                .map(|s| format!(" · 锁定 Schema: {s}"))
+                .unwrap_or_default();
+            div()
+                .w_full()
+                .h(px(24.0))
+                .flex_shrink_0()
+                .px(px(10.0))
+                .bg(ThemeTokens::color_alpha(tokens.warning, 0.10))
+                .border_b_1()
+                .border_color(ThemeTokens::color_alpha(tokens.warning, 0.35))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .min_w_0()
+                        .child(
+                            Icon::new(IconName::Lock)
+                                .size(px(11.5))
+                                .text_color(ThemeTokens::color(tokens.warning)),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(FONT_XS))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.warning))
+                                .child(format!(
+                                    "手动事务进行中（已执行 {} 条语句{schema_note}）— 关闭前请提交或回滚",
+                                    tx.statement_count
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .flex_shrink_0()
+                        .child(
+                            Button::new("sql-tx-banner-commit")
+                                .ghost()
+                                .xsmall()
+                                .h(px(18.0))
+                                .label("提交 COMMIT")
+                                .disabled(self.running)
+                                .on_click(cx.listener(|this, _, _, cx| this.finish_tx(true, cx))),
+                        )
+                        .child(
+                            Button::new("sql-tx-banner-rollback")
+                                .ghost()
+                                .xsmall()
+                                .h(px(18.0))
+                                .label("回滚 ROLLBACK")
+                                .disabled(self.running)
+                                .on_click(cx.listener(|this, _, _, cx| this.finish_tx(false, cx))),
+                        ),
+                )
+        });
 
         div()
             .id("sql-workspace-root")
@@ -1429,6 +1526,7 @@ impl Render for SqlWorkspaceView {
                 this.format_sql(window, cx);
             }))
             .children(inline_toolbar)
+            .children(tx_banner)
             .child(split_body)
             .child(self.param_modal.clone())
             .child(self.export_modal.clone())

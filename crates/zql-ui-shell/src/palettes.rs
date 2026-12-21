@@ -1,13 +1,13 @@
 use crate::{
-    primitives::{PanelEmpty, kbd_chip},
+    primitives::{PanelEmpty, kbd_chip, matched_text},
     shortcuts::CloseModal,
     state::{AppState, CatalogObjectItem, DocumentTab, DocumentTabId, WorkbenchEvent},
     theme::{FONT_SM, FONT_XS, MODAL_FORM_WIDTH, ThemeTokens},
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement as _, Render, SharedString, Styled as _,
-    Subscription, Window,
+    MouseButton, ParentElement as _, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     prelude::FluentBuilder as _,
     component::{
@@ -21,7 +21,7 @@ use gpui_kit::{
 use zql_core::command_palette::{
     PaletteCommand, ScoredCommand, filter_commands, group_commands, move_command_selection,
 };
-use zql_core::ManagementSection;
+use zql_core::{ManagementSection, SchemaObjectKind};
 use zql_store::ObjectRef;
 
 /// Shortcut reference item rendered in the Command Palette's Shortcuts Guide view.
@@ -349,11 +349,56 @@ pub fn default_workbench_commands(has_connection: bool) -> Vec<PaletteCommand> {
     ]
 }
 
+fn icon_for_palette_command(id: &str) -> IconName {
+    if id.starts_with("conn.switch.") {
+        IconName::Database
+    } else if id.starts_with("sql.tx.") {
+        IconName::Lock
+    } else if id == "sql.execute" || id == "sql.execute_script" {
+        IconName::Play
+    } else if id == "sql.format" {
+        IconName::Sparkles
+    } else if id == "sql.explain" {
+        IconName::Zap
+    } else if id == "sql.history" {
+        IconName::Clock
+    } else if id == "sql.snippets" {
+        IconName::BookOpen
+    } else if id == "sql.new_cmd_window" {
+        IconName::Terminal
+    } else if id.starts_with("sql.") {
+        IconName::FileCode
+    } else if id == "view.object_search" {
+        IconName::Search
+    } else if id == "view.toggle_explorer" {
+        IconName::PanelLeft
+    } else if id == "view.refresh_metadata" {
+        IconName::RefreshCw
+    } else if id == "view.error_center" {
+        IconName::CircleAlert
+    } else if id == "view.toggle_theme" {
+        IconName::Sun
+    } else if id.starts_with("mgmt.connections") {
+        IconName::Plug
+    } else if id.starts_with("mgmt.backups") {
+        IconName::HardDrive
+    } else if id.starts_with("mgmt.mcp") || id.starts_with("mgmt.audit") {
+        IconName::ShieldCheck
+    } else if id.starts_with("mgmt.sessions") || id.starts_with("mgmt.pool") {
+        IconName::Activity
+    } else if id.starts_with("mgmt.") {
+        IconName::SlidersHorizontal
+    } else {
+        IconName::ChevronRight
+    }
+}
+
 /// Command Palette (`Ctrl/Cmd+K`) backed by `zql_core::command_palette` scoring & grouping,
-/// with dynamic connection switching and an inline Keyboard Shortcuts Guide tab.
+/// with dynamic connection switching, keyboard auto-scroll, keyword match highlight, and Shortcuts Guide.
 pub struct CommandPaletteModal {
     app_state: Entity<AppState>,
     query_input: Entity<InputState>,
+    scroll_handle: ScrollHandle,
     selected_idx: Option<usize>,
     show_shortcuts_guide: bool,
     was_open: bool,
@@ -371,6 +416,7 @@ impl CommandPaletteModal {
             match ev {
                 InputEvent::Change => {
                     this.selected_idx = Some(0);
+                    this.scroll_handle.scroll_to_item(0);
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
@@ -383,6 +429,7 @@ impl CommandPaletteModal {
         Self {
             app_state,
             query_input,
+            scroll_handle: ScrollHandle::new(),
             selected_idx: Some(0),
             show_shortcuts_guide: false,
             was_open: false,
@@ -578,6 +625,7 @@ impl Render for CommandPaletteModal {
             });
         }
 
+        let query_str = self.query_input.read(cx).value().to_string();
         let content_view = if self.show_shortcuts_guide {
             self.render_shortcuts_guide(&tokens)
         } else {
@@ -592,7 +640,18 @@ impl Render for CommandPaletteModal {
                 PanelEmpty::render(IconName::Search, "未找到匹配命令", None, &tokens)
                     .into_any_element()
             } else {
-                let mut body = div().flex().flex_col().gap(px(2.0)).py(px(4.0));
+                let mut child_idx: usize = 0;
+                let mut selected_child_idx: Option<usize> = None;
+                let mut body = div()
+                    .id("cmd-palette-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .py(px(4.0));
                 for grp in groups {
                     body = body.child(
                         div()
@@ -604,13 +663,19 @@ impl Render for CommandPaletteModal {
                             .text_color(ThemeTokens::color(tokens.text_muted))
                             .child(grp.section),
                     );
+                    child_idx += 1;
                     for sc in grp.commands {
                         let cmd = sc.command;
                         let disabled = cmd.disabled_reason.is_some();
                         let is_sel = selected_id.as_deref() == Some(cmd.id.as_str());
+                        if is_sel {
+                            selected_child_idx = Some(child_idx);
+                        }
+                        child_idx += 1;
                         let is_recent = recent_ids.iter().any(|r| r == &cmd.id);
                         let cid = cmd.id.clone();
                         let hover_bg = ThemeTokens::color(tokens.surface_hover);
+                        let cmd_icon = icon_for_palette_command(&cmd.id);
 
                         let mut row = div()
                             .id(SharedString::from(format!("palette-cmd-{}", cmd.id)))
@@ -641,16 +706,32 @@ impl Render for CommandPaletteModal {
                                     .flex()
                                     .items_center()
                                     .gap(px(8.0))
+                                    .min_w_0()
+                                    .flex_1()
                                     .child(
-                                        div()
-                                            .text_size(px(FONT_SM))
+                                        Icon::new(cmd_icon)
+                                            .size(px(13.0))
+                                            .flex_shrink_0()
                                             .text_color(ThemeTokens::color(if disabled {
                                                 tokens.text_muted
+                                            } else if is_sel {
+                                                tokens.primary
                                             } else {
-                                                tokens.text
-                                            }))
-                                            .child(cmd.title),
+                                                tokens.text_secondary
+                                            })),
                                     )
+                                    .child(matched_text(
+                                        &cmd.title,
+                                        &query_str,
+                                        if disabled {
+                                            tokens.text_muted
+                                        } else {
+                                            tokens.text
+                                        },
+                                        &tokens,
+                                        FONT_SM,
+                                        is_sel && !disabled,
+                                    ))
                                     .children(is_recent.then(|| {
                                         div()
                                             .px(px(4.0))
@@ -659,6 +740,7 @@ impl Render for CommandPaletteModal {
                                             .bg(ThemeTokens::color(tokens.surface_subtle))
                                             .text_size(px(FONT_XS))
                                             .text_color(ThemeTokens::color(tokens.text_muted))
+                                            .flex_shrink_0()
                                             .child("最近")
                                     })),
                             );
@@ -678,6 +760,7 @@ impl Render for CommandPaletteModal {
                         if let Some(reason) = cmd.disabled_reason {
                             row = row.child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_size(px(FONT_XS))
                                     .text_color(ThemeTokens::color(tokens.warning))
                                     .child(reason),
@@ -688,13 +771,10 @@ impl Render for CommandPaletteModal {
                         body = body.child(row);
                     }
                 }
-                div()
-                    .id("cmd-palette-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .child(body)
-                    .into_any_element()
+                if let Some(sel_pos) = selected_child_idx {
+                    self.scroll_handle.scroll_to_item(sel_pos);
+                }
+                body.into_any_element()
             }
         };
 
@@ -786,16 +866,42 @@ impl Render for CommandPaletteModal {
                             )
                             .child(kbd_chip("ESC", &tokens)),
                     )
-                    .child(content_view),
+                    .child(content_view)
+                    .child(
+                        div()
+                            .h(px(26.0))
+                            .flex_shrink_0()
+                            .px(px(12.0))
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .border_t_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(FONT_XS))
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child("↑↓ 选择 · ↵ 执行 · Esc 关闭")
+                            .child("⌘P 快速跳转数据库对象"),
+                    ),
             )
             .into_any_element()
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObjectSearchKindFilter {
+    All,
+    Tables,
+    Views,
+    Routines,
 }
 
 /// Object Search Palette (`Ctrl/Cmd+P`) for instant cross-type DB object jumping (Data / Structure / Source).
 pub struct ObjectSearchModal {
     app_state: Entity<AppState>,
     query_input: Entity<InputState>,
+    scroll_handle: ScrollHandle,
+    kind_filter: ObjectSearchKindFilter,
     selected_idx: usize,
     was_open: bool,
     _subscriptions: Vec<Subscription>,
@@ -814,6 +920,7 @@ impl ObjectSearchModal {
             match ev {
                 InputEvent::Change => {
                     this.selected_idx = 0;
+                    this.scroll_handle.scroll_to_item(0);
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
@@ -826,6 +933,8 @@ impl ObjectSearchModal {
         Self {
             app_state,
             query_input,
+            scroll_handle: ScrollHandle::new(),
+            kind_filter: ObjectSearchKindFilter::All,
             selected_idx: 0,
             was_open: false,
             _subscriptions: vec![input_sub, app_obs],
@@ -842,13 +951,31 @@ impl ObjectSearchModal {
             .all_items()
             .into_iter()
             .filter(|item| {
-                q.is_empty()
-                    || item.name.to_lowercase().contains(&q)
-                    || item.object_type.to_lowercase().contains(&q)
-                    || item
-                        .comment
-                        .as_deref()
-                        .is_some_and(|c| c.to_lowercase().contains(&q))
+                let kind_ok = match self.kind_filter {
+                    ObjectSearchKindFilter::All => true,
+                    ObjectSearchKindFilter::Tables => item.kind.is_none(),
+                    ObjectSearchKindFilter::Views => matches!(
+                        item.kind,
+                        Some(SchemaObjectKind::View | SchemaObjectKind::MaterializedView)
+                    ),
+                    ObjectSearchKindFilter::Routines => matches!(
+                        item.kind,
+                        Some(
+                            SchemaObjectKind::Function
+                                | SchemaObjectKind::Procedure
+                                | SchemaObjectKind::Trigger
+                                | SchemaObjectKind::Sequence
+                        )
+                    ),
+                };
+                kind_ok
+                    && (q.is_empty()
+                        || item.name.to_lowercase().contains(&q)
+                        || item.object_type.to_lowercase().contains(&q)
+                        || item
+                            .comment
+                            .as_deref()
+                            .is_some_and(|c| c.to_lowercase().contains(&q)))
             })
             .cloned()
             .collect();
@@ -950,15 +1077,21 @@ impl Render for ObjectSearchModal {
         if !self.was_open {
             self.was_open = true;
             self.selected_idx = 0;
+            self.kind_filter = ObjectSearchKindFilter::All;
+            self.scroll_handle.scroll_to_item(0);
             self.query_input.update(cx, |i, cx| {
                 i.set_value("", window, cx);
                 i.focus(window, cx);
             });
         }
 
+        let query_str = self.query_input.read(cx).value().to_string();
         let items = self.matches(cx);
         if self.selected_idx >= items.len() {
             self.selected_idx = 0;
+        }
+        if !items.is_empty() {
+            self.scroll_handle.scroll_to_item(self.selected_idx);
         }
 
         let list_body = if items.is_empty() {
@@ -968,13 +1101,12 @@ impl Render for ObjectSearchModal {
                 .id("obj-search-scroll")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scrollbar()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .py(px(4.0))
-                        .children(items.iter().enumerate().map(|(ix, item)| {
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll_handle)
+                .flex()
+                .flex_col()
+                .py(px(4.0))
+                .children(items.iter().enumerate().map(|(ix, item)| {
                             let is_sel = ix == self.selected_idx;
                             let it_open = item.clone();
                             let it_struct = item.clone();
@@ -1008,6 +1140,7 @@ impl Render for ObjectSearchModal {
                                         .items_center()
                                         .gap(px(8.0))
                                         .min_w_0()
+                                        .flex_1()
                                         .child(
                                             div()
                                                 .px(px(4.5))
@@ -1020,15 +1153,17 @@ impl Render for ObjectSearchModal {
                                                 .text_color(ThemeTokens::color(
                                                     tokens.text_secondary,
                                                 ))
+                                                .flex_shrink_0()
                                                 .child(item.object_type.clone()),
                                         )
-                                        .child(
-                                            div()
-                                                .text_size(px(FONT_SM))
-                                                .text_color(ThemeTokens::color(tokens.text))
-                                                .truncate()
-                                                .child(item.name.clone()),
-                                        )
+                                        .child(matched_text(
+                                            &item.name,
+                                            &query_str,
+                                            tokens.text,
+                                            &tokens,
+                                            FONT_SM,
+                                            is_sel,
+                                        ))
                                         .children(item.comment.clone().map(|c| {
                                             div()
                                                 .text_size(px(FONT_XS))
@@ -1061,10 +1196,104 @@ impl Render for ObjectSearchModal {
                                 );
                             }
                             row
-                        })),
-                )
+                        }))
                 .into_any_element()
         };
+
+        let filter_pill = |id: &'static str,
+                           label: &'static str,
+                           kind: ObjectSearchKindFilter,
+                           active: bool,
+                           tokens: &ThemeTokens,
+                           cx: &mut Context<Self>| {
+            let hover_bg = ThemeTokens::color(tokens.surface_hover);
+            div()
+                .id(SharedString::from(id))
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded(ThemeTokens::radius_xs())
+                .bg(if active {
+                    ThemeTokens::color(tokens.surface_active)
+                } else {
+                    ThemeTokens::color_alpha(0x000000, 0.0)
+                })
+                .text_size(px(FONT_XS))
+                .font_weight(if active {
+                    gpui_kit::FontWeight::MEDIUM
+                } else {
+                    gpui_kit::FontWeight::NORMAL
+                })
+                .text_color(ThemeTokens::color(if active {
+                    tokens.text
+                } else {
+                    tokens.text_secondary
+                }))
+                .cursor_pointer()
+                .hover(move |s| if active { s } else { s.bg(hover_bg) })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.kind_filter = kind;
+                        this.selected_idx = 0;
+                        cx.notify();
+                    }),
+                )
+                .child(label)
+        };
+
+        let filter_strip = div()
+            .px(px(10.0))
+            .py(px(5.0))
+            .bg(ThemeTokens::color(tokens.surface_subtle))
+            .border_b_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(filter_pill(
+                        "obj-filter-all",
+                        "全部",
+                        ObjectSearchKindFilter::All,
+                        self.kind_filter == ObjectSearchKindFilter::All,
+                        &tokens,
+                        cx,
+                    ))
+                    .child(filter_pill(
+                        "obj-filter-tables",
+                        "表",
+                        ObjectSearchKindFilter::Tables,
+                        self.kind_filter == ObjectSearchKindFilter::Tables,
+                        &tokens,
+                        cx,
+                    ))
+                    .child(filter_pill(
+                        "obj-filter-views",
+                        "视图",
+                        ObjectSearchKindFilter::Views,
+                        self.kind_filter == ObjectSearchKindFilter::Views,
+                        &tokens,
+                        cx,
+                    ))
+                    .child(filter_pill(
+                        "obj-filter-routines",
+                        "过程/函数",
+                        ObjectSearchKindFilter::Routines,
+                        self.kind_filter == ObjectSearchKindFilter::Routines,
+                        &tokens,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(FONT_XS))
+                    .text_color(ThemeTokens::color(tokens.text_muted))
+                    .child(format!("{} 项", items.len())),
+            );
 
         div()
             .id("obj-search-backdrop")
@@ -1086,6 +1315,10 @@ impl Render for ObjectSearchModal {
                         cx.stop_propagation();
                         this.close(cx);
                     }
+                    "enter" if ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control => {
+                        cx.stop_propagation();
+                        this.open_selected(true, cx);
+                    }
                     "down" if len > 0 => {
                         this.selected_idx = (this.selected_idx + 1) % len;
                         cx.notify();
@@ -1105,7 +1338,7 @@ impl Render for ObjectSearchModal {
                 div()
                     .id("obj-search-card")
                     .w(px(MODAL_FORM_WIDTH.min(580.0)))
-                    .h(px(430.0))
+                    .h(px(450.0))
                     .rounded(ThemeTokens::radius_lg())
                     .bg(ThemeTokens::color(tokens.surface_raised))
                     .border_1()
@@ -1140,7 +1373,24 @@ impl Render for ObjectSearchModal {
                             )
                             .child(kbd_chip("ESC", &tokens)),
                     )
-                    .child(list_body),
+                    .child(filter_strip)
+                    .child(list_body)
+                    .child(
+                        div()
+                            .h(px(26.0))
+                            .flex_shrink_0()
+                            .px(px(12.0))
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .border_t_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(FONT_XS))
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child("↑↓ 选择 · ↵ 打开数据 · ⌘↵ 打开结构/源码")
+                            .child("Esc 关闭"),
+                    ),
             )
             .into_any_element()
     }

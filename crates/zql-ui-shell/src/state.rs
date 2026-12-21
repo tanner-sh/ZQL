@@ -252,6 +252,59 @@ impl SchemaCatalog {
     }
 }
 
+/// Live SQL editor caret & selection telemetry rendered in the bottom status bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditorCursorStatus {
+    pub line: usize,
+    pub column: usize,
+    pub selected_chars: usize,
+    pub statement_count: usize,
+}
+
+/// Active manual transaction summary surfaced in the bottom status bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveTxStatus {
+    pub connection_id: i64,
+    pub statement_count: usize,
+    pub schema_name: Option<String>,
+}
+
+/// Cache key for lightweight expandable table columns inside `ResourceExplorerView`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TableColumnCacheKey {
+    pub connection_id: i64,
+    pub schema: Option<String>,
+    pub table: String,
+}
+
+impl TableColumnCacheKey {
+    pub fn new(connection_id: i64, schema: Option<String>, table: impl Into<String>) -> Self {
+        Self {
+            connection_id,
+            schema: schema.map(|s| s.to_ascii_lowercase()),
+            table: table.into().to_ascii_lowercase(),
+        }
+    }
+}
+
+/// Compact column metadata row rendered under an expanded table node in the Explorer tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExplorerColumnItem {
+    pub name: String,
+    pub type_name: String,
+    pub primary_key: bool,
+    pub nullable: bool,
+    pub foreign_key: bool,
+}
+
+/// On-demand column fetch state for a table node in the Explorer tree.
+#[derive(Clone, Debug, Default)]
+pub struct TableColumnsEntry {
+    pub loading: bool,
+    pub error: Option<String>,
+    pub columns: Vec<ExplorerColumnItem>,
+}
+
 /// Aggregated error entry displayed in `ErrorCenterModal`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ErrorLogEntry {
@@ -395,6 +448,15 @@ pub enum WorkbenchEvent {
         table: String,
     },
     CancelBackgroundTask(String),
+    LoadExplorerTableColumns {
+        connection_id: i64,
+        schema: Option<String>,
+        table: String,
+    },
+    InsertTextIntoActiveSql(String),
+    DuplicateSqlTab(DocumentTabId),
+    RequestCloseOtherTabs(DocumentTabId),
+    RequestCloseRightTabs(DocumentTabId),
 }
 
 /// Central shared GPUI state entity across `zql-ui-shell`, `zql-ui-sql`, `zql-ui-table`, `zql-ui-mgmt`, and `zql-app`.
@@ -416,6 +478,7 @@ pub struct AppState {
 
     pub tabs: Vec<DocumentTab>,
     pub active_tab_id: Option<DocumentTabId>,
+    pub pinned_tab_ids: HashSet<DocumentTabId>,
     pub closed_tabs: Vec<DocumentTab>,
     saved_sql_baselines: HashMap<DocumentTabId, String>,
     next_sql_tab_seq: usize,
@@ -424,6 +487,9 @@ pub struct AppState {
     pub active_operations: ActiveOperations,
     pub status: WorkspaceStatus,
     pub trailing_status: Option<String>,
+    pub editor_cursor: Option<EditorCursorStatus>,
+    pub active_tx_badge: Option<ActiveTxStatus>,
+    pub explorer_table_columns: HashMap<TableColumnCacheKey, TableColumnsEntry>,
     pub error_logs: Vec<ErrorLogEntry>,
 
     pub management_open: bool,
@@ -452,10 +518,14 @@ impl AppState {
         let favorite_connection_ids = prefs.favorite_connection_ids.iter().copied().collect();
 
         let mut tabs = Vec::new();
+        let mut pinned_tab_ids = HashSet::new();
         let mut saved_sql_baselines = HashMap::new();
         for st in &prefs.sql_session_tabs {
             if let Some(cid) = st.connection_id {
                 let id = DocumentTabId::Sql(st.id.clone());
+                if st.pinned {
+                    pinned_tab_ids.insert(id.clone());
+                }
                 saved_sql_baselines.insert(id.clone(), st.sql.clone());
                 tabs.push(DocumentTab {
                     id,
@@ -504,6 +574,7 @@ impl AppState {
             recent_commands: prefs.recent_commands,
             tabs,
             active_tab_id,
+            pinned_tab_ids,
             closed_tabs,
             saved_sql_baselines,
             next_sql_tab_seq: prefs.sql_session_tabs.len() + 1,
@@ -515,6 +586,9 @@ impl AppState {
                 detail: None,
             },
             trailing_status: None,
+            editor_cursor: None,
+            active_tx_badge: None,
+            explorer_table_columns: HashMap::new(),
             error_logs: Vec::new(),
             management_open: false,
             management_section: ManagementSection::Connections,
@@ -826,11 +900,120 @@ impl AppState {
             } else {
                 self.header_dock = HeaderDockState::default();
             }
+            if !matches!(tab.id, DocumentTabId::Sql(_)) {
+                self.editor_cursor = None;
+                self.active_tx_badge = None;
+            }
             self.management_open = matches!(tab.id, DocumentTabId::Management);
             self.persist_preferences();
             cx.emit(WorkbenchEvent::ActivateTab(tab.id.clone()));
             cx.notify();
         }
+    }
+
+    pub fn is_tab_pinned(&self, id: &DocumentTabId) -> bool {
+        self.pinned_tab_ids.contains(id)
+    }
+
+    pub fn toggle_pin_tab(&mut self, id: &DocumentTabId, cx: &mut Context<Self>) {
+        let Some(pos) = self.tabs.iter().position(|t| &t.id == id) else {
+            return;
+        };
+        if !self.pinned_tab_ids.remove(id) {
+            self.pinned_tab_ids.insert(id.clone());
+            // Move pinned tab right after existing pinned tabs
+            let tab = self.tabs.remove(pos);
+            let insert_at = self
+                .tabs
+                .iter()
+                .take_while(|t| self.pinned_tab_ids.contains(&t.id))
+                .count();
+            self.tabs.insert(insert_at, tab);
+        } else {
+            // Move unpinned tab right after remaining pinned tabs
+            let tab = self.tabs.remove(pos);
+            let insert_at = self
+                .tabs
+                .iter()
+                .take_while(|t| self.pinned_tab_ids.contains(&t.id))
+                .count();
+            self.tabs.insert(insert_at, tab);
+        }
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    pub fn set_editor_cursor(&mut self, cursor: Option<EditorCursorStatus>, cx: &mut Context<Self>) {
+        if self.editor_cursor != cursor {
+            self.editor_cursor = cursor;
+            cx.notify();
+        }
+    }
+
+    pub fn set_active_tx_badge(&mut self, badge: Option<ActiveTxStatus>, cx: &mut Context<Self>) {
+        if self.active_tx_badge != badge {
+            self.active_tx_badge = badge;
+            cx.notify();
+        }
+    }
+
+    pub fn set_explorer_table_columns_loading(
+        &mut self,
+        connection_id: i64,
+        schema: Option<String>,
+        table: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let key = TableColumnCacheKey::new(connection_id, schema, table);
+        let entry = self.explorer_table_columns.entry(key).or_default();
+        entry.loading = true;
+        entry.error = None;
+        cx.notify();
+    }
+
+    pub fn set_explorer_table_columns(
+        &mut self,
+        connection_id: i64,
+        schema: Option<String>,
+        table: &str,
+        columns: Vec<ExplorerColumnItem>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = TableColumnCacheKey::new(connection_id, schema, table);
+        self.explorer_table_columns.insert(
+            key,
+            TableColumnsEntry {
+                loading: false,
+                error: None,
+                columns,
+            },
+        );
+        cx.notify();
+    }
+
+    pub fn set_explorer_table_columns_error(
+        &mut self,
+        connection_id: i64,
+        schema: Option<String>,
+        table: &str,
+        error: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = TableColumnCacheKey::new(connection_id, schema, table);
+        self.explorer_table_columns.insert(
+            key,
+            TableColumnsEntry {
+                loading: false,
+                error: Some(error),
+                columns: Vec::new(),
+            },
+        );
+        cx.notify();
+    }
+
+    pub fn invalidate_explorer_columns_for_connection(&mut self, connection_id: i64) {
+        self.explorer_table_columns
+            .retain(|k, _| k.connection_id != connection_id);
     }
 
     pub fn activate_tab_index(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -845,6 +1028,7 @@ impl AppState {
             return Vec::new();
         };
         let removed = self.tabs.remove(pos);
+        self.pinned_tab_ids.remove(id);
         self.saved_sql_baselines.remove(id);
         if matches!(removed.id, DocumentTabId::Management) {
             self.management_open = false;
@@ -1171,8 +1355,6 @@ impl AppState {
         prefs.favorite_objects = self.favorite_objects.clone();
         prefs.recent_objects = self.recent_objects.clone();
         prefs.recent_commands = self.recent_commands.clone();
-        let pinned: HashSet<_> = prefs.sql_session_tabs.iter()
-            .filter(|t| t.pinned).map(|t| t.id.clone()).collect();
         prefs.sql_session_tabs = self
             .tabs
             .iter()
@@ -1183,7 +1365,7 @@ impl AppState {
                     connection_id: Some(t.connection_id),
                     schema_name: t.execution_schema.clone(),
                     sql: t.initial_sql.clone().unwrap_or_default(),
-                    pinned: pinned.contains(id),
+                    pinned: self.pinned_tab_ids.contains(&t.id),
                 }),
                 _ => None,
             })

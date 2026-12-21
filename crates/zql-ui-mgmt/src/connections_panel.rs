@@ -1,10 +1,10 @@
 use crate::runtime::{request_confirmation, run_on_tokio, update_weak};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, Window,
+    MouseButton, ParentElement as _, Render, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        Disableable as _, Icon, Sizable as _,
+        Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, Input, InputEvent, InputState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -24,8 +24,9 @@ use zql_ops::{
 };
 use zql_store::{ConfigArchiveImportSummary, EncryptedConfigArchive};
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, FONT_XS, PanelEmpty, ThemeTokens,
-    db_type_badge, env_badge, pill_badge, readonly_badge,
+    AppState, ConfirmationPrompt, FONT_MD, FONT_SM, FONT_XS, PanelEmpty, ThemeTokens,
+    db_type_badge, env_badge, inline_feedback_banner, matched_text, pill_badge, readonly_badge,
+    status_dot,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -1962,15 +1963,429 @@ impl ConnectionsPanelView {
                     .child(div().flex().flex_col().gap(px(6.0)).children(entry_cards)),
             )
     }
+    fn render_master_detail(
+        &self,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (all_conns, active_conn_id, fav_ids) = {
+            let s = self.app_state.read(cx);
+            (
+                s.connections.clone(),
+                s.active_connection_id,
+                s.favorite_connection_ids.clone(),
+            )
+        };
+        let kw = self.search_input.read(cx).value().to_string();
+        let gf = self.group_filter_input.read(cx).value().to_string();
+        let mut filtered: Vec<ConnectionProfile> =
+            filter_connections(&all_conns, &kw, self.env_filter, &gf)
+                .into_iter()
+                .cloned()
+                .collect();
+        if self.favorites_only {
+            filtered.retain(|c| fav_ids.contains(&c.id));
+        }
+        filtered.sort_by(|a, b| {
+            let af = fav_ids.contains(&a.id);
+            let bf = fav_ids.contains(&b.id);
+            bf.cmp(&af)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+
+        let entity = cx.entity().clone();
+        let env_label = match self.env_filter {
+            None => "全部环境",
+            Some(Environment::Dev) => "DEV",
+            Some(Environment::Test) => "TEST",
+            Some(Environment::Prod) => "PROD",
+        };
+
+        let mut list_items = div().flex().flex_col().gap(px(4.0)).p(px(6.0));
+        for conn in filtered {
+            let cid = conn.id;
+            let is_editing = self.editing_id == Some(cid);
+            let is_active = active_conn_id == Some(cid);
+            let is_fav = fav_ids.contains(&cid);
+            let c_select = conn.clone();
+            let c_clone = conn.clone();
+            let c_del_name = conn.name.clone();
+            let dot_hex = match conn.environment {
+                Environment::Prod => tokens.danger,
+                Environment::Test => tokens.warning,
+                Environment::Dev => tokens.success,
+            };
+            let hover_bg = if is_editing {
+                ThemeTokens::color(tokens.surface_active)
+            } else {
+                ThemeTokens::color(tokens.surface_hover)
+            };
+
+            let mut card = div()
+                .id(("conn-md-row", cid as usize))
+                .relative()
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(ThemeTokens::radius_md())
+                .bg(if is_editing {
+                    ThemeTokens::color(tokens.surface_active)
+                } else {
+                    ThemeTokens::color(tokens.surface)
+                })
+                .border_1()
+                .border_color(ThemeTokens::color(if is_editing {
+                    tokens.border_strong
+                } else {
+                    tokens.border_subtle
+                }))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.load_into_form(&c_select, false, window, cx);
+                    }),
+                )
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .min_w_0()
+                                .flex_1()
+                                .child(status_dot(dot_hex))
+                                .child(matched_text(
+                                    &conn.name,
+                                    &kw,
+                                    tokens.text,
+                                    tokens,
+                                    FONT_SM,
+                                    true,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .flex_shrink_0()
+                                .when(is_active, |d| {
+                                    d.child(pill_badge("当前", tokens.primary, tokens.primary_soft))
+                                })
+                                .child(env_badge(conn.environment, tokens))
+                                .when(conn.readonly, |d| d.child(readonly_badge(tokens))),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(FONT_XS))
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child(format!(
+                                    "{} · {}",
+                                    conn.db_type.label(),
+                                    format_connection_subtitle(&conn.jdbc_url, &conn.username)
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(1.0))
+                                .flex_shrink_0()
+                                .child(
+                                    Button::new(("conn-md-fav", cid as usize))
+                                        .ghost()
+                                        .xsmall()
+                                        .compact()
+                                        .icon(IconName::Star)
+                                        .text_color(ThemeTokens::color(if is_fav {
+                                            tokens.warning
+                                        } else {
+                                            tokens.text_muted
+                                        }))
+                                        .tooltip(if is_fav { "取消收藏" } else { "收藏" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.app_state.update(cx, |s, cx| {
+                                                s.toggle_favorite_connection(cid, cx);
+                                            });
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("conn-md-use", cid as usize))
+                                        .ghost()
+                                        .xsmall()
+                                        .compact()
+                                        .icon(IconName::Play)
+                                        .tooltip("切换并打开此连接")
+                                        .disabled(is_active)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.app_state.update(cx, |s, cx| {
+                                                s.select_connection(cid, cx);
+                                            });
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("conn-md-test", cid as usize))
+                                        .ghost()
+                                        .xsmall()
+                                        .compact()
+                                        .icon(IconName::Plug)
+                                        .tooltip("测试连通性")
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.test_saved(cid, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("conn-md-clone", cid as usize))
+                                        .ghost()
+                                        .xsmall()
+                                        .compact()
+                                        .icon(IconName::Copy)
+                                        .tooltip("克隆连接")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.load_into_form(&c_clone, true, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("conn-md-del", cid as usize))
+                                        .ghost()
+                                        .xsmall()
+                                        .compact()
+                                        .icon(IconName::Trash)
+                                        .tooltip("删除连接")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.delete_connection(
+                                                cid,
+                                                c_del_name.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        ),
+                );
+            if is_editing {
+                card = card.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(5.0))
+                        .bottom(px(5.0))
+                        .w(px(2.0))
+                        .bg(ThemeTokens::color(tokens.primary)),
+                );
+            }
+            list_items = list_items.child(card);
+        }
+
+        let left_pane = div()
+            .w(px(336.0))
+            .h_full()
+            .flex_shrink_0()
+            .rounded(ThemeTokens::radius_md())
+            .bg(ThemeTokens::color(tokens.surface_subtle))
+            .border_1()
+            .border_color(ThemeTokens::color(tokens.border))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .p(px(8.0))
+                    .border_b_1()
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(Input::new(&self.search_input).xsmall().cleanable(true))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                Button::new("conn-md-env-filter")
+                                    .outline()
+                                    .xsmall()
+                                    .label(env_label)
+                                    .dropdown_caret(true)
+                                    .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                                        for (ef, lbl) in [
+                                            (None, "全部环境"),
+                                            (Some(Environment::Dev), "开发环境 (DEV)"),
+                                            (Some(Environment::Test), "测试环境 (TEST)"),
+                                            (Some(Environment::Prod), "生产环境 (PROD)"),
+                                        ] {
+                                            let e = entity.clone();
+                                            menu = menu.item(PopupMenuItem::new(lbl).on_click(
+                                                move |_, _, cx| {
+                                                    e.update(cx, |this, cx| {
+                                                        this.env_filter = ef;
+                                                        cx.notify();
+                                                    });
+                                                },
+                                            ));
+                                        }
+                                        menu
+                                    }),
+                            )
+                            .child(
+                                Button::new("conn-md-fav-only")
+                                    .xsmall()
+                                    .icon(IconName::Star)
+                                    .label("仅收藏")
+                                    .when(self.favorites_only, |b| b.secondary())
+                                    .when(!self.favorites_only, |b| b.ghost())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.favorites_only = !this.favorites_only;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div().flex_1(),
+                            )
+                            .child(
+                                Button::new("conn-md-refresh")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::RefreshCw)
+                                    .tooltip("刷新列表")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_connections_in_state(cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(if all_conns.is_empty() {
+                PanelEmpty::render(
+                    IconName::Database,
+                    "暂无连接",
+                    Some("在右侧填写并保存第一个数据库连接".into()),
+                    tokens,
+                )
+                .into_any_element()
+            } else {
+                div()
+                    .id("conn-md-list-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .child(list_items)
+                    .into_any_element()
+            });
+
+        let right_header_title = match self.editing_id {
+            Some(_) => format!("编辑连接 · {}", self.name_input.read(cx).value()),
+            None => "新建数据库连接".to_string(),
+        };
+
+        let right_pane = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .rounded(ThemeTokens::radius_md())
+            .bg(ThemeTokens::color(tokens.surface))
+            .border_1()
+            .border_color(ThemeTokens::color(tokens.border))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(34.0))
+                    .flex_shrink_0()
+                    .px(px(12.0))
+                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                    .border_b_1()
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(FONT_SM))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(ThemeTokens::color(tokens.text))
+                            .child(right_header_title),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .flex_shrink_0()
+                            .when_some(self.editing_id, |d, eid| {
+                                d.child(
+                                    Button::new("conn-md-activate-cur")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Play)
+                                        .label("切入工作台")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.app_state
+                                                .update(cx, |s, cx| s.select_connection(eid, cx));
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .p(px(12.0))
+                    .child(self.render_form(tokens, cx)),
+            );
+
+        div()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_row()
+            .gap(px(12.0))
+            .overflow_hidden()
+            .child(left_pane)
+            .child(right_pane)
+    }
 }
 
 impl Render for ConnectionsPanelView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let use_master_detail = viewport_w >= 1100.0;
 
-        // Exact `.management-section-header` replacing the extra 3-tab bar
-        let section_header = match self.sub_tab {
-            ConnPanelTab::List => div()
+        // Compact single action strip (eliminates duplicate top-level "连接管理" title already in drawer section_bar)
+        let action_bar = match self.sub_tab {
+            ConnPanelTab::List | ConnPanelTab::Form if use_master_detail => div()
                 .w_full()
                 .flex_shrink_0()
                 .flex()
@@ -1979,10 +2394,9 @@ impl Render for ConnectionsPanelView {
                 .gap(px(8.0))
                 .child(
                     div()
-                        .text_size(px(FONT_LG))
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(ThemeTokens::color(tokens.text))
-                        .child("连接管理"),
+                        .text_size(px(FONT_XS))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child("点击左侧连接即可在右侧编辑或测试，修改立即生效"),
                 )
                 .child(
                     div()
@@ -1991,8 +2405,8 @@ impl Render for ConnectionsPanelView {
                         .gap(px(6.0))
                         .child(
                             Button::new("conn-open-drivers")
-                                .outline()
-                                .small()
+                                .ghost()
+                                .xsmall()
                                 .icon(IconName::Layers)
                                 .label("驱动运行时")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2004,8 +2418,8 @@ impl Render for ConnectionsPanelView {
                         )
                         .child(
                             Button::new("conn-open-archive")
-                                .outline()
-                                .small()
+                                .ghost()
+                                .xsmall()
                                 .icon(IconName::Download)
                                 .label("导出 / 导入")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2017,13 +2431,55 @@ impl Render for ConnectionsPanelView {
                         .child(
                             Button::new("conn-header-new")
                                 .primary()
-                                .small()
+                                .xsmall()
                                 .icon(IconName::Plus)
                                 .label("新建连接")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.start_new_connection(window, cx);
                                 })),
                         ),
+                ),
+            ConnPanelTab::List => div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(6.0))
+                .child(
+                    Button::new("conn-open-drivers")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Layers)
+                        .label("驱动运行时")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_driver_overview(cx);
+                            this.sub_tab = ConnPanelTab::Drivers;
+                            this.status_msg = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("conn-open-archive")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Download)
+                        .label("导出 / 导入")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sub_tab = ConnPanelTab::Archive;
+                            this.status_msg = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("conn-header-new")
+                        .primary()
+                        .xsmall()
+                        .icon(IconName::Plus)
+                        .label("新建连接")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.start_new_connection(window, cx);
+                        })),
                 ),
             ConnPanelTab::Form => div()
                 .w_full()
@@ -2124,8 +2580,8 @@ impl Render for ConnectionsPanelView {
                 )
                 .child(
                     Button::new("conn-refresh-drivers")
-                        .outline()
-                        .small()
+                        .ghost()
+                        .xsmall()
                         .icon(IconName::RefreshCw)
                         .label("刷新检测")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -2137,6 +2593,9 @@ impl Render for ConnectionsPanelView {
         };
 
         let content = match self.sub_tab {
+            ConnPanelTab::List | ConnPanelTab::Form if use_master_detail => {
+                self.render_master_detail(&tokens, cx).into_any_element()
+            }
             ConnPanelTab::List => self.render_list(&tokens, cx).into_any_element(),
             ConnPanelTab::Form => self.render_form(&tokens, cx).into_any_element(),
             ConnPanelTab::Archive => self.render_archive(&tokens, cx).into_any_element(),
@@ -2151,35 +2610,9 @@ impl Render for ConnectionsPanelView {
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .child(section_header)
+            .child(action_bar)
             .when_some(self.status_msg.clone(), |d, (ok, msg)| {
-                let color = if ok { tokens.success } else { tokens.danger };
-                d.child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(ThemeTokens::radius_sm())
-                        .bg(ThemeTokens::color_alpha(color, 0.12))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            Icon::new(if ok {
-                                IconName::CircleCheck
-                            } else {
-                                IconName::CircleAlert
-                            })
-                            .size(px(14.0))
-                            .text_color(ThemeTokens::color(color)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(FONT_SM))
-                                .text_color(ThemeTokens::color(color))
-                                .child(msg),
-                        ),
-                )
+                d.child(inline_feedback_banner(ok, msg, &tokens))
             })
             .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().child(content))
     }

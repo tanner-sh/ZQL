@@ -1,13 +1,14 @@
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    MouseButton, ParentElement as _, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     base::input::{Diagnostic, DiagnosticSeverity, Position},
     component::{
         Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, InputEvent},
-        scroll::ScrollableElement as _,
+        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     },
     div, px,
 };
@@ -25,8 +26,8 @@ use zql_core::{
 use zql_dialects::{SqlFormatter, SqlSplitter};
 use zql_engine::{EngineHub, TableRelationsView};
 use zql_ui_shell::{
-    AppState, BREADCRUMB_HEIGHT, CatalogObjectItem, DocumentTab, DocumentTabId, FONT_SM, FONT_XS,
-    SchemaCatalog, ThemeTokens, WorkbenchEvent,
+    AppState, BREADCRUMB_HEIGHT, CatalogObjectItem, DocumentTab, DocumentTabId, EditorCursorStatus,
+    FONT_SM, FONT_XS, SchemaCatalog, ThemeTokens, WorkbenchEvent,
     shortcuts::{GoToDefinition, TriggerCompletion},
 };
 
@@ -695,6 +696,7 @@ pub struct SqlEditorView {
     pub delimiter: Option<String>,
     pub show_completions: bool,
     pub selected_completion_idx: usize,
+    completion_scroll_handle: ScrollHandle,
     completion_dismissed_sql_len: Option<usize>,
     pub diagnostics: Vec<UnknownObjectMark>,
     diagnostic_cycle_idx: usize,
@@ -739,6 +741,7 @@ impl SqlEditorView {
             if matches!(ev, InputEvent::Change) {
                 this.completion_dismissed_sql_len = None;
                 this.recompute_intelligence(true, cx);
+                this.sync_cursor_to_status_bar(cx);
                 cx.notify();
             }
         });
@@ -767,6 +770,7 @@ impl SqlEditorView {
             delimiter: None,
             show_completions: false,
             selected_completion_idx: 0,
+            completion_scroll_handle: ScrollHandle::new(),
             completion_dismissed_sql_len: None,
             diagnostics: Vec::new(),
             diagnostic_cycle_idx: 0,
@@ -1323,18 +1327,79 @@ impl SqlEditorView {
             .update(cx, |s, cx| s.open_or_activate_tab(tab, cx));
         true
     }
+    pub fn sync_cursor_to_status_bar(&self, cx: &mut Context<Self>) {
+        let (sql, cursor, sel_chars) = {
+            let st = self.editor_state.read(cx);
+            let sql = st.value().to_string();
+            let sel = st.selected_range();
+            let start = sel.start.min(sql.len());
+            let end = sel.end.min(sql.len());
+            let mut safe_start = start;
+            while safe_start > 0 && !sql.is_char_boundary(safe_start) {
+                safe_start -= 1;
+            }
+            let mut safe_end = end;
+            while safe_end > 0 && !sql.is_char_boundary(safe_end) {
+                safe_end -= 1;
+            }
+            let selected = if safe_end > safe_start {
+                sql[safe_start..safe_end].chars().count()
+            } else {
+                0
+            };
+            (sql, st.cursor().min(end.max(start)), selected)
+        };
+        let pos = byte_offset_to_lsp_position(&sql, cursor);
+        let db_type = self.db_type(cx);
+        let stmt_count = if sql.trim().is_empty() {
+            0
+        } else {
+            SqlSplitter::split(&sql, db_type, self.delimiter.as_deref())
+                .into_iter()
+                .filter(|s| !s.sql.trim().is_empty())
+                .count()
+        };
+        self.app_state.update(cx, |s, cx| {
+            s.set_editor_cursor(
+                Some(EditorCursorStatus {
+                    line: pos.line as usize + 1,
+                    column: pos.character as usize + 1,
+                    selected_chars: sel_chars,
+                    statement_count: stmt_count,
+                }),
+                cx,
+            );
+        });
+    }
+
+    /// Insert an identifier/snippet directly at the editor's current cursor offset.
+    pub fn append_text_at_cursor(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor_state.update(cx, |st, cx| {
+            st.insert(text.to_string(), window, cx);
+            st.focus(window, cx);
+        });
+        self.sync_cursor_to_status_bar(cx);
+        cx.notify();
+    }
 }
 
 impl Render for SqlEditorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, conn_name, db_label) = {
+        let (tokens, conn_name, db_label, schemas, active_tab_id) = {
             let s = self.app_state.read(cx);
             let conn = s.connection_by_id(self.connection_id);
+            let schemas = s
+                .catalogs
+                .get(&self.connection_id)
+                .map(|c| c.schemas.clone())
+                .unwrap_or_default();
             (
                 s.tokens(),
                 conn.map(|c| c.name.clone())
                     .unwrap_or_else(|| "SQL".to_string()),
                 conn.map(|c| c.db_type.label()).unwrap_or(""),
+                schemas,
+                s.active_tab_id.clone(),
             )
         };
         let schema_crumb = self
@@ -1343,7 +1408,54 @@ impl Render for SqlEditorView {
             .unwrap_or_else(|| "default".to_string());
         let sql_snapshot = self.editor_state.read(cx).value().to_string();
 
-        // Crisp 26px Zed-style breadcrumb & inline context bar above the borderless editor
+        // Crisp 26px Winc-style interactive breadcrumb & context bar above the borderless editor
+        let schema_crumb_el: gpui_kit::AnyElement = if !schemas.is_empty()
+            && let Some(tid) = active_tab_id
+        {
+            let st_sc = self.app_state.clone();
+            let cur_sc = schema_crumb.clone();
+            Button::new("sql-ed-crumb-schema")
+                .ghost()
+                .xsmall()
+                .h(px(20.0))
+                .dropdown_caret(true)
+                .tooltip("切换本标签页执行 Schema")
+                .child(
+                    div()
+                        .max_w(px(120.0))
+                        .truncate()
+                        .text_size(px(FONT_XS))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(schema_crumb),
+                )
+                .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                    menu = menu.min_w(px(180.0)).max_h(px(280.0)).scrollable(true);
+                    for sc in &schemas {
+                        let sc_val = sc.clone();
+                        let st = st_sc.clone();
+                        let t = tid.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(sc.clone())
+                                .checked(sc == &cur_sc)
+                                .on_click(move |_, _, cx| {
+                                    st.update(cx, |s, cx| {
+                                        s.set_tab_execution_schema(&t, Some(sc_val.clone()), cx);
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                })
+                .into_any_element()
+        } else {
+            div()
+                .truncate()
+                .max_w(px(120.0))
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child(schema_crumb)
+                .into_any_element()
+        };
+
         let mut crumb_left = div()
             .flex()
             .items_center()
@@ -1363,13 +1475,7 @@ impl Render for SqlEditorView {
                     .text_color(ThemeTokens::color(tokens.text_muted))
                     .child("›"),
             )
-            .child(
-                div()
-                    .truncate()
-                    .max_w(px(120.0))
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(schema_crumb),
-            );
+            .child(schema_crumb_el);
         if !db_label.is_empty() {
             crumb_left = crumb_left.child(
                 div()
@@ -1476,20 +1582,23 @@ impl Render for SqlEditorView {
         let selected_ix = self
             .selected_completion_idx
             .min(self.completions.len().saturating_sub(1));
+        if self.show_completions && !self.completions.is_empty() {
+            self.completion_scroll_handle.scroll_to_item(selected_ix);
+        }
 
-        // Floating autocomplete popover with keyboard selection (Up/Down/Enter/Tab/Esc) + click insert
+        // Floating autocomplete popover with keyboard selection + auto-scroll + kind badges
         let completion_popover = (self.show_completions && !self.completions.is_empty()).then(|| {
             div()
                 .id("sql-completion-popover")
                 .absolute()
-                .left(px(52.0))
-                .bottom(px(8.0))
-                .w(px(360.0))
-                .max_h(px(230.0))
+                .left(px(56.0))
+                .top(px(BREADCRUMB_HEIGHT + 12.0))
+                .w(px(380.0))
+                .max_h(px(244.0))
                 .rounded(ThemeTokens::radius_md())
                 .bg(ThemeTokens::color(tokens.surface_raised))
                 .border_1()
-                .border_color(ThemeTokens::color(tokens.border))
+                .border_color(ThemeTokens::color(tokens.border_strong))
                 .shadow_lg()
                 .overflow_hidden()
                 .flex()
@@ -1508,29 +1617,28 @@ impl Render for SqlEditorView {
                         .text_size(px(FONT_XS))
                         .text_color(ThemeTokens::color(tokens.text_muted))
                         .child(format!("智能补全 ({} 项)", self.completions.len()))
-                        .child("↑↓ 选择 · Tab/Enter 插入 · Esc 关闭"),
+                        .child("↑↓ · Tab/↵ · Esc"),
                 )
                 .child(
                     div()
                         .id("sql-completion-scroll")
                         .flex_1()
                         .min_h_0()
-                        .overflow_y_scrollbar()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .py(px(2.0))
-                                .children(self.completions.iter().enumerate().map(|(ix, item)| {
+                        .overflow_y_scroll()
+                        .track_scroll(&self.completion_scroll_handle)
+                        .flex()
+                        .flex_col()
+                        .py(px(2.0))
+                        .children(self.completions.iter().enumerate().map(|(ix, item)| {
                                     let comp_item = item.clone();
                                     let is_sel = ix == selected_ix;
                                     let hover_bg = ThemeTokens::color(tokens.surface_hover);
-                                    let kind_color = match item.kind {
-                                        "TABLE" => tokens.success,
-                                        "COL" => tokens.primary,
-                                        "JOIN" => tokens.warning,
-                                        "FN" => tokens.code_function,
-                                        _ => tokens.text_muted,
+                                    let (kind_tag, kind_color) = match item.kind {
+                                        "TABLE" => ("TBL", tokens.success),
+                                        "COL" => ("COL", tokens.primary),
+                                        "JOIN" => ("JOIN", tokens.warning),
+                                        "FN" => ("FN", tokens.code_function),
+                                        _ => ("KW", tokens.text_muted),
                                     };
                                     let mut row = div()
                                         .id(SharedString::from(format!("sql-comp-{ix}")))
@@ -1564,17 +1672,28 @@ impl Render for SqlEditorView {
                                                 .flex_1()
                                                 .child(
                                                     div()
-                                                        .w(px(44.0))
+                                                        .w(px(38.0))
+                                                        .py(px(0.5))
+                                                        .rounded(ThemeTokens::radius_xs())
+                                                        .bg(ThemeTokens::color_alpha(
+                                                            kind_color, 0.14,
+                                                        ))
                                                         .flex_shrink_0()
+                                                        .text_center()
                                                         .text_size(px(FONT_XS))
                                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                         .text_color(ThemeTokens::color(kind_color))
-                                                        .child(item.kind),
+                                                        .child(kind_tag),
                                                 )
                                                 .child(
                                                     div()
                                                         .truncate()
                                                         .text_size(px(FONT_SM))
+                                                        .font_weight(if is_sel {
+                                                            gpui_kit::FontWeight::MEDIUM
+                                                        } else {
+                                                            gpui_kit::FontWeight::NORMAL
+                                                        })
                                                         .text_color(ThemeTokens::color(tokens.text))
                                                         .child(item.label.clone()),
                                                 ),
@@ -1582,7 +1701,7 @@ impl Render for SqlEditorView {
                                     if let Some(ref detail) = item.detail {
                                         row = row.child(
                                             div()
-                                                .max_w(px(120.0))
+                                                .max_w(px(130.0))
                                                 .truncate()
                                                 .flex_shrink_0()
                                                 .text_size(px(FONT_XS))
@@ -1603,7 +1722,6 @@ impl Render for SqlEditorView {
                                     }
                                     row
                                 })),
-                        ),
                 )
         });
 
@@ -1658,6 +1776,15 @@ impl Render for SqlEditorView {
                     }
                     _ => {}
                 }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.sync_cursor_to_status_bar(cx);
+                }),
+            )
+            .on_key_down(cx.listener(|this, _, _, cx| {
+                this.sync_cursor_to_status_bar(cx);
             }))
             .child(breadcrumb_bar)
             .child(

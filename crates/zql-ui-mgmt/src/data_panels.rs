@@ -388,21 +388,54 @@ impl Render for SchemaDiffPanelView {
                                 .into_iter()
                                 .filter(|i| i.status != "IDENTICAL")
                                 .map(|item| {
+                                    let (badge_fg, row_bg, rail_color) = match item.status.as_str() {
+                                        "ADDED" | "ONLY_IN_SOURCE" => (
+                                            tokens.success,
+                                            tokens.diff_add_bg,
+                                            tokens.success,
+                                        ),
+                                        "REMOVED" | "ONLY_IN_TARGET" => (
+                                            tokens.danger,
+                                            tokens.diff_del_bg,
+                                            tokens.danger,
+                                        ),
+                                        _ => (
+                                            tokens.warning,
+                                            tokens.row_update_bg,
+                                            tokens.warning,
+                                        ),
+                                    };
                                     div()
+                                        .relative()
                                         .p(px(8.0))
-                                        .rounded(ThemeTokens::radius_sm())
-                                        .bg(ThemeTokens::color(tokens.surface_subtle))
+                                        .pl(px(11.0))
+                                        .rounded(ThemeTokens::radius_md())
+                                        .bg(ThemeTokens::color(row_bg))
                                         .border_1()
-                                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                                        .border_color(ThemeTokens::color_alpha(rail_color, 0.28))
+                                        .overflow_hidden()
                                         .flex()
                                         .flex_col()
                                         .gap(px(4.0))
                                         .child(
                                             div()
+                                                .absolute()
+                                                .left_0()
+                                                .top_0()
+                                                .bottom_0()
+                                                .w(px(2.5))
+                                                .bg(ThemeTokens::color(rail_color)),
+                                        )
+                                        .child(
+                                            div()
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(6.0))
-                                                .child(pill_badge(item.status, tokens.primary, tokens.primary_soft))
+                                                .child(pill_badge(
+                                                    item.status,
+                                                    badge_fg,
+                                                    tokens.surface,
+                                                ))
                                                 .child(
                                                     div()
                                                         .text_size(px(FONT_SM))
@@ -924,12 +957,18 @@ impl Render for SchemaSnapshotsPanelView {
                                         .child(cmp_title),
                                 )
                                 .children(changed_tables.into_iter().take(20).map(|t| {
-                                    let c = match t.status.as_str() {
-                                        "ADDED" => tokens.success,
-                                        "REMOVED" => tokens.danger,
-                                        _ => tokens.warning,
+                                    let (c, row_bg) = match t.status.as_str() {
+                                        "ADDED" => (tokens.success, tokens.diff_add_bg),
+                                        "REMOVED" => (tokens.danger, tokens.diff_del_bg),
+                                        _ => (tokens.warning, tokens.row_update_bg),
                                     };
                                     div()
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(ThemeTokens::radius_sm())
+                                        .bg(ThemeTokens::color(row_bg))
+                                        .border_l_2()
+                                        .border_color(ThemeTokens::color(c))
                                         .flex()
                                         .items_center()
                                         .gap(px(6.0))

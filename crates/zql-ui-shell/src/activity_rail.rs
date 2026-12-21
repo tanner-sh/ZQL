@@ -1,19 +1,22 @@
 use crate::{
     state::{AppState, DocumentTabId, LeftDockMode},
-    theme::{ACTIVITY_RAIL_WIDTH, ThemeTokens},
+    theme::{ACTIVITY_RAIL_WIDTH, FONT_XS, ThemeTokens},
 };
 use gpui_kit::{
-    Context, Entity, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, Window,
+    Context, Entity, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    Subscription, Window,
     assets::IconName,
-    component::Icon,
+    component::{
+        Sizable as _,
+        button::{Button, ButtonVariants as _},
+    },
     div, px,
 };
 use zql_core::ManagementSection;
 
 /// Slim `36px` Winc-inspired vertical activity rail anchored to the far-left edge.
-/// Switches left-dock modes (Explorer / Quick Connections), creates SQL tabs, and opens
-/// native Management workspace tabs without modal backdrop clutter.
+/// Every button exposes a native tooltip (with shortcut hint), active left accent bar,
+/// and live micro-badges for errors / background operations.
 pub struct ActivityRailView {
     app_state: Entity<AppState>,
     _subscriptions: Vec<Subscription>,
@@ -35,6 +38,7 @@ impl ActivityRailView {
         tooltip_label: &'static str,
         active: bool,
         accent_color: Option<u32>,
+        badge_count: Option<usize>,
         tokens: &ThemeTokens,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
@@ -44,33 +48,35 @@ impl ActivityRailView {
         } else {
             ThemeTokens::color(tokens.text_secondary)
         };
-        let hover_bg = ThemeTokens::color(tokens.surface_hover);
         let active_bg = ThemeTokens::color(tokens.surface_active);
         let bar_color = ThemeTokens::color(accent_color.unwrap_or(tokens.primary));
 
-        let mut btn = div()
-            .id(SharedString::from(id))
+        let mut slot = div()
             .relative()
             .w(px(ACTIVITY_RAIL_WIDTH))
             .h(px(32.0))
             .flex()
             .items_center()
             .justify_center()
-            .cursor_pointer()
             .bg(if active {
                 active_bg
             } else {
                 ThemeTokens::color_alpha(tokens.app_bg, 0.0)
             })
-            .hover(move |s| s.bg(hover_bg))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| on_click(this, window, cx)),
-            )
-            .child(Icon::new(icon).size(px(15.0)).text_color(icon_fg));
+            .child(
+                Button::new(SharedString::from(id))
+                    .ghost()
+                    .xsmall()
+                    .w(px(30.0))
+                    .h(px(28.0))
+                    .icon(icon)
+                    .text_color(icon_fg)
+                    .tooltip(tooltip_label)
+                    .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx))),
+            );
 
         if active {
-            btn = btn.child(
+            slot = slot.child(
                 div()
                     .absolute()
                     .left_0()
@@ -81,9 +87,41 @@ impl ActivityRailView {
             );
         }
 
-        // Preserve tooltip via accessible title attribute if needed; compact gpui-kit Button tooltip wrapper
-        let _ = tooltip_label;
-        btn
+        if let Some(count) = badge_count
+            && count > 0
+        {
+            let badge_bg = ThemeTokens::color(accent_color.unwrap_or(tokens.primary));
+            let badge_fg = ThemeTokens::color(if accent_color == Some(tokens.danger) {
+                tokens.danger_foreground()
+            } else {
+                tokens.primary_foreground()
+            });
+            let text = if count > 9 {
+                "9+".to_string()
+            } else {
+                count.to_string()
+            };
+            slot = slot.child(
+                div()
+                    .absolute()
+                    .top(px(2.0))
+                    .right(px(2.0))
+                    .min_w(px(14.0))
+                    .h(px(14.0))
+                    .px(px(3.0))
+                    .rounded(px(99.0))
+                    .bg(badge_bg)
+                    .text_color(badge_fg)
+                    .text_size(px(FONT_XS - 1.0))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(text),
+            );
+        }
+
+        slot
     }
 }
 
@@ -96,8 +134,8 @@ impl Render for ActivityRailView {
             active_tab_id,
             mgmt_section,
             active_conn_id,
-            is_dark,
             error_count,
+            bg_task_count,
         ) = {
             let s = self.app_state.read(cx);
             (
@@ -107,8 +145,8 @@ impl Render for ActivityRailView {
                 s.active_tab_id.clone(),
                 s.management_section,
                 s.active_connection_id,
-                s.theme_mode.is_dark(),
                 s.error_logs.len(),
+                s.active_operations.count(),
             )
         };
 
@@ -164,6 +202,7 @@ impl Render for ActivityRailView {
                 "数据库对象树 (⌘B)",
                 explorer_active,
                 None,
+                None,
                 &tokens,
                 |this, _, cx| {
                     this.app_state
@@ -176,6 +215,7 @@ impl Render for ActivityRailView {
                 IconName::Database,
                 "快速切换连接",
                 conns_dock_active,
+                None,
                 None,
                 &tokens,
                 |this, _, cx| {
@@ -190,6 +230,7 @@ impl Render for ActivityRailView {
                 IconName::FileCode,
                 "新建 SQL 查询 (Alt+N)",
                 false,
+                None,
                 None,
                 &tokens,
                 move |this, _, cx| {
@@ -208,8 +249,9 @@ impl Render for ActivityRailView {
             .child(Self::rail_button(
                 "rail-object-search",
                 IconName::Search,
-                "快速检索对象 (⌘P)",
+                "快速跳转对象 (⌘P)",
                 false,
+                None,
                 None,
                 &tokens,
                 |this, _, cx| {
@@ -223,6 +265,7 @@ impl Render for ActivityRailView {
                 IconName::Plug,
                 "连接与驱动管理",
                 is_conn_mgmt,
+                None,
                 None,
                 &tokens,
                 |this, _, cx| {
@@ -238,6 +281,7 @@ impl Render for ActivityRailView {
                 "备份与恢复",
                 is_backup_mgmt,
                 None,
+                None,
                 &tokens,
                 |this, _, cx| {
                     this.app_state.update(cx, |s, cx| {
@@ -251,6 +295,7 @@ impl Render for ActivityRailView {
                 IconName::ArrowRightLeft,
                 "对比、导出与异构迁移",
                 is_compare_mgmt,
+                None,
                 None,
                 &tokens,
                 |this, _, cx| {
@@ -266,6 +311,7 @@ impl Render for ActivityRailView {
                 "活跃会话与连接池",
                 is_monitor_mgmt,
                 None,
+                None,
                 &tokens,
                 |this, _, cx| {
                     this.app_state.update(cx, |s, cx| {
@@ -277,8 +323,9 @@ impl Render for ActivityRailView {
             .child(Self::rail_button(
                 "rail-mgmt-security",
                 IconName::ShieldCheck,
-                "MCP 与审计日志",
+                "MCP Server 与审计日志",
                 is_security_mgmt,
+                None,
                 None,
                 &tokens,
                 |this, _, cx| {
@@ -297,13 +344,33 @@ impl Render for ActivityRailView {
             .pb(px(6.0))
             .gap(px(2.0));
 
+        if bg_task_count > 0 {
+            bottom_group = bottom_group.child(Self::rail_button(
+                "rail-bg-tasks",
+                IconName::Clock,
+                "活跃后台任务",
+                false,
+                Some(tokens.primary),
+                Some(bg_task_count),
+                &tokens,
+                |this, _, cx| {
+                    this.app_state.update(cx, |s, cx| {
+                        s.bg_tasks_open = !s.bg_tasks_open;
+                        cx.notify();
+                    });
+                },
+                cx,
+            ));
+        }
+
         if error_count > 0 {
             bottom_group = bottom_group.child(Self::rail_button(
                 "rail-error-center",
                 IconName::CircleAlert,
-                "打开错误中心",
+                "错误中心",
                 true,
                 Some(tokens.danger),
+                Some(error_count),
                 &tokens,
                 |this, _, cx| {
                     this.app_state.update(cx, |s, cx| {
@@ -317,14 +384,16 @@ impl Render for ActivityRailView {
 
         bottom_group = bottom_group
             .child(Self::rail_button(
-                "rail-theme-toggle",
-                if is_dark { IconName::Sun } else { IconName::Moon },
-                "切换深/浅主题",
+                "rail-cmd-palette",
+                IconName::Terminal,
+                "命令面板与快捷键 (⌘K)",
                 false,
+                None,
                 None,
                 &tokens,
                 |this, _, cx| {
-                    this.app_state.update(cx, |s, cx| s.toggle_theme(cx));
+                    this.app_state
+                        .update(cx, |s, cx| s.open_command_palette(cx));
                 },
                 cx,
             ))
@@ -338,6 +407,7 @@ impl Render for ActivityRailView {
                     && !is_compare_mgmt
                     && !is_monitor_mgmt
                     && !is_security_mgmt,
+                None,
                 None,
                 &tokens,
                 |this, _, cx| {

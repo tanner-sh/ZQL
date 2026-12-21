@@ -20,7 +20,7 @@ use zql_core::{
 use zql_engine::{DataChangeBatch, RowDeleteChange, RowUpdateChange};
 use zql_ui_shell::{
     AppState, FONT_LG, FONT_SM, FONT_XS, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, ThemeTokens,
-    shortcuts::{CloseModal, TableRedo, TableUndo},
+    key_badge, null_pill, shortcuts::{CloseModal, TableRedo, TableUndo}, type_chip,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -1376,18 +1376,10 @@ impl TableDelegate for EditableTableDelegate {
             .gap(px(4.0))
             .overflow_hidden();
         if col.primary_key {
-            header = header.child(
-                Icon::new(IconName::Key)
-                    .size(px(11.0))
-                    .text_color(ThemeTokens::color(tokens.warning)),
-            );
+            header = header.child(key_badge("PK", &tokens));
         }
         if is_fk {
-            header = header.child(
-                Icon::new(IconName::Link)
-                    .size(px(11.0))
-                    .text_color(ThemeTokens::color(tokens.primary)),
-            );
+            header = header.child(key_badge("FK", &tokens));
         }
         header = header
             .child(
@@ -1398,12 +1390,7 @@ impl TableDelegate for EditableTableDelegate {
                     .text_color(ThemeTokens::color(tokens.text))
                     .child(col.name.clone()),
             )
-            .child(
-                div()
-                    .text_size(px(FONT_XS))
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(col.type_name.clone()),
-            );
+            .child(type_chip(col.type_name.clone(), &tokens));
         header.into_any_element()
     }
 
@@ -1466,6 +1453,7 @@ impl TableDelegate for EditableTableDelegate {
             let parent = self.parent.clone();
             let mut row_lead = div()
                 .id(("et-sel-cell", row_ix))
+                .relative()
                 .w_full()
                 .h_full()
                 .flex()
@@ -1475,8 +1463,26 @@ impl TableDelegate for EditableTableDelegate {
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     let _ = parent.update(cx, |view, cx| view.toggle_select_row(row_ix, cx));
-                })
-                .child(
+                });
+            if is_inserted || is_deleted || is_modified {
+                let rail_color = if is_inserted {
+                    tokens.success
+                } else if is_deleted {
+                    tokens.danger
+                } else {
+                    tokens.warning
+                };
+                row_lead = row_lead.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(2.0))
+                        .bg(ThemeTokens::color(rail_color)),
+                );
+            }
+            row_lead = row_lead.child(
                     div()
                         .w(px(13.0))
                         .h(px(13.0))
@@ -1551,22 +1557,17 @@ impl TableDelegate for EditableTableDelegate {
         let cell_bg = if invalid_err.is_some() {
             Some(ThemeTokens::color_alpha(tokens.danger, 0.18))
         } else if is_deleted {
-            Some(ThemeTokens::color_alpha(tokens.danger, 0.10))
+            Some(ThemeTokens::color(tokens.row_delete_bg))
         } else if is_inserted {
-            Some(ThemeTokens::color_alpha(tokens.success, 0.09))
+            Some(ThemeTokens::color(tokens.row_insert_bg))
         } else if dirty {
-            Some(ThemeTokens::color_alpha(tokens.warning, 0.14))
+            Some(ThemeTokens::color(tokens.row_update_bg))
         } else {
             None
         };
 
             let value_node = match &val {
-            CellValue::Null => div()
-                .text_size(px(FONT_XS))
-                .italic()
-                .text_color(ThemeTokens::color(tokens.text_muted))
-                .child("NULL")
-                .into_any_element(),
+            CellValue::Null => null_pill(dirty, &tokens).into_any_element(),
             CellValue::String(s) if s.is_empty() => div()
                 .px(px(4.0))
                 .py(px(0.5))
@@ -1578,6 +1579,7 @@ impl TableDelegate for EditableTableDelegate {
                 .into_any_element(),
             other => {
                 let is_numeric = matches!(other, CellValue::Int(_) | CellValue::Float(_));
+                let is_bool = matches!(other, CellValue::Bool(_));
                 let text = other.as_display_string();
                 let mut el = div()
                     .w_full()
@@ -1585,11 +1587,19 @@ impl TableDelegate for EditableTableDelegate {
                     .text_size(px(FONT_SM))
                     .text_color(ThemeTokens::color(if is_deleted {
                         tokens.danger
+                    } else if let CellValue::Bool(b) = other {
+                        if *b {
+                            tokens.success
+                        } else {
+                            tokens.text_secondary
+                        }
                     } else {
                         tokens.text
                     }));
                 if is_numeric {
                     el = el.text_right();
+                } else if is_bool {
+                    el = el.font_weight(gpui_kit::FontWeight::MEDIUM);
                 }
                 if is_deleted {
                     el = el.line_through();

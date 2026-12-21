@@ -25,6 +25,7 @@ pub const MODAL_WIDE_WIDTH: f32 = 860.0;
 pub const HEADER_HEIGHT: f32 = 38.0;
 pub const TAB_STRIP_HEIGHT: f32 = 32.0;
 pub const STATUS_BAR_HEIGHT: f32 = 24.0;
+pub const FOOTER_BAR_HEIGHT: f32 = 28.0;
 pub const ACTIVITY_RAIL_WIDTH: f32 = 36.0;
 pub const BREADCRUMB_HEIGHT: f32 = 26.0;
 pub const WIDE_DOCK_BREAKPOINT: f32 = 1200.0;
@@ -76,14 +77,26 @@ pub struct ThemeTokens {
     pub surface_raised: u32,
     /// Secondary panels (left dock, table header, sub-toolbars).
     pub surface_subtle: u32,
+    /// Recessed input/search well surface for crisp tonal depth.
+    pub surface_inset: u32,
     /// Crisp neutral hover state (no blue wash).
     pub surface_hover: u32,
     /// Crisp neutral selected/active row state.
     pub surface_active: u32,
+    /// Subtle alternating zebra row tint for high-density data grids.
+    pub table_stripe: u32,
     /// Primary 1px hairline pane separator.
     pub border: u32,
+    /// Emphasized hairline for interactive control frames & focused containers.
+    pub border_strong: u32,
     /// Inner hairline (grid lines, list separators, subtle frames).
     pub border_subtle: u32,
+    /// Semantic staging & diff row tints (insert / update / delete / diff add / diff del).
+    pub row_insert_bg: u32,
+    pub row_update_bg: u32,
+    pub row_delete_bg: u32,
+    pub diff_add_bg: u32,
+    pub diff_del_bg: u32,
     /// Primary text and identifiers.
     pub text: u32,
     /// Secondary labels, default icons, metadata types.
@@ -116,10 +129,18 @@ impl ThemeTokens {
             surface: 0xffffff,
             surface_raised: 0xffffff,
             surface_subtle: 0xf7f8fa,
+            surface_inset: 0xeeeff2,
             surface_hover: 0xeceff3,
             surface_active: 0xe3e7ee,
+            table_stripe: 0xf9fafb,
             border: 0xdcdfe4,
+            border_strong: 0xc5cad3,
             border_subtle: 0xeaecef,
+            row_insert_bg: 0xecfdf3,
+            row_update_bg: 0xfffbeb,
+            row_delete_bg: 0xfef2f2,
+            diff_add_bg: 0xeafbf0,
+            diff_del_bg: 0xfdeeee,
             text: 0x14171c,
             text_secondary: 0x525b69,
             text_muted: 0x8a93a2,
@@ -148,10 +169,18 @@ impl ThemeTokens {
             surface: 0x14161a,
             surface_raised: 0x1a1d23,
             surface_subtle: 0x111317,
+            surface_inset: 0x0c0e11,
             surface_hover: 0x20242c,
             surface_active: 0x262b35,
+            table_stripe: 0x171a20,
             border: 0x252a33,
+            border_strong: 0x343b48,
             border_subtle: 0x1c2027,
+            row_insert_bg: 0x13241c,
+            row_update_bg: 0x261e12,
+            row_delete_bg: 0x281518,
+            diff_add_bg: 0x12261e,
+            diff_del_bg: 0x2b1519,
             text: 0xe4e7ec,
             text_secondary: 0x8f98a8,
             text_muted: 0x5d6575,
@@ -308,7 +337,7 @@ pub fn sync_gpui_theme(mode: ThemeMode, cx: &mut App) {
         theme.colors.background = surface;
         theme.colors.foreground = text;
         theme.colors.border = border;
-        theme.colors.input = border;
+        theme.colors.input = ThemeTokens::color(tokens.border_strong);
         theme.colors.muted = surface_subtle;
         theme.colors.muted_foreground = text_secondary;
         theme.colors.secondary = surface_subtle;
@@ -391,7 +420,7 @@ pub fn sync_gpui_theme(mode: ThemeMode, cx: &mut App) {
         theme.colors.list_head = surface_subtle;
 
         theme.colors.table = surface;
-        theme.colors.table_even = surface;
+        theme.colors.table_even = ThemeTokens::color(tokens.table_stripe);
         theme.colors.table_head = surface_subtle;
         theme.colors.table_head_foreground = text_secondary;
         theme.colors.table_foot = surface_subtle;

@@ -10,9 +10,9 @@
 
 | 维度 | ZQL 统一约束与检查点 |
 | --- | --- |
-| 表面层级 | 外壳（标题栏、图标轨、标签底槽、全宽状态栏）`app_bg`；主画布 `surface`；侧栏/子栏/表头 `surface_subtle`；浮层/命令面板 `surface_raised`；中性悬浮 `surface_hover`；中性选中 `surface_active` |
-| 边框与分隔 | 主分隔 `border`，网格内线 `border_subtle`；`PaneResizer` 采用 `1px` 视觉发丝线 + `5px` 透明命中热区（hover 高亮 `2px` `primary`），禁止粗实色条与双边框叠画 |
-| 壳层尺寸 | 一体化透明标题栏 `HEADER_HEIGHT = 38px`、平切标签栏 `TAB_STRIP_HEIGHT = 32px`、全宽状态栏 `STATUS_BAR_HEIGHT = 24px`、左侧图标轨 `ACTIVITY_RAIL_WIDTH = 36px`、SQL 面包屑 `BREADCRUMB_HEIGHT = 26px`、宽屏停靠断点 `WIDE_DOCK_BREAKPOINT = 1200px` |
+| 表面层级 | 外壳（标题栏、图标轨、标签底槽、全宽状态栏）`app_bg`；主画布 `surface`；侧栏/子栏/表头 `surface_subtle`；输入框凹槽 `surface_inset`；浮层/命令面板 `surface_raised`；中性悬浮 `surface_hover`；中性选中 `surface_active`；隔行斑马纹 `table_stripe`；编辑与对比语义底色 `row_insert_bg`/`row_update_bg`/`row_delete_bg`/`diff_add_bg`/`diff_del_bg` |
+| 边框与分隔 | 主分隔 `border`，强调控制框 `border_strong`，网格内线 `border_subtle`；`PaneResizer` 采用 `1px` 视觉发丝线 + `5px` `group_hover` 整段热区（hover 与拖拽中锁定 `2px` `primary`），禁止粗实色条与双边框叠画 |
+| 壳层尺寸 | 一体化透明标题栏 `HEADER_HEIGHT = 38px`、平切标签栏 `TAB_STRIP_HEIGHT = 32px`、全宽状态栏 `STATUS_BAR_HEIGHT = 24px`、统一数据底栏 `FOOTER_BAR_HEIGHT = 28px`、左侧图标轨 `ACTIVITY_RAIL_WIDTH = 36px`、SQL 面包屑 `BREADCRUMB_HEIGHT = 26px`、宽屏停靠断点 `WIDE_DOCK_BREAKPOINT = 1200px` |
 | 圆角与弹层宽度 | 4 档精密圆角：`radius_xs = 2px` / `radius_sm = 3px` / `radius_md = 4px` / `radius_lg = 6px`（面板分割 `0px`）；表单抽屉 `460px`、浏览抽屉 `680px`、标准弹窗 `600px`、宽弹窗 `860px` |
 | 字号层级 | `FONT_XS = 11` / `FONT_SM = 12` / `FONT_MD = 13`（正文基线）/ `FONT_LG = 14` / `FONT_XL = 16`；保障中文字体清晰可读 |
 | 强调色与状态色 | 默认 `ThemeMode::Dark`（炭黑精密）+ `Light`（冷白工程纸）；主强调 `primary`；语义色 `success` / `warning` / `danger`；`text_muted` 用于 `NULL`/行号/弱提示；图表严格沿用 `chart_series` 8 色色盲友好顺序，不得重排 |
@@ -23,10 +23,10 @@
 
 | 改动对象 | 现有参照 | 可观察验收条件 |
 | --- | --- | --- |
-| 一体化顶栏与连接切换 | `crates/zql-ui-shell/src/header.rs` | `38px` `TitleBar`（macOS 红绿灯直嵌左侧）；左侧为侧栏开关 + 路径式 `连接 [PROD] / Schema` 选择器；中间 `HeaderDock` 居中收敛；右侧为 `⌘K` 触发芯片、后台任务、错误数与主题开关 |
-| 左侧图标轨与资源树 | `activity_rail.rs`、`explorer.rs` | `36px` `ActivityRailView` 切换对象树/连接速切与运维标签；对象树顶部为 `32px` Schema/操作栏 + 单行过滤，下方为可折叠多分组对象树（`24px` 高密度行，中性 `surface_active` + 左侧 `2px` 强调条） |
-| 平切标签栏与全宽状态栏 | `tab_strip.rs`、`status_bar.rs` | `32px` 平切标签（活动标签直连 `surface` 画布 + 顶部 `2px` 指示条，`PROD` 连接标签呈危险红）；`24px` 全宽底部状态栏，最左侧为高对比 `PROD`/`TEST`/`DEV` + `RO` 环境色块 |
-| 原生管理工作区标签 | `crates/zql-ui-mgmt/src/drawer.rs` | 以 `DocumentTabId::Management` 原生标签页承载（无黑幕遮罩）；左侧 `172px` 4 分组导航 + 右侧 `34px` 分区标题与下划线子标签 |
+| 一体化顶栏与连接切换 | `crates/zql-ui-shell/src/header.rs` | `38px` `TitleBar`（macOS 红绿灯直嵌左侧，`PROD` 激活态顶部 `2px` 红线警示）；左侧为侧栏开关 + 按收藏/`PROD`/`TEST`/`DEV` 分组的路径式 `连接 / Schema` 选择器；中间 `HeaderDock` 分组收敛（`sql.run` 无缝拆分按钮）；右侧为 `⌘K` 触发芯片、后台任务、错误数与主题开关 |
+| 左侧图标轨与资源树 | `activity_rail.rs`、`explorer.rs` | `36px` `ActivityRailView` 全部图标具备原生 Tooltip 与错误/后台任务计数角标；对象树支持过滤高亮、悬停渐显行内操作及**表节点展开查看列/`PK`/`FK`/类型**（单击列直接插入 SQL） |
+| 平切标签栏与可交互状态栏 | `tab_strip.rs`、`status_bar.rs` | `32px` 无缝平切标签（底部桥接覆盖 `1px` 缝隙、中键关闭、滚轮横滚、右键固定/复制/批量关闭、脏标 `●` 与 `×` 同槽切换）；`24px` 全宽交互状态栏（`PROD`/`TEST`/`DEV`+`RO` 块、手动事务下拉提交/回滚、实时 `行:列` 光标、方言、可点击 Schema 切换、后台进度、MCP 端口菜单） |
+| SQL 结果检视器与原生管理工作区 | `crates/zql-ui-sql/src/result_grid.rs`、`crates/zql-ui-mgmt/src/connections_panel.rs` | SQL 结果区支持 `null_pill` 与可拖拽折叠的右侧行/单元格垂直检视器；连接管理在视口 `>=1100px` 采用左列表 + 右编辑主从分栏（窄窗自动回退单栏）且消除双标题冗余 |
 
 ---
 

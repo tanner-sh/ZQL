@@ -182,43 +182,92 @@ impl Render for AppHeaderView {
         }
 
         let active_conn_id = active_conn.as_ref().map(|c| c.id);
+        let is_prod_active = active_conn
+            .as_ref()
+            .is_some_and(|c| c.environment == Environment::Prod);
         let conn_switcher = Button::new("header-conn-switcher")
             .ghost()
             .xsmall()
             .dropdown_caret(true)
             .child(conn_trigger_row)
             .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
-                menu = menu.min_w(px(280.0)).max_h(px(360.0)).scrollable(true);
+                menu = menu.min_w(px(290.0)).max_h(px(380.0)).scrollable(true);
                 if sorted_conns.is_empty() {
                     menu = menu.item(PopupMenuItem::new("暂无连接 — 打开连接管理新建").disabled(true));
                 } else {
-                    for c in &sorted_conns {
-                        let cid = c.id;
-                        let selected = active_conn_id == Some(cid);
-                        let is_fav = fav_conns.contains(&cid);
-                        let prefix = if is_fav { "★ " } else { "" };
-                        let env_suffix = match c.environment {
-                            Environment::Prod => " [PROD]",
-                            Environment::Test => " [TEST]",
-                            Environment::Dev => "",
-                        };
-                        let ro_suffix = if c.readonly { " [只读]" } else { "" };
-                        let label = format!(
-                            "{}{} · {}{}{}",
-                            prefix,
-                            c.name,
-                            c.db_type.label(),
-                            env_suffix,
-                            ro_suffix
-                        );
-                        let state = app_state_for_conn.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(label)
-                                .checked(selected)
-                                .on_click(move |_, _, cx| {
-                                    state.update(cx, |s, cx| s.select_connection(cid, cx));
-                                }),
-                        );
+                    let append_group = |m: PopupMenu,
+                                            heading: &str,
+                                            items: &[&zql_core::ConnectionProfile],
+                                            has_prev: bool|
+                     -> PopupMenu {
+                        if items.is_empty() {
+                            return m;
+                        }
+                        let mut m = if has_prev { m.separator() } else { m };
+                        m = m.label(heading.to_string());
+                        for c in items {
+                            let cid = c.id;
+                            let selected = active_conn_id == Some(cid);
+                            let is_fav = fav_conns.contains(&cid);
+                            let prefix = if is_fav { "★ " } else { "" };
+                            let env_suffix = match c.environment {
+                                Environment::Prod => " [PROD]",
+                                Environment::Test => " [TEST]",
+                                Environment::Dev => "",
+                            };
+                            let ro_suffix = if c.readonly { " [只读]" } else { "" };
+                            let label = format!(
+                                "{}{} · {}{}{}",
+                                prefix,
+                                c.name,
+                                c.db_type.label(),
+                                env_suffix,
+                                ro_suffix
+                            );
+                            let state = app_state_for_conn.clone();
+                            m = m.item(
+                                PopupMenuItem::new(label)
+                                    .checked(selected)
+                                    .on_click(move |_, _, cx| {
+                                        state.update(cx, |s, cx| s.select_connection(cid, cx));
+                                    }),
+                            );
+                        }
+                        m
+                    };
+
+                    let fav_group: Vec<&zql_core::ConnectionProfile> = sorted_conns
+                        .iter()
+                        .filter(|c| fav_conns.contains(&c.id))
+                        .collect();
+                    let prod_group: Vec<&zql_core::ConnectionProfile> = sorted_conns
+                        .iter()
+                        .filter(|c| !fav_conns.contains(&c.id) && c.environment == Environment::Prod)
+                        .collect();
+                    let test_group: Vec<&zql_core::ConnectionProfile> = sorted_conns
+                        .iter()
+                        .filter(|c| !fav_conns.contains(&c.id) && c.environment == Environment::Test)
+                        .collect();
+                    let dev_group: Vec<&zql_core::ConnectionProfile> = sorted_conns
+                        .iter()
+                        .filter(|c| !fav_conns.contains(&c.id) && c.environment == Environment::Dev)
+                        .collect();
+
+                    let mut wrote = false;
+                    if !fav_group.is_empty() {
+                        menu = append_group(menu, "收藏连接", &fav_group, wrote);
+                        wrote = true;
+                    }
+                    if !prod_group.is_empty() {
+                        menu = append_group(menu, "生产环境 (PROD)", &prod_group, wrote);
+                        wrote = true;
+                    }
+                    if !test_group.is_empty() {
+                        menu = append_group(menu, "测试环境 (TEST)", &test_group, wrote);
+                        wrote = true;
+                    }
+                    if !dev_group.is_empty() {
+                        menu = append_group(menu, "开发环境 (DEV)", &dev_group, wrote);
                     }
                 }
                 let state_mgmt = app_state_for_conn.clone();
@@ -354,8 +403,25 @@ impl Render for AppHeaderView {
                 );
             }
 
+            let mut prev_group: Option<u8> = None;
             for action in header_dock.actions {
                 let action_id = action.id.clone();
+                let group_id: u8 = if action_id.starts_with("sql.tx") {
+                    1
+                } else if matches!(
+                    action_id.as_str(),
+                    "sql.history" | "sql.more" | "sql.snippets" | "sql.files"
+                ) {
+                    2
+                } else {
+                    0
+                };
+                if let Some(pg) = prev_group
+                    && pg != group_id
+                {
+                    center_dock = center_dock.child(hairline_v(14.0, &tokens));
+                }
+                prev_group = Some(group_id);
 
                 if action_id == "sql.more" {
                     let st_more = self.app_state.clone();
@@ -517,6 +583,7 @@ impl Render for AppHeaderView {
                         .primary()
                         .xsmall()
                         .compact()
+                        .rounded_l_none()
                         .icon(IconName::ChevronDown)
                         .disabled(action.disabled)
                         .tooltip("更多执行方式与语句分隔符")
@@ -597,9 +664,18 @@ impl Render for AppHeaderView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(1.0))
+                            .rounded(ThemeTokens::radius_md())
+                            .overflow_hidden()
+                            .bg(ThemeTokens::color(tokens.primary_button_bg()))
                             .flex_shrink_0()
-                            .child(btn)
+                            .child(btn.rounded_r_none())
+                            .child(
+                                div()
+                                    .w(px(1.0))
+                                    .h(px(14.0))
+                                    .bg(ThemeTokens::color_alpha(tokens.primary_foreground(), 0.25))
+                                    .flex_shrink_0(),
+                            )
                             .child(split_menu),
                     );
                 } else {
@@ -744,24 +820,37 @@ impl Render for AppHeaderView {
                 })),
         );
 
+        let mut bar_inner = div()
+            .relative()
+            .w_full()
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .min_w_0()
+            .overflow_hidden()
+            .child(left_group)
+            .child(center_dock)
+            .child(right_group);
+
+        if is_prod_active {
+            bar_inner = bar_inner.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(2.0))
+                    .bg(ThemeTokens::color(tokens.danger)),
+            );
+        }
+
         TitleBar::new()
             .h(px(HEADER_HEIGHT))
             .bg(ThemeTokens::color(tokens.app_bg))
             .border_b_1()
             .border_color(ThemeTokens::color(tokens.border))
-            .child(
-                div()
-                    .w_full()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(left_group)
-                    .child(center_dock)
-                    .child(right_group),
-            )
+            .child(bar_inner)
     }
 }
 
