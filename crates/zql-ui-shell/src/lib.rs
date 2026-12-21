@@ -43,13 +43,13 @@ pub use state::{
 pub use status_bar::{BackgroundTasksPopoverView, WorkspaceStatusBarView};
 pub use tab_strip::DocumentTabStripView;
 pub use theme::{
-    BREADCRUMB_HEIGHT, CONTROL_MD, CONTROL_SM, DRAWER_BROWSE_WIDTH, DRAWER_FORM_WIDTH,
+    BREADCRUMB_HEIGHT, BADGE_HEIGHT, CONTROL_MD, CONTROL_SM, DRAWER_BROWSE_WIDTH, DRAWER_FORM_WIDTH,
     DRAWER_WORKSPACE_WIDTH, FONT_GRID, FONT_LG, FONT_MD, FONT_MONO, FONT_SM, FONT_XL, FONT_XS,
-    FOOTER_BAR_HEIGHT, ICON_LG, ICON_MD, ICON_SM, ICON_XS, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH,
+    FOOTER_BAR_HEIGHT, ICON_LG, ICON_MD, ICON_SM, ICON_XS, KBD_HEIGHT, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH,
     PAGE_HEADER_HEIGHT, REM_BASE, ROW_GRID, ROW_LIST, ROW_LIST_TWO_LINE, ROW_MENU, ROW_TREE,
     SHELL_INSET, SHELL_VERTICAL_CHROME, SIDEBAR_CONN_ROW_HEIGHT, SIDEBAR_HEAD_HEIGHT, SPACE_2XL,
     SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, STATUS_BAR_HEIGHT,
-    TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, TRAFFIC_LIGHT_SAFE_WIDTH, TRAFFIC_LIGHT_X, TRAFFIC_LIGHT_Y,
+    TAB_PILL_HEIGHT, TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, TRAFFIC_LIGHT_SAFE_WIDTH, TRAFFIC_LIGHT_X, TRAFFIC_LIGHT_Y,
     ThemeMode, ThemeTokens, WIDE_DOCK_BREAKPOINT, sync_gpui_theme,
 };
 
@@ -461,6 +461,64 @@ mod tests {
         assert_eq!(state.active_connection_id, Some(1));
     }
 
+    /// 管理页自动收起侧栏：进入时临时收起、离开时恢复，手动 ⌘B 在管理页内被尊重，且不写入偏好。
+    #[test]
+    fn management_tab_temporarily_collapses_sidebar_without_persisting() {
+        let dir = std::env::temp_dir().join(format!("zql-shell-mgmt-{}", uuid::Uuid::new_v4()));
+        let prefs_store = PreferencesStore::new(dir.join("preferences.json"));
+        let mut state = AppState::new(Some(prefs_store.clone()));
+        assert!(!state.explorer_collapsed);
+        assert_eq!(
+            management_tab_title(zql_core::ManagementSection::Connections),
+            "连接管理"
+        );
+        state.tabs.push(DocumentTab {
+            id: DocumentTabId::Sql("s1".into()),
+            title: "SQL 1".into(),
+            connection_id: 1,
+            execution_schema: None,
+            dirty: false,
+            initial_sql: None,
+        });
+        state.tabs.push(DocumentTab {
+            id: DocumentTabId::Management,
+            title: management_tab_title(zql_core::ManagementSection::Connections),
+            connection_id: 0,
+            execution_schema: None,
+            dirty: false,
+            initial_sql: None,
+        });
+
+        // Entering management collapses the sidebar, but the persisted preference stays expanded.
+        state.active_tab_id = Some(DocumentTabId::Management);
+        assert!(state.sync_management_sidebar());
+        assert!(state.explorer_collapsed);
+        assert!(!state.preferred_explorer_collapsed());
+        state.persist_preferences();
+        assert!(!AppState::new(Some(prefs_store.clone())).explorer_collapsed);
+
+        // Manual ⌘B on the management page is honoured while staying there.
+        state.explorer_collapsed = false;
+        assert!(!state.sync_management_sidebar());
+        assert!(!state.explorer_collapsed);
+
+        // Leaving management restores the pre-management state (expanded).
+        state.explorer_collapsed = true;
+        let events = state.apply_close_tab(&DocumentTabId::Management);
+        assert!(!state.explorer_collapsed);
+        assert!(events.iter().any(|e| matches!(e, WorkbenchEvent::ToggleExplorer)));
+
+        // A user who already hid the sidebar keeps it hidden after leaving management.
+        state.explorer_collapsed = true;
+        state.active_tab_id = Some(DocumentTabId::Management);
+        assert!(!state.sync_management_sidebar());
+        state.explorer_collapsed = false;
+        state.active_tab_id = Some(DocumentTabId::Sql("s1".into()));
+        assert!(state.sync_management_sidebar());
+        assert!(state.explorer_collapsed);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn closed_sql_tabs_persist_across_restart_and_omit_non_sql_tabs() {
         let dir = std::env::temp_dir().join(format!("zql-shell-closed-{}", uuid::Uuid::new_v4()));
@@ -617,17 +675,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// 宽屏 Dock 分组契约：`sql.format` 与 `sql.history`/`sql.more` 归于同一工具组，
+    /// 事务状态单独成组，主操作与取消归于末尾执行组；表数据工作区按「浏览 → 写入/结构 → 撤销重做 → 提交」分组。
+    #[test]
+    fn header_dock_groups_sql_format_with_secondary_tools_and_separates_primary() {
+        use crate::header::dock_action_group;
+        let act = |id: &str, primary: bool, danger: bool| HeaderDockAction {
+            id: id.into(),
+            label: id.into(),
+            shortcut: None,
+            primary,
+            danger,
+            disabled: false,
+        };
+        let g_fmt = dock_action_group(&act("sql.format", false, false));
+        let g_hist = dock_action_group(&act("sql.history", false, false));
+        let g_more = dock_action_group(&act("sql.more", false, false));
+        let g_tx = dock_action_group(&act("sql.tx.begin", false, false));
+        let g_cancel = dock_action_group(&act("sql.cancel", false, true));
+        let g_run = dock_action_group(&act("sql.run", true, false));
+
+        assert_eq!(g_fmt, g_hist);
+        assert_eq!(g_hist, g_more);
+        assert_ne!(g_fmt, g_tx);
+        assert_ne!(g_tx, g_run);
+        assert_eq!(g_cancel, g_run);
+
+        let t_filter = dock_action_group(&act("table.filter", false, false));
+        let t_export = dock_action_group(&act("table.export", false, false));
+        let t_insert = dock_action_group(&act("table.insert", false, false));
+        let t_undo = dock_action_group(&act("table.undo", false, false));
+        let t_rollback = dock_action_group(&act("table.rollback", false, true));
+        let t_commit = dock_action_group(&act("table.commit", true, false));
+
+        assert_eq!(t_filter, t_export);
+        assert_ne!(t_filter, t_insert);
+        assert_ne!(t_insert, t_undo);
+        assert_ne!(t_undo, t_commit);
+        assert_eq!(t_rollback, t_commit);
+    }
+
     /// 视觉刻度守卫：gpui-kit 按 16px rem 设计，`REM_BASE` 不得缩小；正文与控件刻度不得回退到旧的小字号。
     #[test]
     fn typography_scale_keeps_kit_rem_base_and_readable_sizes() {
         assert_eq!(REM_BASE, 16.0);
-        assert!(FONT_XS >= 11.0);
-        assert!(FONT_SM >= 13.0);
         assert_eq!(FONT_MD, 14.0);
-        assert!(FONT_MONO >= FONT_MD);
-        assert!(FONT_GRID >= FONT_SM);
-        assert!(CONTROL_SM >= 24.0 && CONTROL_MD >= 32.0);
-        assert!(ROW_TREE >= 26.0 && ROW_GRID >= 28.0);
+        const {
+            assert!(FONT_XS >= 11.0);
+            assert!(FONT_SM >= 13.0);
+            assert!(FONT_MONO >= FONT_MD);
+            assert!(FONT_GRID >= FONT_SM);
+            assert!(CONTROL_SM >= 24.0 && CONTROL_MD >= 32.0);
+            assert!(ROW_TREE >= 26.0 && ROW_GRID >= 28.0);
+        }
     }
 
     /// `xsmall` 档位在 rem=16 下为 12px/20px，属于被淘汰的过小档位；工具栏统一 `.small()`，表单使用默认尺寸。

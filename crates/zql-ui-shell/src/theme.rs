@@ -52,6 +52,13 @@ pub const ROW_GRID: f32 = 28.0;
 pub const CONTROL_SM: f32 = 24.0;
 pub const CONTROL_MD: f32 = 32.0;
 
+/// Main-panel tab pill height inside `TAB_STRIP_HEIGHT` (text `FONT_MD`).
+pub const TAB_PILL_HEIGHT: f32 = 28.0;
+/// Badge / tag height (`FONT_XS` text, sits centred in 26–36px rows next to 14px body text).
+pub const BADGE_HEIGHT: f32 = 18.0;
+/// Borderless keycap height (`FONT_XS` text).
+pub const KBD_HEIGHT: f32 = 20.0;
+
 /// Drawer / panel width tiers (px).
 pub const DRAWER_FORM_WIDTH: f32 = 460.0;
 pub const DRAWER_BROWSE_WIDTH: f32 = 680.0;

@@ -56,6 +56,7 @@ impl DocumentTabId {
     }
 }
 
+/// Management tab title: the section name only (the tab icon already marks it as a management page).
 pub fn management_tab_title(section: ManagementSection) -> String {
     let label = match section {
         ManagementSection::Connections => "连接管理",
@@ -77,7 +78,7 @@ pub fn management_tab_title(section: ManagementSection) -> String {
         ManagementSection::Users => "用户管理",
         ManagementSection::Access => "访问与 PAT",
     };
-    format!("管理 · {label}")
+    label.to_string()
 }
 
 #[derive(Clone, Debug)]
@@ -504,6 +505,9 @@ pub struct AppState {
 
     pub management_open: bool,
     pub management_section: ManagementSection,
+    /// Sidebar state to restore when leaving the management tab (`Some` while the management tab
+    /// is active). Entering management temporarily collapses the sidebar without persisting it.
+    management_sidebar_restore: Option<bool>,
     pub command_palette_open: bool,
     pub object_search_open: bool,
     pub error_center_open: bool,
@@ -605,6 +609,7 @@ impl AppState {
             error_logs: Vec::new(),
             management_open: false,
             management_section: ManagementSection::Connections,
+            management_sidebar_restore: None,
             command_palette_open: false,
             object_search_open: false,
             error_center_open: false,
@@ -733,6 +738,9 @@ impl AppState {
             if let Some(next_id) = next_activated {
                 events.push(WorkbenchEvent::ActivateTab(next_id));
             }
+            if self.sync_management_sidebar() {
+                events.push(WorkbenchEvent::ToggleExplorer);
+            }
         }
         events.push(WorkbenchEvent::ConnectionsChanged);
         events
@@ -824,6 +832,39 @@ impl AppState {
             cx.emit(ev);
         }
         cx.notify();
+    }
+
+    /// Sync the temporary "management page collapses the sidebar" behaviour with the active tab:
+    /// entering the management tab remembers the user's sidebar state and collapses it; leaving
+    /// restores it. Manual `⌘B` toggles while on the management tab are honoured until leaving.
+    /// Returns `true` when `explorer_collapsed` changed.
+    pub fn sync_management_sidebar(&mut self) -> bool {
+        let on_management = matches!(self.active_tab_id, Some(DocumentTabId::Management));
+        let before = self.explorer_collapsed;
+        match (on_management, self.management_sidebar_restore) {
+            (true, None) => {
+                self.management_sidebar_restore = Some(self.explorer_collapsed);
+                self.explorer_collapsed = true;
+            }
+            (false, Some(restore)) => {
+                self.management_sidebar_restore = None;
+                self.explorer_collapsed = restore;
+            }
+            _ => {}
+        }
+        before != self.explorer_collapsed
+    }
+
+    /// User sidebar preference (ignores the temporary management-page collapse).
+    pub fn preferred_explorer_collapsed(&self) -> bool {
+        self.management_sidebar_restore
+            .unwrap_or(self.explorer_collapsed)
+    }
+
+    fn after_active_tab_changed(&mut self, cx: &mut Context<Self>) {
+        if self.sync_management_sidebar() {
+            cx.emit(WorkbenchEvent::ToggleExplorer);
+        }
     }
 
     pub fn toggle_explorer(&mut self, cx: &mut Context<Self>) {
@@ -923,6 +964,7 @@ impl AppState {
             self.persist_preferences();
             cx.emit(WorkbenchEvent::OpenTab(tab));
         }
+        self.after_active_tab_changed(cx);
         cx.notify();
     }
 
@@ -962,8 +1004,10 @@ impl AppState {
                 self.active_tx_badge = None;
             }
             self.management_open = matches!(tab.id, DocumentTabId::Management);
+            let tab_id = tab.id.clone();
             self.persist_preferences();
-            cx.emit(WorkbenchEvent::ActivateTab(tab.id.clone()));
+            cx.emit(WorkbenchEvent::ActivateTab(tab_id));
+            self.after_active_tab_changed(cx);
             cx.notify();
         }
     }
@@ -1121,6 +1165,9 @@ impl AppState {
         if let Some(next_id) = next_activated {
             events.push(WorkbenchEvent::ActivateTab(next_id));
         }
+        if self.sync_management_sidebar() {
+            events.push(WorkbenchEvent::ToggleExplorer);
+        }
         events
     }
 
@@ -1132,6 +1179,12 @@ impl AppState {
         for ev in events {
             cx.emit(ev);
         }
+        cx.notify();
+    }
+
+    /// Re-sync derived shell state after the active tab changed outside the regular tab APIs.
+    pub fn notify_active_tab_changed(&mut self, cx: &mut Context<Self>) {
+        self.after_active_tab_changed(cx);
         cx.notify();
     }
 
@@ -1425,7 +1478,7 @@ impl AppState {
         // 读取失败时保留上次偏好文件，避免用全局默认值覆盖其他设置。
         let Ok(mut prefs) = store.load() else { return };
         prefs.theme = self.theme_mode.as_str().to_string();
-        prefs.explorer_collapsed = self.explorer_collapsed;
+        prefs.explorer_collapsed = self.preferred_explorer_collapsed();
         prefs.explorer_width = self.explorer_width;
         prefs.selected_connection_id = self.active_connection_id;
         prefs.favorite_connection_ids = self.favorite_connection_ids.iter().copied().collect();
