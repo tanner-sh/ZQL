@@ -472,6 +472,10 @@ impl From<RawSqlFileTaskDto> for SqlFileTaskDto {
 }
 
 impl SqlFileTaskDto {
+    pub fn is_unsuccessful(&self) -> bool {
+        matches!(self.status.to_ascii_uppercase().as_str(), "FAILED" | "CANCELLED" | "PARTIAL_SUCCESS")
+    }
+
     pub fn is_terminal(&self) -> bool {
         matches!(
             self.status.to_ascii_uppercase().as_str(),

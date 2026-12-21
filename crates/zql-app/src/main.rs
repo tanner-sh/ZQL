@@ -78,9 +78,13 @@ mod tests {
         let lock = runtime::InstanceLock::acquire(&home).expect("acquire lock");
         let lock_path = lock.path().to_path_buf();
         assert!(lock_path.exists(), "lock file must exist while held");
+        assert!(runtime::InstanceLock::acquire(&home).is_err());
         drop(lock);
         assert!(!lock_path.exists(), "lock file must be removed on drop");
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::write(&lock_path, b"{").unwrap();
+        let restarted = runtime::InstanceLock::acquire(&home).expect("损坏的实例信息不应阻止启动");
+        drop(restarted);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

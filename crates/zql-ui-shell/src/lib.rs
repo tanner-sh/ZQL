@@ -81,6 +81,28 @@ mod tests {
     }
 
     #[test]
+    fn execution_target_follows_tab_when_browsing_another_connection() {
+        let mut state = AppState::new(None);
+        state.connections = vec![
+            sample_profile(10, "A", Environment::Prod),
+            sample_profile(20, "B", Environment::Test),
+        ];
+        let id = DocumentTabId::Sql("a".into());
+        state.tabs.push(DocumentTab {
+            id: id.clone(), title: "SQL".into(), connection_id: 10,
+            execution_schema: None, dirty: false, initial_sql: None,
+        });
+        state.active_tab_id = Some(id);
+        state.active_connection_id = Some(20);
+        assert_eq!(state.execution_connection().unwrap().environment, Environment::Prod);
+        state.tabs[0].connection_id = 20;
+        state.active_connection_id = Some(10);
+        assert_eq!(state.execution_connection().unwrap().environment, Environment::Test);
+        state.active_tab_id = None;
+        assert_eq!(state.execution_connection().unwrap().environment, Environment::Prod);
+    }
+
+    #[test]
     fn theme_tokens_match_precision_monochrome_and_8_slot_palette() {
         let light = ThemeTokens::light();
         assert_eq!(light.app_bg, 0xe9eaed);

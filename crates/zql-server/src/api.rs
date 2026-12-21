@@ -914,7 +914,7 @@ async fn post_connections_archive_import(
     };
     let summary = state
         .services
-        .import_config_archive_with_options(&req.archive, &req.passphrase, &options)?;
+        .import_config_archive_with_options(&req.archive, &req.passphrase, &options).await?;
     Ok(Json(serde_json::to_value(summary).unwrap_or_else(|_| json!({}))))
 }
 
@@ -1152,9 +1152,14 @@ async fn post_migration_retry(
     ctx.require_authenticated()?;
     let job = state.services.ops.migration.get_job(id)?;
     check_migration_access(&state, &ctx, &job)?;
-    let confirmation=body.and_then(|v|v["targetProductionConfirmation"].as_str().map(str::to_owned))
-        .or_else(||extract_production_confirmation(&headers));
-    let summary = state.services.ops.migration.retry_confirmed(id, &ctx.actor,confirmation).await?;
+    let confirmation = |key: &str| {
+        body.as_ref().and_then(|v| v[key].as_str().map(str::to_owned))
+    };
+    let source = confirmation("sourceProductionConfirmation");
+    let target = confirmation("targetProductionConfirmation")
+        .or_else(|| extract_production_confirmation(&headers));
+    let summary = state.services.ops.migration
+        .retry_with_confirmations(id, &ctx.actor, source, target).await?;
     Ok(Json(serde_json::to_value(summary).unwrap_or_else(|_| json!({}))))
 }
 
@@ -1617,7 +1622,8 @@ async fn post_sql_query(
     );
 
     let result = if req.offset.is_some() || req.page.is_some() || req.query.is_some() {
-        let page_size = req.page_size.or(req.max_rows).unwrap_or(200);
+        let page_size = req.page_size.or(req.max_rows).unwrap_or(200)
+            .clamp(1, zql_engine::sql::HARD_SQL_MAX_ROWS);
         let offset = req
             .offset
             .unwrap_or_else(|| req.page.unwrap_or(0).saturating_mul(page_size));
@@ -2217,6 +2223,9 @@ async fn run_script(
     let mut worst = StatementKind::Query;
     let mut unscoped = Vec::new();
     for sp in &spans {
+        if tx_mode == ScriptTransactionMode::Script {
+            zql_engine::validate_managed_statement(&sp.sql, profile.db_type)?;
+        }
         let c = SqlClassifier::classify(&sp.sql, profile.db_type);
         match c.kind {
             StatementKind::Ddl => {
@@ -2343,6 +2352,7 @@ async fn run_script(
         let op_guard = op_guard;
         let exec_res: Result<(), ZqlError> = async {
             let (session, _tunnel) = services.engine.pools.open_dedicated(profile.id).await?;
+            services.engine.pools.ensure_current(&profile)?;
             if use_tx {
                 session.begin_transaction().await?;
             }
@@ -2385,7 +2395,7 @@ async fn run_script(
                     Ok(()) => {
                         done += 1;
                         bg_rec.statement_done = done;
-                        if is_tx_ctrl {
+                        if is_tx_ctrl && !use_tx {
                             let lead = span.sql.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
                             if lead == "COMMIT" {
                                 bg_rec.commit_count += 1;
@@ -2405,11 +2415,10 @@ async fn run_script(
                         bg_rec.failed_end_line = Some(span.end_line as i64);
                         bg_rec.failed_sql = Some(span.sql.clone());
                         bg_rec.message = Some(e.message);
-                        if !continue_on_error {
+                        // 某些错误会让数据库自动结束事务，后续语句可能变成自动提交。
+                        if use_tx || !continue_on_error {
                             if use_tx {
-                                let _ = session.rollback_transaction().await;
-                                bg_rec.rollback_count += 1;
-                                bg_rec.transaction_outcome = Some("ROLLED_BACK".into());
+                                zql_ops::sql_file::rollback_script(session.as_ref(), &mut bg_rec).await?;
                             }
                             bg_rec.status = "FAILED".into();
                             bg_rec.phase = Some("FAILED".into());
@@ -2420,11 +2429,10 @@ async fn run_script(
                     }
                 }
             }
-            if bg_rec.cancel_requested {
+            if bg_rec.cancel_requested || cancel.is_cancelled() {
+                bg_rec.cancel_requested = true;
                 if use_tx {
-                    let _ = session.rollback_transaction().await;
-                    bg_rec.rollback_count += 1;
-                    bg_rec.transaction_outcome = Some("ROLLED_BACK".into());
+                    zql_ops::sql_file::rollback_script(session.as_ref(), &mut bg_rec).await?;
                 }
                 bg_rec.status = "CANCELLED".into();
                 bg_rec.phase = Some("CANCELLED".into());
@@ -2432,13 +2440,14 @@ async fn run_script(
             } else {
                 if use_tx {
                     if eof_action == ScriptEofAction::Commit && !failed_any {
-                        session.commit_transaction().await?;
+                        if let Err(err) = session.commit_transaction().await {
+                            bg_rec.transaction_outcome = Some("COMMIT_FAILED".into());
+                            return Err(err);
+                        }
                         bg_rec.commit_count += 1;
                         bg_rec.transaction_outcome = Some("COMMITTED".into());
                     } else {
-                        let _ = session.rollback_transaction().await;
-                        bg_rec.rollback_count += 1;
-                        bg_rec.transaction_outcome = Some("ROLLED_BACK".into());
+                        zql_ops::sql_file::rollback_script(session.as_ref(), &mut bg_rec).await?;
                     }
                 }
                 bg_rec.status = if failed_any {

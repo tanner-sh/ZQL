@@ -6,6 +6,7 @@
 
 pub mod package;
 mod artifacts;
+mod overlap;
 mod submit;
 pub use submit::MigrationTask;
 
@@ -129,6 +130,9 @@ pub struct MigrationOptions {
     #[serde(default)]
     #[serde(skip_serializing)]
     pub production_confirmation: Option<String>,
+    /// 生产源连接的单独确认，不写入持久化任务配置。
+    #[serde(default, skip_serializing)]
+    pub source_production_confirmation: Option<String>,
 }
 
 impl Default for MigrationOptions {
@@ -141,6 +145,7 @@ impl Default for MigrationOptions {
             verification_level: VerificationLevel::L1Count,
             production_confirmed: false,
             production_confirmation: None,
+            source_production_confirmation: None,
         }
     }
 }
@@ -428,6 +433,15 @@ impl MigrationEngine {
             ));
         }
 
+        if let (Some(src), Some(dst)) = (req.source_connection_id, req.target_connection_id) {
+            self.reject_overlapping_tables(
+                &self.store.get_connection(src)?,
+                req.source_schema.as_deref(),
+                &self.store.get_connection(dst)?,
+                req.target_schema.as_deref(),
+                &table_assessments,
+            ).await?;
+        }
         let ready = policy_warnings.is_empty() && !table_assessments.is_empty();
         Ok(MigrationAssessment {
             source_db_type,
@@ -455,7 +469,11 @@ impl MigrationEngine {
         let target_conn = self.store.get_connection(req.target_connection_id)?;
         enforce_target_write_policy(&target_conn, &req.options)?;
         let source_conn = self.store.get_connection(req.source_connection_id)?;
-        ExecutionGuard::check_production(&source_conn, req.options.production_confirmation.as_deref())?;
+        // 旧版单字段仅在没有生产目标时可表示源连接确认。
+        let source_confirmation = req.options.source_production_confirmation.as_deref()
+            .or(req.options.production_confirmation.as_deref()
+                .filter(|_| target_conn.environment != Environment::Prod));
+        ExecutionGuard::check_production(&source_conn, source_confirmation)?;
 
         let assessment = self
             .assess(&MigrationAssessRequest {
@@ -568,6 +586,8 @@ impl MigrationEngine {
             .map(|d| (d.name.clone(), d))
             .collect();
 
+        self.engine.pools.ensure_current(&source_conn)?;
+        self.engine.pools.ensure_current(&target_conn)?;
         // Phase 1: Execute DDL sequentially in topological dependency order
         let mut executable_items = Vec::new();
         for (item, tbl) in items.iter().zip(assessment.tables.iter()) {
@@ -577,8 +597,7 @@ impl MigrationEngine {
             }
             match self
                 .prepare_target_table(
-                    req.target_connection_id,
-                    target_conn.db_type,
+                    &target_conn,
                     req.target_schema.as_deref(),
                     tbl,
                     req.conflict_mode,
@@ -601,11 +620,7 @@ impl MigrationEngine {
         // Phase 2: Concurrent multi-table data copy (default 4, max 8)
         self.update_job_phase(job.id, "DATA")?;
         let concurrency = req.options.effective_concurrency();
-        let source_conn_id = req.source_connection_id;
-        let source_db_type = source_conn.db_type;
         let source_schema = req.source_schema.clone();
-        let target_conn_id = req.target_connection_id;
-        let target_db_type = target_conn.db_type;
         let target_schema = req.target_schema.clone();
         let options = req.options.clone();
 
@@ -616,7 +631,9 @@ impl MigrationEngine {
                 let store = self.store.clone();
                 let detail = detail_map.get(&tbl.source_name).cloned();
                 let source_schema = source_schema.clone();
+                let source_conn = &source_conn;
                 let target_schema = target_schema.clone();
+                let target_conn = &target_conn;
                 let options = options.clone();
                 let cancel = cancel.clone();
                 async move {
@@ -628,11 +645,9 @@ impl MigrationEngine {
                     let res = copy_table_direct(
                         &engine,
                         &dialects,
-                        source_conn_id,
-                        source_db_type,
+                        source_conn,
                         source_schema.as_deref(),
-                        target_conn_id,
-                        target_db_type,
+                        target_conn,
                         target_schema.as_deref(),
                         &tbl,
                         detail.as_ref(),
@@ -661,21 +676,11 @@ impl MigrationEngine {
             .collect()
             .await;
 
+        let verification = self.verify_before_finish(
+            job.id, req.options.verification_level, &op_guard,
+        ).await?;
         self.finalize_job_counts(job.id, cancel.is_cancelled())?;
         op_guard.finish();
-
-        // Phase 3: Verification (if requested)
-        let verification = if req.options.verification_level != VerificationLevel::None
-            && !cancel.is_cancelled()
-        {
-            self.update_job_phase(job.id, "VERIFY")?;
-            Some(
-                self.verify_job(job.id, req.options.verification_level)
-                    .await?,
-            )
-        } else {
-            None
-        };
 
         let final_job = self.get_job(job.id)?;
         let final_items = self.list_job_items(job.id)?;
@@ -716,7 +721,11 @@ impl MigrationEngine {
 
     async fn export_to_artifact_run(&self,req:ExportArtifactRequest,accepted:Option<tokio::sync::oneshot::Sender<MigrationJobRecord>>)->ZqlResult<MigrationRunSummary>{
         let source_conn = self.store.get_connection(req.source_connection_id)?;
-        ExecutionGuard::check_production(&source_conn, req.options.production_confirmation.as_deref())?;
+        ExecutionGuard::check_production(
+            &source_conn,
+            req.options.source_production_confirmation.as_deref()
+                .or(req.options.production_confirmation.as_deref()),
+        )?;
         let (source_db_type, source_schema, source_details, _) = self
             .load_source_from_connection(
                 req.source_connection_id,
@@ -855,6 +864,7 @@ impl MigrationEngine {
                 detail.columns.iter().map(Some).collect();
 
             let pooled = self.engine.pools.borrow(req.source_connection_id).await?;
+            self.engine.pools.ensure_current(&source_conn)?;
             let mut offset = 0usize;
             let mut table_err: Option<String> = None;
             let mut tbl_stream = writer.begin_table_stream(
@@ -906,8 +916,13 @@ impl MigrationEngine {
             }
 
             if let Some(err_msg) = table_err {
-                let _ = tbl_stream.finish();
                 self.update_item_failed(item.id, &err_msg)?;
+                self.finalize_job_counts(job.id, cancel.is_cancelled())?;
+                return Err(if cancel.is_cancelled() {
+                    ZqlError::new(409, ErrorCode::SqlCancelled, "导出已取消。")
+                } else {
+                    ZqlError::internal(format!("迁移包导出失败，未发布不完整文件：{err_msg}"))
+                });
             } else {
                 let meta = tbl_stream.finish()?;
                 self.update_item_status(
@@ -1148,8 +1163,7 @@ impl MigrationEngine {
             }
             match self
                 .prepare_target_table(
-                    req.target_connection_id,
-                    target_conn.db_type,
+                    &target_conn,
                     req.target_schema.as_deref(),
                     tbl,
                     req.conflict_mode,
@@ -1173,8 +1187,6 @@ impl MigrationEngine {
         self.update_job_phase(job.id, "DATA")?;
         let concurrency = req.options.effective_concurrency();
         let artifact_path = PathBuf::from(&artifact.file_path);
-        let target_conn_id = req.target_connection_id;
-        let target_db_type = target_conn.db_type;
         let target_schema = req.target_schema.clone();
         let options = req.options.clone();
 
@@ -1185,6 +1197,7 @@ impl MigrationEngine {
                 let store = self.store.clone();
                 let artifact_path = artifact_path.clone();
                 let target_schema = target_schema.clone();
+                let target_conn = &target_conn;
                 let options = options.clone();
                 let cancel = cancel.clone();
                 async move {
@@ -1198,8 +1211,7 @@ impl MigrationEngine {
                         &dialects,
                         &artifact_path,
                         item.table_id.as_deref().unwrap_or(""),
-                        target_conn_id,
-                        target_db_type,
+                        target_conn,
                         target_schema.as_deref(),
                         &tbl,
                         &options,
@@ -1227,21 +1239,11 @@ impl MigrationEngine {
             .collect()
             .await;
 
+        let verification = self.verify_before_finish(
+            job.id, req.options.verification_level, &op_guard,
+        ).await?;
         self.finalize_job_counts(job.id, cancel.is_cancelled())?;
         op_guard.finish();
-
-        // Phase 3: Verification against artifact data (if requested)
-        let verification = if req.options.verification_level != VerificationLevel::None
-            && !cancel.is_cancelled()
-        {
-            self.update_job_phase(job.id, "VERIFY")?;
-            Some(
-                self.verify_job(job.id, req.options.verification_level)
-                    .await?,
-            )
-        } else {
-            None
-        };
 
         let final_job = self.get_job(job.id)?;
         let final_items = self.list_job_items(job.id)?;
@@ -1282,6 +1284,16 @@ impl MigrationEngine {
     }
 
     pub async fn retry_confirmed(&self,job_id:i64,actor:&str,confirmation:Option<String>)->ZqlResult<MigrationRunSummary>{
+        self.retry_with_confirmations(job_id, actor, None, confirmation).await
+    }
+
+    pub async fn retry_with_confirmations(
+        &self,
+        job_id: i64,
+        actor: &str,
+        source_confirmation: Option<String>,
+        confirmation: Option<String>,
+    ) -> ZqlResult<MigrationRunSummary> {
         let job = self.get_job(job_id)?;
         let items = self.list_job_items(job_id)?;
         let failed_items: Vec<MigrationItemRecord> = items
@@ -1309,6 +1321,20 @@ impl MigrationEngine {
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
             .ok_or_else(|| ZqlError::bad_request("任务缺少评估元数据，无法重试"))?;
+        let retry_source = if job.source_kind == "ARTIFACT" {
+            let id = job.source_artifact_id.ok_or_else(|| ZqlError::bad_request("缺少源迁移包 ID"))?;
+            self.load_source_from_artifact(id, &[])?;
+            None
+        } else {
+            let id = job.source_connection_id.ok_or_else(|| ZqlError::bad_request("缺少源连接 ID"))?;
+            let source = self.store.get_connection(id)?;
+            ExecutionGuard::check_production(&source, source_confirmation.as_deref())?;
+            self.reject_overlapping_tables(
+                &source, job.source_schema.as_deref(), &target_conn, job.target_schema.as_deref(),
+                &assessment.tables,
+            ).await?;
+            Some(source)
+        };
         let tbl_map: HashMap<String, TableAssessment> = assessment
             .tables
             .into_iter()
@@ -1317,15 +1343,30 @@ impl MigrationEngine {
 
         let conflict_mode: MigrationConflictMode = serde_json::from_value(serde_json::Value::String(job.conflict_mode.clone()))
             .map_err(|_| ZqlError::bad_request("无法识别原迁移任务的冲突策略。"))?;
-        let cancel = CancellationToken::new();
+        let guard = self.coordinator.register_guarded(
+            format!("migration-job-{job_id}"), OperationKind::Migration, Some(target_conn_id),
+            format!("重试迁移 #{job_id}"), failed_items.len() as u64,
+        ).await?;
+        let cancel = guard.cancel_token();
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "UPDATE migration_job SET status='RUNNING', phase='RETRY', finished_at=NULL,
+                 verify_status=NULL, verify_report_json=NULL WHERE id=?1", params![job_id],
+            ).map_err(sqlite_err)?;
+            Ok(())
+        })?;
+        let mut running = submit::RunningJob::new(&self.store, job_id);
+        running.cancel = Some(cancel.clone());
         for item in &failed_items {
+            if cancel.is_cancelled() {
+                break;
+            }
             let Some(tbl) = tbl_map.get(&item.source_name) else {
                 continue;
             };
             match self
                 .prepare_target_table(
-                    target_conn_id,
-                    target_conn.db_type,
+                    &target_conn,
                     job.target_schema.as_deref(),
                     tbl,
                     conflict_mode,
@@ -1355,8 +1396,7 @@ impl MigrationEngine {
                     &self.dialects,
                     Path::new(&artifact.file_path),
                     item.table_id.as_deref().unwrap_or(""),
-                    target_conn_id,
-                    target_conn.db_type,
+                    &target_conn,
                     job.target_schema.as_deref(),
                     tbl,
                     &options,
@@ -1365,18 +1405,14 @@ impl MigrationEngine {
                 .await
                 .map(|(r, b, _)| (r, b))
             } else {
-                let src_conn_id = job
-                    .source_connection_id
+                let src_conn = retry_source.as_ref()
                     .ok_or_else(|| ZqlError::bad_request("缺少源连接 ID"))?;
-                let src_conn = self.store.get_connection(src_conn_id)?;
                 copy_table_direct(
                     &self.engine,
                     &self.dialects,
-                    src_conn_id,
-                    src_conn.db_type,
+                    src_conn,
                     job.source_schema.as_deref(),
-                    target_conn_id,
-                    target_conn.db_type,
+                    &target_conn,
                     job.target_schema.as_deref(),
                     tbl,
                     None,
@@ -1396,7 +1432,7 @@ impl MigrationEngine {
             }
         }
 
-        self.finalize_job_counts(job_id, false)?;
+        self.finalize_job_counts(job_id, cancel.is_cancelled())?;
         let final_job = self.get_job(job_id)?;
         let final_items = self.list_job_items(job_id)?;
         let _ = self.store.append_audit_log(&NewAuditEvent {
@@ -1431,6 +1467,40 @@ impl MigrationEngine {
         level: VerificationLevel,
     ) -> ZqlResult<MigrationVerificationReport> {
         let job = self.get_job(job_id)?;
+        let guard = self.coordinator.register_guarded(
+            format!("migration-job-{job_id}"), OperationKind::Migration, job.target_connection_id,
+            format!("校验迁移 #{job_id}"), job.total_items as u64,
+        ).await?;
+        guard.update_progress(Some("VERIFY"), 0, None).await;
+        self.verify_with_token(job_id, level, &guard.cancel_token()).await
+    }
+
+    async fn verify_before_finish(
+        &self,
+        job_id: i64,
+        level: VerificationLevel,
+        guard: &crate::OperationGuard,
+    ) -> ZqlResult<Option<MigrationVerificationReport>> {
+        let cancel = guard.cancel_token();
+        if level == VerificationLevel::None || cancel.is_cancelled() {
+            return Ok(None);
+        }
+        self.update_job_phase(job_id, "VERIFY")?;
+        guard.update_progress(Some("VERIFY"), 0, None).await;
+        match self.verify_with_token(job_id, level, &cancel).await {
+            Ok(report) => Ok(Some(report)),
+            Err(_) if cancel.is_cancelled() => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn verify_with_token(
+        &self,
+        job_id: i64,
+        level: VerificationLevel,
+        cancel: &CancellationToken,
+    ) -> ZqlResult<MigrationVerificationReport> {
+        let job = self.get_job(job_id)?;
         let items = self.list_job_items(job_id)?;
         let target_conn_id = job.target_connection_id.ok_or_else(|| {
             ZqlError::bad_request("仅支持对包含目标连接的迁移任务执行校验")
@@ -1456,7 +1526,9 @@ impl MigrationEngine {
         let mut all_passed = true;
 
         for item in &items {
-            if item.status == "SKIPPED" {
+            check_verification_cancelled(cancel)?;
+            if item.status != "COMPLETED" {
+                all_passed &= item.status == "SKIPPED";
                 continue;
             }
             let target_qualified = qualify_table_name(
@@ -1466,26 +1538,28 @@ impl MigrationEngine {
             );
             let (source_rows, source_digest) = if let Some(reader) = artifact_reader.as_mut() {
                 let tid = item.table_id.as_deref().unwrap_or("");
-                let rows = reader.read_table_rows(tid)?;
-                let count = rows.len() as u64;
-                let digest = match level {
-                    VerificationLevel::None | VerificationLevel::L1Count => None,
-                    VerificationLevel::L2Sampled => {
-                        let cell_rows: Vec<Vec<CellValue>> = rows
-                            .iter()
-                            .take(L2_SAMPLE_LIMIT)
-                            .map(|r| r.iter().map(ZqlbCell::to_cell_value).collect())
-                            .collect();
-                        Some(accumulate_rows_digest(&cell_rows))
+                let paths: Vec<_> = reader.manifest.parts.iter()
+                    .filter(|part| part.table_id == tid)
+                    .map(|part| part.path.clone())
+                    .collect();
+                let mut acc = RowDigestAccumulator::new();
+                let mut count = 0u64;
+                for path in paths {
+                    check_verification_cancelled(cancel)?;
+                    for row in reader.read_part_rows(&path)? {
+                        check_verification_cancelled(cancel)?;
+                        if level == VerificationLevel::L3FullHash
+                            || (level == VerificationLevel::L2Sampled && count < L2_SAMPLE_LIMIT as u64)
+                        {
+                            let values: Vec<_> = row.iter().map(ZqlbCell::to_cell_value).collect();
+                            acc.add_row(&values);
+                        }
+                        count += 1;
                     }
-                    VerificationLevel::L3FullHash => {
-                        let cell_rows: Vec<Vec<CellValue>> = rows
-                            .iter()
-                            .map(|r| r.iter().map(ZqlbCell::to_cell_value).collect())
-                            .collect();
-                        Some(accumulate_rows_digest(&cell_rows))
-                    }
-                };
+                    tokio::task::yield_now().await;
+                }
+                let digest = matches!(level, VerificationLevel::L2Sampled | VerificationLevel::L3FullHash)
+                    .then(|| acc.finish());
                 (count, digest)
             } else if let Some(src) = source_conn.as_ref() {
                 let src_dialect = self.dialects.dialect_for(src.db_type, &src.jdbc_url);
@@ -1494,7 +1568,7 @@ impl MigrationEngine {
                     job.source_schema.as_deref(),
                     &item.source_name,
                 );
-                self.compute_table_verification(src.id, src_dialect.as_ref(), &src_qualified, level)
+                self.compute_table_verification(src.id, src_dialect.as_ref(), &src_qualified, level, cancel)
                     .await?
             } else {
                 return Err(ZqlError::bad_request("无法定位迁移校验源端"));
@@ -1506,6 +1580,7 @@ impl MigrationEngine {
                     target_dialect.as_ref(),
                     &target_qualified,
                     level,
+                    cancel,
                 )
                 .await?;
 
@@ -1554,6 +1629,7 @@ impl MigrationEngine {
             results.push(table_res);
         }
 
+        check_verification_cancelled(cancel)?;
         let report = MigrationVerificationReport {
             job_id,
             level,
@@ -1817,22 +1893,24 @@ impl MigrationEngine {
 
     async fn prepare_target_table(
         &self,
-        target_conn_id: i64,
-        target_db_type: DbType,
+        target: &ConnectionProfile,
         target_schema: Option<&str>,
         tbl: &TableAssessment,
         conflict_mode: MigrationConflictMode,
         options: &MigrationOptions,
     ) -> ZqlResult<TablePrepOutcome> {
+        let target_conn_id = target.id;
+        let target_db_type = target.db_type;
         let target_dialect = self.dialects.dialect_for(target_db_type, "");
         let existing = self
             .engine
             .metadata
             .list_all_objects(target_conn_id, target_schema)
             .await?;
-        let exists = existing
-            .iter()
-            .any(|o| o.object_type.eq_ignore_ascii_case("TABLE") && o.name.eq_ignore_ascii_case(&tbl.target_name));
+        let target_key = overlap::object_key(target, &tbl.target_name);
+        let exists = existing.iter().any(|o| {
+            o.object_type.eq_ignore_ascii_case("TABLE") && overlap::object_key(target, &o.name) == target_key
+        });
 
         let qualified = qualify_table_name(target_dialect.as_ref(), target_schema, &tbl.target_name);
         if exists {
@@ -1852,30 +1930,31 @@ impl MigrationEngine {
                     } else {
                         format!("TRUNCATE TABLE {qualified}")
                     };
-                    self.exec_ddl(target_conn_id, sql).await?;
+                    self.exec_ddl(target, sql).await?;
                     return Ok(TablePrepOutcome::Proceed);
                 }
                 MigrationConflictMode::Recreate => {
                     let drop_sql = target_dialect.drop_table_sql(target_schema, &tbl.target_name);
-                    self.exec_ddl(target_conn_id, drop_sql).await?;
+                    self.exec_ddl(target, drop_sql).await?;
                 }
             }
         }
 
-        self.exec_ddl(target_conn_id, tbl.target_create_ddl.clone())
+        self.exec_ddl(target, tbl.target_create_ddl.clone())
             .await?;
 
         if options.create_indexes {
             for idx_ddl in &tbl.target_index_ddls {
-                let _ = self.exec_ddl(target_conn_id, idx_ddl.clone()).await;
+                let _ = self.exec_ddl(target, idx_ddl.clone()).await;
             }
         }
         self.engine.metadata.invalidate_connection(target_conn_id).await;
         Ok(TablePrepOutcome::Proceed)
     }
 
-    async fn exec_ddl(&self, connection_id: i64, sql: String) -> ZqlResult<()> {
-        let pooled = self.engine.pools.borrow(connection_id).await?;
+    async fn exec_ddl(&self, target: &ConnectionProfile, sql: String) -> ZqlResult<()> {
+        let pooled = self.engine.pools.borrow(target.id).await?;
+        self.engine.pools.ensure_current(target)?;
         pooled
             .session()
             .execute_update(&sql, &[], 120, CancellationToken::new())
@@ -1889,7 +1968,9 @@ impl MigrationEngine {
         dialect: &dyn zql_dialects::DatabaseDialect,
         qualified_table: &str,
         level: VerificationLevel,
+        cancel: &CancellationToken,
     ) -> ZqlResult<(u64, Option<String>)> {
+        check_verification_cancelled(cancel)?;
         let pooled = self.engine.pools.borrow(connection_id).await?;
         let count_qr = pooled
             .session()
@@ -1898,7 +1979,7 @@ impl MigrationEngine {
                 &[],
                 1,
                 120,
-                CancellationToken::new(),
+                cancel.clone(),
             )
             .await?;
         let count = count_qr
@@ -1923,7 +2004,7 @@ impl MigrationEngine {
                 );
                 let qr = pooled
                     .session()
-                    .execute_query(&paged, &[], L2_SAMPLE_LIMIT, 180, CancellationToken::new())
+                    .execute_query(&paged, &[], L2_SAMPLE_LIMIT, 180, cancel.clone())
                     .await?;
                 Some(accumulate_rows_digest(&qr.rows))
             }
@@ -1932,6 +2013,7 @@ impl MigrationEngine {
                 let base_sql = format!("SELECT * FROM {qualified_table}");
                 let mut offset = 0usize;
                 loop {
+                    check_verification_cancelled(cancel)?;
                     let paged = dialect.page_query(&base_sql, MIGRATION_READ_CHUNK_SIZE, offset);
                     let qr = pooled
                         .session()
@@ -1940,11 +2022,12 @@ impl MigrationEngine {
                             &[],
                             MIGRATION_READ_CHUNK_SIZE,
                             300,
-                            CancellationToken::new(),
+                            cancel.clone(),
                         )
                         .await?;
                     let page_len = qr.rows.len();
                     for row in &qr.rows {
+                        check_verification_cancelled(cancel)?;
                         acc.add_row(row);
                     }
                     if page_len < MIGRATION_READ_CHUNK_SIZE {
@@ -2007,7 +2090,9 @@ impl MigrationEngine {
         self.store.with_conn(|conn| {
             conn.execute(
                 "UPDATE migration_job
-                 SET status = ?1, phase = 'DONE', completed_items = ?2, failed_items = ?3,
+                 SET status = CASE WHEN mode='EXPORT_ARTIFACT' AND ?1='PARTIAL_SUCCESS'
+                                   THEN 'FAILED' ELSE ?1 END,
+                     phase = 'DONE', completed_items = ?2, failed_items = ?3,
                      total_rows = ?4, migrated_rows = ?4, migrated_bytes = ?5, finished_at = ?6
                  WHERE id = ?7",
                 params![status, completed, failed, migrated_rows, migrated_bytes, &now, job_id],
@@ -2025,20 +2110,20 @@ enum TablePrepOutcome {
     Skipped,
 }
 
+fn check_verification_cancelled(cancel: &CancellationToken) -> ZqlResult<()> {
+    if cancel.is_cancelled() {
+        return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "迁移校验已取消。"));
+    }
+    Ok(())
+}
+
 fn enforce_target_write_policy(
     target: &ConnectionProfile,
     options: &MigrationOptions,
 ) -> ZqlResult<()> {
-    if target.readonly {
-        return Err(ZqlError::forbidden(
-            ErrorCode::ReadonlyConnection,
-            format!("目标连接 `{}` 为只读模式，禁止执行数据迁移", target.name),
-        ));
-    }
-    if target.environment == Environment::Prod {
-        ExecutionGuard::check_production(target, options.production_confirmation.as_deref())?;
-    }
-    Ok(())
+    ExecutionGuard::check_execution(
+        target, zql_core::StatementKind::Ddl, options.production_confirmation.as_deref(), &[], false,
+    )
 }
 
 fn build_table_assessment(
@@ -2147,21 +2232,18 @@ fn build_table_assessment(
 async fn copy_table_direct(
     engine: &EngineHub,
     dialects: &DialectRegistry,
-    source_conn_id: i64,
-    source_db_type: DbType,
+    source: &ConnectionProfile,
     source_schema: Option<&str>,
-    target_conn_id: i64,
-    target_db_type: DbType,
+    target: &ConnectionProfile,
     target_schema: Option<&str>,
     tbl: &TableAssessment,
     detail: Option<&ObjectDetail>,
     options: &MigrationOptions,
     cancel: &CancellationToken,
 ) -> ZqlResult<(u64, u64)> {
-    let source_dialect = dialects.dialect_for(source_db_type, "");
+    let source_dialect = dialects.dialect_for(source.db_type, &source.jdbc_url);
     let src_qualified = qualify_table_name(source_dialect.as_ref(), source_schema, &tbl.source_name);
     let base_sql = build_ordered_select_sql(source_dialect.as_ref(), &src_qualified, detail);
-    let pooled = engine.pools.borrow(source_conn_id).await?;
 
     let target_cols: Vec<String> = tbl
         .column_mappings
@@ -2190,10 +2272,13 @@ async fn copy_table_direct(
             return Err(ZqlError::new(499, ErrorCode::SqlCancelled, "迁移任务已取消"));
         }
         let paged_sql = source_dialect.page_query(&base_sql, MIGRATION_READ_CHUNK_SIZE, offset);
+        let pooled = engine.pools.borrow(source.id).await?;
+        engine.pools.ensure_current(source)?;
         let qr = pooled
             .session()
             .execute_query(&paged_sql, &[], MIGRATION_READ_CHUNK_SIZE, 300, cancel.clone())
             .await?;
+        drop(pooled);
         let page_len = qr.rows.len();
         if page_len == 0 {
             break;
@@ -2213,8 +2298,7 @@ async fn copy_table_direct(
         let (w_rows, w_bytes) = write_rows_lob_batched(
             engine,
             dialects,
-            target_conn_id,
-            target_db_type,
+            target,
             target_schema,
             &tbl.target_name,
             &target_cols,
@@ -2242,8 +2326,7 @@ async fn import_table_from_artifact(
     dialects: &DialectRegistry,
     artifact_path: &Path,
     table_id: &str,
-    target_conn_id: i64,
-    target_db_type: DbType,
+    target: &ConnectionProfile,
     target_schema: Option<&str>,
     tbl: &TableAssessment,
     options: &MigrationOptions,
@@ -2277,8 +2360,7 @@ async fn import_table_from_artifact(
         let (r, b) = write_rows_lob_batched(
             engine,
             dialects,
-            target_conn_id,
-            target_db_type,
+            target,
             target_schema,
             &tbl.target_name,
             &target_cols,
@@ -2302,8 +2384,7 @@ async fn import_table_from_artifact(
 async fn write_rows_lob_batched(
     engine: &EngineHub,
     dialects: &DialectRegistry,
-    target_conn_id: i64,
-    target_db_type: DbType,
+    target: &ConnectionProfile,
     target_schema: Option<&str>,
     target_table: &str,
     target_cols: &[String],
@@ -2315,7 +2396,7 @@ async fn write_rows_lob_batched(
     if rows.is_empty() {
         return Ok((0, 0));
     }
-    let dialect = dialects.dialect_for(target_db_type, "");
+    let dialect = dialects.dialect_for(target.db_type, &target.jdbc_url);
     let qualified = qualify_table_name(dialect.as_ref(), target_schema, target_table);
     let quoted_cols: Vec<String> = target_cols
         .iter()
@@ -2342,8 +2423,7 @@ async fn write_rows_lob_batched(
             flush_insert_batch(
                 engine,
                 dialect.as_ref(),
-                target_conn_id,
-                target_db_type,
+                target,
                 &qualified,
                 &cols_clause,
                 target_col_kinds,
@@ -2365,8 +2445,7 @@ async fn write_rows_lob_batched(
         flush_insert_batch(
             engine,
             dialect.as_ref(),
-            target_conn_id,
-            target_db_type,
+            target,
             &qualified,
             &cols_clause,
             target_col_kinds,
@@ -2386,8 +2465,7 @@ async fn write_rows_lob_batched(
 async fn flush_insert_batch(
     engine: &EngineHub,
     dialect: &dyn zql_dialects::DatabaseDialect,
-    target_conn_id: i64,
-    target_db_type: DbType,
+    target: &ConnectionProfile,
     qualified_table: &str,
     cols_clause: &str,
     target_col_kinds: &[CanonicalTypeKind],
@@ -2400,7 +2478,7 @@ async fn flush_insert_batch(
         let mut vals = Vec::with_capacity(row.len());
         for (col_idx, c) in row.iter().enumerate() {
             let target_kind = target_col_kinds.get(col_idx).copied();
-            vals.push(format_cell_sql_literal(c, target_kind, dialect, target_db_type)?);
+            vals.push(format_cell_sql_literal(c, target_kind, dialect, target.db_type)?);
         }
         tuples.push(format!("({})", vals.join(", ")));
     }
@@ -2408,7 +2486,8 @@ async fn flush_insert_batch(
         "INSERT INTO {qualified_table} ({cols_clause}) VALUES {}",
         tuples.join(", ")
     );
-    let pooled = engine.pools.borrow(target_conn_id).await?;
+    let pooled = engine.pools.borrow(target.id).await?;
+    engine.pools.ensure_current(target)?;
     pooled
         .session()
         .execute_update(&sql, &[], 300, _cancel.clone())

@@ -41,6 +41,7 @@ pub struct ConnectionPoolOverview {
 }
 
 struct PoolEntry {
+    profile: ConnectionProfile,
     connection_id: i64,
     connection_name: String,
     db_type: DbType,
@@ -120,11 +121,34 @@ pub struct PooledSession {
     pending_shrink: Arc<AtomicUsize>,
     permit: Option<OwnedSemaphorePermit>,
     discard: bool,
+    namespace_dirty: bool,
 }
 
 impl PooledSession {
     pub fn session(&self) -> &Arc<dyn DbSession> {
         self.session.as_ref().expect("session present until drop")
+    }
+
+    /// 切换前标记会话，取消、提前返回、恢复失败时一律不再复用。
+    pub(crate) async fn select_namespace(&mut self, target: Option<&str>) -> ZqlResult<Option<String>> {
+        let original = self.session().current_namespace().await?;
+        if let Some(ns) = target.filter(|s| !s.trim().is_empty()) {
+            self.namespace_dirty = true;
+            self.session().activate_namespace(ns).await?;
+        }
+        Ok(original)
+    }
+
+    pub(crate) async fn restore_namespace(&mut self, original: Option<&str>) {
+        if self.is_broken() {
+            return;
+        }
+        if let Some(ns) = original {
+            self.namespace_dirty = true;
+            if self.session().activate_namespace(ns).await.is_ok() {
+                self.namespace_dirty = false;
+            }
+        }
     }
 
     /// Mark session broken so it is dropped instead of returned to the idle pool.
@@ -164,6 +188,7 @@ impl Drop for PooledSession {
 
         let tunnel_dead = self._ssh_tunnel.as_ref().is_some_and(|t| !t.is_alive());
         if !self.discard
+            && !self.namespace_dirty
             && !tunnel_dead
             && let Some(sess) = self.session.take()
             && !sess.is_broken()
@@ -241,6 +266,7 @@ impl PoolRegistry {
             }
         };
 
+        self.ensure_current(&entry.profile)?;
         let existing = {
             let mut guard = entry.idle.lock().await;
             let mut healthy = None;
@@ -257,6 +283,7 @@ impl PoolRegistry {
             None => open_session(&entry.connect_params).await?,
         };
 
+        self.ensure_current(&entry.profile)?;
         entry.active_count.fetch_add(1, Ordering::Relaxed);
         entry
             .last_used_epoch_ms
@@ -271,6 +298,7 @@ impl PoolRegistry {
             pending_shrink: entry.pending_shrink.clone(),
             permit: Some(permit),
             discard: false,
+            namespace_dirty: false,
         })
     }
 
@@ -280,13 +308,27 @@ impl PoolRegistry {
         let secrets = self.store.get_connection_secrets(connection_id)?;
         let (params, tunnel) =
             build_connect_params(&profile, &secrets, Some(self.store.home().drivers_dir())).await?;
+        self.ensure_current(&profile)?;
         let sess = open_session(&params).await?;
+        self.ensure_current(&profile)?;
         Ok((sess, tunnel))
     }
 
+    pub fn ensure_current(&self, expected: &ConnectionProfile) -> ZqlResult<()> {
+        if &self.store.get_connection(expected.id)? != expected {
+            return Err(ZqlError::conflict(
+                ErrorCode::ConnectionOperationFailed,
+                "连接配置已变更，请重新连接后再执行。",
+            ));
+        }
+        Ok(())
+    }
+
     async fn get_or_create_entry(&self, connection_id: i64) -> ZqlResult<Arc<PoolEntry>> {
-        if let Some(existing) = self.pools.read().await.get(&connection_id).cloned() {
-            if !existing.has_dead_ssh_tunnel() {
+        let profile = self.store.get_connection(connection_id)?;
+        let cached = self.pools.read().await.get(&connection_id).cloned();
+        if let Some(existing) = cached {
+            if existing.profile == profile && !existing.has_dead_ssh_tunnel() {
                 return Ok(existing);
             }
             // SSH tunnel dropped: evict stale entry and transparently rebuild
@@ -299,13 +341,13 @@ impl PoolRegistry {
         }
 
         // Build outside write lock so SSH/network handshakes never stall other connections
-        let profile = self.store.get_connection(connection_id)?;
         let secrets = self.store.get_connection_secrets(connection_id)?;
         let (connect_params, tunnel) =
             build_connect_params(&profile, &secrets, Some(self.store.home().drivers_dir())).await?;
         let max_size = self.max_pool_size();
 
         let new_entry = Arc::new(PoolEntry {
+            profile: profile.clone(),
             connection_id: profile.id,
             connection_name: profile.name.clone(),
             db_type: profile.db_type,
@@ -321,8 +363,9 @@ impl PoolRegistry {
         });
 
         let mut guard = self.pools.write().await;
+        self.ensure_current(&profile)?;
         if let Some(existing) = guard.get(&connection_id).cloned()
-            && !existing.has_dead_ssh_tunnel()
+            && existing.profile == profile && !existing.has_dead_ssh_tunnel()
         {
             return Ok(existing);
         }
@@ -404,6 +447,9 @@ pub async fn build_connect_params(
     secrets: &ConnectionSecrets,
     drivers_dir: Option<std::path::PathBuf>,
 ) -> ZqlResult<(ConnectParams, Option<SshTunnelGuard>)> {
+    if let Some(sql) = &profile.init_sql {
+        crate::execution_policy::validate_init_sql(sql, profile.db_type, Some(profile))?;
+    }
     let mut effective_url = profile.jdbc_url.clone();
     let mut tunnel = None;
 

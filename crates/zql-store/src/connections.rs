@@ -795,6 +795,18 @@ impl Store {
         passphrase: &str,
         options: &ConfigArchiveImportOptions,
     ) -> ZqlResult<ConfigArchiveImportSummary> {
+        self.import_config_archive_tracking_overwrites(archive, passphrase, options)
+            .map(|(summary, _)| summary)
+    }
+
+    /// 仅在导入事务提交后返回被覆盖的连接，供运行时精确失效旧会话和缓存。
+    pub fn import_config_archive_tracking_overwrites(
+        &self,
+        archive: &EncryptedConfigArchive,
+        passphrase: &str,
+        options: &ConfigArchiveImportOptions,
+    ) -> ZqlResult<(ConfigArchiveImportSummary, Vec<i64>)> {
+        let mut overwritten = Vec::new();
         let json = ConfigArchiveCrypto::decrypt(archive, passphrase)?;
         let payload: ConfigArchivePayload = serde_json::from_str(&json).map_err(|e| {
             ZqlError::bad_request(format!("Invalid config archive payload JSON: {e}"))
@@ -952,6 +964,7 @@ impl Store {
                                 .map_err(|e| map_unique_conn_err(e, &orig_name))?;
                             }
                             summary.updated += 1;
+                            overwritten.push(id);
                             connection_name_to_id.insert(orig_name.clone(), id);
                             emitted_audits.push(append_audit_log_in_tx(
                                 &tx,
@@ -1199,7 +1212,7 @@ impl Store {
         for entry in &emitted_audits {
             self.dispatch_audit_alert(entry);
         }
-        Ok(summary)
+        Ok((summary, overwritten))
     }
 }
 

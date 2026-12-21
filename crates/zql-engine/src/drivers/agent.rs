@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -90,7 +90,6 @@ struct AgentProcess {
     stdin: Mutex<ChildStdin>,
     pending: PendingRpcMap,
     next_id: AtomicU64,
-    active_sessions: AtomicUsize,
     alive: Arc<AtomicBool>,
     child: Mutex<Option<Child>>,
 }
@@ -194,7 +193,6 @@ impl AgentProcess {
             stdin: Mutex::new(stdin),
             pending,
             next_id: AtomicU64::new(1),
-            active_sessions: AtomicUsize::new(0),
             alive,
             child: Mutex::new(Some(child)),
         }))
@@ -356,6 +354,8 @@ fn map_rpc_error(err: JsonRpcError, driver_label: &str) -> ZqlError {
 static AGENT_PROCESS_POOL: LazyLock<Mutex<HashMap<AgentLaunchKey, Arc<AgentProcess>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+// 进程池持有一个强引用。池锁内克隆的强引用就是租约，覆盖探测、打开中、
+// 已打开、关闭中等状态，打开失败或请求取消时随 Future 自动释放。
 async fn get_or_spawn_process(spec: &AgentLaunchSpec) -> ZqlResult<Arc<AgentProcess>> {
     let key = spec.key();
     let stale_idle = {
@@ -363,7 +363,7 @@ async fn get_or_spawn_process(spec: &AgentLaunchSpec) -> ZqlResult<Arc<AgentProc
         if let Some(existing) = pool.get(&key) {
             if existing.is_alive() {
                 if existing.jdbc_fingerprint == spec.jdbc_fingerprint
-                    || existing.active_sessions.load(Ordering::Acquire) > 0
+                    || Arc::strong_count(existing) > 1
                 {
                     return Ok(existing.clone());
                 }
@@ -384,8 +384,7 @@ async fn get_or_spawn_process(spec: &AgentLaunchSpec) -> ZqlResult<Arc<AgentProc
     let mut pool = AGENT_PROCESS_POOL.lock().await;
     if let Some(existing) = pool.get(&key)
         && existing.is_alive()
-        && (existing.jdbc_fingerprint == spec.jdbc_fingerprint
-            || existing.active_sessions.load(Ordering::Acquire) > 0)
+        && (existing.jdbc_fingerprint == spec.jdbc_fingerprint || Arc::strong_count(existing) > 1)
     {
         return Ok(existing.clone());
     }
@@ -432,7 +431,10 @@ fn jdbc_jars_fingerprint(jdbc_dir: &Path, extra_jars: &[PathBuf]) -> String {
 
 async fn evict_dead_process(proc_ref: &AgentProcess) {
     if !proc_ref.is_alive() {
-        AGENT_PROCESS_POOL.lock().await.remove(&proc_ref.key);
+        let mut pool = AGENT_PROCESS_POOL.lock().await;
+        if pool.get(&proc_ref.key).is_some_and(|p| std::ptr::eq(p.as_ref(), proc_ref)) {
+            pool.remove(&proc_ref.key);
+        }
     }
 }
 
@@ -787,7 +789,6 @@ impl AgentSession {
             )
         })?;
 
-        process.active_sessions.fetch_add(1, Ordering::AcqRel);
         Ok(Self {
             process,
             session_id: parsed.session_id,
@@ -831,7 +832,6 @@ impl AgentSession {
 
 impl Drop for AgentSession {
     fn drop(&mut self) {
-        self.process.active_sessions.fetch_sub(1, Ordering::AcqRel);
         if !self.process.is_alive() {
             return;
         }
@@ -1257,6 +1257,74 @@ impl DbSession for AgentSession {
 mod tests {
     use super::*;
     use zql_core::DriverMode;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn jdbc_reload_waits_for_opening_sessions() {
+        let dir = std::env::temp_dir().join(format!("zql-reload-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("opening");
+        let spec = AgentLaunchSpec {
+            program: "python3".into(),
+            args: vec!["-c".into(), r#"
+import json, pathlib, sys, time
+marker = pathlib.Path(sys.argv[1])
+for line in sys.stdin:
+    req = json.loads(line)
+    if req["method"] == "session.open":
+        marker.touch()
+        while marker.exists():
+            time.sleep(.01)
+    print(json.dumps({"id":req["id"],"result":{"sessionId":"test"}}), flush=True)
+"#.into(), marker.display().to_string()],
+            envs: vec![],
+            driver_label: "mock".into(),
+            jdbc_fingerprint: Some(jdbc_jars_fingerprint(&dir, &[])),
+        };
+        let params = ConnectParams {
+            db_type: DbType::H2,
+            jdbc_url: "jdbc:h2:mem:test".into(),
+            username: String::new(),
+            password: String::new(),
+            default_schema: None,
+            init_sql: None,
+            connect_timeout_secs: 5,
+            driver_mode: DriverMode::JdbcAgent,
+            drivers_dir: Some(dir.clone()),
+        };
+        let before = spec.clone();
+        let opening = tokio::spawn(async move {
+            AgentSession::connect_with_spec(&before, &params).await
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("模拟代理未开始建连");
+        std::fs::write(dir.join("new.jar"), b"test").unwrap();
+        let after = AgentLaunchSpec {
+            jdbc_fingerprint: Some(jdbc_jars_fingerprint(&dir, &[])),
+            ..spec
+        };
+        let concurrent = get_or_spawn_process(&after).await.unwrap();
+        std::fs::remove_file(&marker).unwrap();
+        let session = opening.await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&concurrent, &session.process));
+        let old = Arc::downgrade(&concurrent);
+        drop(session);
+        drop(concurrent);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while old.strong_count() > 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let replacement = get_or_spawn_process(&after).await.unwrap();
+        assert!(old.upgrade().is_none());
+        assert_eq!(replacement.jdbc_fingerprint, after.jdbc_fingerprint);
+        replacement.shutdown().await;
+        evict_dead_process(&replacement).await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[cfg(unix)]
     #[tokio::test]

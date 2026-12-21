@@ -229,6 +229,21 @@ pub struct MigrationPanelView {
     _app_state_sub: Subscription,
 }
 
+async fn confirm_migration(
+    state: Entity<AppState>,
+    source: Option<zql_core::ConnectionProfile>,
+    target: Option<zql_core::ConnectionProfile>,
+    cx: &mut gpui_kit::AsyncWindowContext,
+) -> zql_core::ZqlResult<(Option<String>, Option<String>)> {
+    let src = ensure_production_confirmation(
+        state.clone(), source, "读取迁移源库", Some("迁移任务将读取所选源表的数据。".into()), cx,
+    ).await?;
+    let dst = ensure_production_confirmation(
+        state, target, "写入迁移目标库", Some("迁移任务将在目标库建表并批量写入数据。".into()), cx,
+    ).await?;
+    Ok((src, dst))
+}
+
 impl MigrationPanelView {
     pub fn new(
         services: Arc<AppServices>,
@@ -245,7 +260,7 @@ impl MigrationPanelView {
             wizard_step: 0,
             mode: MigrationWizardMode::DirectOnline,
             source_conn_id: active,
-            target_conn_id: active,
+            target_conn_id: None,
             selected_artifact_id: None,
             src_schema_input: cx
                 .new(|cx| InputState::new(window, cx).placeholder("留空使用默认 Schema")),
@@ -324,6 +339,7 @@ impl MigrationPanelView {
             verification_level: self.verify_level,
             production_confirmed: prod_confirmed,
             production_confirmation: None,
+            source_production_confirmation: None,
         }
     }
 
@@ -411,6 +427,10 @@ impl MigrationPanelView {
         let conflict_mode = self.conflict_mode;
         let mut options = self.build_options(cx, false);
 
+        let source_profile = match mode {
+            MigrationWizardMode::ImportArtifact => None,
+            _ => src_cid.and_then(|id| self.app_state.read(cx).connection_by_id(id).cloned()),
+        };
         let target_profile = match mode {
             MigrationWizardMode::ExportArtifact => None,
             _ => dst_cid.and_then(|id| self.app_state.read(cx).connection_by_id(id).cloned()),
@@ -425,31 +445,16 @@ impl MigrationPanelView {
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
-            if target_profile.is_some() {
-                match ensure_production_confirmation(
-                    app_state,
-                    target_profile,
-                    "执行异构数据库迁移".to_string(),
-                    Some("迁移任务将在目标库建表并批量写入数据。".into()),
-                    cx,
-                )
-                .await
-                {
-                    Ok(c) => {
-                        if let Some(name) = c {
-                            options.production_confirmed = true;
-                            options.production_confirmation = Some(name);
-                        }
-                    }
-                    Err(_) => {
-                        update_weak(&weak, cx, |this, _, cx| {
-                            this.busy = false;
-                            cx.notify();
-                        });
-                        return;
-                    }
-                }
-            }
+            let Ok((src, dst)) = confirm_migration(app_state, source_profile, target_profile, cx).await else {
+                update_weak(&weak, cx, |this, _, cx| {
+                    this.busy = false;
+                    cx.notify();
+                });
+                return;
+            };
+            options.production_confirmed = dst.is_some();
+            options.production_confirmation = dst;
+            options.source_production_confirmation = src;
 
             let res = run_on_tokio(async move {
                 match mode {
@@ -550,13 +555,26 @@ impl MigrationPanelView {
     }
 
     fn retry_failed(&mut self, job_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(job) = self.jobs.iter().find(|job| job.id == job_id) else {
+            return;
+        };
+        let state = self.app_state.clone();
+        let source = job.source_connection_id.and_then(|id| state.read(cx).connection_by_id(id).cloned());
+        let target = job.target_connection_id.and_then(|id| state.read(cx).connection_by_id(id).cloned());
         self.busy = true;
         cx.notify();
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
+            let Ok((src, dst)) = confirm_migration(state, source, target, cx).await else {
+                update_weak(&weak, cx, |this, _, cx| {
+                    this.busy = false;
+                    cx.notify();
+                });
+                return;
+            };
             let res = run_on_tokio(async move {
-                services.ops.migration.retry_failed(job_id, "desktop").await
+                services.ops.migration.retry_with_confirmations(job_id, "desktop", src, dst).await
             })
             .await;
             update_weak(&weak, cx, |this, _, cx| {

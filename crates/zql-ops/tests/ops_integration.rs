@@ -1,5 +1,10 @@
 //! End-to-end live SQLite integration tests for all 9 operational domains in `zql-ops`.
 
+#[path = "ops_integration/runtime_regressions.rs"]
+mod runtime_regressions;
+#[path = "ops_integration/data_safety.rs"]
+mod data_safety;
+
 use zql_core::{
     CellValue, ConnectionRequest, DbType, Environment, ErrorCode, ExportFormat, ImportConflictMode,
     ScriptEofAction, ScriptTransactionMode,
@@ -254,6 +259,7 @@ async fn sql_file_streaming_and_command_window_modes() {
         .ops
         .sql_file
         .execute_file(&SqlFileSubmitRequest {
+            schema_name: None,
             connection_id: conn_id,
             file_name: "init.sql".into(),
             file_path: script_path.to_string_lossy().to_string(),
@@ -278,6 +284,7 @@ async fn sql_file_streaming_and_command_window_modes() {
         .ops
         .sql_file
         .execute_file(&SqlFileSubmitRequest {
+            schema_name: None,
             connection_id: conn_id,
             file_name: "rollback.sql".into(),
             file_path: rb_path.to_string_lossy().to_string(),
@@ -822,6 +829,7 @@ async fn zqlpkg_binary_format_and_heterogeneous_migration_full_lifecycle() {
         .await
         .expect("direct migration");
     assert_eq!(direct.job.status, "COMPLETED");
+    assert_eq!(direct.job.phase.as_deref(), Some("DONE"));
     assert_eq!(direct.job.migrated_rows, 4);
     assert_eq!(direct.job.verify_status.as_deref(), Some("PASSED"));
     assert!(direct.verification.as_ref().is_some_and(|v| v.passed));
@@ -881,6 +889,7 @@ async fn zqlpkg_binary_format_and_heterogeneous_migration_full_lifecycle() {
         .await
         .expect("import artifact");
     assert_eq!(imported.job.status, "COMPLETED");
+    assert_eq!(imported.job.phase.as_deref(), Some("DONE"));
     assert_eq!(imported.job.migrated_rows, 4);
     assert_eq!(imported.job.verify_status.as_deref(), Some("PASSED"));
 
@@ -938,6 +947,7 @@ async fn sql_file_streaming_splitter_unscoped_trailing_and_utf16le() {
         .ops
         .sql_file
         .execute_file(&SqlFileSubmitRequest {
+            schema_name: None,
             connection_id: conn_id,
             file_name: "danger_no_semi.sql".into(),
             file_path: danger_path.to_string_lossy().to_string(),
@@ -970,6 +980,7 @@ async fn sql_file_streaming_splitter_unscoped_trailing_and_utf16le() {
         .ops
         .sql_file
         .execute_file(&SqlFileSubmitRequest {
+            schema_name: None,
             connection_id: conn_id,
             file_name: "complex.sql".into(),
             file_path: complex_path.to_string_lossy().to_string(),
@@ -998,6 +1009,7 @@ async fn sql_file_streaming_splitter_unscoped_trailing_and_utf16le() {
         .ops
         .sql_file
         .execute_file(&SqlFileSubmitRequest {
+            schema_name: None,
             connection_id: conn_id,
             file_name: "utf16le.sql".into(),
             file_path: utf16_path.to_string_lossy().to_string(),
@@ -1426,6 +1438,7 @@ async fn qa_regressions_bug11_bug15_bug25_sql_file_migration_and_zqlb_limits() {
         .ops
         .sql_file
         .execute_file(&SqlFileSubmitRequest {
+            schema_name: None,
             connection_id: dev_dst_id,
             file_name: "unscoped_autocommit.sql".into(),
             file_path: guard_sql_path.to_string_lossy().to_string(),
@@ -1476,6 +1489,7 @@ async fn qa_regressions_bug11_bug15_bug25_sql_file_migration_and_zqlb_limits() {
             .ops
             .sql_file
             .execute_file(&SqlFileSubmitRequest {
+                schema_name: None,
                 connection_id: bad_conn.id,
                 file_name: "safe.sql".into(),
                 file_path: safe_sql_path.to_string_lossy().to_string(),
@@ -1775,6 +1789,7 @@ async fn wave2_startup_recovery_cleanup_and_config_archive_options() {
                 actor: Some("tester".into()),
             },
         )
+        .await
         .expect("import archive with rename strategy");
     assert_eq!(summary.renamed, 1);
 }
@@ -2372,6 +2387,7 @@ async fn wave2_schema_diff_options_data_diff_truncation_search_and_two_stage_tra
         .ops
         .sql_file
         .execute_file(&SqlFileSubmitRequest {
+            schema_name: None,
             connection_id: src_id,
             file_name: "bulk_2050.sql".into(),
             file_path: bulk_path.display().to_string(),
@@ -2550,6 +2566,7 @@ async fn wave2_sql_file_script_counters_command_window_failed_count_and_schedule
         .ops
         .sql_file
         .execute_file(&SqlFileSubmitRequest {
+            schema_name: None,
             connection_id: conn_id,
             file_name: "script_counters.sql".into(),
             file_path: script_path.display().to_string(),

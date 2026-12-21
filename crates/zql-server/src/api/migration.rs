@@ -135,8 +135,8 @@ pub(super) async fn post_migration_assess(
         request.source_artifact_id,
         request.target_connection_id,
     ) {
-        ("ONLINE_DIRECT", Some(src), None, Some(dst))
-            if src != dst || request.source_schema != request.target_schema => {}
+        // 由迁移服务按有效命名空间和映射后的对象名统一判断同源冲突。
+        ("ONLINE_DIRECT", Some(_), None, Some(_)) => {}
         ("EXPORT_ARTIFACT", Some(_), None, None) | ("IMPORT_ARTIFACT", None, Some(_), Some(_)) => {
             ctx.require_admin()?
         }
@@ -149,6 +149,7 @@ pub(super) async fn post_migration_assess(
     request.options.production_confirmation = extract_production_confirmation(&h);
     let a = s.services.ops.migration.assess(&request).await?;
     request.options.production_confirmation = None;
+    request.options.source_production_confirmation = None;
     let token = Uuid::new_v4().to_string();
     let mut result = json!(a);
     result["planToken"] = json!(token);
@@ -300,14 +301,13 @@ pub(super) async fn start_migration(
     )
     .map_err(|_| ZqlError::bad_request("不支持的冲突处理策略。"))?;
     let header = extract_production_confirmation(&h);
+    r.options.source_production_confirmation = body["sourceProductionConfirmation"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| header.clone());
     if let Some(id) = r.source_connection_id {
         let profile = s.services.store.get_connection(id)?;
-        ExecutionGuard::check_production(
-            &profile,
-            body["sourceProductionConfirmation"]
-                .as_str()
-                .or(header.as_deref()),
-        )?;
+        ExecutionGuard::check_production(&profile, r.options.source_production_confirmation.as_deref())?;
         s.services.engine.metadata.invalidate_connection(id).await;
     }
     r.options.production_confirmation = body[if plan.mode == "EXPORT_ARTIFACT" {

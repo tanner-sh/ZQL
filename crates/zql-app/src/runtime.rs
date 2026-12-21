@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::runtime::Runtime;
@@ -75,11 +75,11 @@ struct InstanceLockPayload {
     home: String,
 }
 
-/// Scoped advisory single-instance lockfile at `<home>/runtime/app.lock`.
-/// Because it is scoped to `AppHome`, isolated `ZQL_HOME` test homes run in parallel.
+/// 进程持有 runtime/app.guard 的独占锁，并在 runtime/app.lock 中记录实例信息。
+/// 不同 AppHome 下的进程彼此独立。
 pub struct InstanceLock {
     path: PathBuf,
-    owned: bool,
+    guard: Option<File>,
 }
 
 impl InstanceLock {
@@ -90,31 +90,31 @@ impl InstanceLock {
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
 
-        if let Some(existing) = Self::read_payload(&lock_path) {
-            let same_pid = existing.pid == std::process::id();
-            if !same_pid && is_process_alive(existing.pid) {
-                if allow_multi {
-                    tracing::warn!(
-                        target: "zql_app",
-                        existing_pid = existing.pid,
-                        "Another ZQL instance is running in this home, continuing due to ZQL_ALLOW_MULTI_INSTANCE"
-                    );
-                    return Ok(Self {
-                        path: lock_path,
-                        owned: false,
-                    });
-                }
+        // 固定的锁文件只用于进程互斥，避免删除并重建文件时两个进程锁住不同的 inode。
+        // app.lock 仅记录持有者信息，崩溃遗留或写入中断均不影响下次获取。
+        let guard = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path.with_extension("guard"))
+            .map_err(|err| ZqlError::internal(format!("无法打开实例锁：{err}")))?;
+        match guard.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) if allow_multi => {
+                tracing::warn!(target: "zql_app", "已按配置允许同一目录多实例运行");
+                return Ok(Self { path: lock_path, guard: None });
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
                 return Err(ZqlError::new(
                     409,
                     ErrorCode::InternalError,
-                    format!(
-                        "ZQL 已在当前数据目录运行中 (PID {})，请切换至已打开窗口或退出后再试。",
-                        existing.pid
-                    ),
+                    "ZQL 已在当前数据目录运行中，请切换至已打开窗口或退出后再试。",
                 ));
             }
-            // Stale lockfile from crashed process — remove cleanly before re-acquiring
-            let _ = std::fs::remove_file(&lock_path);
+            Err(std::fs::TryLockError::Error(err)) => {
+                return Err(ZqlError::internal(format!("无法获取实例锁：{err}")));
+            }
         }
 
         let payload = InstanceLockPayload {
@@ -125,73 +125,28 @@ impl InstanceLock {
         let bytes = serde_json::to_vec_pretty(&payload)
             .map_err(|e| ZqlError::internal(format!("序列化实例锁失败: {e}")))?;
 
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
+        if let Err(err) = std::fs::remove_file(&lock_path)
+            && err.kind() != std::io::ErrorKind::NotFound
         {
-            Ok(mut f) => {
-                let _ = f.write_all(&bytes);
-                let _ = f.sync_all();
-                Ok(Self {
-                    path: lock_path,
-                    owned: true,
-                })
-            }
-            Err(e) if allow_multi => {
-                tracing::warn!(target: "zql_app", "Instance lock race ignored: {e}");
-                Ok(Self {
-                    path: lock_path,
-                    owned: false,
-                })
-            }
-            Err(e) => Err(ZqlError::new(
-                409,
-                ErrorCode::InternalError,
-                format!("无法获取 ZQL 实例锁 ({}): {e}", lock_path.display()),
-            )),
+            return Err(ZqlError::internal(format!("清理实例信息失败：{err}")));
         }
-    }
-
-    fn read_payload(path: &Path) -> Option<InstanceLockPayload> {
-        let mut f = File::open(path).ok()?;
-        let mut s = String::new();
-        std::io::Read::read_to_string(&mut f, &mut s).ok()?;
-        serde_json::from_str(&s).ok()
+        File::create_new(&lock_path)
+            .and_then(|mut f| f.write_all(&bytes))
+            .map_err(|err| ZqlError::internal(format!("写入实例信息失败：{err}")))?;
+        Ok(Self { path: lock_path, guard: Some(guard) })
     }
 
     #[cfg(test)]
-    pub fn path(&self) -> &Path {
+    pub fn path(&self) -> &std::path::Path {
         &self.path
     }
 }
 
 impl Drop for InstanceLock {
     fn drop(&mut self) {
-        if self.owned {
+        if self.guard.is_some() {
             let _ = std::fs::remove_file(&self.path);
         }
-    }
-}
-
-fn is_process_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
     }
 }
 

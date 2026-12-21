@@ -1439,6 +1439,11 @@ async fn bug20_sql_query_and_exec_forward_structured_params_to_server() {
                 || first_line.starts_with("POST /api/sql/execute ")
             {
                 let payload: Value = serde_json::from_str(body_str).unwrap();
+                if first_line.starts_with("POST /api/sql/query ") {
+                    assert_eq!(payload["page"], 1);
+                    assert!(payload.get("offset").is_none());
+                    assert!(payload.get("pageSize").is_none());
+                }
                 // Raw SQL keeps `:name` placeholder intact; attack string is passed in structured `params`
                 assert!(
                     payload["sql"].as_str().unwrap().contains(":name"),
@@ -1492,7 +1497,7 @@ async fn bug20_sql_query_and_exec_forward_structured_params_to_server() {
             schema: None,
             params: vec![r"name=a\' OR 1=1 -- ".into(), "limit=10".into()],
             max_rows: None,
-            page: None,
+            page: Some(1),
             size: None,
             confirm_unscoped: false,
             confirm_prod: None,

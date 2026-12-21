@@ -1,11 +1,12 @@
 use crate::{
     editable_table::{
         ConflictModalState, EditableTableEvent, EditableTableView, SMALL_IMPORT_STAGE_LIMIT_BYTES,
+        StagedSnapshot,
         parse_small_csv_for_staging, parse_small_json_for_staging,
         render_conflict_resolution_modal,
     },
     query_builder::TableQueryBuilderDrawer,
-    runtime::{ensure_production_confirmation, run_on_tokio, update_weak},
+    runtime::{ensure_production_confirmation, request_confirmation, run_on_tokio, update_weak},
     style::{action_bar, form_row, labeled_field, modal_header, workspace_toolbar},
 };
 use gpui_kit::{
@@ -34,10 +35,11 @@ use zql_engine::{
     TableExportRequest,
 };
 use zql_ui_shell::{
-    AppState, CONTROL_SM, DocumentTab, DocumentTabId, ErrorBanner, FONT_SM, HeaderDockAction,
-    HeaderDockState, ICON_XS, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, PanelLoading, SPACE_LG, SPACE_MD,
-    SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, hairline_v,
-    inline_feedback_banner, pill_badge, segmented_text_item, segmented_trough,
+    AppState, CONTROL_SM, ConfirmationPrompt, DocumentTab, DocumentTabId, ErrorBanner, FONT_SM,
+    HeaderDockAction, HeaderDockState, ICON_XS, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, PanelLoading,
+    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT,
+    WorkbenchEvent, hairline_v, inline_feedback_banner, pill_badge, segmented_text_item,
+    segmented_trough,
     shortcuts::{CloseModal, SaveActiveTab, TableRedo, TableUndo},
     workspace_footer_bar,
 };
@@ -156,7 +158,20 @@ pub fn resolve_conflict_locator(
     delete_locators.get(del_idx).cloned()
 }
 
+struct PageRequest {
+    query: TableQuery,
+    page_size: usize,
+    cursor: Option<String>,
+    page_index: usize,
+}
+
+fn can_stage_import(format: ImportFormat, conflict: ImportConflictMode) -> bool {
+    conflict == ImportConflictMode::Insert
+        && matches!(format, ImportFormat::Csv | ImportFormat::Json)
+}
+
 struct CommitPreviewModalState {
+    snapshot: StagedSnapshot,
     preview: DataPreviewResponse,
     editor: Entity<EditorState>,
     committing: bool,
@@ -258,6 +273,7 @@ pub struct TableWorkspaceView {
     query: TableQuery,
 
     loading: bool,
+    page_revision: u64,
     load_error: Option<String>,
 
     counting_rows: bool,
@@ -397,6 +413,9 @@ impl TableWorkspaceView {
                 WorkbenchEvent::HeaderDockActionClicked(action_id)
                     if this.app_state.read(cx).active_tab_id.as_ref() == Some(&this.tab_id()) =>
                 {
+                    if this.commit_modal.is_some() || this.conflict_modal.is_some() {
+                        return;
+                    }
                     match action_id.as_str() {
                         "table.filter" => this.open_query_builder(window, cx),
                         "table.export" => this.open_export_modal(window, cx),
@@ -447,6 +466,7 @@ impl TableWorkspaceView {
             elapsed_ms: 0,
             query: initial_query,
             loading: false,
+            page_revision: 0,
             load_error: None,
             counting_rows: false,
             exact_row_count: None,
@@ -623,11 +643,9 @@ impl TableWorkspaceView {
     }
 
     fn apply_query(&mut self, query: TableQuery, window: &mut Window, cx: &mut Context<Self>) {
-        self.query = query;
-        self.exact_row_count = None;
-        self.row_count_error = None;
-        self.sync_header_dock(cx);
-        self.load_page(None, 1, window, cx);
+        self.request_page(PageRequest {
+            query, page_size: self.page_size, cursor: None, page_index: 1,
+        }, window, cx);
     }
 
     pub fn load_page(
@@ -637,10 +655,62 @@ impl TableWorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.request_page(PageRequest {
+            query: self.query.clone(), page_size: self.page_size, cursor, page_index,
+        }, window, cx);
+    }
+
+    pub fn has_pending_edits(&self, cx: &gpui_kit::App) -> bool {
+        let table = self.editable_table.read(cx);
+        table.editing_cell(cx) || table.with_store(cx, |s| s.has_pending_changes())
+    }
+
+    pub fn is_committing(&self) -> bool {
+        self.commit_modal.as_ref().is_some_and(|modal| modal.committing)
+    }
+
+    fn request_page(&mut self, request: PageRequest, window: &mut Window, cx: &mut Context<Self>) {
+        if self.commit_modal.is_some() || self.conflict_modal.is_some() {
+            return;
+        }
+        self.editable_table.update(cx, |et, cx| et.commit_inline_edit(cx));
+        if self.editable_table.read(cx).editing_cell(cx) {
+            self.set_status(StatusKind::Info, "请先完成当前单元格编辑", cx);
+            return;
+        }
+        if !self.has_pending_edits(cx) {
+            self.fetch_page(request, None, false, window, cx);
+            return;
+        }
+        let pending = self.editable_table.read(cx).with_store(cx, |s| s.snapshot());
+        let app_state = self.app_state.clone();
+        let prompt = ConfirmationPrompt::DangerAction {
+            title: format!("放弃「{}」的暂存修改？", self.table_name),
+            description: "继续加载会放弃本页暂存的增删改及撤销记录。要先提交，请取消并使用提交按钮。".into(),
+            confirm_text: "DISCARD".into(),
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            if request_confirmation(app_state, prompt, cx).await.is_some() {
+                update_weak(&this, cx, |this, window, cx| {
+                    this.fetch_page(request, Some(pending), false, window, cx);
+                });
+            }
+        }).detach();
+    }
+
+    fn fetch_page(
+        &mut self,
+        request: PageRequest,
+        discarded: Option<StagedSnapshot>,
+        after_commit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let PageRequest { query, page_size, cursor, page_index } = request;
         self.loading = true;
         self.load_error = None;
-        self.current_cursor = cursor.clone();
-        self.page_index = page_index;
+        self.page_revision += 1;
+        let revision = self.page_revision;
         self.sync_header_dock(cx);
         cx.notify();
 
@@ -648,8 +718,8 @@ impl TableWorkspaceView {
         let conn_id = self.connection_id;
         let schema = self.schema_name.clone();
         let table = self.table_name.clone();
-        let page_size = self.page_size;
-        let query = self.query.clone();
+        let next_cursor = cursor.clone();
+        let next_query = query.clone();
         let db_type = self.db_type(cx);
         let weak = cx.entity().downgrade();
 
@@ -679,9 +749,26 @@ impl TableWorkspaceView {
             .await;
 
             update_weak(&weak, cx, |this, _window, cx| {
+                if this.page_revision != revision {
+                    return;
+                }
                 this.loading = false;
+                let table = this.editable_table.read(cx);
+                let changed = table.editing_cell(cx)
+                    || !table.with_store(cx, |s| s.can_replace_page(discarded.as_ref()));
                 match res {
+                    Ok(_) if changed => {
+                        this.set_status(StatusKind::Info, "加载期间有新的编辑，已保留原页面和暂存修改", cx);
+                    }
                     Ok((page, fks)) => {
+                        if this.query != next_query {
+                            this.exact_row_count = None;
+                            this.row_count_error = None;
+                        }
+                        this.query = next_query;
+                        this.current_cursor = next_cursor;
+                        this.page_index = page_index;
+                        this.page_size = page_size;
                         this.prev_cursor = page.prev_cursor.clone();
                         this.next_cursor = page.next_cursor.clone();
                         this.has_more = page.has_more;
@@ -700,12 +787,17 @@ impl TableWorkspaceView {
                         );
                     }
                     Err(err) => {
-                        this.load_error = Some(err.message.clone());
+                        let message = if after_commit {
+                            format!("提交已成功，但刷新失败。请重试刷新：{}", err.message)
+                        } else {
+                            err.message
+                        };
+                        this.load_error = Some(message.clone());
                         this.app_state.update(cx, |s, cx| {
                             s.push_error(
                                 format!("表数据: {}", this.table_name),
                                 Some(format!("{:?}", err.code)),
-                                err.message,
+                                message,
                                 cx,
                             );
                         });
@@ -829,6 +921,9 @@ impl TableWorkspaceView {
 
     /// Preview staged changes (`Cmd/Ctrl+S`) via `EngineHub::data_edit.preview_changes`.
     pub fn open_commit_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.loading || self.commit_modal.is_some() {
+            return;
+        }
         let mut validation_violations = Vec::new();
         self.editable_table.update(cx, |et, cx| {
             et.update_store(cx, |s| {
@@ -865,12 +960,17 @@ impl TableWorkspaceView {
             }
         };
 
+        let snapshot = self.editable_table.read(cx).with_store(cx, |s| s.snapshot());
+        let revision = self.page_revision;
         let engine = self.engine.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
             let res = run_on_tokio(async move { engine.data_edit.preview_changes(&batch).await }).await;
             update_weak(&weak, cx, |this, window, cx| match res {
                 Ok(preview) => {
+                    if revision != this.page_revision || this.commit_modal.is_some() {
+                        return;
+                    }
                     let sql_text = preview.statements.join("\n");
                     let editor = cx.new(|cx| {
                         EditorState::new(window, cx)
@@ -880,6 +980,7 @@ impl TableWorkspaceView {
                             .default_value(sql_text)
                     });
                     this.commit_modal = Some(CommitPreviewModalState {
+                        snapshot,
                         preview,
                         editor,
                         committing: false,
@@ -898,10 +999,18 @@ impl TableWorkspaceView {
     /// Execute commit via `EngineHub::data_edit.commit_changes` with production confirmation
     /// and automatic `DataEditConflict` -> `fetch_conflict_row` side-by-side modal.
     fn execute_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ref mut modal) = self.commit_modal {
-            modal.committing = true;
-            modal.error = None;
+        let Some(modal) = self.commit_modal.as_mut() else { return };
+        if modal.committing {
+            return;
         }
+        let submitted = self.editable_table.read(cx).with_store(cx, |s| s.snapshot());
+        if modal.snapshot != submitted {
+            modal.error = Some("暂存内容已变化，请关闭并重新预览。".into());
+            cx.notify();
+            return;
+        }
+        modal.committing = true;
+        modal.error = None;
         cx.notify();
 
         let profile = self
@@ -1011,6 +1120,10 @@ impl TableWorkspaceView {
                     update_weak(&weak, cx, |this, window, cx| {
                         this.commit_modal = None;
                         this.conflict_modal = None;
+                        this.editable_table.update(cx, |et, cx| {
+                            et.update_store(cx, |s| s.acknowledge_commit(&submitted));
+                        });
+                        this.sync_dirty_flag(cx);
                         this.set_status(
                             StatusKind::Success,
                             format!(
@@ -1019,9 +1132,15 @@ impl TableWorkspaceView {
                             ),
                             cx,
                         );
-                        let cur = this.current_cursor.clone();
-                        let idx = this.page_index;
-                        this.load_page(cur, idx, window, cx);
+                        if !this.editable_table.read(cx).with_store(cx, |s| s.has_pending_changes()) {
+                            let request = PageRequest {
+                                query: this.query.clone(),
+                                page_size: this.page_size,
+                                cursor: this.current_cursor.clone(),
+                                page_index: this.page_index,
+                            };
+                            this.fetch_page(request, None, true, window, cx);
+                        }
                     });
                 }
                 Err(err) if err.code == ErrorCode::DataEditConflict => {
@@ -1291,7 +1410,8 @@ impl TableWorkspaceView {
                 }
                 std::fs::write(&output_path, &artifact.bytes)
                     .map_err(|e| zql_core::ZqlError::internal(format!("写入导出文件失败：{e}")))?;
-                Ok::<_, zql_core::ZqlError>((artifact.row_count, artifact.bytes.len(), output_path))
+                Ok::<_, zql_core::ZqlError>((artifact.row_count, artifact.bytes.len(), output_path,
+                    artifact.truncated, artifact.row_limit))
             })
             .await;
 
@@ -1299,7 +1419,12 @@ impl TableWorkspaceView {
                 if let Some(ref mut m) = this.export_modal {
                     m.exporting = false;
                     match res {
-                        Ok((rows, bytes, path)) => {
+                        Ok((rows, _, path, true, limit)) => {
+                            let msg = format!("导出已截断，仅保存前 {rows} 行（上限 {} 行）→ {path}", limit.unwrap_or(rows));
+                            m.error = Some(msg.clone());
+                            this.set_status(StatusKind::Info, msg, cx);
+                        }
+                        Ok((rows, bytes, path, false, _)) => {
                             let msg = format!("导出成功：共 {rows} 行（{bytes} 字节）→ {path}");
                             m.status_message = Some(msg.clone());
                             this.set_status(StatusKind::Success, msg, cx);
@@ -1474,7 +1599,7 @@ impl TableWorkspaceView {
             // Small (<=10MB) CSV or JSON can be staged directly into EditableTableView pending inserts!
             if stage_small
                 && table_editable
-                && matches!(format, ImportFormat::Csv | ImportFormat::Json)
+                && can_stage_import(format, conflict_mode)
                 && payload.len() <= SMALL_IMPORT_STAGE_LIMIT_BYTES
             {
                 let parsed = run_on_tokio(async move {
@@ -2107,27 +2232,31 @@ impl TableWorkspaceView {
                                             None,
                                             tokens,
                                         ))
-                                        .when(
-                                            matches!(format, ImportFormat::Csv | ImportFormat::Json),
-                                            |d| {
-                                                d.child(
-                                                    Switch::new("imp-stage-toggle")
-                                                        .checked(stage_small)
-                                                        .label("小文件（≤ 10 MB）先暂存为表格待新增行，逐行核对后再提交（大于 10 MB 或 Excel 自动流式导入）")
-                                                        .on_change(cx.listener(
-                                                            |this, checked: &bool, _, cx| {
-                                                                if let Some(ref mut m) =
-                                                                    this.import_modal
-                                                                {
-                                                                    m.stage_small_locally =
-                                                                        *checked;
-                                                                    cx.notify();
-                                                                }
-                                                            },
-                                                        )),
-                                                )
-                                            },
-                                        )
+                                        .when(conflict != ImportConflictMode::Insert, |d| {
+                                            d.child(
+                                                div()
+                                                    .text_size(px(FONT_SM))
+                                                    .text_color(ThemeTokens::color(tokens.warning))
+                                                    .child("SKIP 和 UPSERT 将直接导入数据库，不经过本地暂存。"),
+                                            )
+                                        })
+                                        .when(can_stage_import(format, conflict), |d| {
+                                            d.child(
+                                                Switch::new("imp-stage-toggle")
+                                                    .checked(stage_small)
+                                                    .label("小文件（≤ 10 MB）先暂存为表格待新增行，逐行核对后再提交（大于 10 MB 或 Excel 自动流式导入）")
+                                                    .on_change(cx.listener(
+                                                        |this, checked: &bool, _, cx| {
+                                                            if let Some(ref mut m) =
+                                                                this.import_modal
+                                                            {
+                                                                m.stage_small_locally = *checked;
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    )),
+                                            )
+                                        })
                                         .child(labeled_field(
                                             "或直接粘贴 CSV / JSON / SQL 内容",
                                             div()
@@ -2516,8 +2645,10 @@ impl Render for TableWorkspaceView {
                                     PopupMenuItem::new(format!("每页 {sz} 行")).on_click(
                                         move |_, window, cx| {
                                             e.update(cx, |this, cx| {
-                                                this.page_size = sz;
-                                                this.load_page(None, 1, window, cx);
+                                                this.request_page(PageRequest {
+                                                    query: this.query.clone(), page_size: sz,
+                                                    cursor: None, page_index: 1,
+                                                }, window, cx);
                                             });
                                         },
                                     ),
@@ -2579,9 +2710,9 @@ impl Render for TableWorkspaceView {
                                         MouseButton::Left,
                                         cx.listener(move |this, _, window, cx| {
                                             if ix < this.query.filters.len() {
-                                                this.query.filters.remove(ix);
-                                                this.sync_header_dock(cx);
-                                                this.load_page(None, 1, window, cx);
+                                                let mut query = this.query.clone();
+                                                query.filters.remove(ix);
+                                                this.apply_query(query, window, cx);
                                             }
                                         }),
                                     )
@@ -2632,9 +2763,9 @@ impl Render for TableWorkspaceView {
                                         MouseButton::Left,
                                         cx.listener(move |this, _, window, cx| {
                                             if ix < this.query.sorts.len() {
-                                                this.query.sorts.remove(ix);
-                                                this.sync_header_dock(cx);
-                                                this.load_page(None, 1, window, cx);
+                                                let mut query = this.query.clone();
+                                                query.sorts.remove(ix);
+                                                this.apply_query(query, window, cx);
                                             }
                                         }),
                                     )
@@ -2664,10 +2795,10 @@ impl Render for TableWorkspaceView {
                             .small()
                             .label("清空条件")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.query.filters.clear();
-                                this.query.sorts.clear();
-                                this.sync_header_dock(cx);
-                                this.load_page(None, 1, window, cx);
+                                let mut query = this.query.clone();
+                                query.filters.clear();
+                                query.sorts.clear();
+                                this.apply_query(query, window, cx);
                             })),
                     )
             });
@@ -2733,10 +2864,14 @@ impl Render for TableWorkspaceView {
                 this.open_commit_preview(window, cx);
             }))
             .on_action(cx.listener(|this, _: &TableUndo, _, cx| {
-                this.editable_table.update(cx, |et, cx| et.undo(cx));
+                if this.commit_modal.is_none() && this.conflict_modal.is_none() {
+                    this.editable_table.update(cx, |et, cx| et.undo(cx));
+                }
             }))
             .on_action(cx.listener(|this, _: &TableRedo, _, cx| {
-                this.editable_table.update(cx, |et, cx| et.redo(cx));
+                if this.commit_modal.is_none() && this.conflict_modal.is_none() {
+                    this.editable_table.update(cx, |et, cx| et.redo(cx));
+                }
             }))
             .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
                 if this.import_modal.as_ref().is_some_and(|m| !m.importing) {
@@ -2807,6 +2942,16 @@ mod tests {
         let taken = take_pending_table_query(5, Some("PUBLIC"), "users").unwrap();
         assert_eq!(taken, q);
         assert!(take_pending_table_query(5, Some("public"), "users").is_none());
+    }
+
+    #[test]
+    fn staging_does_not_replace_skip_or_upsert_with_inserts() {
+        for format in [ImportFormat::Csv, ImportFormat::Json] {
+            assert!(can_stage_import(format, ImportConflictMode::Insert));
+            assert!(!can_stage_import(format, ImportConflictMode::Skip));
+            assert!(!can_stage_import(format, ImportConflictMode::Upsert));
+        }
+        assert!(!can_stage_import(ImportFormat::Sql, ImportConflictMode::Insert));
     }
 
     #[test]

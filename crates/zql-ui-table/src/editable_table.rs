@@ -47,7 +47,7 @@ pub struct PendingInsertRow {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct StagedSnapshot {
+pub(crate) struct StagedSnapshot {
     inserts: Vec<PendingInsertRow>,
     updates: HashMap<usize, HashMap<String, CellValue>>,
     deletes: HashSet<usize>,
@@ -166,12 +166,50 @@ impl StagedEditStore {
         !self.redo_stack.is_empty()
     }
 
-    fn snapshot(&self) -> StagedSnapshot {
+    pub(crate) fn snapshot(&self) -> StagedSnapshot {
         StagedSnapshot {
             inserts: self.inserts.clone(),
             updates: self.updates.clone(),
             deletes: self.deletes.clone(),
         }
+    }
+
+    pub(crate) fn can_replace_page(&self, discarded: Option<&StagedSnapshot>) -> bool {
+        match discarded {
+            Some(before) => self.inserts == before.inserts
+                && self.updates == before.updates
+                && self.deletes == before.deletes,
+            None => !self.has_pending_changes(),
+        }
+    }
+
+    /// 仅确认已写入的批次，刷新失败或迟到均不能恢复已提交的新增行。
+    pub(crate) fn acknowledge_commit(&mut self, sent: &StagedSnapshot) {
+        let inserted: HashSet<_> = sent.inserts.iter().map(|r| &r.client_id).collect();
+        self.inserts.retain(|r| !inserted.contains(&r.client_id));
+        for (idx, changes) in &sent.updates {
+            if let Some(row) = self.rows.get_mut(*idx) {
+                for (col, cell) in self.columns.iter().zip(row) {
+                    if let Some(value) = changes.get(&col.name) {
+                        *cell = value.clone();
+                    }
+                }
+            }
+            if let Some(live) = self.updates.get_mut(idx) {
+                live.retain(|name, value| changes.get(name) != Some(value));
+            }
+        }
+        self.updates.retain(|_, cells| !cells.is_empty());
+        for idx in &sent.deletes {
+            self.deletes.remove(idx);
+            if let Some(locator) = self.row_locators.get_mut(*idx) {
+                *locator = None;
+            }
+        }
+        self.validation_errors.clear();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.prune_selection();
     }
 
     fn push_undo(&mut self) {
@@ -1994,6 +2032,10 @@ impl EditableTableView {
         cx.notify();
     }
 
+    pub(crate) fn editing_cell(&self, cx: &App) -> bool {
+        self.cell_modal.is_some() || self.table_state.read(cx).delegate().editing_cell.is_some()
+    }
+
     pub fn with_store<R>(&self, cx: &App, f: impl FnOnce(&StagedEditStore) -> R) -> R {
         let state = self.table_state.read(cx);
         f(&state.delegate().store)
@@ -3078,6 +3120,51 @@ mod tests {
             has_more: false,
             elapsed_ms: 5,
         }
+    }
+
+    #[test]
+    fn replacing_page_requires_explicit_discard_of_the_exact_pending_changes() {
+        for operation in ["insert", "update", "delete"] {
+            let mut store = StagedEditStore::default();
+            store.load_page(DbType::Sqlite, sample_page(), vec![]);
+            assert!(store.can_replace_page(None));
+            match operation {
+                "insert" => { store.insert_blank_row(); }
+                "update" => assert!(store.set_cell(0, 1, CellValue::Int(11))),
+                "delete" => assert!(store.toggle_delete_row(1)),
+                _ => unreachable!(),
+            }
+            let draft = store.snapshot();
+            assert!(!store.can_replace_page(None));
+            assert_eq!(store.snapshot(), draft);
+            assert!(store.can_undo());
+            assert!(store.can_replace_page(Some(&draft)));
+            store.insert_blank_row();
+            assert!(!store.can_replace_page(Some(&draft)));
+            assert!(store.undo());
+            assert_eq!(store.snapshot(), draft);
+        }
+    }
+
+    #[test]
+    fn committed_batch_cannot_be_resubmitted_when_refresh_fails() {
+        let mut store = StagedEditStore::default();
+        store.load_page(DbType::Sqlite, sample_page(), vec![]);
+        assert!(store.set_cell(0, 1, CellValue::Int(11)));
+        store.toggle_delete_row(1);
+        store.insert_blank_row();
+        assert!(store.set_cell(0, 1, CellValue::Int(3)));
+        let submitted = store.snapshot();
+        assert_eq!(store.pending_counts(), (1, 1, 1));
+        store.insert_blank_row();
+        assert!(store.set_cell(0, 1, CellValue::Int(4)));
+        store.acknowledge_commit(&submitted);
+        assert_eq!(store.pending_counts(), (1, 0, 0));
+        assert_eq!(store.rows[0][1], CellValue::Int(11));
+        let batch = store.to_change_batch(1, None).unwrap();
+        assert_eq!(batch.inserts[0]["user_id"], CellValue::Int(4));
+        assert!(!store.undo());
+        assert!(!store.redo());
     }
 
     #[test]

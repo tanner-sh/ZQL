@@ -127,7 +127,16 @@ public final class JdbcSessionManager {
         }
 
         if (defaultSchema != null && !defaultSchema.isBlank()) {
-            tryActivateNamespace(conn, dbType, defaultSchema);
+            try {
+                activateConnectionNamespace(conn, dbType, defaultSchema);
+            } catch (SQLException e) {
+                try {
+                    conn.close();
+                } catch (SQLException closeError) {
+                    e.addSuppressed(closeError);
+                }
+                throw e;
+            }
         }
 
         String sessionId = "jdbc-" + UUID.randomUUID();
@@ -446,7 +455,7 @@ public final class JdbcSessionManager {
         String namespace = strOrDefault(params.get("namespace"), "");
         synchronized (holder.lock) {
             if (!namespace.isBlank()) {
-                tryActivateNamespace(holder.conn, holder.dbType, namespace);
+                activateConnectionNamespace(holder.conn, holder.dbType, namespace);
             }
             return Map.of("ok", true);
         }
@@ -1682,9 +1691,9 @@ public final class JdbcSessionManager {
     /**
      * Resilient cell value decoder: never fails the entire row on exotic vendor column types.
      */
-    private static Object decodeCell(ResultSet rs, ResultSetMetaData rmd, int idx) {
+    private static Object decodeCell(ResultSet rs, ResultSetMetaData rmd, int idx) throws SQLException {
+        int jdbcType = rmd.getColumnType(idx);
         try {
-            int jdbcType = rmd.getColumnType(idx);
             switch (jdbcType) {
                 case Types.NULL -> {
                     return null;
@@ -1730,10 +1739,16 @@ public final class JdbcSessionManager {
                         return null;
                     }
                     long len = blob.length();
-                    int readLen = (int) Math.min(len, 65536);
-                    byte[] bytes = blob.getBytes(1, readLen);
-                    String hex = toHex(bytes);
-                    return len > readLen ? hex + "... (" + len + " bytes)" : hex;
+                    if (len > 16 * 1024 * 1024) {
+                        throw new SQLException("BLOB 过大，无法完整读取");
+                    }
+                    try (var input = blob.getBinaryStream()) {
+                        byte[] bytes = input.readNBytes((int) len);
+                        if (bytes.length != len || input.read() != -1) {
+                            throw new SQLException("BLOB 读取长度不一致");
+                        }
+                        return toHex(bytes);
+                    }
                 }
                 case Types.CLOB, Types.NCLOB -> {
                     Clob clob = rs.getClob(idx);
@@ -1741,8 +1756,24 @@ public final class JdbcSessionManager {
                         return null;
                     }
                     long len = clob.length();
-                    int readLen = (int) Math.min(len, 262144);
-                    return clob.getSubString(1, readLen);
+                    if (len > 16 * 1024 * 1024) {
+                        throw new SQLException("CLOB 过大，无法完整读取");
+                    }
+                    try (var reader = clob.getCharacterStream()) {
+                        StringBuilder value = new StringBuilder((int) len);
+                        char[] buffer = new char[8192];
+                        int count;
+                        while ((count = reader.read(buffer)) != -1) {
+                            value.append(buffer, 0, count);
+                            if (value.length() > 16 * 1024 * 1024) {
+                                throw new SQLException("CLOB 过大，无法完整读取");
+                            }
+                        }
+                        if (value.length() != len && value.codePointCount(0, value.length()) != len) {
+                            throw new SQLException("CLOB 读取长度不一致");
+                        }
+                        return value.toString();
+                    }
                 }
                 case Types.SQLXML -> {
                     SQLXML xml = rs.getSQLXML(idx);
@@ -1760,6 +1791,9 @@ public final class JdbcSessionManager {
                 }
             }
         } catch (Throwable fallbackErr) {
+            if (jdbcType == Types.BLOB || jdbcType == Types.CLOB || jdbcType == Types.NCLOB) {
+                throw new SQLException("无法完整读取 JDBC 大字段", fallbackErr);
+            }
             try {
                 String text = rs.getString(idx);
                 if (text != null) {
@@ -1854,24 +1888,32 @@ public final class JdbcSessionManager {
         return blankToNull(safeMeta(conn::getCatalog, null));
     }
 
-    private static void tryActivateNamespace(Connection conn, String dbType, String namespace) {
+    private static void activateConnectionNamespace(Connection conn, String dbType, String namespace) throws SQLException {
+        boolean catalog = isCatalogNamespace(dbType);
         try {
-            if (isCatalogNamespace(dbType)) {
+            if (catalog) {
                 conn.setCatalog(namespace);
             } else {
                 conn.setSchema(namespace);
             }
-            return;
-        } catch (Throwable ignored) {
+            // 某些驱动会静默忽略 setSchema，不能在默认库继续执行。
+            if (namespace.equals(catalog ? conn.getCatalog() : conn.getSchema())) {
+                return;
+            }
+        } catch (SQLException | AbstractMethodError | UnsupportedOperationException ex) {
+            if (!isOracleLike(dbType) && !"h2".equalsIgnoreCase(dbType) && !"dm".equalsIgnoreCase(dbType)) {
+                throw new SQLException("无法切换到指定命名空间", ex);
+            }
         }
+        String escaped = namespace.replace("\"", "\"\"");
         try (Statement st = conn.createStatement()) {
-            String escaped = namespace.replace("\"", "\"\"");
             if (isOracleLike(dbType)) {
                 st.execute("ALTER SESSION SET CURRENT_SCHEMA = \"" + escaped + "\"");
             } else if ("h2".equalsIgnoreCase(dbType) || "dm".equalsIgnoreCase(dbType)) {
                 st.execute("SET SCHEMA \"" + escaped + "\"");
+            } else {
+                throw new SQLException("驱动未切换到指定命名空间");
             }
-        } catch (Throwable ignored) {
         }
     }
 

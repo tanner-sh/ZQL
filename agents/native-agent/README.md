@@ -25,10 +25,15 @@ cargo test --all-features
 cargo clippy --all-targets --all-features -- -D warnings
 cargo build --release --features full
 
-# 3. 一键构建并安装所有代理至 <ZQL_HOME>/drivers/agents/
+# 3. 默认安装 H2 原生代理和可构建的 JDBC 代理
 cd ../..
 ./agents/install_agents.sh
+
+# 4. 如需同时安装 Oracle 和达梦原生代理，显式启用对应特性
+./agents/install_agents.sh --features full
 ```
+
+缺少 `oci` 或 `dpi` 特性时，脚本会跳过相应的诊断代理，避免影响 JDBC 自动选择。脚本保留此前安装的二进制文件。如原有诊断代理仍被优先选中，可在连接中显式选择 JDBC 代理。
 
 > 安全约束：所有数据库凭据仅通过 `stdin` NDJSON 请求体传递，禁止写入命令行参数或 `stderr` 日志；`ExecutionGuard` 与审计哈希链仍由 ZQL 主进程统一强制校验。
 

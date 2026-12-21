@@ -529,24 +529,37 @@ impl AppServices {
             .export_config_archive_with_options(passphrase, options)
     }
 
-    pub fn import_config_archive(
+    pub async fn import_config_archive(
         &self,
         archive: &EncryptedConfigArchive,
         passphrase: &str,
         overwrite_existing: bool,
     ) -> ZqlResult<ConfigArchiveImportSummary> {
-        self.store
-            .import_config_archive(archive, passphrase, overwrite_existing)
+        let options = ConfigArchiveImportOptions {
+            conflict_strategy: if overwrite_existing {
+                ConfigArchiveConflictStrategy::Overwrite
+            } else {
+                ConfigArchiveConflictStrategy::Skip
+            },
+            ..Default::default()
+        };
+        self.import_config_archive_with_options(archive, passphrase, &options).await
     }
 
-    pub fn import_config_archive_with_options(
+    pub async fn import_config_archive_with_options(
         &self,
         archive: &EncryptedConfigArchive,
         passphrase: &str,
         options: &ConfigArchiveImportOptions,
     ) -> ZqlResult<ConfigArchiveImportSummary> {
-        self.store
-            .import_config_archive_with_options(archive, passphrase, options)
+        let (summary, overwritten) = self.store
+            .import_config_archive_tracking_overwrites(archive, passphrase, options)?;
+        for id in overwritten {
+            self.engine.pools.evict(id).await;
+            self.engine.metadata.invalidate_connection(id).await;
+            self.engine.invalidate_relation_mining_cache(id);
+        }
+        Ok(summary)
     }
 }
 

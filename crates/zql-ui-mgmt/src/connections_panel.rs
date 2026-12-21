@@ -1520,7 +1520,7 @@ impl ConnectionsPanelView {
                     include_mcp,
                     actor: Some("desktop".into()),
                 };
-                services.import_config_archive_with_options(&archive, &pass, &opts)
+                services.import_config_archive_with_options(&archive, &pass, &opts).await
             })
             .await;
 

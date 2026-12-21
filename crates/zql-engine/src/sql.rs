@@ -372,6 +372,7 @@ impl Drop for PendingTxSlotGuard {
 }
 
 struct ActiveTransaction {
+    profile: zql_core::ConnectionProfile,
     id: String,
     connection_id: i64,
     schema_name: Option<String>,
@@ -385,6 +386,18 @@ struct ActiveTransaction {
 }
 
 impl ActiveTransaction {
+    fn check_configuration(&self, store: &Store) -> ZqlResult<()> {
+        let current = store.get_connection(self.connection_id)?;
+        ExecutionGuard::check_readonly(&current, StatementKind::Mutation)?;
+        if current != self.profile {
+            return Err(ZqlError::conflict(
+                ErrorCode::ConnectionOperationFailed,
+                "连接配置已变更，请回滚旧事务并重新开启。",
+            ));
+        }
+        Ok(())
+    }
+
     fn info(&self) -> SqlTransactionInfo {
         SqlTransactionInfo {
             id: self.id.clone(),
@@ -563,6 +576,7 @@ impl SqlService {
             req.unscoped_mutation_confirmed,
         )?;
 
+        crate::execution_policy::validate_pooled_statement(sql_trimmed, profile.db_type)?;
         let actor = req.actor.as_deref().unwrap_or("desktop");
         if !unscoped.is_empty() && req.unscoped_mutation_confirmed {
             let _ = self.store.append_audit_log(&NewAuditEvent {
@@ -602,10 +616,8 @@ impl SqlService {
         // dead token alive indefinitely and the caller receives no useful
         // cancellation target.
         let mut pooled = self.pools.borrow(profile.id).await?;
-        let orig_ns = pooled.session().current_namespace().await.ok().flatten();
-        if let Some(ns) = req.schema_name.as_deref().filter(|s| !s.is_empty()) {
-            let _ = pooled.session().activate_namespace(ns).await;
-        }
+        self.pools.ensure_current(&profile)?;
+        let orig_ns = pooled.select_namespace(req.schema_name.as_deref()).await?;
         pooled.session().clear_session_warnings().await;
 
         let res = if classified.detailed_kind == DetailedStatementKind::Query {
@@ -640,8 +652,8 @@ impl SqlService {
         );
         if is_session_desynced {
             pooled.mark_broken();
-        } else if let Some(ns) = orig_ns.as_deref() {
-            let _ = pooled.session().activate_namespace(ns).await;
+        } else {
+            pooled.restore_namespace(orig_ns.as_deref()).await;
         }
         drop(lease);
 
@@ -649,7 +661,7 @@ impl SqlService {
         let sql_type_label = format!("{:?}", classified.detailed_kind);
 
         match res {
-            Ok(raw) => {
+            Ok(mut raw) => {
                 let _ = self.store.insert_sql_history(
                     profile.id,
                     sql_trimmed,
@@ -686,6 +698,7 @@ impl SqlService {
                         .await;
                     }
 
+                drop(pooled);
                 // Attempt single-table editability resolution for SELECT queries
                 let (editable, edit_schema, edit_table, row_locators) =
                     if classified.detailed_kind == DetailedStatementKind::Query
@@ -693,10 +706,10 @@ impl SqlService {
                         && profile.db_type != DbType::ClickHouse
                     {
                         self.resolve_result_editability(
-                            profile.id,
+                            &profile,
                             req.schema_name.as_deref(),
-                            sql_trimmed,
-                            &raw.columns,
+                            &exec_sql,
+                            &mut raw.columns,
                             &raw.rows,
                         )
                         .await
@@ -755,6 +768,9 @@ impl SqlService {
         let mut unscoped = Vec::new();
         let mut worst_kind = StatementKind::Query;
         for span in &spans {
+            if req.transaction_mode == ScriptTransactionMode::Script {
+                crate::validate_managed_statement(&span.sql, profile.db_type)?;
+            }
             let (c, span_unscoped, _) = classify_sql_batch(&span.sql, profile.db_type);
             if c.kind != StatementKind::Query {
                 worst_kind = c.kind;
@@ -784,8 +800,9 @@ impl SqlService {
         let started = Instant::now();
 
         let (session, _tunnel) = self.pools.open_dedicated(profile.id).await?;
+        self.pools.ensure_current(&profile)?;
         if let Some(ns) = req.schema_name.as_deref().filter(|s| !s.is_empty()) {
-            let _ = session.activate_namespace(ns).await;
+            session.activate_namespace(ns).await?;
         }
 
         let use_tx = req.transaction_mode == ScriptTransactionMode::Script;
@@ -868,7 +885,7 @@ impl SqlService {
 
         let transaction_outcome = if use_tx {
             if failed || req.end_of_file_action == ScriptEofAction::Rollback {
-                let _ = session.rollback_transaction().await;
+                session.rollback_transaction().await?;
                 Some("ROLLED_BACK".into())
             } else {
                 session.commit_transaction().await?;
@@ -952,10 +969,8 @@ impl SqlService {
         let started = Instant::now();
 
         let mut pooled = self.pools.borrow(profile.id).await?;
-        let orig_ns = pooled.session().current_namespace().await.ok().flatten();
-        if let Some(ns) = req.schema_name.as_deref().filter(|s| !s.is_empty()) {
-            let _ = pooled.session().activate_namespace(ns).await;
-        }
+        self.pools.ensure_current(&profile)?;
+        let orig_ns = pooled.select_namespace(req.schema_name.as_deref()).await?;
         let raw_res = pooled
             .session()
             .execute_query(&paged_sql, &bind_vals, page_size + 1, DEFAULT_SQL_TIMEOUT_SECS, cancel)
@@ -966,8 +981,8 @@ impl SqlService {
         );
         if is_session_desynced {
             pooled.mark_broken();
-        } else if let Some(ns) = orig_ns.as_deref() {
-            let _ = pooled.session().activate_namespace(ns).await;
+        } else {
+            pooled.restore_namespace(orig_ns.as_deref()).await;
         }
         drop(lease);
 
@@ -1067,10 +1082,8 @@ impl SqlService {
 
         let started = Instant::now();
         let mut pooled = self.pools.borrow(profile.id).await?;
-        let orig_ns = pooled.session().current_namespace().await.ok().flatten();
-        if let Some(ns) = req.schema_name.as_deref().filter(|s| !s.is_empty()) {
-            let _ = pooled.session().activate_namespace(ns).await;
-        }
+        self.pools.ensure_current(&profile)?;
+        let orig_ns = pooled.select_namespace(req.schema_name.as_deref()).await?;
 
         let raw_res = if let Some((prepare_sql, fetch_sql)) = two_step_plan {
             // Two-step EXPLAIN (Oracle / OceanBase-Oracle):
@@ -1175,11 +1188,7 @@ impl SqlService {
         };
         drop(lease);
 
-        if !pooled.is_broken()
-            && let Some(ns) = orig_ns.as_deref()
-        {
-            let _ = pooled.session().activate_namespace(ns).await;
-        }
+        pooled.restore_namespace(orig_ns.as_deref()).await;
         let raw = raw_res?;
 
         let insights = analyze_explain_rows(&raw.rows);
@@ -1259,14 +1268,16 @@ impl SqlService {
         };
 
         let (session, tunnel) = self.pools.open_dedicated(connection_id).await?;
+        self.pools.ensure_current(&profile)?;
         if let Some(ns) = schema_name.as_deref().filter(|s| !s.is_empty()) {
-            let _ = session.activate_namespace(ns).await;
+            session.activate_namespace(ns).await?;
         }
         session.begin_transaction().await?;
 
         let now = Utc::now();
         let id = Uuid::new_v4().to_string();
         let active = ActiveTransaction {
+            profile,
             id: id.clone(),
             connection_id,
             schema_name,
@@ -1359,7 +1370,11 @@ impl SqlService {
             ));
         }
 
-        let profile = self.store.get_connection(tx.connection_id)?;
+        if tx.finishing {
+            return Err(ZqlError::conflict(ErrorCode::TransactionBusy, "事务正在结束。"));
+        }
+        tx.check_configuration(&self.store)?;
+        let profile = tx.profile.clone();
         let spans = SqlSplitter::split(sql, profile.db_type, None);
         if spans.is_empty() {
             return Err(ZqlError::bad_request("SQL 语句不能为空。"));
@@ -1391,6 +1406,7 @@ impl SqlService {
         let mut results = Vec::new();
         let mut failed = false;
         for span in &spans {
+            tx.check_configuration(&self.store)?;
             let c = SqlClassifier::classify(&span.sql, profile.db_type);
             let sql_type_label = format!("{:?}", c.detailed_kind);
             let s_start = Instant::now();
@@ -1519,7 +1535,9 @@ impl SqlService {
             .ok_or_else(|| {
                 ZqlError::not_found(ErrorCode::TransactionNotFound, "手动事务不存在或已结束。")
             })?;
-        let mut tx = tx_arc.lock().await;
+        let mut tx = tx_arc.try_lock().map_err(|_| {
+            ZqlError::conflict(ErrorCode::TransactionBusy, "事务正在执行语句或结束，请稍后重试。")
+        })?;
         if tx.actor != actor {
             return Err(ZqlError::forbidden(
                 ErrorCode::TransactionNotOwned,
@@ -1531,6 +1549,9 @@ impl SqlService {
                 ErrorCode::TransactionBusy,
                 "该手动事务正在提交或回滚。",
             ));
+        }
+        if commit {
+            tx.check_configuration(&self.store)?;
         }
         tx.finishing = true;
         let finish_result = if commit {
@@ -1568,28 +1589,74 @@ impl SqlService {
 
     async fn resolve_result_editability(
         &self,
-        connection_id: i64,
+        profile: &zql_core::ConnectionProfile,
         schema: Option<&str>,
         sql: &str,
-        columns: &[zql_core::ResultColumn],
+        columns: &mut [zql_core::ResultColumn],
         rows: &[Vec<CellValue>],
     ) -> (bool, Option<String>, Option<String>, Vec<Option<String>>) {
-        let Some((src_schema, src_table)) = parse_simple_single_source_table(sql) else {
-            return (false, None, None, vec![None; rows.len()]);
-        };
-        let eff_schema = src_schema.as_deref().or(schema);
-        let Ok(detail) = self.metadata.object_detail(connection_id, eff_schema, &src_table).await else {
-            return (false, None, None, vec![None; rows.len()]);
-        };
-        if detail.primary_keys.is_empty() {
-            return (false, None, None, vec![None; rows.len()]);
+        let connection_id = profile.id;
+        let disabled = || (false, None, None, vec![None; rows.len()]);
+        for column in columns.iter_mut() {
+            column.editable = false;
         }
+        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let Some(source) = editable_projection(sql, dialect.as_ref()) else {
+            return disabled();
+        };
+        let src_table = source.table;
+        let eff_schema = source.schema.as_deref().or(schema);
+        let Ok(detail) = self.metadata.object_detail(connection_id, eff_schema, &src_table).await else {
+            return disabled();
+        };
+        if detail.primary_keys.is_empty() || detail.name != src_table {
+            return disabled();
+        }
+        let projected = source.names.unwrap_or_else(|| {
+            detail.columns.iter().map(|c| Some(c.name.clone())).collect()
+        });
+        if projected.len() != columns.len() {
+            return disabled();
+        }
+        // 对单表投影逐列核对。计算列及 AS 别名不能用结果标签冒充真实主键。
+        let mut seen = std::collections::HashSet::new();
         let mut pk_indices = Vec::with_capacity(detail.primary_keys.len());
-        for pk in &detail.primary_keys {
-            let Some(pos) = columns.iter().position(|c| c.label.eq_ignore_ascii_case(pk)) else {
-                return (false, None, None, vec![None; rows.len()]);
+        for (pos, (column, name)) in columns.iter_mut().zip(projected).enumerate() {
+            if !seen.insert(column.label.to_ascii_lowercase()) {
+                return disabled();
+            }
+            let Some(name) = name else {
+                column.source_column = None;
+                column.source_table = None;
+                continue;
             };
-            pk_indices.push((pk.clone(), pos));
+            let Some(meta) = detail.columns.iter().find(|c| c.name == name
+                || (profile.db_type == DbType::Sqlite && c.name.eq_ignore_ascii_case(&name))) else {
+                return disabled();
+            };
+            if !column.label.eq_ignore_ascii_case(&meta.name)
+                || column.source_table.as_ref().is_some_and(|t| t != &src_table)
+                || column.source_column.as_ref().is_some_and(|c| c != &meta.name)
+            {
+                return disabled();
+            }
+            column.source_column = Some(meta.name.clone());
+            column.source_table = Some(src_table.clone());
+            if meta.primary_key {
+                pk_indices.push((meta.name.clone(), pos));
+            }
+        }
+        if pk_indices.len() != detail.primary_keys.len() {
+            return disabled();
+        }
+        for column in columns.iter_mut() {
+            column.editable = column.source_column.as_ref()
+                .and_then(|name| detail.columns.iter().find(|c| &c.name == name))
+                .is_some_and(|meta| !meta.primary_key && !meta.auto_increment
+                    && !crate::data_edit::is_non_editable_binary_type(&meta.type_name));
+        }
+        if !columns.iter().any(|c| c.editable) {
+            return disabled();
         }
         let hmac_key = self.store.crypto().key_bytes();
         let locators = rows
@@ -1599,6 +1666,9 @@ impl SqlService {
                     .iter()
                     .map(|(k, i)| (k.clone(), r.get(*i).cloned().unwrap_or(CellValue::Null)))
                     .collect();
+                if keys.iter().any(|(_, value)| value.is_null()) {
+                    return None;
+                }
                 RowLocatorCodec::encode(
                     &RowLocatorPayload {
                         connection_id,
@@ -1636,39 +1706,70 @@ pub(crate) fn sanitize_error_for_history(
     sanitized
 }
 
-/// Detect simple single-table `SELECT ... FROM [schema.]table [WHERE ...] [ORDER BY ...] [LIMIT ...]` (no JOIN/GROUP/UNION).
-fn parse_simple_single_source_table(sql: &str) -> Option<(Option<String>, String)> {
-    let upper = sql.to_ascii_uppercase();
-    if !upper.trim_start().starts_with("SELECT") {
+struct EditableProjection {
+    schema: Option<String>,
+    table: String,
+    // None 表示唯一的 *；列表中的 None 表示不允许编辑的投影。
+    names: Option<Vec<Option<String>>>,
+}
+
+fn editable_projection(sql: &str, dialect: &dyn zql_dialects::DatabaseDialect) -> Option<EditableProjection> {
+    use sqlparser::ast::{Expr, GroupByExpr, Ident, SelectItem, SetExpr, Statement, TableFactor};
+    use sqlparser::dialect::{GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
+    use sqlparser::parser::Parser;
+
+    let parser_dialect: &dyn sqlparser::dialect::Dialect = match dialect.db_type() {
+        DbType::Sqlite => &SQLiteDialect {},
+        DbType::SqlServer => &MsSqlDialect {},
+        DbType::PostgreSql => &PostgreSqlDialect {},
+        db if db.is_mysql_compatible() => &MySqlDialect {},
+        _ => &GenericDialect {},
+    };
+    let statements = Parser::parse_sql(parser_dialect, sql).ok()?;
+    let [Statement::Query(query)] = statements.as_slice() else { return None };
+    let SetExpr::Select(select) = query.body.as_ref() else { return None };
+    let [from] = select.from.as_slice() else { return None };
+    if !from.joins.is_empty() || query.with.is_some() || select.distinct.is_some()
+        || select.into.is_some() || select.having.is_some()
+        || !matches!(&select.group_by, GroupByExpr::Expressions(exprs, mods) if exprs.is_empty() && mods.is_empty())
+    {
         return None;
     }
-    for forbidden in [" JOIN ", " UNION ", " GROUP BY ", " DISTINCT ", " INTERSECT ", " EXCEPT "] {
-        if upper.contains(forbidden) {
-            return None;
+    let TableFactor::Table { name, alias, args: None, version: None, .. } = &from.relation else {
+        return None;
+    };
+    if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
+        return None;
+    }
+    let fold = |id: &Ident| match id.quote_style {
+        Some(_) => id.value.clone(),
+        None => dialect.fold_unquoted_identifier(&id.value),
+    };
+    let (schema, table) = match name.0.as_slice() {
+        [table] => (None, fold(table.as_ident()?)),
+        [schema, table] => (Some(fold(schema.as_ident()?)), fold(table.as_ident()?)),
+        _ => return None,
+    };
+    let qualifier = alias.as_ref().map(|a| fold(&a.name)).unwrap_or_else(|| table.clone());
+    let names = match select.projection.as_slice() {
+        [SelectItem::Wildcard(opts)] if opts.to_string().is_empty() => None,
+        items => {
+            let mut names = Vec::new();
+            for item in items {
+                names.push(match item {
+                    SelectItem::UnnamedExpr(Expr::Identifier(id)) => Some(fold(id)),
+                    SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => match parts.as_slice() {
+                        [prefix, id] if fold(prefix) == qualifier => Some(fold(id)),
+                        _ => return None,
+                    },
+                    SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => return None,
+                    _ => None,
+                });
+            }
+            Some(names)
         }
-    }
-    let from_pos = upper.find(" FROM ")?;
-    let after = sql[from_pos + 6..].trim_start();
-    if after.starts_with('(') {
-        return None;
-    }
-    let token = after
-        .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
-        .next()?
-        .trim();
-    if token.is_empty() {
-        return None;
-    }
-    // Reject comma-join `FROM a, b`
-    let after_tok = after[token.len()..].trim_start();
-    if after_tok.starts_with(',') {
-        return None;
-    }
-    let unq = |s: &str| s.trim_matches(|c| matches!(c, '"' | '`' | '[' | ']')).to_string();
-    match token.split_once('.') {
-        Some((s, t)) => Some((Some(unq(s)), unq(t))),
-        None => Some((None, unq(token))),
-    }
+    };
+    Some(EditableProjection { schema, table, names })
 }
 
 async fn fetch_compilation_errors(

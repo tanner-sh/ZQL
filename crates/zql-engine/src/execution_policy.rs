@@ -1,0 +1,177 @@
+//! 统一约束借用会话、脚本托管事务与建连初始化语句。
+use crate::sql::classify_sql_batch;
+use sqlparser::dialect::GenericDialect;
+use sqlparser::tokenizer::{Token, Tokenizer};
+use zql_core::{ConnectionProfile, DbType, ErrorCode, ExecutionGuard, ZqlError, ZqlResult};
+use zql_dialects::{DetailedStatementKind, DialectRegistry, SqlClassifier, SqlSplitter};
+
+fn tokens(sql: &str) -> ZqlResult<Vec<Token>> {
+    Tokenizer::new(&GenericDialect, sql)
+        .tokenize()
+        .map(|tokens| {
+            tokens
+                .into_iter()
+                .filter(|t| !matches!(t, Token::Whitespace(_)))
+                .collect()
+        })
+        .map_err(|_| ZqlError::bad_request("无法确认 SQL 事务边界。"))
+}
+
+/// 托管模式仅允许保存点，不允许脚本取代外层事务或提前提交。
+pub fn validate_managed_statement(sql: &str, db_type: DbType) -> ZqlResult<()> {
+    check_transactions(sql, db_type, true)
+}
+
+pub(crate) fn validate_pooled_statement(sql: &str, db_type: DbType) -> ZqlResult<()> {
+    check_transactions(sql, db_type, false)
+}
+
+fn check_transactions(sql: &str, db_type: DbType, managed: bool) -> ZqlResult<()> {
+    for span in SqlSplitter::split_for_classification(sql, db_type) {
+        let kind = SqlClassifier::classify(&span.sql, db_type).detailed_kind;
+        if managed
+            && kind == DetailedStatementKind::Ddl
+            && (db_type == DbType::H2
+                || DialectRegistry::new()
+                    .dialect_for(db_type, "")
+                    .ddl_commits_implicitly())
+        {
+            return Err(ZqlError::bad_request(
+                "当前数据库的 DDL 可能隐式提交，不支持在托管事务中执行。",
+            ));
+        }
+        if !matches!(
+            kind,
+            DetailedStatementKind::TransactionControl
+                | DetailedStatementKind::Other
+                | DetailedStatementKind::RoutineCall
+        ) {
+            continue;
+        }
+        let words: Vec<_> = tokens(&span.sql)?
+            .into_iter()
+            .filter_map(|token| {
+                if let Token::Word(w) = token {
+                    Some(w.value.to_ascii_uppercase())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let head = words.first().map(String::as_str).unwrap_or_default();
+        let next = words.get(1).map(String::as_str).unwrap_or_default();
+        let savepoint = matches!(head, "SAVEPOINT" | "RELEASE")
+            || (head == "ROLLBACK"
+                && (next == "TO" || (next == "WORK" && words.get(2).is_some_and(|w| w == "TO"))))
+            || (db_type == DbType::SqlServer
+                && head == "SAVE"
+                && matches!(next, "TRANSACTION" | "TRAN"));
+        if managed && savepoint {
+            continue;
+        }
+        if savepoint
+            || kind == DetailedStatementKind::TransactionControl
+            || matches!(head, "COMMIT" | "END" | "ABORT" | "ROLLBACK" | "XA")
+            || (head == "BEGIN" && (!db_type.is_oracle_family() || managed))
+            || (head == "START" && next == "TRANSACTION")
+            || (head == "SET"
+                && words
+                    .iter()
+                    .any(|w| matches!(w.as_str(), "AUTOCOMMIT" | "IMPLICIT_TRANSACTIONS")))
+        {
+            return Err(ZqlError::new(
+                400,
+                ErrorCode::TransactionStatementUnsupported,
+                if managed {
+                    "托管事务中不允许改变事务边界，请使用保存点。"
+                } else {
+                    "普通执行通道不支持事务控制，请使用手动事务或独立脚本。"
+                },
+            ));
+        }
+    }
+    Ok(())
+}
+
+// 初始化发生在元数据加载、重连等无人确认的路径。仅接受已知的会话设置及简单字面量，
+// 不允许函数、子查询、全局设置或任何可改变事务边界的选项。
+fn is_session_setting(sql: &str, db: DbType) -> bool {
+    let Ok(tokens) = tokens(sql) else {
+        return false;
+    };
+    let words: Vec<_> = tokens
+        .iter()
+        .map(|t| t.to_string().to_ascii_uppercase())
+        .collect();
+    let parts: Vec<_> = words.iter().map(String::as_str).collect();
+    let values = match parts.as_slice() {
+        [
+            "PRAGMA",
+            "FOREIGN_KEYS" | "TEMP_STORE" | "BUSY_TIMEOUT" | "CACHE_SIZE" | "RECURSIVE_TRIGGERS"
+            | "QUERY_ONLY",
+            "=",
+            vals @ ..,
+        ] if db == DbType::Sqlite => vals,
+        [
+            "ALTER",
+            "SESSION",
+            "SET",
+            "CURRENT_SCHEMA" | "NLS_DATE_FORMAT" | "NLS_TIMESTAMP_FORMAT" | "TIME_ZONE",
+            "=",
+            vals @ ..,
+        ] if db.is_oracle_family() => vals,
+        ["SET", "NAMES" | "SCHEMA", vals @ ..] => vals,
+        ["SET", "TIME", "ZONE", vals @ ..] => vals,
+        ["SET", key, "=" | "TO", vals @ ..] | ["SET", "SESSION", key, "=" | "TO", vals @ ..]
+            if matches!(
+                *key,
+                "SEARCH_PATH"
+                    | "TIME_ZONE"
+                    | "TIMEZONE"
+                    | "SQL_MODE"
+                    | "CLIENT_ENCODING"
+                    | "STATEMENT_TIMEOUT"
+                    | "LOCK_TIMEOUT"
+                    | "APPLICATION_NAME"
+                    | "DATESTYLE"
+            ) =>
+        {
+            vals
+        }
+        _ => return false,
+    };
+    !values.is_empty()
+        && tokens[tokens.len() - values.len()..]
+            .iter()
+            .enumerate()
+            .all(|(i, token)| {
+                if i % 2 == 1 {
+                    matches!(token, Token::Comma)
+                } else {
+                    matches!(
+                        token,
+                        Token::Word(_) | Token::Number(_, _) | Token::SingleQuotedString(_)
+                    )
+                }
+            })
+        && values.len() % 2 == 1
+}
+
+pub(crate) fn validate_init_sql(
+    sql: &str,
+    db: DbType,
+    profile: Option<&ConnectionProfile>,
+) -> ZqlResult<()> {
+    for span in SqlSplitter::split_for_classification(sql, db) {
+        if !is_session_setting(&span.sql, db) {
+            if let Some(profile) = profile {
+                let (stmt, unscoped, _) = classify_sql_batch(&span.sql, db);
+                ExecutionGuard::check_execution(profile, stmt.kind, None, &unscoped, false)?;
+            }
+            return Err(ZqlError::bad_request(
+                "初始化 SQL 仅支持会话设置，其他操作请在 SQL 工作区确认后执行。",
+            ));
+        }
+    }
+    Ok(())
+}

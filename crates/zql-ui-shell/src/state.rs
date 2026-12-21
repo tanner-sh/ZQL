@@ -655,6 +655,14 @@ impl AppState {
         self.tabs.iter().find(|t| &t.id == id)
     }
 
+    /// 侧栏可以独立浏览其他连接，工作区警示和命名空间必须跟随实际执行目标。
+    pub fn execution_connection(&self) -> Option<&ConnectionProfile> {
+        match self.active_tab().filter(|t| t.id.is_connection_scoped()) {
+            Some(tab) => self.connection_by_id(tab.connection_id),
+            None => self.active_connection(),
+        }
+    }
+
     pub fn has_multiple_tab_connections(&self) -> bool {
         let mut seen: Option<i64> = None;
         for t in &self.tabs {

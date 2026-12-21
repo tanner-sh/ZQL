@@ -1,6 +1,6 @@
 # ZQL 待办
 
-2026-12-20 · ZQL 产品工作树 · [产品原则](PRODUCT.md) · [文档索引](docs/README.md)
+2026-12-21 · ZQL 产品工作树 · [产品原则](PRODUCT.md) · [文档索引](docs/README.md)
 
 仅保留尚未关闭的事项。完成时先在对应文档记录基线提交、实测环境、验证证据与未覆盖范围，再从本列表移除；未验证项继续保留。
 
@@ -12,6 +12,8 @@
 - [ ] **补齐 `zql-app` 跨平台发行流程**。全平台产品图标资产（`assets/icons/` 含 SVG/PNG/`.icns`/`.ico` 及 `scripts/generate_icons.py`）、分层 `[profile.release]` 优化配置及 macOS 打包脚本（`scripts/package_macos.sh`，已完成 arm64 实测与签名校验，详见[体积与性能报告](docs/reviews/2026-12-20-package-size-and-performance.md)）已就绪；待补齐 macOS x64 交叉验证及 Windows、Linux 打包脚本。
 
 ## 待验证
+
+- [ ] **审查修复的跨平台复核**。按[逐项修复记录](docs/reviews/2026-12-21-review-fixes.md) 在 Windows 实测同目录双实例和崩溃重启，在真实 SSH 断线后验证连接池重建，并在隔离 MySQL 上核对拒绝原生追加后原表不变。
 
 - [ ] **SMB / NFS 跨平台联调**。本机隔离服务已通过直连读写回归，继续验证 Windows、Linux、实体 NAS、域控及独立 rpcbind/mountd。
 

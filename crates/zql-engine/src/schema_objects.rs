@@ -107,6 +107,7 @@ impl SchemaObjectService {
         };
 
         let pooled = self.pools.borrow(connection_id).await?;
+        self.pools.ensure_current(&profile)?;
         let raw = pooled
             .session()
             .execute_query(list_sql, &params, 2000, 30, CancellationToken::new())
@@ -184,6 +185,7 @@ impl SchemaObjectService {
         let profile = self.store.get_connection(connection_id)?;
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let pooled = self.pools.borrow(connection_id).await?;
+        self.pools.ensure_current(&profile)?;
         introspect_routine_params_on_session(
             pooled.session(),
             dialect.as_ref(),
@@ -219,6 +221,7 @@ impl SchemaObjectService {
         };
 
         let pooled = self.pools.borrow(connection_id).await?;
+        self.pools.ensure_current(&profile)?;
         let raw = pooled
             .session()
             .execute_query(detail_sql, &params, 5000, 30, CancellationToken::new())
@@ -519,11 +522,9 @@ impl SchemaObjectService {
             Err(err) => return Err(err),
         };
 
-        let pooled = self.pools.borrow(connection_id).await?;
-        let orig_ns = pooled.session().current_namespace().await.ok().flatten();
-        if let Some(ns) = req.schema_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let _ = pooled.session().activate_namespace(ns).await;
-        }
+        let mut pooled = self.pools.borrow(connection_id).await?;
+        self.pools.ensure_current(&profile)?;
+        let orig_ns = pooled.select_namespace(req.schema_name.as_deref().map(str::trim)).await?;
         let exec_res: ZqlResult<()> = async {
             for stmt in &preview.statements {
                 pooled
@@ -534,9 +535,7 @@ impl SchemaObjectService {
             Ok(())
         }
         .await;
-        if let Some(ns) = orig_ns.as_deref() {
-            let _ = pooled.session().activate_namespace(ns).await;
-        }
+        pooled.restore_namespace(orig_ns.as_deref()).await;
         exec_res?;
 
         self.metadata.invalidate_connection(connection_id).await;

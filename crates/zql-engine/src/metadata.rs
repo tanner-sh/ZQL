@@ -355,6 +355,7 @@ impl MetadataCacheService {
             && !native.trim().is_empty() {
                 return Ok(native);
             }
+        drop(pooled);
         // Synthesize DDL from ObjectDetail using the connection's dialect
         let profile = self.store.get_connection(connection_id)?;
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);

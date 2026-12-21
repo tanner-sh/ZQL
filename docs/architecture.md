@@ -1,6 +1,6 @@
 # ZQL 架构与跨 Crate 契约
 
-> 对照基线：`0497a7c` · 面向 ZQL 12-crate 工作区的现行架构约束与跨边界协议说明。
+> 对照基线为 `2ba0cf3` 及[本轮审查修复](reviews/2026-12-21-review-fixes.md) · 面向 ZQL 12-crate 工作区的现行架构约束与跨边界协议说明。
 >
 > 结构体字段与建表 SQL 细节以对应源码为单一事实源，本文只固化**依赖方向、不变量、字节级编码协议、能力矩阵与接口契约**。
 
@@ -123,7 +123,12 @@
 
 组件下载与导入失败时保留既有版本，不得静默切换到系统目录或未校验的任意 JAR。Oracle、达梦等厂商驱动的自动来源必须具备合法分发授权或企业镜像配置。
 
+安装脚本 `agents/install_agents.sh` 默认跳过未启用 OCI、DPI 的诊断代理，保留既有安装。显式选择原生代理仍按既有路径解析。JDBC 热重载将打开中的会话计入引用。代理完整读取 BLOB、CLOB、NCLOB，单值超过 16 MiB 二进制或 16 × 1024 × 1024 个字符时返回错误，不将预览写入备份。
+
 ### 4.2 连接池、SSH 隧道与会话生命周期
+- 归档覆盖在存储事务提交后按连接 ID 逐出旧池，并清理元数据、关系缓存。运行时的 `AppServices::import_config_archive*` 为异步调用。连接借用和事务执行均复核配置，旧事务不得继续执行或提交，仍可回滚。
+- 初始化 SQL 限于 `crates/zql-engine/src/execution_policy.rs` 列明的会话设置。切换命名空间失败则停止执行，未能恢复命名空间的会话退出连接池。
+- 普通池化执行拒绝事务控制。整段托管脚本允许保存点，拒绝改变外层事务边界的语句。提交和回滚以驱动确认结果为准。后台托管脚本遇错即停止，避免数据库自动回滚后在事务外继续写入。`CONTINUE` 仅适用于自动提交。
 - SSH 隧道基于纯 Rust `russh`，绑定到连接池条目生命周期；开启隧道后自动重写目标连接串 `host:port` 为本地回环临时端口。
 - 会话若因取消或超时导致线协议不同步（`DbSession::is_broken() == true`），必须直接丢弃，禁止归还空闲池。
 
@@ -147,6 +152,9 @@
 - 桌面日志屏蔽 `smb2` 底层原始记录，保留适配器的脱敏错误。GPUI 仅过滤 `gpui-component` 探测虚构等宽字体产生的特定警告，真实字体加载错误仍可见。
 
 ### 4.4 后台任务与迁移引擎
+- 按份数保留备份时只计具备产物的成功记录。同址上传不删除最终文件。逻辑覆盖恢复解析完整限定名，不能确定目标时拒绝自动删表。原生 MySQL 客户端不支持追加模式。
+- 在线直迁和重试在修改目标前比较源表集合和映射后的目标表集合。校验阶段仍登记在后台协调器中。读取失败的迁移包不发布。源与目标的生产连接名分别核对，确认值不写入任务选项。
+- 大文件执行接收可选 `schemaName`，先激活命名空间再执行。定时查询和桌面完整导出上限为 100000 行，超限不写文件，不清理旧产物。
 - 所有长耗时操作（备份、恢复、大 SQL 文件执行、数据导出/传输、异构迁移）均通过 `BackgroundCoordinator` 登记并配合 `CancellationToken` 与 RAII 守卫管理活跃状态，供状态栏与退出保护查询。
 - 异构迁移支持在线直连与 `.zqlpkg` v1 二进制归档，支持 `L1` / `L2` / `L3_FULL_HASH` 分级校验。
 
@@ -176,7 +184,12 @@
   - **执行与后台脚本（5）**：`db_execute`、`db_execute_script`、`db_list_script_tasks`、`db_script_status`、`db_cancel_script`（写入/取消要求 `DATA_WRITE` 或 `FULL`，并经过 `ExecutionGuard`）
   - **连接管理（4）**：`db_test_connection`、`db_create_connection`、`db_update_connection`、`db_delete_connection`（要求开启 `allowConnectionManagement`）
 
+- `db_export_query` 在结果及输出 Schema 中声明 `truncated` 与 `rowLimit`。行数限制按引擎实际值返回，缺失时显式返回 `null`。
+
 ### 5.4 `zql` CLI 与 REST 契约
+- `sql query --page` 与单条 `sql exec --page` 使用只读分页入口。页码从 0 开始，由服务端先将页大小限定到 1–10000（默认 200），再计算偏移。显式 HTTP `offset` 仍优先。
+- `sql script submit --wait` 和 `sql script status --wait` 对 `PARTIAL_SUCCESS`、`FAILED` 和 `CANCELLED` 返回退出码 1，并保留任务明细。
+- 计划执行和重试请求分别传 `sourceProductionConfirmation` 和 `targetProductionConfirmation`。直迁请求的 `options` 使用 `sourceProductionConfirmation` 和原有的 `productionConfirmation`（目标）。
 - `zql-server` 提供 `/api/system/info`、`/api/system/drivers`、`/api/auth/*`、`/api/tokens*`、`/api/connections*`、`/api/sql/*`、`/api/sql-file-executions/*`、`/api/metadata/*`、`/api/data/table/export` 等 REST 端点。
 - `zql` CLI（`crates/zql-cli/src/cli.rs`）提供 10 个顶层子命令：`repl`、`status`、`login`、`logout`、`profile`、`conn`、`sql`、`meta`、`export`、`api`。当显式传入 `--server` / `ZQL_SERVER` 时，仅可搭配 `ZQL_TOKEN`，**绝不继承命名 Profile 的保存凭据**。
 
@@ -186,6 +199,8 @@
 
 本节覆盖 `zql-ui-shell`、`zql-ui-sql`、`zql-ui-table`、`zql-ui-mgmt` 与 `zql-app`。
 
+- 生产、只读、Schema 标识跟随活动执行标签。未提交表编辑在翻页、刷新、排序与关闭时受确认保护。提交成功即移除已提交批次。小文件本地暂存限普通插入，跳过与更新冲突策略直接交给引擎。
+- 每个数据目录由进程持有 `runtime/app.guard` 的系统独占锁。退出保留锁文件，移除 `runtime/app.lock` 中的实例信息。判断实例存活以锁的持有状态为准。
 - **单一状态总线**：`zql-ui-shell` 维护共享 `Entity<AppState>`（含当前连接、标签页列表、`HeaderDockState`、抽屉状态、后台任务摘要、主题模式）并通过 `WorkbenchEvent` 在视图间广播事件。
 - **7 类文档标签**：`Sql`、`CommandWindow`、`TableData`、`ObjectDetail`、`SchemaObject`、`ErDiagram`、`Management`（原生管理工作区标签，不绑定单一数据库连接），其中 `Sql` 标签各自维护独立的 `execution_schema`。
 - **桌面组合（`zql-app`）**：`WorkbenchRootView` 在 `app_bg` 底座上以 `SHELL_INSET = 6px` 间距承托两张圆角浮层面板——左侧资源侧栏（首行 `40px` 内嵌 macOS 红绿灯 + 三段分段控件，次行 `36px` 连接切换器，可 `⌘B` 收起，进入管理标签页时自动临时收起）与右侧主面板（`40px` 轻胶囊标签栏，宽屏 `>=1200px` 时右侧承接 `HeaderDockView` 工作区主操作），底部为 `28px` 透明状态栏，命令面板/确认弹窗为浮层；不存在通栏标题栏与左侧图标轨。视觉刻度以 `crates/zql-ui-shell/src/theme.rs` 为唯一事实源，gpui-kit rem 基准固定为 `REM_BASE = 16`。启动前先注册 `rustls::crypto::ring::default_provider()`，每 `ZQL_HOME` 持有独立单实例锁并运行 30 秒周期的 Cron 定时导出检查。
