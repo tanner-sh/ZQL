@@ -1,7 +1,7 @@
 use crate::{
     primitives::PanelEmpty,
     shortcuts::CloseModal,
-    state::{AppState, ConfirmationPrompt, ConfirmationResult, PendingConfirmation},
+    state::{AppState, ConfirmationPrompt, ConfirmationResult, PendingConfirmation, WorkbenchEvent},
     theme::{FONT_LG, FONT_MD, FONT_SM, FONT_XS, MODAL_FORM_WIDTH, ThemeTokens},
 };
 use gpui_kit::{
@@ -98,6 +98,7 @@ impl TypedConfirmationModal {
             if let Some(p) = state.pending_confirmation.take() {
                 p.resolve(Some(ConfirmationResult { typed_text }));
             }
+            cx.emit(WorkbenchEvent::RestoreFocus);
             cx.notify();
         });
     }
@@ -107,6 +108,7 @@ impl TypedConfirmationModal {
             if let Some(p) = state.pending_confirmation.take() {
                 p.resolve(None);
             }
+            cx.emit(WorkbenchEvent::RestoreFocus);
             cx.notify();
         });
     }
@@ -457,6 +459,7 @@ impl ErrorCenterModal {
     fn close(&self, cx: &mut Context<Self>) {
         self.app_state.update(cx, |s, cx| {
             s.error_center_open = false;
+            cx.emit(WorkbenchEvent::RestoreFocus);
             cx.notify();
         });
     }

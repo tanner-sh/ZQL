@@ -6,7 +6,15 @@ use gpui_kit::{
     WindowBounds, WindowOptions, component::TitleBar, point, px, size,
 };
 use zql_store::PreferencesStore;
-use zql_ui_shell::{AppState, ThemeMode, register_keybindings, sync_gpui_theme};
+use zql_ui_shell::{
+    AppState, ThemeMode, register_keybindings,
+    shortcuts::{
+        ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
+        ActivateTab7, ActivateTab8, ActivateTab9, CloseActiveTab, CloseModal, NewSqlTab,
+        OpenCommandPalette, OpenObjectSearch, ToggleExplorer, ToggleTheme,
+    },
+    sync_gpui_theme,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -78,6 +86,108 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
             let app_state = cx.new(|_| initial_state);
             let root_slot: Rc<RefCell<Option<WeakEntity<WorkbenchRootView>>>> =
                 Rc::new(RefCell::new(None));
+
+            // Global app-level shortcut fallbacks: even if a transient popover/unmounted widget
+            // leaves window focus outside `WorkbenchRootView`, global shortcuts still fire and
+            // heal focus back into the workbench.
+            {
+                let slot = root_slot.clone();
+                cx.on_action(move |_: &ToggleExplorer, cx: &mut App| {
+                    if let Some(weak) = slot.borrow().as_ref() {
+                        let _ = weak.update(cx, |root, cx| {
+                            root.app_state.update(cx, |s, cx| s.toggle_explorer(cx));
+                        });
+                    }
+                });
+            }
+            {
+                let slot = root_slot.clone();
+                cx.on_action(move |_: &ToggleTheme, cx: &mut App| {
+                    if let Some(weak) = slot.borrow().as_ref() {
+                        let _ = weak.update(cx, |root, cx| {
+                            root.app_state.update(cx, |s, cx| s.toggle_theme(cx));
+                        });
+                    }
+                });
+            }
+            {
+                let slot = root_slot.clone();
+                cx.on_action(move |_: &OpenCommandPalette, cx: &mut App| {
+                    if let Some(weak) = slot.borrow().as_ref() {
+                        let _ = weak.update(cx, |root, cx| {
+                            root.app_state
+                                .update(cx, |s, cx| s.toggle_command_palette(cx));
+                        });
+                    }
+                });
+            }
+            {
+                let slot = root_slot.clone();
+                cx.on_action(move |_: &OpenObjectSearch, cx: &mut App| {
+                    if let Some(weak) = slot.borrow().as_ref() {
+                        let _ = weak.update(cx, |root, cx| {
+                            root.app_state
+                                .update(cx, |s, cx| s.toggle_object_search(cx));
+                        });
+                    }
+                });
+            }
+            {
+                let slot = root_slot.clone();
+                cx.on_action(move |_: &NewSqlTab, cx: &mut App| {
+                    if let Some(weak) = slot.borrow().as_ref() {
+                        let _ = weak.update(cx, |root, cx| root.open_new_sql_tab_action(cx));
+                    }
+                });
+            }
+            {
+                let slot = root_slot.clone();
+                cx.on_action(move |_: &CloseActiveTab, cx: &mut App| {
+                    if let Some(weak) = slot.borrow().as_ref() {
+                        let _ = weak.update(cx, |root, cx| root.close_active_tab_action(cx));
+                    }
+                });
+            }
+            {
+                let slot = root_slot.clone();
+                cx.on_action(move |_: &CloseModal, cx: &mut App| {
+                    if let Some(weak) = slot.borrow().as_ref() {
+                        if let Some(win) = cx.active_window() {
+                            let _ = win.update(cx, |_, window, cx| {
+                                let _ = weak.update(cx, |root, cx| {
+                                    root.close_topmost_modal(window, cx);
+                                });
+                            });
+                        } else {
+                            let _ = weak.update(cx, |root, cx| {
+                                root.app_state.update(cx, |s, cx| s.close_all_modals(cx));
+                            });
+                        }
+                    }
+                });
+            }
+            macro_rules! bind_global_tab_switch {
+                ($action:ty, $idx:expr) => {{
+                    let slot = root_slot.clone();
+                    cx.on_action(move |_: &$action, cx: &mut App| {
+                        if let Some(weak) = slot.borrow().as_ref() {
+                            let _ = weak.update(cx, |root, cx| {
+                                root.app_state
+                                    .update(cx, |s, cx| s.activate_tab_index($idx, cx));
+                            });
+                        }
+                    });
+                }};
+            }
+            bind_global_tab_switch!(ActivateTab1, 0);
+            bind_global_tab_switch!(ActivateTab2, 1);
+            bind_global_tab_switch!(ActivateTab3, 2);
+            bind_global_tab_switch!(ActivateTab4, 3);
+            bind_global_tab_switch!(ActivateTab5, 4);
+            bind_global_tab_switch!(ActivateTab6, 5);
+            bind_global_tab_switch!(ActivateTab7, 6);
+            bind_global_tab_switch!(ActivateTab8, 7);
+            bind_global_tab_switch!(ActivateTab9, 8);
 
             // Global Cmd/Ctrl+Q fallback routing through WorkbenchRootView's Quit Guard
             {

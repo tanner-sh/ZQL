@@ -96,6 +96,9 @@ pub struct WorkbenchRootView {
     tab_views: HashMap<DocumentTabId, TabView>,
     resizing_explorer: bool,
     force_quit_confirmed: bool,
+    prev_overlay_open: bool,
+    prev_explorer_collapsed: bool,
+    prev_active_tab_id: Option<DocumentTabId>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -165,6 +168,9 @@ impl WorkbenchRootView {
             tab_views: HashMap::new(),
             resizing_explorer: false,
             force_quit_confirmed: false,
+            prev_overlay_open: false,
+            prev_explorer_collapsed: app_state.read(cx).explorer_collapsed,
+            prev_active_tab_id: app_state.read(cx).active_tab_id.clone(),
             _subscriptions: vec![app_sub, app_obs],
         };
 
@@ -801,7 +807,7 @@ impl WorkbenchRootView {
         .detach();
     }
 
-    fn open_new_sql_tab_action(&mut self, cx: &mut Context<Self>) {
+    pub fn open_new_sql_tab_action(&mut self, cx: &mut Context<Self>) {
         let cid = self.app_state.read(cx).active_connection_id;
         if let Some(cid) = cid {
             self.app_state.update(cx, |s, cx| {
@@ -811,6 +817,76 @@ impl WorkbenchRootView {
         } else {
             self.app_state
                 .update(cx, |s, cx| s.open_management(ManagementSection::Connections, cx));
+        }
+    }
+
+    pub fn close_active_tab_action(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.app_state.read(cx).active_tab_id.clone() {
+            self.request_close_tab_guarded(id, cx);
+        }
+    }
+
+    pub fn close_topmost_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let has_pending_confirm = self.app_state.read(cx).pending_confirmation.is_some();
+        if has_pending_confirm {
+            self.app_state.update(cx, |s, cx| {
+                if let Some(pending) = s.pending_confirmation.take() {
+                    pending.resolve(None);
+                }
+                cx.notify();
+            });
+            window.focus(&self.focus_handle, cx);
+            return;
+        }
+        if self.app_state.read(cx).bg_tasks_open {
+            self.app_state.update(cx, |s, cx| {
+                s.bg_tasks_open = false;
+                cx.notify();
+            });
+            window.focus(&self.focus_handle, cx);
+            return;
+        }
+        let (err_open, obj_open, cmd_open) = {
+            let s = self.app_state.read(cx);
+            (
+                s.error_center_open,
+                s.object_search_open,
+                s.command_palette_open,
+            )
+        };
+        if err_open {
+            self.app_state.update(cx, |s, cx| {
+                s.error_center_open = false;
+                cx.notify();
+            });
+            window.focus(&self.focus_handle, cx);
+            return;
+        }
+        if obj_open {
+            self.app_state.update(cx, |s, cx| {
+                s.object_search_open = false;
+                cx.notify();
+            });
+            window.focus(&self.focus_handle, cx);
+            return;
+        }
+        if cmd_open {
+            self.app_state.update(cx, |s, cx| {
+                s.command_palette_open = false;
+                cx.notify();
+            });
+            window.focus(&self.focus_handle, cx);
+            return;
+        }
+        if let Some(panel) = self.lifecycle_panel.take() {
+            panel.update(cx, |p, cx| p.close(cx));
+            self._lifecycle_sub = None;
+            window.focus(&self.focus_handle, cx);
+            return;
+        }
+        if self.app_state.read(cx).management_open {
+            self.app_state.update(cx, |s, cx| s.close_management(cx));
+            window.focus(&self.focus_handle, cx);
         }
     }
 
@@ -983,6 +1059,9 @@ impl WorkbenchRootView {
                 schema,
             } => {
                 self.invalidate_and_refresh(*connection_id, schema.clone(), cx);
+            }
+            WorkbenchEvent::RestoreFocus => {
+                window.focus(&self.focus_handle, cx);
             }
             WorkbenchEvent::CancelBackgroundTask(task_id) => {
                 let services = self.services.clone();
@@ -1474,8 +1553,22 @@ impl Clone for TabView {
 
 impl Render for WorkbenchRootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, explorer_collapsed, explorer_width, has_tabs, active_tab_id, active_tab_opt) = {
+        let (
+            tokens,
+            explorer_collapsed,
+            explorer_width,
+            has_tabs,
+            active_tab_id,
+            active_tab_opt,
+            any_overlay_open,
+        ) = {
             let s = self.app_state.read(cx);
+            let overlay = s.command_palette_open
+                || s.object_search_open
+                || s.error_center_open
+                || s.bg_tasks_open
+                || s.pending_confirmation.is_some()
+                || self.lifecycle_panel.is_some();
             (
                 s.tokens(),
                 s.explorer_collapsed,
@@ -1483,8 +1576,28 @@ impl Render for WorkbenchRootView {
                 !s.tabs.is_empty(),
                 s.active_tab_id.clone(),
                 s.active_tab().cloned(),
+                overlay,
             )
         };
+
+        // Heal dangling/unmounted focus so global shortcuts never require clicking the window first:
+        // 1) Any overlay closed, explorer collapsed, or active tab changed
+        // 2) Current window focus handle is None or no longer in the rendered dispatch tree
+        let overlay_just_closed = self.prev_overlay_open && !any_overlay_open;
+        let explorer_just_collapsed = !self.prev_explorer_collapsed && explorer_collapsed;
+        let tab_changed = self.prev_active_tab_id != active_tab_id;
+        self.prev_overlay_open = any_overlay_open;
+        self.prev_explorer_collapsed = explorer_collapsed;
+        self.prev_active_tab_id = active_tab_id.clone();
+
+        if !any_overlay_open {
+            let focus_is_stale = window
+                .focused(cx)
+                .is_none_or(|f| !f.is_rendered(window));
+            if overlay_just_closed || explorer_just_collapsed || tab_changed || focus_is_stale {
+                window.focus(&self.focus_handle, cx);
+            }
+        }
 
         if let Some(ref tab) = active_tab_opt {
             self.ensure_tab_view(tab, window, cx);
@@ -1577,18 +1690,22 @@ impl Render for WorkbenchRootView {
                 }),
             )
             // Global workbench keyboard actions
-            .on_action(cx.listener(|this, _: &ToggleExplorer, _, cx| {
+            .on_action(cx.listener(|this, _: &ToggleExplorer, window, cx| {
                 this.app_state.update(cx, |s, cx| s.toggle_explorer(cx));
+                if this.app_state.read(cx).explorer_collapsed {
+                    window.focus(&this.focus_handle, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
                 this.app_state.update(cx, |s, cx| s.toggle_theme(cx));
             }))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, _, cx| {
                 this.app_state
-                    .update(cx, |s, cx| s.open_command_palette(cx));
+                    .update(cx, |s, cx| s.toggle_command_palette(cx));
             }))
             .on_action(cx.listener(|this, _: &OpenObjectSearch, _, cx| {
-                this.app_state.update(cx, |s, cx| s.open_object_search(cx));
+                this.app_state
+                    .update(cx, |s, cx| s.toggle_object_search(cx));
             }))
             .on_action(cx.listener(|this, _: &NewSqlTab, _, cx| {
                 this.open_new_sql_tab_action(cx);
@@ -1597,9 +1714,7 @@ impl Render for WorkbenchRootView {
                 this.open_new_command_window_action(cx);
             }))
             .on_action(cx.listener(|this, _: &CloseActiveTab, _, cx| {
-                if let Some(id) = this.app_state.read(cx).active_tab_id.clone() {
-                    this.request_close_tab_guarded(id, cx);
-                }
+                this.close_active_tab_action(cx);
             }))
             .on_action(cx.listener(|this, _: &ExecuteSql, window, cx| {
                 this.trigger_active_sql_execute(false, window, cx);
@@ -1620,67 +1735,7 @@ impl Render for WorkbenchRootView {
                 }
             }))
             .on_action(cx.listener(|this, _: &CloseModal, window, cx| {
-                // Close only the single topmost active overlay layer in strict visual z-order.
-                let has_pending_confirm = this.app_state.read(cx).pending_confirmation.is_some();
-                if has_pending_confirm {
-                    this.app_state.update(cx, |s, cx| {
-                        if let Some(pending) = s.pending_confirmation.take() {
-                            pending.resolve(None);
-                        }
-                        cx.notify();
-                    });
-                    return;
-                }
-                if this.app_state.read(cx).bg_tasks_open {
-                    this.app_state.update(cx, |s, cx| {
-                        s.bg_tasks_open = false;
-                        cx.notify();
-                    });
-                    window.focus(&this.focus_handle, cx);
-                    return;
-                }
-                let (err_open, obj_open, cmd_open) = {
-                    let s = this.app_state.read(cx);
-                    (
-                        s.error_center_open,
-                        s.object_search_open,
-                        s.command_palette_open,
-                    )
-                };
-                if err_open {
-                    this.app_state.update(cx, |s, cx| {
-                        s.error_center_open = false;
-                        cx.notify();
-                    });
-                    window.focus(&this.focus_handle, cx);
-                    return;
-                }
-                if obj_open {
-                    this.app_state.update(cx, |s, cx| {
-                        s.object_search_open = false;
-                        cx.notify();
-                    });
-                    window.focus(&this.focus_handle, cx);
-                    return;
-                }
-                if cmd_open {
-                    this.app_state.update(cx, |s, cx| {
-                        s.command_palette_open = false;
-                        cx.notify();
-                    });
-                    window.focus(&this.focus_handle, cx);
-                    return;
-                }
-                if let Some(panel) = this.lifecycle_panel.take() {
-                    panel.update(cx, |p, cx| p.close(cx));
-                    this._lifecycle_sub = None;
-                    window.focus(&this.focus_handle, cx);
-                    return;
-                }
-                if this.app_state.read(cx).management_open {
-                    this.app_state.update(cx, |s, cx| s.close_management(cx));
-                    window.focus(&this.focus_handle, cx);
-                }
+                this.close_topmost_modal(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ActivateTab1, _, cx| {
                 this.app_state.update(cx, |s, cx| s.activate_tab_index(0, cx));

@@ -499,6 +499,7 @@ impl CommandPaletteModal {
                 && let Ok(cid) = raw_cid.parse::<i64>()
             {
                 s.select_connection(cid, cx);
+                cx.emit(WorkbenchEvent::RestoreFocus);
                 return;
             }
             match id.as_str() {
@@ -506,36 +507,93 @@ impl CommandPaletteModal {
                     if let Some(cid) = s.active_connection_id {
                         s.open_new_sql_tab(cid, None, None, None, cx);
                     }
+                    cx.emit(WorkbenchEvent::RestoreFocus);
                 }
                 "view.object_search" => s.open_object_search(cx),
-                "view.toggle_explorer" => s.toggle_explorer(cx),
-                "view.toggle_theme" => s.toggle_theme(cx),
+                "view.toggle_explorer" => {
+                    s.toggle_explorer(cx);
+                    cx.emit(WorkbenchEvent::RestoreFocus);
+                }
+                "view.toggle_theme" => {
+                    s.toggle_theme(cx);
+                    cx.emit(WorkbenchEvent::RestoreFocus);
+                }
                 "view.error_center" => {
                     s.error_center_open = true;
                     cx.notify();
                 }
                 "view.reopen_closed_tab" => {
                     s.reopen_closed_tab(0, cx);
+                    cx.emit(WorkbenchEvent::RestoreFocus);
                 }
-                "mgmt.connections" => s.open_management(ManagementSection::Connections, cx),
-                "mgmt.backups" => s.open_management(ManagementSection::Backups, cx),
-                "mgmt.sessions" => s.open_management(ManagementSection::Sessions, cx),
-                "mgmt.server_info" => s.open_management(ManagementSection::ServerInfo, cx),
-                "mgmt.pool" => s.open_management(ManagementSection::Pool, cx),
-                "mgmt.schema_diff" => s.open_management(ManagementSection::SchemaDiff, cx),
-                "mgmt.schema_snapshots" => s.open_management(ManagementSection::SchemaSnapshots, cx),
-                "mgmt.data_diff" => s.open_management(ManagementSection::DataDiff, cx),
-                "mgmt.schema_export" => s.open_management(ManagementSection::SchemaExport, cx),
+                "mgmt.connections" => {
+                    s.open_management(ManagementSection::Connections, cx);
+                    cx.emit(WorkbenchEvent::RestoreFocus);
+                }
+                "mgmt.backups" => {
+                    s.open_management(ManagementSection::Backups, cx);
+                    cx.emit(WorkbenchEvent::RestoreFocus);
+                }
+                "mgmt.sessions" => {
+                    s.open_management(ManagementSection::Sessions, cx);
+                    cx.emit(WorkbenchEvent::RestoreFocus);
+                }
+                "mgmt.server_info" => {
+                    s.open_management(ManagementSection::ServerInfo, cx);
+                    cx.emit(WorkbenchEvent::RestoreFocus);
+                }
+                "mgmt.pool" => {
+                    s.open_management(ManagementSection::Pool, cx);
+                    cx.emit(WorkbenchEvent::RestoreFocus);
+                }
+                "mgmt.schema_diff" => {
+                    s.open_management(ManagementSection::SchemaDiff, cx);
+                    cx.emit(WorkbenchEvent::RestoreFocus);
+                }
+                "mgmt.schema_snapshots" => {
+                    s.open_management(ManagementSection::SchemaSnapshots, cx);
+                    cx.emit(WorkbenchEvent::RestoreFocus);
+                }
+                "mgmt.data_diff" => {
+                    s.open_management(ManagementSection::DataDiff, cx);
+                    cx.emit(WorkbenchEvent::RestoreFocus);
+                }
+                "mgmt.schema_export" => {
+                    s.open_management(ManagementSection::SchemaExport, cx);
+                    cx.emit(WorkbenchEvent::RestoreFocus);
+                }
                 "mgmt.scheduled_exports" => {
-                    s.open_management(ManagementSection::ScheduledExports, cx)
+                    s.open_management(ManagementSection::ScheduledExports, cx);
+                    cx.emit(WorkbenchEvent::RestoreFocus);
                 }
-                "mgmt.data_transfer" => s.open_management(ManagementSection::DataTransfer, cx),
-                "mgmt.migration" => s.open_management(ManagementSection::DatabaseMigration, cx),
-                "mgmt.table_relations" => s.open_management(ManagementSection::TableRelations, cx),
-                "mgmt.data_search" => s.open_management(ManagementSection::DataSearch, cx),
-                "mgmt.mcp" => s.open_management(ManagementSection::Mcp, cx),
-                "mgmt.audit" => s.open_management(ManagementSection::Audit, cx),
-                _ => cx.emit(WorkbenchEvent::ExecuteCommand(id)),
+                "mgmt.data_transfer" => {
+                    s.open_management(ManagementSection::DataTransfer, cx);
+                    cx.emit(WorkbenchEvent::RestoreFocus);
+                }
+                "mgmt.migration" => {
+                    s.open_management(ManagementSection::DatabaseMigration, cx);
+                    cx.emit(WorkbenchEvent::RestoreFocus);
+                }
+                "mgmt.table_relations" => {
+                    s.open_management(ManagementSection::TableRelations, cx);
+                    cx.emit(WorkbenchEvent::RestoreFocus);
+                }
+                "mgmt.data_search" => {
+                    s.open_management(ManagementSection::DataSearch, cx);
+                    cx.emit(WorkbenchEvent::RestoreFocus);
+                }
+                "mgmt.mcp" => {
+                    s.open_management(ManagementSection::Mcp, cx);
+                    cx.emit(WorkbenchEvent::RestoreFocus);
+                }
+                "mgmt.audit" => {
+                    s.open_management(ManagementSection::Audit, cx);
+                    cx.emit(WorkbenchEvent::RestoreFocus);
+                }
+                _ => {
+                    cx.emit(WorkbenchEvent::ExecuteCommand(id));
+                    cx.emit(WorkbenchEvent::RestoreFocus);
+                }
             }
         });
     }
@@ -544,6 +602,7 @@ impl CommandPaletteModal {
         self.show_shortcuts_guide = false;
         self.app_state.update(cx, |s, cx| {
             s.command_palette_open = false;
+            cx.emit(WorkbenchEvent::RestoreFocus);
             cx.notify();
         });
     }
@@ -1043,6 +1102,7 @@ impl ObjectSearchModal {
             s.object_search_open = false;
             s.record_recent_object(obj_ref, cx);
             s.open_or_activate_tab(tab, cx);
+            cx.emit(WorkbenchEvent::RestoreFocus);
         });
     }
 
@@ -1059,6 +1119,7 @@ impl ObjectSearchModal {
     fn close(&mut self, cx: &mut Context<Self>) {
         self.app_state.update(cx, |s, cx| {
             s.object_search_open = false;
+            cx.emit(WorkbenchEvent::RestoreFocus);
             cx.notify();
         });
     }

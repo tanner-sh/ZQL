@@ -554,6 +554,7 @@ impl BackgroundTasksPopoverView {
     fn close(&self, cx: &mut Context<Self>) {
         self.app_state.update(cx, |s, cx| {
             s.bg_tasks_open = false;
+            cx.emit(WorkbenchEvent::RestoreFocus);
             cx.notify();
         });
     }

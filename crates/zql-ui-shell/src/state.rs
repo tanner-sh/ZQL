@@ -457,6 +457,7 @@ pub enum WorkbenchEvent {
     DuplicateSqlTab(DocumentTabId),
     RequestCloseOtherTabs(DocumentTabId),
     RequestCloseRightTabs(DocumentTabId),
+    RestoreFocus,
 }
 
 /// Central shared GPUI state entity across `zql-ui-shell`, `zql-ui-sql`, `zql-ui-table`, `zql-ui-mgmt`, and `zql-app`.
@@ -1310,11 +1311,31 @@ impl AppState {
         cx.notify();
     }
 
+    pub fn toggle_command_palette(&mut self, cx: &mut Context<Self>) {
+        if self.command_palette_open {
+            self.command_palette_open = false;
+            cx.emit(WorkbenchEvent::RestoreFocus);
+            cx.notify();
+        } else {
+            self.open_command_palette(cx);
+        }
+    }
+
     pub fn open_object_search(&mut self, cx: &mut Context<Self>) {
         self.command_palette_open = false;
         self.object_search_open = true;
         cx.emit(WorkbenchEvent::OpenObjectSearch);
         cx.notify();
+    }
+
+    pub fn toggle_object_search(&mut self, cx: &mut Context<Self>) {
+        if self.object_search_open {
+            self.object_search_open = false;
+            cx.emit(WorkbenchEvent::RestoreFocus);
+            cx.notify();
+        } else {
+            self.open_object_search(cx);
+        }
     }
 
     pub fn open_confirmation(
