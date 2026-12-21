@@ -19,9 +19,10 @@ use zql_core::{
 };
 use zql_engine::EngineHub;
 use zql_ui_shell::{
-    AppState, DocumentTab, DocumentTabId, ErrorBanner, FONT_MD, FONT_SM, FONT_XS,
-    HeaderDockAction, HeaderDockState, PanelEmpty, PanelLoading, ThemeTokens, WIDE_DOCK_BREAKPOINT,
-    WorkbenchEvent, pill_badge,
+    AppState, DocumentTab, DocumentTabId, ErrorBanner, FONT_LG, FONT_MD, FONT_SM, FONT_XS,
+    HeaderDockAction, HeaderDockState, ICON_SM, PanelEmpty, PanelLoading, SPACE_2XS, SPACE_LG,
+    SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent,
+    hairline_v, pill_badge,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -125,10 +126,11 @@ fn hex_css(c: u32) -> String {
 pub fn export_er_svg(model: &ErModel, tokens: &ThemeTokens, edge_style: ErEdgeStyle) -> String {
     let w = model.width.max(400.0);
     let h = model.height.max(300.0);
-    let bg = hex_css(tokens.app_bg);
+    let bg = hex_css(tokens.surface);
     let card_bg = hex_css(tokens.surface);
     let header_bg = hex_css(tokens.surface_subtle);
-    let border = hex_css(tokens.border);
+    let border = hex_css(tokens.border_subtle);
+    let edge_stroke = hex_css(tokens.text_muted);
     let text = hex_css(tokens.text);
     let text_sec = hex_css(tokens.text_secondary);
     let primary = hex_css(tokens.primary);
@@ -173,7 +175,7 @@ pub fn export_er_svg(model: &ErModel, tokens: &ThemeTokens, edge_style: ErEdgeSt
             }
         };
         out.push_str(&format!(
-            r##"<path d="{d}" fill="none" stroke="{primary}" stroke-width="1.6" stroke-opacity="0.8"/>"##
+            r##"<path d="{d}" fill="none" stroke="{edge_stroke}" stroke-width="1.5" stroke-opacity="0.85"/>"##
         ));
     }
 
@@ -187,10 +189,10 @@ pub fn export_er_svg(model: &ErModel, tokens: &ThemeTokens, edge_style: ErEdgeSt
             r##"<g transform="translate({nx:.1},{ny:.1})">"##
         ));
         out.push_str(&format!(
-            r##"<rect width="{nw:.1}" height="{nh:.1}" rx="6" fill="{card_bg}" stroke="{border}" stroke-width="1.2"/>"##
+            r##"<rect width="{nw:.1}" height="{nh:.1}" rx="8" fill="{card_bg}" stroke="{border}" stroke-width="1"/>"##
         ));
         out.push_str(&format!(
-            r##"<rect width="{nw:.1}" height="30" rx="6" fill="{header_bg}"/>"##
+            r##"<rect width="{nw:.1}" height="30" rx="8" fill="{header_bg}"/>"##
         ));
         out.push_str(&format!(
             r##"<line x1="0" y1="30" x2="{nw:.1}" y2="30" stroke="{border}" stroke-width="1"/>"##
@@ -580,13 +582,13 @@ impl ErDiagramView {
             });
             let is_dimmed = focus_lower.is_some() && !is_highlighted;
 
-            let stroke_w = if is_highlighted { 2.4 } else { 1.4 };
+            let stroke_w = if is_highlighted { 2.0 } else { 1.4 };
             let color = if is_highlighted {
                 ThemeTokens::color(tokens.primary)
             } else if is_dimmed {
-                ThemeTokens::color_alpha(tokens.border, 0.45)
+                ThemeTokens::color_alpha(tokens.text_muted, 0.30)
             } else {
-                ThemeTokens::color_alpha(tokens.primary, 0.65)
+                ThemeTokens::color(tokens.text_muted)
             };
 
             // Main edge path
@@ -666,23 +668,23 @@ impl Render for ErDiagramView {
         let toolbar = div()
             .w_full()
             .min_w_0()
-            .h(px(40.0))
+            .h(px(34.0))
             .flex_shrink_0()
             .overflow_hidden()
-            .px(px(12.0))
+            .px(px(SPACE_LG))
             .bg(ThemeTokens::color(tokens.surface))
             .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .border_color(ThemeTokens::color(tokens.border))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(SPACE_MD))
             .child(
                 div()
                     .min_w_0()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_SM))
                     .when(!is_docked, |d| {
                         d.child(
                             Button::new("er-back-sql")
@@ -694,14 +696,17 @@ impl Render for ErDiagramView {
                                     this.return_to_sql_workbench(cx);
                                 })),
                         )
+                        .child(hairline_v(14.0, &tokens))
                         .child(
                             Icon::new(IconName::Layers)
-                                .size(px(15.0))
-                                .text_color(ThemeTokens::color(tokens.primary)),
+                                .size(px(ICON_SM))
+                                .flex_shrink_0()
+                                .text_color(ThemeTokens::color(tokens.text_secondary)),
                         )
                         .child(
                             div()
                                 .min_w_0()
+                                .max_w(px(220.0))
                                 .truncate()
                                 .text_size(px(FONT_MD))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
@@ -711,11 +716,12 @@ impl Render for ErDiagramView {
                                     self.schema_name.as_deref().unwrap_or("默认 Schema")
                                 )),
                         )
+                        .child(hairline_v(14.0, &tokens))
                     })
                     .child(pill_badge(
                         format!("{table_count} 表 · {edge_count} 外键"),
                         tokens.text_secondary,
-                        tokens.surface_subtle,
+                        tokens.surface_inset,
                     ))
                     .child(
                         div()
@@ -736,9 +742,10 @@ impl Render for ErDiagramView {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(SPACE_XS))
                     .child(
                         Button::new("er-edge-style")
                             .ghost()
@@ -755,6 +762,7 @@ impl Render for ErDiagramView {
                                 cx.notify();
                             })),
                     )
+                    .child(hairline_v(14.0, &tokens))
                     .child(
                         Button::new("er-zoom-out")
                             .ghost()
@@ -780,32 +788,33 @@ impl Render for ErDiagramView {
                             .on_click(cx.listener(|this, _, _, cx| this.zoom_step(1.18, cx))),
                     )
                     .when(!is_docked, |d| {
-                        d.child(
-                            Button::new("er-fit")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Maximize2)
-                                .label("适应画布")
-                                .on_click(cx.listener(|this, _, _, cx| this.fit_canvas(cx))),
-                        )
-                        .child(
-                            Button::new("er-export-svg")
-                                .secondary()
-                                .xsmall()
-                                .icon(IconName::Download)
-                                .label("导出 SVG")
-                                .on_click(cx.listener(|this, _, _, cx| this.export_svg(cx))),
-                        )
-                        .child(
-                            Button::new("er-refresh")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::RefreshCw)
-                                .tooltip("重新加载 ER 图")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.reload(window, cx)
-                                })),
-                        )
+                        d.child(hairline_v(14.0, &tokens))
+                            .child(
+                                Button::new("er-fit")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Maximize2)
+                                    .label("适应画布")
+                                    .on_click(cx.listener(|this, _, _, cx| this.fit_canvas(cx))),
+                            )
+                            .child(
+                                Button::new("er-export-svg")
+                                    .secondary()
+                                    .xsmall()
+                                    .icon(IconName::Download)
+                                    .label("导出 SVG")
+                                    .on_click(cx.listener(|this, _, _, cx| this.export_svg(cx))),
+                            )
+                            .child(
+                                Button::new("er-refresh")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::RefreshCw)
+                                    .tooltip("重新加载 ER 图")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.reload(window, cx)
+                                    })),
+                            )
                     }),
             );
 
@@ -813,7 +822,7 @@ impl Render for ErDiagramView {
             PanelLoading::render("正在计算表关系分层布局...", &tokens).into_any_element()
         } else if let Some(ref err) = self.error {
             div()
-                .p(px(16.0))
+                .p(px(SPACE_XL))
                 .child(ErrorBanner::render(
                     "er-retry",
                     err.clone(),
@@ -890,15 +899,15 @@ impl Render for ErDiagramView {
                     } else if is_connected {
                         ThemeTokens::color_alpha(tokens.primary, 0.7)
                     } else {
-                        ThemeTokens::color(tokens.border)
+                        ThemeTokens::color(tokens.border_subtle)
                     };
 
                     let name_click = node.name.clone();
                     let name_hover = node.name.clone();
-                    let header_h = (30.0 * viewport.zoom).max(20.0);
-                    let row_h = (20.0 * viewport.zoom).max(14.0);
-                    let font_hdr = (FONT_SM * viewport.zoom).clamp(9.0, 15.0);
-                    let font_row = (FONT_XS * viewport.zoom).clamp(8.5, 13.0);
+                    let header_h = (30.0 * viewport.zoom).max(22.0);
+                    let row_h = (22.0 * viewport.zoom).max(16.0);
+                    let font_hdr = (FONT_SM * viewport.zoom).clamp(FONT_XS, FONT_LG);
+                    let font_row = (FONT_XS * viewport.zoom).clamp(FONT_XS, FONT_MD);
 
                     div()
                         .id(("er-node", idx))
@@ -907,11 +916,10 @@ impl Render for ErDiagramView {
                         .top(px(sy))
                         .w(px(sw))
                         .min_h(px(sh))
-                        .rounded(ThemeTokens::radius_md())
+                        .rounded(ThemeTokens::radius_lg())
                         .bg(ThemeTokens::color(tokens.surface))
                         .border_1()
                         .border_color(border_color)
-                        .shadow_sm()
                         .overflow_hidden()
                         .cursor_pointer()
                         .when(is_dimmed, |d| d.opacity(0.45))
@@ -939,34 +947,28 @@ impl Render for ErDiagramView {
                         .child(
                             div()
                                 .h(px(header_h))
-                                .px(px(8.0))
-                                .bg(ThemeTokens::color(if is_selected {
-                                    tokens.primary_soft
-                                } else {
-                                    tokens.surface_subtle
-                                }))
+                                .px(px(SPACE_MD))
+                                .bg(ThemeTokens::color(tokens.surface_subtle))
                                 .border_b_1()
                                 .border_color(ThemeTokens::color(tokens.border_subtle))
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(4.0))
+                                .gap(px(SPACE_XS))
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .truncate()
                                         .text_size(px(font_hdr))
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(ThemeTokens::color(if is_selected {
-                                            tokens.primary
-                                        } else {
-                                            tokens.text
-                                        }))
+                                        .text_color(ThemeTokens::color(tokens.text))
                                         .child(node.name.clone()),
                                 )
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .text_size(px(font_row))
-                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .text_color(ThemeTokens::color(tokens.text_muted))
                                         .child(format!("{}", node.column_count)),
                                 ),
                         )
@@ -974,23 +976,25 @@ impl Render for ErDiagramView {
                         .children(node.columns.iter().map(|col| {
                             div()
                                 .h(px(row_h))
-                                .px(px(6.0))
+                                .px(px(SPACE_SM))
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(4.0))
+                                .gap(px(SPACE_XS))
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.0))
+                                        .gap(px(SPACE_XS))
                                         .min_w_0()
                                         .flex_1()
+                                        .overflow_hidden()
                                         .when(col.primary_key, |d| {
                                             d.child(
                                                 div()
-                                                    .text_size(px((font_row - 1.0).max(8.0)))
-                                                    .font_weight(gpui_kit::FontWeight::BOLD)
+                                                    .flex_shrink_0()
+                                                    .text_size(px(font_row))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(ThemeTokens::color(tokens.warning))
                                                     .child("PK"),
                                             )
@@ -998,14 +1002,16 @@ impl Render for ErDiagramView {
                                         .when(col.foreign_key, |d| {
                                             d.child(
                                                 div()
-                                                    .text_size(px((font_row - 1.0).max(8.0)))
-                                                    .font_weight(gpui_kit::FontWeight::BOLD)
+                                                    .flex_shrink_0()
+                                                    .text_size(px(font_row))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(ThemeTokens::color(tokens.primary))
                                                     .child("FK"),
                                             )
                                         })
                                         .child(
                                             div()
+                                                .min_w_0()
                                                 .truncate()
                                                 .text_size(px(font_row))
                                                 .text_color(ThemeTokens::color(tokens.text))
@@ -1015,10 +1021,11 @@ impl Render for ErDiagramView {
                                 .when_some(col.type_name.clone(), |d, ty| {
                                     d.child(
                                         div()
+                                            .flex_shrink_0()
                                             .truncate()
                                             .max_w(px(64.0 * viewport.zoom))
-                                            .text_size(px((font_row - 1.0).max(8.0)))
-                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .text_size(px(font_row))
+                                            .text_color(ThemeTokens::color(tokens.text_muted))
                                             .child(ty),
                                     )
                                 })
@@ -1026,10 +1033,10 @@ impl Render for ErDiagramView {
                         .when(node.hidden_column_count > 0, |d| {
                             d.child(
                                 div()
-                                    .px(px(8.0))
-                                    .py(px(2.0))
-                                    .text_size(px((font_row - 1.0).max(8.0)))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .px(px(SPACE_MD))
+                                    .py(px(SPACE_2XS))
+                                    .text_size(px(font_row))
+                                    .text_color(ThemeTokens::color(tokens.text_muted))
                                     .child(format!("+{} 更多列", node.hidden_column_count)),
                             )
                         })
@@ -1041,26 +1048,29 @@ impl Render for ErDiagramView {
                     let tbl_struct = tbl.clone();
                     div()
                         .absolute()
-                        .left(px(14.0))
-                        .bottom(px(14.0))
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .rounded(ThemeTokens::radius_md())
+                        .left(px(SPACE_LG))
+                        .bottom(px(SPACE_LG))
+                        .px(px(SPACE_LG))
+                        .py(px(SPACE_MD))
+                        .rounded(ThemeTokens::radius_lg())
                         .bg(ThemeTokens::color(tokens.surface_raised))
                         .border_1()
                         .border_color(ThemeTokens::color(tokens.border))
-                        .shadow_md()
+                        .shadow(tokens.popover_shadow())
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(SPACE_MD))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             Icon::new(IconName::Table2)
-                                .size(px(14.0))
-                                .text_color(ThemeTokens::color(tokens.primary)),
+                                .size(px(ICON_SM))
+                                .flex_shrink_0()
+                                .text_color(ThemeTokens::color(tokens.text_secondary)),
                         )
                         .child(
                             div()
+                                .max_w(px(240.0))
+                                .truncate()
                                 .text_size(px(FONT_SM))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(ThemeTokens::color(tokens.text))
@@ -1092,9 +1102,10 @@ impl Render for ErDiagramView {
                     .id("er-canvas-viewport")
                     .relative()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
-                    .bg(ThemeTokens::color(tokens.app_bg))
+                    .bg(ThemeTokens::color(tokens.surface))
                     .cursor(if self.dragging {
                         CursorStyle::ClosedHand
                     } else {

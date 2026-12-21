@@ -9,7 +9,6 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         input::{Input, InputState},
         scroll::ScrollableElement as _,
-        tab::{Tab, TabBar},
     },
     div, px,
 };
@@ -21,8 +20,9 @@ use zql_engine::{
     EngineHub, RoutineInvokeRequest, RoutineInvokeResponse, RoutineParamInput, RoutineParamMode,
 };
 use zql_ui_shell::{
-    AppState, DocumentTab, DocumentTabId, FONT_LG, FONT_MD, FONT_SM, FONT_XS, MODAL_WIDE_WIDTH,
-    ThemeTokens, pill_badge, shortcuts::CloseModal,
+    AppState, DocumentTab, DocumentTabId, FONT_LG, FONT_MD, FONT_SM, ICON_MD, ICON_SM,
+    MODAL_WIDE_WIDTH, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
+    inline_feedback_banner, null_pill, pill_badge, shortcuts::CloseModal, type_chip,
 };
 use std::sync::Arc;
 use uuid::Uuid;
@@ -565,60 +565,61 @@ impl RoutineInvokeModal {
 
     fn render_result_set(rs: &SqlResult, tokens: &ThemeTokens) -> impl IntoElement {
         let header = div()
-            .px(px(8.0))
-            .py(px(5.0))
+            .h(px(28.0))
+            .px(px(SPACE_MD))
             .bg(ThemeTokens::color(tokens.surface_subtle))
             .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .border_color(ThemeTokens::color(tokens.border))
             .flex()
             .items_center()
-            .gap(px(8.0))
-            .text_size(px(FONT_XS))
-            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+            .gap(px(SPACE_MD))
+            .text_size(px(FONT_SM))
+            .font_weight(gpui_kit::FontWeight::MEDIUM)
             .text_color(ThemeTokens::color(tokens.text_secondary))
             .children(
                 rs.columns
                     .iter()
-                    .map(|c| div().w(px(130.0)).truncate().child(c.label.clone())),
+                    .map(|c| div().w(px(130.0)).flex_shrink_0().truncate().child(c.label.clone())),
             );
 
-        let body_rows = rs.rows.iter().take(200).enumerate().map(|(i, row)| {
+        let body_rows = rs.rows.iter().take(200).map(|row| {
             div()
-                .px(px(8.0))
-                .py(px(5.0))
-                .bg(ThemeTokens::color(if i % 2 == 1 {
-                    tokens.surface_subtle
-                } else {
-                    tokens.surface
-                }))
+                .h(px(26.0))
+                .px(px(SPACE_MD))
+                .bg(ThemeTokens::color(tokens.surface))
                 .border_b_1()
                 .border_color(ThemeTokens::color(tokens.border_subtle))
                 .flex()
                 .items_center()
-                .gap(px(8.0))
-                .text_size(px(FONT_XS))
+                .gap(px(SPACE_MD))
+                .text_size(px(FONT_SM))
                 .children(row.iter().map(|v| {
-                    div()
-                        .w(px(130.0))
-                        .truncate()
-                        .text_color(ThemeTokens::color(if v.is_null() {
-                            tokens.text_secondary
-                        } else {
-                            tokens.text
-                        }))
-                        .child(if v.is_null() {
-                            "NULL".to_string()
-                        } else {
-                            v.as_display_string()
-                        })
+                    if v.is_null() {
+                        div()
+                            .w(px(130.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .child(null_pill(false, tokens))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w(px(130.0))
+                            .flex_shrink_0()
+                            .truncate()
+                            .text_color(ThemeTokens::color(tokens.text))
+                            .child(v.as_display_string())
+                            .into_any_element()
+                    }
                 }))
         });
 
         div()
             .w_full()
-            .rounded(ThemeTokens::radius_sm())
+            .rounded(ThemeTokens::radius_lg())
             .border_1()
             .border_color(ThemeTokens::color(tokens.border_subtle))
+            .overflow_hidden()
             .flex()
             .flex_col()
             .child(header)
@@ -660,11 +661,13 @@ impl Render for RoutineInvokeModal {
             };
             div()
                 .w_full()
-                .py(px(4.0))
+                .py(px(SPACE_SM))
+                .border_b_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
                 .flex()
                 .items_center()
-                .gap(px(6.0))
-                .child(div().w(px(130.0)).child(Input::new(&p.name_input).xsmall()))
+                .gap(px(SPACE_SM))
+                .child(div().w(px(130.0)).flex_shrink_0().child(Input::new(&p.name_input).xsmall()))
                 .child(
                     Button::new(("ri-mode", pid))
                         .xsmall()
@@ -682,15 +685,12 @@ impl Render for RoutineInvokeModal {
                         })),
                 )
                 .when(!p.type_hint.is_empty(), |d| {
-                    d.child(pill_badge(
-                        p.type_hint.clone(),
-                        tokens.text_secondary,
-                        tokens.surface_subtle,
-                    ))
+                    d.child(type_chip(p.type_hint.clone(), &tokens))
                 })
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .child(Input::new(&p.value_input).xsmall().disabled(is_null || is_out_only)),
                 )
                 .child(
@@ -719,6 +719,8 @@ impl Render for RoutineInvokeModal {
                 )
         });
 
+        let hover_bg = ThemeTokens::color(tokens.surface_hover);
+        let active_bg = ThemeTokens::color(tokens.surface_active);
         let response_section = self.response.as_ref().map(|resp| {
             let console_text = resp.output_lines.join("\n");
             let rs_count = resp.result_sets.len();
@@ -727,16 +729,16 @@ impl Render for RoutineInvokeModal {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(SPACE_LG))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(SPACE_MD))
                         .child(pill_badge(
                             format!("执行耗时 {} ms", resp.elapsed_ms),
                             tokens.success,
-                            tokens.surface_subtle,
+                            tokens.surface_inset,
                         ))
                         .when_some(resp.return_value.clone(), |d, rv| {
                             d.child(pill_badge(
@@ -756,27 +758,28 @@ impl Render for RoutineInvokeModal {
                 .when(!resp.warnings.is_empty(), |d| {
                     d.child(
                         div()
-                            .p(px(8.0))
-                            .rounded(ThemeTokens::radius_sm())
-                            .bg(ThemeTokens::color_alpha(tokens.warning, 0.12))
+                            .p(px(SPACE_MD))
+                            .rounded(ThemeTokens::radius_md())
+                            .bg(ThemeTokens::color_alpha(tokens.warning, 0.10))
                             .border_1()
                             .border_color(ThemeTokens::color_alpha(tokens.warning, 0.35))
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(px(SPACE_XS))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(SPACE_SM))
                                     .child(
                                         Icon::new(IconName::TriangleAlert)
-                                            .size(px(14.0))
+                                            .size(px(ICON_SM))
+                                            .flex_shrink_0()
                                             .text_color(ThemeTokens::color(tokens.warning)),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(FONT_XS))
+                                            .text_size(px(FONT_SM))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(ThemeTokens::color(tokens.warning))
                                             .child(format!("执行警告 ({})", resp.warnings.len())),
@@ -784,7 +787,7 @@ impl Render for RoutineInvokeModal {
                             )
                             .children(resp.warnings.iter().map(|w| {
                                 div()
-                                    .text_size(px(FONT_XS))
+                                    .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .child(format!("• {w}"))
                             })),
@@ -793,12 +796,12 @@ impl Render for RoutineInvokeModal {
                 .when(!resp.out_params.is_empty(), |d| {
                     d.child(
                         div()
-                            .p(px(8.0))
-                            .rounded(ThemeTokens::radius_sm())
+                            .p(px(SPACE_MD))
+                            .rounded(ThemeTokens::radius_md())
                             .bg(ThemeTokens::color(tokens.surface_subtle))
                             .flex()
                             .flex_wrap()
-                            .gap(px(8.0))
+                            .gap(px(SPACE_MD))
                             .children(resp.out_params.iter().map(|(k, v)| {
                                 pill_badge(
                                     format!("{k} = {v}"),
@@ -809,16 +812,46 @@ impl Render for RoutineInvokeModal {
                     )
                 })
                 .when(rs_count > 0, |d| {
-                    let tab_bar = TabBar::new("routine-rs-tabs")
-                        .underline()
-                        .selected_index(self.active_result_tab)
-                        .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                            this.active_result_tab = *ix;
-                            cx.notify();
-                        }))
-                        .children((0..rs_count).map(|i| Tab::new().label(format!("结果集 {}", i + 1))));
+                    let tab_bar = div()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_XS))
+                        .children((0..rs_count).map(|i| {
+                            let active = self.active_result_tab == i;
+                            div()
+                                .id(("routine-rs-tab", i))
+                                .px(px(SPACE_MD))
+                                .py(px(SPACE_XS))
+                                .rounded(ThemeTokens::radius_md())
+                                .cursor_pointer()
+                                .text_size(px(FONT_SM))
+                                .font_weight(if active {
+                                    gpui_kit::FontWeight::MEDIUM
+                                } else {
+                                    gpui_kit::FontWeight::NORMAL
+                                })
+                                .bg(if active {
+                                    active_bg
+                                } else {
+                                    ThemeTokens::transparent()
+                                })
+                                .text_color(ThemeTokens::color(if active {
+                                    tokens.text
+                                } else {
+                                    tokens.text_secondary
+                                }))
+                                .hover(move |s| s.bg(if active { active_bg } else { hover_bg }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.active_result_tab = i;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(format!("结果集 {}", i + 1))
+                        }));
 
-                    let mut box_el = div().flex().flex_col().gap(px(6.0));
+                    let mut box_el = div().flex().flex_col().gap(px(SPACE_SM));
                     if rs_count > 1 {
                         box_el = box_el.child(tab_bar);
                     }
@@ -831,7 +864,7 @@ impl Render for RoutineInvokeModal {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(SPACE_XS))
                         .child(
                             div()
                                 .flex()
@@ -839,8 +872,8 @@ impl Render for RoutineInvokeModal {
                                 .justify_between()
                                 .child(
                                     div()
-                                        .text_size(px(FONT_XS))
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_size(px(FONT_SM))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
                                         .child(format!(
                                             "控制台输出 / SQLWarning / DBMS_OUTPUT ({})",
@@ -868,14 +901,18 @@ impl Render for RoutineInvokeModal {
                                 .id("ri-console-scroll")
                                 .min_h_0()
                                 .max_h(px(120.0))
-                                .p(px(8.0))
-                                .rounded(ThemeTokens::radius_sm())
-                                .bg(ThemeTokens::color(tokens.surface_subtle))
+                                .p(px(SPACE_MD))
+                                .rounded(ThemeTokens::radius_md())
+                                .bg(ThemeTokens::color(tokens.surface_inset))
                                 .border_1()
                                 .border_color(ThemeTokens::color(tokens.border_subtle))
                                 .overflow_y_scrollbar()
-                                .text_size(px(FONT_XS))
-                                .text_color(ThemeTokens::color(tokens.text))
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(if console_text.is_empty() {
+                                    tokens.text_muted
+                                } else {
+                                    tokens.text
+                                }))
                                 .child(if console_text.is_empty() {
                                     "（无警告或 DBMS_OUTPUT 输出）".to_string()
                                 } else {
@@ -901,7 +938,7 @@ impl Render for RoutineInvokeModal {
                     this.close(cx);
                 }
             }))
-            .bg(ThemeTokens::color_alpha(0x000000, 0.45))
+            .bg(tokens.overlay_scrim())
             .flex()
             .items_center()
             .justify_center()
@@ -922,31 +959,35 @@ impl Render for RoutineInvokeModal {
                     .bg(ThemeTokens::color(tokens.surface_raised))
                     .border_1()
                     .border_color(ThemeTokens::color(tokens.border))
-                    .shadow_lg()
+                    .shadow(tokens.popover_shadow())
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .px(px(18.0))
-                            .py(px(12.0))
+                            .flex_shrink_0()
+                            .px(px(SPACE_XL))
+                            .py(px(SPACE_LG))
                             .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .border_color(ThemeTokens::color(tokens.border))
                             .flex()
                             .items_center()
                             .justify_between()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
                                     .child(
                                         Icon::new(IconName::Play)
-                                            .size(px(16.0))
-                                            .text_color(ThemeTokens::color(tokens.primary)),
+                                            .size(px(ICON_MD))
+                                            .flex_shrink_0()
+                                            .text_color(ThemeTokens::color(tokens.text_secondary)),
                                     )
                                     .child(
                                         div()
+                                            .truncate()
                                             .text_size(px(FONT_LG))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(ThemeTokens::color(tokens.text))
@@ -972,14 +1013,17 @@ impl Render for RoutineInvokeModal {
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scrollbar()
-                            .p(px(16.0))
+                            .p(px(SPACE_XL))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(14.0))
+                                    .gap(px(SPACE_XL))
                                     .child(
                                         div()
+                                            .pb(px(SPACE_SM))
+                                            .border_b_1()
+                                            .border_color(ThemeTokens::color(tokens.border))
                                             .flex()
                                             .items_center()
                                             .justify_between()
@@ -987,7 +1031,7 @@ impl Render for RoutineInvokeModal {
                                                 div()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(6.0))
+                                                    .gap(px(SPACE_SM))
                                                     .child(
                                                         div()
                                                             .text_size(px(FONT_MD))
@@ -1009,7 +1053,7 @@ impl Render for RoutineInvokeModal {
                                                         } else {
                                                             tokens.text_secondary
                                                         },
-                                                        tokens.surface_subtle,
+                                                        tokens.surface_inset,
                                                     )),
                                             )
                                             .child(
@@ -1026,25 +1070,18 @@ impl Render for RoutineInvokeModal {
                                     )
                                     .child(div().flex().flex_col().children(param_rows))
                                     .when_some(self.error.clone(), |d, err| {
-                                        d.child(
-                                            div()
-                                                .p(px(8.0))
-                                                .rounded(ThemeTokens::radius_sm())
-                                                .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
-                                                .text_size(px(FONT_SM))
-                                                .text_color(ThemeTokens::color(tokens.danger))
-                                                .child(err),
-                                        )
+                                        d.child(inline_feedback_banner(false, err, &tokens))
                                     })
                                     .when_some(response_section, |d, sec| d.child(sec)),
                             ),
                     )
                     .child(
                         div()
-                            .px(px(18.0))
-                            .py(px(12.0))
+                            .flex_shrink_0()
+                            .px(px(SPACE_XL))
+                            .py(px(SPACE_LG))
                             .border_t_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .border_color(ThemeTokens::color(tokens.border))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -1063,7 +1100,7 @@ impl Render for RoutineInvokeModal {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
                                     .when(self.running, |d| {
                                         d.child(
                                             Button::new("ri-cancel-exec")

@@ -18,8 +18,9 @@ use gpui_kit::{
 use zql_core::{DbType, StatusKind, WorkspaceStatus};
 use zql_engine::{EngineHub, TableLifecycleAction};
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, FONT_LG, FONT_MD, FONT_SM, FONT_XS,
-    ThemeTokens, WorkbenchEvent, shortcuts::CloseModal,
+    AppState, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, FONT_LG, FONT_MD, FONT_SM, ICON_MD,
+    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WorkbenchEvent,
+    inline_feedback_banner, shortcuts::CloseModal,
 };
 use std::sync::Arc;
 
@@ -497,43 +498,116 @@ impl Render for TableLifecyclePanel {
             TableLifecycleMode::Drop => format!("删除表 — {}", self.table_name),
         };
 
+        let hover_bg = ThemeTokens::color(tokens.surface_hover);
+        let active_bg = ThemeTokens::color(tokens.surface_active);
+        let danger_bg = ThemeTokens::color_alpha(tokens.danger, 0.14);
+        let is_create = self.mode == TableLifecycleMode::Create;
+        let is_rename = self.mode == TableLifecycleMode::Rename;
+        let is_drop = self.mode == TableLifecycleMode::Drop;
+
         let mode_tabs = div()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(SPACE_XS))
             .child(
-                Button::new("lc-tab-create")
-                    .xsmall()
-                    .label("新建表")
-                    .when(self.mode == TableLifecycleMode::Create, |b| b.primary())
-                    .when(self.mode != TableLifecycleMode::Create, |b| b.ghost())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let name = this.table_name.clone();
-                        this.open_mode(TableLifecycleMode::Create, name, window, cx);
-                    })),
+                div()
+                    .id("lc-tab-create")
+                    .px(px(SPACE_MD))
+                    .py(px(SPACE_XS))
+                    .rounded(ThemeTokens::radius_md())
+                    .cursor_pointer()
+                    .text_size(px(FONT_SM))
+                    .font_weight(if is_create {
+                        gpui_kit::FontWeight::MEDIUM
+                    } else {
+                        gpui_kit::FontWeight::NORMAL
+                    })
+                    .bg(if is_create {
+                        active_bg
+                    } else {
+                        ThemeTokens::transparent()
+                    })
+                    .text_color(ThemeTokens::color(if is_create {
+                        tokens.text
+                    } else {
+                        tokens.text_secondary
+                    }))
+                    .hover(move |s| s.bg(if is_create { active_bg } else { hover_bg }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            let name = this.table_name.clone();
+                            this.open_mode(TableLifecycleMode::Create, name, window, cx);
+                        }),
+                    )
+                    .child("新建表"),
             )
             .when(!self.table_name.is_empty(), |d| {
                 d.child(
-                    Button::new("lc-tab-rename")
-                        .xsmall()
-                        .label("重命名")
-                        .when(self.mode == TableLifecycleMode::Rename, |b| b.primary())
-                        .when(self.mode != TableLifecycleMode::Rename, |b| b.ghost())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let name = this.table_name.clone();
-                            this.open_mode(TableLifecycleMode::Rename, name, window, cx);
-                        })),
+                    div()
+                        .id("lc-tab-rename")
+                        .px(px(SPACE_MD))
+                        .py(px(SPACE_XS))
+                        .rounded(ThemeTokens::radius_md())
+                        .cursor_pointer()
+                        .text_size(px(FONT_SM))
+                        .font_weight(if is_rename {
+                            gpui_kit::FontWeight::MEDIUM
+                        } else {
+                            gpui_kit::FontWeight::NORMAL
+                        })
+                        .bg(if is_rename {
+                            active_bg
+                        } else {
+                            ThemeTokens::transparent()
+                        })
+                        .text_color(ThemeTokens::color(if is_rename {
+                            tokens.text
+                        } else {
+                            tokens.text_secondary
+                        }))
+                        .hover(move |s| s.bg(if is_rename { active_bg } else { hover_bg }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                let name = this.table_name.clone();
+                                this.open_mode(TableLifecycleMode::Rename, name, window, cx);
+                            }),
+                        )
+                        .child("重命名"),
                 )
                 .child(
-                    Button::new("lc-tab-drop")
-                        .xsmall()
-                        .label("删除表")
-                        .when(self.mode == TableLifecycleMode::Drop, |b| b.danger())
-                        .when(self.mode != TableLifecycleMode::Drop, |b| b.ghost())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let name = this.table_name.clone();
-                            this.open_mode(TableLifecycleMode::Drop, name, window, cx);
-                        })),
+                    div()
+                        .id("lc-tab-drop")
+                        .px(px(SPACE_MD))
+                        .py(px(SPACE_XS))
+                        .rounded(ThemeTokens::radius_md())
+                        .cursor_pointer()
+                        .text_size(px(FONT_SM))
+                        .font_weight(if is_drop {
+                            gpui_kit::FontWeight::MEDIUM
+                        } else {
+                            gpui_kit::FontWeight::NORMAL
+                        })
+                        .bg(if is_drop {
+                            danger_bg
+                        } else {
+                            ThemeTokens::transparent()
+                        })
+                        .text_color(ThemeTokens::color(if is_drop {
+                            tokens.danger
+                        } else {
+                            tokens.text_secondary
+                        }))
+                        .hover(move |s| s.bg(if is_drop { danger_bg } else { hover_bg }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                let name = this.table_name.clone();
+                                this.open_mode(TableLifecycleMode::Drop, name, window, cx);
+                            }),
+                        )
+                        .child("删除表"),
                 )
             });
 
@@ -550,12 +624,14 @@ impl Render for TableLifecyclePanel {
                         let is_null = col.nullable;
                         let mut r = div()
                             .w_full()
-                            .py(px(4.0))
+                            .py(px(SPACE_SM))
+                            .border_b_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(div().w(px(130.0)).child(Input::new(&inp.name).xsmall()))
-                            .child(div().w(px(120.0)).child(Input::new(&inp.type_name).xsmall()))
+                            .gap(px(SPACE_SM))
+                            .child(div().w(px(130.0)).flex_shrink_0().child(Input::new(&inp.name).xsmall()))
+                            .child(div().w(px(120.0)).flex_shrink_0().child(Input::new(&inp.type_name).xsmall()))
                             .child(
                                 Button::new(("lc-pk", id))
                                     .xsmall()
@@ -588,11 +664,11 @@ impl Render for TableLifecyclePanel {
                                         cx.notify();
                                     })),
                             )
-                            .child(div().w(px(90.0)).child(Input::new(&inp.default_value).xsmall()));
+                            .child(div().w(px(90.0)).flex_shrink_0().child(Input::new(&inp.default_value).xsmall()));
                         if show_comments {
-                            r = r.child(div().flex_1().child(Input::new(&inp.comment).xsmall()));
+                            r = r.child(div().flex_1().min_w_0().child(Input::new(&inp.comment).xsmall()));
                         } else {
-                            r = r.child(div().flex_1());
+                            r = r.child(div().flex_1().min_w_0());
                         }
                         r.child(
                             Button::new(("lc-del-col", id))
@@ -618,16 +694,18 @@ impl Render for TableLifecyclePanel {
                         let is_u = idx.unique;
                         div()
                             .w_full()
-                            .py(px(4.0))
+                            .py(px(SPACE_SM))
+                            .border_b_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(div().w(px(160.0)).child(Input::new(&inp.name).xsmall()))
+                            .gap(px(SPACE_SM))
+                            .child(div().w(px(160.0)).flex_shrink_0().child(Input::new(&inp.name).xsmall()))
                             .child(
                                 Button::new(("lc-idx-u", id))
                                     .xsmall()
                                     .label(if is_u { "UNIQUE" } else { "INDEX" })
-                                    .when(is_u, |b| b.primary())
+                                    .when(is_u, |b| b.secondary())
                                     .when(!is_u, |b| b.ghost())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.sync_create_inputs(cx);
@@ -637,7 +715,7 @@ impl Render for TableLifecyclePanel {
                                         cx.notify();
                                     })),
                             )
-                            .child(div().flex_1().child(Input::new(&inp.columns_csv).xsmall()))
+                            .child(div().flex_1().min_w_0().child(Input::new(&inp.columns_csv).xsmall()))
                             .child(
                                 Button::new(("lc-del-idx", id))
                                     .ghost()
@@ -655,22 +733,25 @@ impl Render for TableLifecyclePanel {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(12.0))
+                    .gap(px(SPACE_LG))
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(px(SPACE_XS))
                             .child(
                                 div()
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("新表名称："),
+                                    .child("新表名称"),
                             )
                             .child(Input::new(&self.create_table_input).small()),
                     )
                     .child(
                         div()
+                            .pb(px(SPACE_SM))
+                            .border_b_1()
+                            .border_color(ThemeTokens::color(tokens.border))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -698,6 +779,9 @@ impl Render for TableLifecyclePanel {
                     .child(div().flex().flex_col().children(col_rows))
                     .child(
                         div()
+                            .pb(px(SPACE_SM))
+                            .border_b_1()
+                            .border_color(ThemeTokens::color(tokens.border))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -728,7 +812,7 @@ impl Render for TableLifecyclePanel {
             TableLifecycleMode::Rename => div()
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(SPACE_LG))
                 .child(
                     div()
                         .text_size(px(FONT_SM))
@@ -737,27 +821,45 @@ impl Render for TableLifecyclePanel {
                 )
                 .child(
                     div()
-                        .text_size(px(FONT_SM))
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child("新表名："),
+                        .flex()
+                        .flex_col()
+                        .gap(px(SPACE_XS))
+                        .child(
+                            div()
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child("新表名"),
+                        )
+                        .child(Input::new(&self.rename_input).small()),
                 )
-                .child(Input::new(&self.rename_input).small())
                 .into_any_element(),
             TableLifecycleMode::Drop => div()
-                .p(px(12.0))
-                .rounded(ThemeTokens::radius_md())
-                .bg(ThemeTokens::color_alpha(tokens.danger, 0.10))
+                .p(px(SPACE_LG))
+                .rounded(ThemeTokens::radius_lg())
+                .bg(ThemeTokens::color_alpha(tokens.danger, 0.08))
                 .border_1()
                 .border_color(ThemeTokens::color_alpha(tokens.danger, 0.35))
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(SPACE_SM))
                 .child(
                     div()
-                        .text_size(px(FONT_MD))
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(ThemeTokens::color(tokens.danger))
-                        .child(format!("危险操作：删除表 {}", self.table_name)),
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_MD))
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .size(px(ICON_MD))
+                                .flex_shrink_0()
+                                .text_color(ThemeTokens::color(tokens.danger)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(FONT_MD))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(tokens.danger))
+                                .child(format!("危险操作：删除表 {}", self.table_name)),
+                        ),
                 )
                 .child(
                     div()
@@ -788,7 +890,7 @@ impl Render for TableLifecyclePanel {
                     this.close(cx);
                 }
             }))
-            .bg(ThemeTokens::color_alpha(0x000000, 0.40))
+            .bg(tokens.overlay_scrim())
             .flex()
             .justify_end()
             .on_mouse_down(
@@ -803,31 +905,35 @@ impl Render for TableLifecyclePanel {
                     .bg(ThemeTokens::color(tokens.surface_raised))
                     .border_l_1()
                     .border_color(ThemeTokens::color(tokens.border))
-                    .shadow_lg()
+                    .shadow(tokens.popover_shadow())
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .px(px(16.0))
-                            .py(px(12.0))
+                            .flex_shrink_0()
+                            .px(px(SPACE_XL))
+                            .py(px(SPACE_LG))
                             .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .border_color(ThemeTokens::color(tokens.border))
                             .flex()
                             .items_center()
                             .justify_between()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
                                     .child(
                                         Icon::new(IconName::Table)
-                                            .size(px(16.0))
-                                            .text_color(ThemeTokens::color(tokens.primary)),
+                                            .size(px(ICON_MD))
+                                            .flex_shrink_0()
+                                            .text_color(ThemeTokens::color(tokens.text_secondary)),
                                     )
                                     .child(
                                         div()
+                                            .truncate()
                                             .text_size(px(FONT_LG))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(ThemeTokens::color(tokens.text))
@@ -844,8 +950,9 @@ impl Render for TableLifecyclePanel {
                     )
                     .child(
                         div()
-                            .px(px(16.0))
-                            .py(px(8.0))
+                            .flex_shrink_0()
+                            .px(px(SPACE_XL))
+                            .py(px(SPACE_MD))
                             .border_b_1()
                             .border_color(ThemeTokens::color(tokens.border_subtle))
                             .child(mode_tabs),
@@ -856,34 +963,26 @@ impl Render for TableLifecyclePanel {
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scrollbar()
-                            .p(px(16.0))
+                            .p(px(SPACE_XL))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(14.0))
+                                    .gap(px(SPACE_XL))
                                     .child(body_content)
                                     .when_some(self.error_message.clone(), |d, err| {
-                                        d.child(
-                                            div()
-                                                .p(px(8.0))
-                                                .rounded(ThemeTokens::radius_sm())
-                                                .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
-                                                .text_size(px(FONT_SM))
-                                                .text_color(ThemeTokens::color(tokens.danger))
-                                                .child(err),
-                                        )
+                                        d.child(inline_feedback_banner(false, err, &tokens))
                                     })
                                     .when_some(self.preview_editor.clone(), |d, ed| {
                                         d.child(
                                             div()
                                                 .flex()
                                                 .flex_col()
-                                                .gap(px(6.0))
+                                                .gap(px(SPACE_SM))
                                                 .child(
                                                     div()
-                                                        .text_size(px(FONT_XS))
-                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_size(px(FONT_SM))
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                         .text_color(ThemeTokens::color(tokens.text_secondary))
                                                         .child(format!(
                                                             "DDL 预览（{} 条语句）",
@@ -891,9 +990,20 @@ impl Render for TableLifecyclePanel {
                                                         )),
                                                 )
                                                 .child(
-                                                    div().h(px(180.0)).child(
-                                                        Editor::new(&ed).h_full().bordered(true).readonly(true),
-                                                    ),
+                                                    div()
+                                                        .h(px(180.0))
+                                                        .rounded(ThemeTokens::radius_md())
+                                                        .bg(ThemeTokens::color(tokens.surface_inset))
+                                                        .border_1()
+                                                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            Editor::new(&ed)
+                                                                .h_full()
+                                                                .appearance(false)
+                                                                .bordered(false)
+                                                                .readonly(true),
+                                                        ),
                                                 ),
                                         )
                                     }),
@@ -901,10 +1011,11 @@ impl Render for TableLifecyclePanel {
                     )
                     .child(
                         div()
-                            .px(px(16.0))
-                            .py(px(12.0))
+                            .flex_shrink_0()
+                            .px(px(SPACE_XL))
+                            .py(px(SPACE_LG))
                             .border_t_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .border_color(ThemeTokens::color(tokens.border))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -923,7 +1034,7 @@ impl Render for TableLifecyclePanel {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
                                     .child(
                                         Button::new("lc-cancel-btn")
                                             .ghost()

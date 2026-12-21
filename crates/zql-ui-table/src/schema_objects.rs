@@ -11,7 +11,6 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, Input, InputEvent, InputState},
         scroll::ScrollableElement as _,
-        tab::{Tab, TabBar},
     },
     div, px,
 };
@@ -23,9 +22,11 @@ use zql_engine::{
     CapabilityReport, EngineHub, SchemaObjectLifecycleRequest, SchemaObjectSummary,
 };
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, DocumentTabId, ErrorBanner, FONT_LG, FONT_MD, FONT_SM, FONT_XS,
-    HeaderDockAction, HeaderDockState, MODAL_FORM_WIDTH, PanelEmpty, PanelLoading, ThemeTokens,
-    WIDE_DOCK_BREAKPOINT, WorkbenchEvent, pill_badge, shortcuts::CloseModal,
+    AppState, ConfirmationPrompt, DocumentTabId, ErrorBanner, FONT_LG, FONT_MD, FONT_SM,
+    HeaderDockAction, HeaderDockState, ICON_SM, MODAL_FORM_WIDTH, PanelEmpty, PanelLoading,
+    ROW_MENU, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
+    WIDE_DOCK_BREAKPOINT, WorkbenchEvent, hairline_v, inline_feedback_banner, pill_badge,
+    shortcuts::CloseModal, type_chip,
 };
 use std::sync::Arc;
 
@@ -775,7 +776,7 @@ impl SchemaObjectManagerView {
                         cx.notify();
                     }
                 }))
-                .bg(ThemeTokens::color_alpha(0x000000, 0.45))
+                .bg(tokens.overlay_scrim())
                 .flex()
                 .items_center()
                 .justify_center()
@@ -797,21 +798,24 @@ impl SchemaObjectManagerView {
                         .bg(ThemeTokens::color(tokens.surface_raised))
                         .border_1()
                         .border_color(ThemeTokens::color(tokens.border))
-                        .shadow_lg()
+                        .shadow(tokens.popover_shadow())
                         .flex()
                         .flex_col()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
-                                .px(px(16.0))
-                                .py(px(12.0))
+                                .flex_shrink_0()
+                                .px(px(SPACE_XL))
+                                .py(px(SPACE_LG))
                                 .border_b_1()
-                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .border_color(ThemeTokens::color(tokens.border))
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_size(px(FONT_LG))
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(ThemeTokens::color(tokens.text))
@@ -832,32 +836,45 @@ impl SchemaObjectManagerView {
                         .when_some(err, |d, msg| {
                             d.child(
                                 div()
-                                    .mx(px(16.0))
-                                    .mt(px(8.0))
-                                    .p(px(8.0))
-                                    .rounded(ThemeTokens::radius_sm())
-                                    .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.danger))
-                                    .child(msg),
+                                    .flex_shrink_0()
+                                    .mx(px(SPACE_XL))
+                                    .mt(px(SPACE_MD))
+                                    .child(inline_feedback_banner(false, msg, tokens)),
                             )
                         })
                         .child(
                             div()
                                 .flex_1()
-                                .p(px(12.0))
-                                .child(Editor::new(&editor).h_full().bordered(true).readonly(true)),
+                                .min_h_0()
+                                .p(px(SPACE_LG))
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .rounded(ThemeTokens::radius_md())
+                                        .bg(ThemeTokens::color(tokens.surface_inset))
+                                        .border_1()
+                                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                                        .overflow_hidden()
+                                        .child(
+                                            Editor::new(&editor)
+                                                .h_full()
+                                                .appearance(false)
+                                                .bordered(false)
+                                                .readonly(true),
+                                        ),
+                                ),
                         )
                         .child(
                             div()
-                                .px(px(16.0))
-                                .py(px(12.0))
+                                .flex_shrink_0()
+                                .px(px(SPACE_XL))
+                                .py(px(SPACE_LG))
                                 .border_t_1()
-                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .border_color(ThemeTokens::color(tokens.border))
                                 .flex()
                                 .items_center()
                                 .justify_end()
-                                .gap(px(8.0))
+                                .gap(px(SPACE_MD))
                                 .child(
                                     Button::new("so-prev-cancel")
                                         .ghost()
@@ -909,22 +926,50 @@ impl Render for SchemaObjectManagerView {
             SchemaObjectKind::Procedure | SchemaObjectKind::Function
         ) && supports_schema_object_op(cap, active_kind, SchemaObjectOperation::Invoke);
 
-        let kind_idx = kinds.iter().position(|k| *k == active_kind).unwrap_or(0);
-        let kinds_click = kinds.clone();
-        let kind_bar = TabBar::new("so-kind-tabs")
-            .underline()
-            .selected_index(kind_idx)
-            .on_click(cx.listener(move |this, ix: &usize, window, cx| {
-                if let Some(&k) = kinds_click.get(*ix) {
-                    this.active_kind = k;
-                    this.selected_name.clear();
-                    this.introspected_params.clear();
-                    this.compilation_errors.clear();
-                    this.dependencies.clear();
-                    this.load_list(window, cx);
-                }
-            }))
-            .children(kinds.iter().map(|&k| Tab::new().label(k.label())));
+        let hover_bg = ThemeTokens::color(tokens.surface_hover);
+        let active_bg = ThemeTokens::color(tokens.surface_active);
+        let kind_bar = div()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_XS))
+            .children(kinds.iter().enumerate().map(|(ix, &k)| {
+                let active = k == active_kind;
+                div()
+                    .id(("so-kind-tab", ix))
+                    .px(px(SPACE_MD))
+                    .py(px(SPACE_XS))
+                    .rounded(ThemeTokens::radius_md())
+                    .cursor_pointer()
+                    .text_size(px(FONT_SM))
+                    .font_weight(if active {
+                        gpui_kit::FontWeight::MEDIUM
+                    } else {
+                        gpui_kit::FontWeight::NORMAL
+                    })
+                    .bg(if active {
+                        active_bg
+                    } else {
+                        ThemeTokens::transparent()
+                    })
+                    .text_color(ThemeTokens::color(if active {
+                        tokens.text
+                    } else {
+                        tokens.text_secondary
+                    }))
+                    .hover(move |s| s.bg(if active { active_bg } else { hover_bg }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.active_kind = k;
+                            this.selected_name.clear();
+                            this.introspected_params.clear();
+                            this.compilation_errors.clear();
+                            this.dependencies.clear();
+                            this.load_list(window, cx);
+                        }),
+                    )
+                    .child(k.label())
+            }));
 
         // Left list sidebar
         let kw_lower = self.keyword_input.read(cx).value().trim().to_lowercase();
@@ -940,27 +985,28 @@ impl Render for SchemaObjectManagerView {
             .h_full()
             .flex_shrink_0()
             .border_r_1()
-            .border_color(ThemeTokens::color(tokens.border_subtle))
-            .bg(ThemeTokens::color(tokens.surface_subtle))
+            .border_color(ThemeTokens::color(tokens.border))
+            .bg(ThemeTokens::color(tokens.surface))
             .flex()
             .flex_col()
             .child(
                 div()
-                    .p(px(8.0))
+                    .flex_shrink_0()
+                    .p(px(SPACE_MD))
                     .border_b_1()
                     .border_color(ThemeTokens::color(tokens.border_subtle))
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(SPACE_SM))
                     .child(Input::new(&self.keyword_input).xsmall().cleanable(true))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(4.0))
+                            .gap(px(SPACE_XS))
                             .child(
-                                div().flex().items_center().gap(px(2.0)).children(
+                                div().flex().items_center().gap(px(SPACE_2XS)).children(
                                     [
                                         ObjectStatusFilter::All,
                                         ObjectStatusFilter::Valid,
@@ -970,15 +1016,39 @@ impl Render for SchemaObjectManagerView {
                                     .enumerate()
                                     .map(|(i, sf)| {
                                         let active = self.status_filter == sf;
-                                        Button::new(("so-sf", i))
-                                            .xsmall()
-                                            .label(sf.label())
-                                            .when(active, |b| b.primary())
-                                            .when(!active, |b| b.ghost())
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.status_filter = sf;
-                                                this.load_list(window, cx);
+                                        div()
+                                            .id(("so-sf", i))
+                                            .px(px(SPACE_SM))
+                                            .py(px(SPACE_2XS))
+                                            .rounded(ThemeTokens::radius_md())
+                                            .cursor_pointer()
+                                            .text_size(px(FONT_SM))
+                                            .font_weight(if active {
+                                                gpui_kit::FontWeight::MEDIUM
+                                            } else {
+                                                gpui_kit::FontWeight::NORMAL
+                                            })
+                                            .bg(if active {
+                                                active_bg
+                                            } else {
+                                                ThemeTokens::transparent()
+                                            })
+                                            .text_color(ThemeTokens::color(if active {
+                                                tokens.text
+                                            } else {
+                                                tokens.text_secondary
                                             }))
+                                            .hover(move |s| {
+                                                s.bg(if active { active_bg } else { hover_bg })
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.status_filter = sf;
+                                                    this.load_list(window, cx);
+                                                }),
+                                            )
+                                            .child(sf.label())
                                     }),
                                 ),
                             )
@@ -1009,28 +1079,28 @@ impl Render for SchemaObjectManagerView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
-                    .p(px(6.0))
+                    .p(px(SPACE_SM))
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(SPACE_2XS))
                             .children(filtered_objects.into_iter().enumerate().map(|(i, item)| {
                                 let is_sel = item.name == self.selected_name;
                                 let is_invalid = item.status.eq_ignore_ascii_case("INVALID");
                                 let name_click = item.name.clone();
                                 div()
                                     .id(("so-item", i))
-                                    .px(px(8.0))
-                                    .py(px(6.0))
-                                    .rounded(ThemeTokens::radius_sm())
+                                    .h(px(ROW_MENU))
+                                    .px(px(SPACE_MD))
+                                    .rounded(ThemeTokens::radius_md())
                                     .cursor_pointer()
                                     .bg(if is_sel {
-                                        ThemeTokens::color(tokens.primary_soft)
+                                        active_bg
                                     } else {
-                                        ThemeTokens::color(tokens.surface_subtle)
+                                        ThemeTokens::transparent()
                                     })
-                                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_hover)))
+                                    .hover(move |s| s.bg(if is_sel { active_bg } else { hover_bg }))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, window, cx| {
@@ -1040,20 +1110,22 @@ impl Render for SchemaObjectManagerView {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(4.0))
+                                    .gap(px(SPACE_XS))
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .truncate()
-                                            .text_size(px(FONT_SM))
-                                            .text_color(ThemeTokens::color(if is_sel {
-                                                tokens.primary
+                                            .text_size(px(FONT_MD))
+                                            .font_weight(if is_sel {
+                                                gpui_kit::FontWeight::MEDIUM
                                             } else {
-                                                tokens.text
-                                            }))
+                                                gpui_kit::FontWeight::NORMAL
+                                            })
+                                            .text_color(ThemeTokens::color(tokens.text))
                                             .child(item.name),
                                     )
                                     .when(is_invalid, |d| {
-                                        d.child(pill_badge("INVALID", tokens.danger, tokens.surface))
+                                        d.child(pill_badge("INVALID", tokens.danger, tokens.surface_inset))
                                     })
                             })),
                     )
@@ -1074,31 +1146,73 @@ impl Render for SchemaObjectManagerView {
             parsed_params.len()
         };
 
-        let sub_tab_bar = TabBar::new("so-sub-tabs")
-            .underline()
-            .selected_index(match self.sub_tab {
-                InspectorSubTab::Source => 0,
-                InspectorSubTab::Parameters => 1,
-                InspectorSubTab::Dependencies => 2,
-            })
-            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                this.sub_tab = match *ix {
-                    1 => InspectorSubTab::Parameters,
-                    2 => InspectorSubTab::Dependencies,
-                    _ => InspectorSubTab::Source,
-                };
-                cx.notify();
-            }))
-            .child(Tab::new().label("SQL 源码"))
-            .child(Tab::new().label(format!("参数列表 ({param_count})")))
-            .child(Tab::new().label(format!("依赖关系 ({})", self.dependencies.len())));
+        let sub_tabs = [
+            (InspectorSubTab::Source, "SQL 源码".to_string()),
+            (InspectorSubTab::Parameters, format!("参数列表 ({param_count})")),
+            (
+                InspectorSubTab::Dependencies,
+                format!("依赖关系 ({})", self.dependencies.len()),
+            ),
+        ];
+        let sub_tab_bar = div()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_XS))
+            .children(sub_tabs.into_iter().enumerate().map(|(ix, (tab, label))| {
+                let active = self.sub_tab == tab;
+                div()
+                    .id(("so-sub-tab", ix))
+                    .px(px(SPACE_MD))
+                    .py(px(SPACE_XS))
+                    .rounded(ThemeTokens::radius_md())
+                    .cursor_pointer()
+                    .text_size(px(FONT_SM))
+                    .font_weight(if active {
+                        gpui_kit::FontWeight::MEDIUM
+                    } else {
+                        gpui_kit::FontWeight::NORMAL
+                    })
+                    .bg(if active {
+                        active_bg
+                    } else {
+                        ThemeTokens::transparent()
+                    })
+                    .text_color(ThemeTokens::color(if active {
+                        tokens.text
+                    } else {
+                        tokens.text_secondary
+                    }))
+                    .hover(move |s| s.bg(if active { active_bg } else { hover_bg }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.sub_tab = tab;
+                            cx.notify();
+                        }),
+                    )
+                    .child(label)
+            }));
 
         let inspector_body = match self.sub_tab {
             InspectorSubTab::Source => div()
                 .flex_1()
                 .min_h_0()
-                .p(px(10.0))
-                .child(Editor::new(&self.source_editor).h_full().bordered(true))
+                .p(px(SPACE_LG))
+                .child(
+                    div()
+                        .size_full()
+                        .rounded(ThemeTokens::radius_md())
+                        .bg(ThemeTokens::color(tokens.surface_inset))
+                        .border_1()
+                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                        .overflow_hidden()
+                        .child(
+                            Editor::new(&self.source_editor)
+                                .h_full()
+                                .appearance(false)
+                                .bordered(false),
+                        ),
+                )
                 .into_any_element(),
             InspectorSubTab::Parameters => {
                 if using_introspected {
@@ -1109,33 +1223,33 @@ impl Render for SchemaObjectManagerView {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scrollbar()
-                        .p(px(12.0))
+                        .p(px(SPACE_LG))
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(6.0))
                                 .child(
                                     div()
+                                        .pb(px(SPACE_SM))
+                                        .border_b_1()
+                                        .border_color(ThemeTokens::color(tokens.border))
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .gap(px(SPACE_SM))
                                         .child(pill_badge(
                                             "服务端元数据自省",
                                             tokens.success,
-                                            tokens.surface_subtle,
+                                            tokens.surface_inset,
                                         )),
                                 )
                                 .children(sorted.into_iter().map(|p| {
                                     div()
-                                        .p(px(8.0))
-                                        .rounded(ThemeTokens::radius_sm())
-                                        .bg(ThemeTokens::color(tokens.surface_subtle))
-                                        .border_1()
+                                        .py(px(SPACE_MD))
+                                        .border_b_1()
                                         .border_color(ThemeTokens::color(tokens.border_subtle))
                                         .flex()
                                         .items_center()
-                                        .gap(px(8.0))
+                                        .gap(px(SPACE_MD))
                                         .flex_wrap()
                                         .child(pill_badge(
                                             p.mode.as_str(),
@@ -1149,23 +1263,18 @@ impl Render for SchemaObjectManagerView {
                                                 .text_color(ThemeTokens::color(tokens.text))
                                                 .child(p.name),
                                         )
-                                        .child(
-                                            div()
-                                                .text_size(px(FONT_XS))
-                                                .text_color(ThemeTokens::color(tokens.code_type))
-                                                .child(p.data_type),
-                                        )
+                                        .child(type_chip(p.data_type, &tokens))
                                         .when(!p.nullable, |d| {
                                             d.child(pill_badge(
                                                 "NOT NULL",
                                                 tokens.warning,
-                                                tokens.surface,
+                                                tokens.surface_inset,
                                             ))
                                         })
                                         .when_some(p.default_value, |d, dv| {
                                             d.child(
                                                 div()
-                                                    .text_size(px(FONT_XS))
+                                                    .text_size(px(FONT_SM))
                                                     .text_color(ThemeTokens::color(
                                                         tokens.text_secondary,
                                                     ))
@@ -1175,9 +1284,9 @@ impl Render for SchemaObjectManagerView {
                                         .when_some(p.remarks, |d, r| {
                                             d.child(
                                                 div()
-                                                    .text_size(px(FONT_XS))
+                                                    .text_size(px(FONT_SM))
                                                     .text_color(ThemeTokens::color(
-                                                        tokens.text_secondary,
+                                                        tokens.text_muted,
                                                     ))
                                                     .child(r),
                                             )
@@ -1194,33 +1303,33 @@ impl Render for SchemaObjectManagerView {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scrollbar()
-                        .p(px(12.0))
+                        .p(px(SPACE_LG))
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(6.0))
                                 .child(
                                     div()
+                                        .pb(px(SPACE_SM))
+                                        .border_b_1()
+                                        .border_color(ThemeTokens::color(tokens.border))
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .gap(px(SPACE_SM))
                                         .child(pill_badge(
                                             "DDL 源码解析回退",
                                             tokens.text_secondary,
-                                            tokens.surface_subtle,
+                                            tokens.surface_inset,
                                         )),
                                 )
                                 .children(parsed_params.into_iter().map(|p| {
                                     div()
-                                        .p(px(8.0))
-                                        .rounded(ThemeTokens::radius_sm())
-                                        .bg(ThemeTokens::color(tokens.surface_subtle))
-                                        .border_1()
+                                        .py(px(SPACE_MD))
+                                        .border_b_1()
                                         .border_color(ThemeTokens::color(tokens.border_subtle))
                                         .flex()
                                         .items_center()
-                                        .gap(px(8.0))
+                                        .gap(px(SPACE_MD))
                                         .child(pill_badge(
                                             format!("{:?}", p.mode).to_uppercase(),
                                             tokens.primary,
@@ -1233,12 +1342,7 @@ impl Render for SchemaObjectManagerView {
                                                 .text_color(ThemeTokens::color(tokens.text))
                                                 .child(p.name),
                                         )
-                                        .child(
-                                            div()
-                                                .text_size(px(FONT_XS))
-                                                .text_color(ThemeTokens::color(tokens.code_type))
-                                                .child(p.type_hint),
-                                        )
+                                        .child(type_chip(p.type_hint, &tokens))
                                 })),
                         )
                         .into_any_element()
@@ -1254,14 +1358,12 @@ impl Render for SchemaObjectManagerView {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scrollbar()
-                        .p(px(12.0))
-                        .child(div().flex().flex_col().gap(px(6.0)).children(
+                        .p(px(SPACE_LG))
+                        .child(div().flex().flex_col().children(
                             self.dependencies.iter().map(|dep| {
                                 div()
-                                    .p(px(8.0))
-                                    .rounded(ThemeTokens::radius_sm())
-                                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                                    .border_1()
+                                    .py(px(SPACE_MD))
+                                    .border_b_1()
                                     .border_color(ThemeTokens::color(tokens.border_subtle))
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text))
@@ -1281,6 +1383,7 @@ impl Render for SchemaObjectManagerView {
             Some(
                 div()
                     .w_full()
+                    .flex_shrink_0()
                     .max_h(px(160.0))
                     .border_t_1()
                     .border_color(ThemeTokens::color_alpha(tokens.danger, 0.45))
@@ -1289,16 +1392,18 @@ impl Render for SchemaObjectManagerView {
                     .flex_col()
                     .child(
                         div()
-                            .px(px(12.0))
-                            .py(px(6.0))
+                            .flex_shrink_0()
+                            .px(px(SPACE_LG))
+                            .py(px(SPACE_SM))
                             .border_b_1()
                             .border_color(ThemeTokens::color_alpha(tokens.danger, 0.25))
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_SM))
                             .child(
                                 Icon::new(IconName::CircleAlert)
-                                    .size(px(14.0))
+                                    .size(px(ICON_SM))
+                                    .flex_shrink_0()
                                     .text_color(ThemeTokens::color(tokens.danger)),
                             )
                             .child(
@@ -1318,26 +1423,27 @@ impl Render for SchemaObjectManagerView {
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scrollbar()
-                            .p(px(8.0))
-                            .child(div().flex().flex_col().gap(px(4.0)).children(
+                            .px(px(SPACE_LG))
+                            .py(px(SPACE_SM))
+                            .child(div().flex().flex_col().children(
                                 errs.into_iter().map(|e| {
                                     div()
-                                        .px(px(8.0))
-                                        .py(px(4.0))
-                                        .rounded(ThemeTokens::radius_sm())
-                                        .bg(ThemeTokens::color(tokens.surface))
+                                        .py(px(SPACE_XS))
+                                        .border_b_1()
+                                        .border_color(ThemeTokens::color(tokens.border_subtle))
                                         .flex()
                                         .items_center()
-                                        .gap(px(8.0))
-                                        .text_size(px(FONT_XS))
+                                        .gap(px(SPACE_MD))
+                                        .text_size(px(FONT_SM))
                                         .child(pill_badge(
                                             format!("第 {} 行, 列 {}", e.line, e.position),
                                             tokens.danger,
-                                            tokens.surface_subtle,
+                                            tokens.surface_inset,
                                         ))
                                         .child(
                                             div()
                                                 .flex_1()
+                                                .min_w_0()
                                                 .text_color(ThemeTokens::color(tokens.text))
                                                 .child(e.text),
                                         )
@@ -1355,27 +1461,28 @@ impl Render for SchemaObjectManagerView {
             .h_full()
             .flex()
             .flex_col()
-            // Action bar (when docked >= 1200px, lifecycle action buttons live in AppHeader)
+            // Action bar (when docked >= 1200px, lifecycle action buttons live in HeaderDock)
             .child(
                 div()
                     .flex_shrink_0()
                     .min_w_0()
                     .overflow_hidden()
-                    .px(px(12.0))
-                    .py(px(6.0))
+                    .px(px(SPACE_LG))
+                    .py(px(SPACE_SM))
+                    .bg(ThemeTokens::color(tokens.surface))
                     .border_b_1()
-                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .border_color(ThemeTokens::color(tokens.border))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_MD))
                     .child(
                         div()
                             .min_w_0()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(div().w(px(200.0)).child(Input::new(&self.name_input).xsmall()))
+                            .gap(px(SPACE_SM))
+                            .child(div().w(px(200.0)).flex_shrink_0().child(Input::new(&self.name_input).xsmall()))
                             .when(!is_docked, |d| {
                                 d.child(
                                     Button::new("so-load-template")
@@ -1396,7 +1503,7 @@ impl Render for SchemaObjectManagerView {
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(4.0))
+                                .gap(px(SPACE_XS))
                                 .when(can_invoke, |d| {
                                     d.child(
                                         Button::new("so-invoke-btn")
@@ -1456,6 +1563,9 @@ impl Render for SchemaObjectManagerView {
                                             })),
                                     )
                                 })
+                                .when((can_invoke || can_refresh || can_toggle) && (can_create || can_drop), |d| {
+                                    d.child(hairline_v(14.0, &tokens))
+                                })
                                 .when(can_create, |d| {
                                     d.child(
                                         Button::new("so-create-replace")
@@ -1495,14 +1605,16 @@ impl Render for SchemaObjectManagerView {
             )
             .child(
                 div()
-                    .px(px(12.0))
+                    .flex_shrink_0()
+                    .px(px(SPACE_LG))
+                    .py(px(SPACE_SM))
                     .border_b_1()
                     .border_color(ThemeTokens::color(tokens.border_subtle))
                     .child(sub_tab_bar),
             )
             .when_some(self.error.clone(), |d, err| {
                 d.child(
-                    div().p(px(8.0)).child(ErrorBanner::render(
+                    div().flex_shrink_0().p(px(SPACE_MD)).child(ErrorBanner::render(
                         "so-retry",
                         err,
                         Some(cx.listener(|this, _, window, cx| this.load_list(window, cx))),
@@ -1532,18 +1644,22 @@ impl Render for SchemaObjectManagerView {
                 div()
                     .flex_shrink_0()
                     .min_w_0()
-                    .px(px(12.0))
+                    .px(px(SPACE_LG))
+                    .py(px(SPACE_SM))
                     .border_b_1()
-                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .border_color(ThemeTokens::color(tokens.border))
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(SPACE_MD))
                     .child(kind_bar)
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(FONT_MD))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .max_w(px(200.0))
+                            .truncate()
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.text_muted))
                             .child(
                                 self.schema_name
                                     .clone()

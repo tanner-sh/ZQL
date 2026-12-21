@@ -19,8 +19,11 @@ use zql_core::{
 };
 use zql_engine::{DataChangeBatch, RowDeleteChange, RowUpdateChange};
 use zql_ui_shell::{
-    AppState, FONT_LG, FONT_SM, FONT_XS, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, ThemeTokens,
-    key_badge, null_pill, shortcuts::{CloseModal, TableRedo, TableUndo}, type_chip,
+    AppState, FONT_LG, FONT_SM, FONT_XS, ICON_MD, ICON_SM, ICON_XS, MODAL_FORM_WIDTH,
+    MODAL_WIDE_WIDTH, PanelEmpty, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
+    hairline_v, key_badge, null_pill, pill_badge,
+    shortcuts::{CloseModal, TableRedo, TableUndo},
+    type_chip,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -1335,14 +1338,14 @@ impl TableDelegate for EditableTableDelegate {
                 })
                 .child(
                     div()
-                        .w(px(14.0))
-                        .h(px(14.0))
-                        .rounded(px(3.0))
+                        .w(px(ICON_SM))
+                        .h(px(ICON_SM))
+                        .rounded(ThemeTokens::radius_xs())
                         .border_1()
                         .border_color(ThemeTokens::color(if all_sel {
                             tokens.primary
                         } else {
-                            tokens.border
+                            tokens.border_strong
                         }))
                         .bg(if all_sel {
                             ThemeTokens::color(tokens.primary)
@@ -1355,7 +1358,7 @@ impl TableDelegate for EditableTableDelegate {
                         .when(all_sel, |d| {
                             d.child(
                                 Icon::new(IconName::Check)
-                                    .size(px(10.0))
+                                    .size(px(ICON_XS))
                                     .text_color(ThemeTokens::color(tokens.primary_foreground())),
                             )
                         }),
@@ -1373,7 +1376,7 @@ impl TableDelegate for EditableTableDelegate {
             .w_full()
             .flex()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(SPACE_XS))
             .overflow_hidden();
         if col.primary_key {
             header = header.child(key_badge("PK", &tokens));
@@ -1384,10 +1387,11 @@ impl TableDelegate for EditableTableDelegate {
         header = header
             .child(
                 div()
+                    .min_w_0()
                     .truncate()
                     .text_size(px(FONT_SM))
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(ThemeTokens::color(tokens.text))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
                     .child(col.name.clone()),
             )
             .child(type_chip(col.type_name.clone(), &tokens));
@@ -1459,7 +1463,7 @@ impl TableDelegate for EditableTableDelegate {
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(4.0))
+                .gap(px(SPACE_XS))
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     let _ = parent.update(cx, |view, cx| view.toggle_select_row(row_ix, cx));
@@ -1484,14 +1488,14 @@ impl TableDelegate for EditableTableDelegate {
             }
             row_lead = row_lead.child(
                     div()
-                        .w(px(13.0))
-                        .h(px(13.0))
-                        .rounded(px(3.0))
+                        .w(px(ICON_SM))
+                        .h(px(ICON_SM))
+                        .rounded(ThemeTokens::radius_xs())
                         .border_1()
                         .border_color(ThemeTokens::color(if selected {
                             tokens.primary
                         } else {
-                            tokens.border
+                            tokens.border_strong
                         }))
                         .bg(if selected {
                             ThemeTokens::color(tokens.primary)
@@ -1504,7 +1508,7 @@ impl TableDelegate for EditableTableDelegate {
                         .when(selected, |d| {
                             d.child(
                                 Icon::new(IconName::Check)
-                                    .size(px(9.0))
+                                    .size(px(ICON_XS))
                                     .text_color(ThemeTokens::color(tokens.primary_foreground())),
                             )
                         }),
@@ -1522,7 +1526,7 @@ impl TableDelegate for EditableTableDelegate {
                 row_lead = row_lead.child(
                     div()
                         .text_size(px(FONT_XS))
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .text_color(ThemeTokens::color(tokens.text_muted))
                         .child(format!("{}", row_ix + 1)),
                 );
             }
@@ -1566,11 +1570,11 @@ impl TableDelegate for EditableTableDelegate {
             None
         };
 
-            let value_node = match &val {
+        let value_node = match &val {
             CellValue::Null => null_pill(dirty, &tokens).into_any_element(),
             CellValue::String(s) if s.is_empty() => div()
-                .px(px(4.0))
-                .py(px(0.5))
+                .px(px(SPACE_XS))
+                .py(px(1.0))
                 .rounded(ThemeTokens::radius_xs())
                 .bg(ThemeTokens::color_alpha(tokens.primary, 0.10))
                 .text_size(px(FONT_XS))
@@ -1621,11 +1625,11 @@ impl TableDelegate for EditableTableDelegate {
             .id(("et-cell", row_ix * 1024 + data_idx))
             .w_full()
             .h_full()
-            .px(px(4.0))
+            .px(px(SPACE_XS))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(4.0))
+            .gap(px(SPACE_XS))
             .overflow_hidden()
             .child(value_node);
 
@@ -1638,7 +1642,7 @@ impl TableDelegate for EditableTableDelegate {
                 .border_color(ThemeTokens::color(tokens.danger))
                 .child(
                     Icon::new(IconName::CircleAlert)
-                        .size(px(11.0))
+                        .size(px(ICON_XS))
                         .flex_shrink_0()
                         .text_color(ThemeTokens::color(tokens.danger)),
                 );
@@ -1667,7 +1671,7 @@ impl TableDelegate for EditableTableDelegate {
                     })
                     .child(
                         Icon::new(IconName::ExternalLink)
-                            .size(px(11.0))
+                            .size(px(ICON_XS))
                             .text_color(ThemeTokens::color(tokens.primary)),
                     ),
             );
@@ -1829,25 +1833,7 @@ impl TableDelegate for EditableTableDelegate {
         _window: &mut Window,
         _cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let tokens = &self.tokens;
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(6.0))
-            .child(
-                Icon::new(IconName::Table2)
-                    .size(px(26.0))
-                    .text_color(ThemeTokens::color(tokens.text_secondary)),
-            )
-            .child(
-                div()
-                    .text_size(px(FONT_SM))
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child("当前页暂无数据行"),
-            )
+        PanelEmpty::render(IconName::Table2, "当前页暂无数据行", None, &self.tokens)
     }
 }
 
@@ -2237,27 +2223,33 @@ impl EditableTableView {
         Some(
             div()
                 .w_full()
-                .px(px(12.0))
-                .py(px(6.0))
-                .bg(ThemeTokens::color(tokens.primary_soft))
+                .min_w_0()
+                .flex_shrink_0()
+                .overflow_hidden()
+                .px(px(SPACE_LG))
+                .py(px(SPACE_SM))
+                .bg(ThemeTokens::color(tokens.surface_subtle))
                 .border_b_1()
-                .border_color(ThemeTokens::color_alpha(tokens.primary, 0.35))
+                .border_color(ThemeTokens::color(tokens.border))
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(SPACE_MD))
                 .child(
                     div()
+                        .min_w_0()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(SPACE_SM))
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_size(px(FONT_SM))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(ThemeTokens::color(tokens.primary))
+                                .text_color(ThemeTokens::color(tokens.text))
                                 .child(format!("已选中 {selected_count} 行")),
                         )
+                        .child(hairline_v(14.0, tokens))
                         .child(
                             Button::new("batch-col-picker")
                                 .ghost()
@@ -2286,7 +2278,7 @@ impl EditableTableView {
                                     menu
                                 }),
                         )
-                        .child(div().w(px(180.0)).child(Input::new(&self.batch_value_input).xsmall()))
+                        .child(div().w(px(180.0)).flex_shrink_0().child(Input::new(&self.batch_value_input).xsmall()))
                         .child(
                             Button::new("batch-apply-val")
                                 .primary()
@@ -2336,9 +2328,10 @@ impl EditableTableView {
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(SPACE_XS))
                         .child(
                             Button::new("batch-duplicate")
                                 .ghost()
@@ -2365,6 +2358,7 @@ impl EditableTableView {
                                     });
                                 })),
                         )
+                        .child(hairline_v(14.0, tokens))
                         .child(
                             Button::new("batch-clear-sel")
                                 .ghost()
@@ -2415,7 +2409,7 @@ impl EditableTableView {
                         cx.notify();
                     }
                 }))
-                .bg(ThemeTokens::color_alpha(0x000000, 0.45))
+                .bg(tokens.overlay_scrim())
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2435,31 +2429,35 @@ impl EditableTableView {
                         .bg(ThemeTokens::color(tokens.surface_raised))
                         .border_1()
                         .border_color(ThemeTokens::color(tokens.border))
-                        .shadow_lg()
+                        .shadow(tokens.popover_shadow())
                         .flex()
                         .flex_col()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
-                                .px(px(16.0))
-                                .py(px(12.0))
+                                .flex_shrink_0()
+                                .px(px(SPACE_XL))
+                                .py(px(SPACE_LG))
                                 .border_b_1()
-                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .border_color(ThemeTokens::color(tokens.border))
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .flex()
                                         .items_center()
-                                        .gap(px(8.0))
+                                        .gap(px(SPACE_MD))
                                         .child(
                                             Icon::new(IconName::Braces)
-                                                .size(px(16.0))
-                                                .text_color(ThemeTokens::color(tokens.primary)),
+                                                .size(px(ICON_MD))
+                                                .flex_shrink_0()
+                                                .text_color(ThemeTokens::color(tokens.text_secondary)),
                                         )
                                         .child(
                                             div()
+                                                .truncate()
                                                 .text_size(px(FONT_LG))
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .text_color(ThemeTokens::color(tokens.text))
@@ -2471,9 +2469,10 @@ impl EditableTableView {
                                 )
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .gap(px(SPACE_SM))
                                         .child(
                                             Button::new("cell-modal-fmt-json")
                                                 .ghost()
@@ -2516,10 +2515,11 @@ impl EditableTableView {
                         .when(oracle_hint, |d| {
                             d.child(
                                 div()
-                                    .px(px(16.0))
-                                    .py(px(6.0))
-                                    .bg(ThemeTokens::color_alpha(tokens.warning, 0.12))
-                                    .text_size(px(FONT_XS))
+                                    .flex_shrink_0()
+                                    .px(px(SPACE_XL))
+                                    .py(px(SPACE_SM))
+                                    .bg(ThemeTokens::color_alpha(tokens.warning, 0.10))
+                                    .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.warning))
                                     .child("提示：Oracle / 达梦方言中空字符串 \"\" 与 NULL 等价。"),
                             )
@@ -2527,10 +2527,11 @@ impl EditableTableView {
                         .when_some(json_error, |d, err| {
                             d.child(
                                 div()
-                                    .px(px(16.0))
-                                    .py(px(6.0))
-                                    .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
-                                    .text_size(px(FONT_XS))
+                                    .flex_shrink_0()
+                                    .px(px(SPACE_XL))
+                                    .py(px(SPACE_SM))
+                                    .bg(ThemeTokens::color_alpha(tokens.danger, 0.10))
+                                    .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.danger))
                                     .child(err),
                             )
@@ -2538,20 +2539,32 @@ impl EditableTableView {
                         .child(
                             div()
                                 .flex_1()
-                                .p(px(12.0))
+                                .min_h_0()
+                                .p(px(SPACE_LG))
                                 .child(
-                                    Editor::new(&editor)
-                                        .h_full()
-                                        .bordered(true)
-                                        .readonly(!editable),
+                                    div()
+                                        .size_full()
+                                        .rounded(ThemeTokens::radius_md())
+                                        .bg(ThemeTokens::color(tokens.surface_inset))
+                                        .border_1()
+                                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                                        .overflow_hidden()
+                                        .child(
+                                            Editor::new(&editor)
+                                                .h_full()
+                                                .appearance(false)
+                                                .bordered(false)
+                                                .readonly(!editable),
+                                        ),
                                 ),
                         )
                         .child(
                             div()
-                                .px(px(16.0))
-                                .py(px(10.0))
+                                .flex_shrink_0()
+                                .px(px(SPACE_XL))
+                                .py(px(SPACE_LG))
                                 .border_t_1()
-                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .border_color(ThemeTokens::color(tokens.border))
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -2559,7 +2572,7 @@ impl EditableTableView {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .gap(px(SPACE_SM))
                                         .child(
                                             Button::new("cell-modal-set-null")
                                                 .ghost()
@@ -2595,19 +2608,18 @@ impl EditableTableView {
                                                 })),
                                         )
                                         .when(json_mode, |d| {
-                                            d.child(
-                                                div()
-                                                    .text_size(px(FONT_XS))
-                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                                    .child("JSON 模式"),
-                                            )
+                                            d.child(pill_badge(
+                                                "JSON 模式",
+                                                tokens.text_secondary,
+                                                tokens.surface_inset,
+                                            ))
                                         }),
                                 )
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(8.0))
+                                        .gap(px(SPACE_MD))
                                         .child(
                                             Button::new("cell-modal-cancel")
                                                 .ghost()
@@ -2663,31 +2675,43 @@ impl Render for EditableTableView {
         let validation_banner = first_validation_err.map(|(count, row_num, msg)| {
             div()
                 .w_full()
+                .min_w_0()
                 .flex_shrink_0()
-                .px(px(12.0))
-                .py(px(6.0))
-                .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
+                .overflow_hidden()
+                .px(px(SPACE_LG))
+                .py(px(SPACE_SM))
+                .bg(ThemeTokens::color_alpha(tokens.danger, 0.10))
                 .border_b_1()
                 .border_color(ThemeTokens::color_alpha(tokens.danger, 0.35))
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(SPACE_MD))
                 .child(
                     div()
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
-                        .text_size(px(FONT_XS))
+                        .gap(px(SPACE_SM))
+                        .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.danger))
                         .child(
                             Icon::new(IconName::CircleAlert)
-                                .size(px(13.0))
+                                .size(px(ICON_SM))
+                                .flex_shrink_0()
                                 .text_color(ThemeTokens::color(tokens.danger)),
                         )
-                        .child(format!(
-                            "校验未通过（共 {count} 处，已阻断提交）· 第 {row_num} 行：{msg}"
-                        )),
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .child(format!(
+                                    "校验未通过（共 {count} 处，已阻断提交）· 第 {row_num} 行：{msg}"
+                                )),
+                        ),
                 )
                 .child(
                     Button::new("et-clear-val-errs")
@@ -2705,6 +2729,9 @@ impl Render for EditableTableView {
             .key_context("EditableTable")
             .relative()
             .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .on_action(cx.listener(|this, _: &TableUndo, _, cx| {
@@ -2716,9 +2743,11 @@ impl Render for EditableTableView {
             .when_some(validation_banner, |d, banner| d.child(banner))
             .when_some(batch_bar, |d, bar| d.child(bar))
             .child(
-                div().flex_1().min_h_0().child(
+                div().flex_1().min_w_0().min_h_0().overflow_hidden().child(
                     DataTable::new(&self.table_state)
-                        .stripe(true)
+                        .xsmall()
+                        .header_row_height(px(28.0))
+                        .stripe(false)
                         .bordered(true)
                         .scrollbar_visible(true, true),
                 ),
@@ -2762,16 +2791,16 @@ pub fn render_conflict_resolution_modal(
 
         div()
             .w_full()
-            .px(px(10.0))
-            .py(px(6.0))
+            .px(px(SPACE_LG))
+            .py(px(SPACE_SM))
             .border_b_1()
             .border_color(ThemeTokens::color(tokens.border_subtle))
             .when(differs, |d| {
-                d.bg(ThemeTokens::color_alpha(tokens.warning, 0.10))
+                d.bg(ThemeTokens::color_alpha(tokens.warning, 0.12))
             })
             .flex()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(SPACE_MD))
             .text_size(px(FONT_SM))
             .child(
                 div()
@@ -2836,7 +2865,7 @@ pub fn render_conflict_resolution_modal(
                 cancel_key(window, cx);
             }
         })
-        .bg(ThemeTokens::color_alpha(0x000000, 0.48))
+        .bg(tokens.overlay_scrim())
         .flex()
         .items_center()
         .justify_center()
@@ -2849,26 +2878,45 @@ pub fn render_conflict_resolution_modal(
                 .w(px(MODAL_WIDE_WIDTH))
                 .max_h(px(620.0))
                 .rounded(ThemeTokens::radius_lg())
+                .overflow_hidden()
                 .bg(ThemeTokens::color(tokens.surface_raised))
                 .border_1()
                 .border_color(ThemeTokens::color(tokens.border))
-                .shadow_lg()
+                .shadow(tokens.popover_shadow())
                 .flex()
                 .flex_col()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                // Top 3px optimistic-concurrency warning rail
                 .child(
                     div()
-                        .px(px(18.0))
-                        .py(px(14.0))
+                        .w_full()
+                        .h(px(3.0))
+                        .flex_shrink_0()
+                        .bg(ThemeTokens::color(if deleted_remotely {
+                            tokens.danger
+                        } else {
+                            tokens.warning
+                        })),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(SPACE_XL))
+                        .py(px(SPACE_LG))
                         .border_b_1()
-                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                        .border_color(ThemeTokens::color(tokens.border))
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(SPACE_MD))
                         .child(
                             Icon::new(IconName::TriangleAlert)
-                                .size(px(18.0))
-                                .text_color(ThemeTokens::color(tokens.warning)),
+                                .size(px(ICON_MD))
+                                .flex_shrink_0()
+                                .text_color(ThemeTokens::color(if deleted_remotely {
+                                    tokens.danger
+                                } else {
+                                    tokens.warning
+                                })),
                         )
                         .child(
                             div()
@@ -2880,26 +2928,28 @@ pub fn render_conflict_resolution_modal(
                 )
                 .child(
                     div()
-                        .px(px(18.0))
-                        .py(px(10.0))
+                        .flex_shrink_0()
+                        .px(px(SPACE_XL))
+                        .py(px(SPACE_MD))
                         .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(conflict.message.clone()),
                 )
                 .child(
                     div()
-                        .mx(px(18.0))
-                        .px(px(10.0))
-                        .py(px(6.0))
+                        .flex_shrink_0()
+                        .mx(px(SPACE_XL))
+                        .h(px(28.0))
+                        .px(px(SPACE_LG))
                         .rounded_t(ThemeTokens::radius_md())
                         .bg(ThemeTokens::color(tokens.surface_subtle))
                         .border_1()
                         .border_color(ThemeTokens::color(tokens.border_subtle))
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
-                        .text_size(px(FONT_XS))
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .gap(px(SPACE_MD))
+                        .text_size(px(FONT_SM))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(div().w(px(140.0)).flex_shrink_0().child("列名"))
                         .child(div().flex_1().min_w_0().overflow_hidden().child("原始值 (Original)"))
@@ -2909,7 +2959,8 @@ pub fn render_conflict_resolution_modal(
                 .child(
                     div()
                         .id("conflict-diff-scroll")
-                        .mx(px(18.0))
+                        .mx(px(SPACE_XL))
+                        .mb(px(SPACE_LG))
                         .flex_1()
                         .min_h_0()
                         .max_h(px(340.0))
@@ -2922,14 +2973,15 @@ pub fn render_conflict_resolution_modal(
                 )
                 .child(
                     div()
-                        .px(px(18.0))
-                        .py(px(12.0))
+                        .flex_shrink_0()
+                        .px(px(SPACE_XL))
+                        .py(px(SPACE_LG))
                         .border_t_1()
-                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                        .border_color(ThemeTokens::color(tokens.border))
                         .flex()
                         .items_center()
                         .justify_end()
-                        .gap(px(8.0))
+                        .gap(px(SPACE_MD))
                         .child(
                             Button::new("conflict-cancel")
                                 .ghost()

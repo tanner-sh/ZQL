@@ -31,8 +31,9 @@ use zql_engine::{
 };
 use zql_ui_shell::{
     AppState, DocumentTab, DocumentTabId, ErrorBanner, FONT_LG, FONT_SM, FONT_XS,
-    HeaderDockAction, HeaderDockState, MODAL_FORM_WIDTH, PanelLoading, ThemeTokens,
-    WIDE_DOCK_BREAKPOINT, WorkbenchEvent, pill_badge,
+    HeaderDockAction, HeaderDockState, ICON_MD, MODAL_FORM_WIDTH, PanelLoading, SPACE_2XS,
+    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT,
+    WorkbenchEvent, hairline_v, inline_feedback_banner, pill_badge,
     shortcuts::{CloseModal, SaveActiveTab, TableRedo, TableUndo},
     workspace_footer_bar,
 };
@@ -1537,7 +1538,7 @@ impl TableWorkspaceView {
                         cx.notify();
                     }
                 }))
-                .bg(ThemeTokens::color_alpha(0x000000, 0.45))
+                .bg(tokens.overlay_scrim())
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1559,16 +1560,17 @@ impl TableWorkspaceView {
                         .bg(ThemeTokens::color(tokens.surface_raised))
                         .border_1()
                         .border_color(ThemeTokens::color(tokens.border))
-                        .shadow_lg()
+                        .shadow(tokens.popover_shadow())
                         .flex()
                         .flex_col()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
-                                .px(px(16.0))
-                                .py(px(12.0))
+                                .flex_shrink_0()
+                                .px(px(SPACE_XL))
+                                .py(px(SPACE_LG))
                                 .border_b_1()
-                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .border_color(ThemeTokens::color(tokens.border))
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -1576,11 +1578,12 @@ impl TableWorkspaceView {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(8.0))
+                                        .gap(px(SPACE_MD))
                                         .child(
                                             Icon::new(IconName::Save)
-                                                .size(px(16.0))
-                                                .text_color(ThemeTokens::color(tokens.primary)),
+                                                .size(px(ICON_MD))
+                                                .flex_shrink_0()
+                                                .text_color(ThemeTokens::color(tokens.text_secondary)),
                                         )
                                         .child(
                                             div()
@@ -1604,8 +1607,9 @@ impl TableWorkspaceView {
                         )
                         .child(
                             div()
-                                .px(px(16.0))
-                                .py(px(8.0))
+                                .flex_shrink_0()
+                                .px(px(SPACE_XL))
+                                .py(px(SPACE_MD))
                                 .text_size(px(FONT_SM))
                                 .text_color(ThemeTokens::color(tokens.text_secondary))
                                 .child(counts),
@@ -1613,31 +1617,44 @@ impl TableWorkspaceView {
                         .when_some(err, |d, msg| {
                             d.child(
                                 div()
-                                    .mx(px(16.0))
-                                    .p(px(8.0))
-                                    .rounded(ThemeTokens::radius_sm())
-                                    .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.danger))
-                                    .child(msg),
+                                    .flex_shrink_0()
+                                    .mx(px(SPACE_XL))
+                                    .child(inline_feedback_banner(false, msg, tokens)),
                             )
                         })
                         .child(
                             div()
                                 .flex_1()
-                                .p(px(12.0))
-                                .child(Editor::new(&editor).h_full().bordered(true).readonly(true)),
+                                .min_h_0()
+                                .p(px(SPACE_LG))
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .rounded(ThemeTokens::radius_md())
+                                        .bg(ThemeTokens::color(tokens.surface_inset))
+                                        .border_1()
+                                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                                        .overflow_hidden()
+                                        .child(
+                                            Editor::new(&editor)
+                                                .h_full()
+                                                .appearance(false)
+                                                .bordered(false)
+                                                .readonly(true),
+                                        ),
+                                ),
                         )
                         .child(
                             div()
-                                .px(px(16.0))
-                                .py(px(12.0))
+                                .flex_shrink_0()
+                                .px(px(SPACE_XL))
+                                .py(px(SPACE_LG))
                                 .border_t_1()
-                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .border_color(ThemeTokens::color(tokens.border))
                                 .flex()
                                 .items_center()
                                 .justify_end()
-                                .gap(px(8.0))
+                                .gap(px(SPACE_MD))
                                 .child(
                                     Button::new("commit-cancel-btn")
                                         .ghost()
@@ -1679,6 +1696,8 @@ impl TableWorkspaceView {
         let err = modal.error.clone();
         let max_rows_inp = modal.max_rows_input.clone();
         let path_inp = modal.output_path_input.clone();
+        let hover_bg = ThemeTokens::color(tokens.surface_hover);
+        let active_bg = ThemeTokens::color(tokens.surface_active);
 
         Some(
             div()
@@ -1701,7 +1720,7 @@ impl TableWorkspaceView {
                         cx.notify();
                     }
                 }))
-                .bg(ThemeTokens::color_alpha(0x000000, 0.45))
+                .bg(tokens.overlay_scrim())
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1722,11 +1741,11 @@ impl TableWorkspaceView {
                         .bg(ThemeTokens::color(tokens.surface_raised))
                         .border_1()
                         .border_color(ThemeTokens::color(tokens.border))
-                        .shadow_lg()
-                        .p(px(18.0))
+                        .shadow(tokens.popover_shadow())
+                        .p(px(SPACE_XL))
                         .flex()
                         .flex_col()
-                        .gap(px(14.0))
+                        .gap(px(SPACE_LG))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
@@ -1735,16 +1754,19 @@ impl TableWorkspaceView {
                                 .justify_between()
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .flex()
                                         .items_center()
-                                        .gap(px(8.0))
+                                        .gap(px(SPACE_MD))
                                         .child(
                                             Icon::new(IconName::Download)
-                                                .size(px(16.0))
-                                                .text_color(ThemeTokens::color(tokens.primary)),
+                                                .size(px(ICON_MD))
+                                                .flex_shrink_0()
+                                                .text_color(ThemeTokens::color(tokens.text_secondary)),
                                         )
                                         .child(
                                             div()
+                                                .truncate()
                                                 .text_size(px(FONT_LG))
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .text_color(ThemeTokens::color(tokens.text))
@@ -1766,34 +1788,58 @@ impl TableWorkspaceView {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(6.0))
+                                .gap(px(SPACE_SM))
                                 .child(
                                     div()
                                         .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child("选择导出格式（支持全部 6 种格式）："),
+                                        .child("选择导出格式（支持全部 6 种格式）"),
                                 )
                                 .child(
-                                    div().flex().flex_wrap().gap(px(6.0)).children(
+                                    div().flex().flex_wrap().gap(px(SPACE_XS)).children(
                                         ALL_EXPORT_FORMATS.iter().enumerate().map(|(i, &(fmt, lbl))| {
                                             let active = format == fmt;
-                                            Button::new(("exp-fmt", i))
-                                                .xsmall()
-                                                .label(lbl)
-                                                .when(active, |b| b.primary())
-                                                .when(!active, |b| b.ghost())
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    if let Some(ref mut m) = this.export_modal {
-                                                        m.format = fmt;
-                                                        let cur = m.output_path_input.read(cx).value().to_string();
-                                                        let pb = PathBuf::from(&cur);
-                                                        let updated = pb.with_extension(fmt.extension());
-                                                        m.output_path_input.update(cx, |inp, cx| {
-                                                            inp.set_value(updated.display().to_string(), window, cx);
-                                                        });
-                                                        cx.notify();
-                                                    }
+                                            div()
+                                                .id(("exp-fmt", i))
+                                                .px(px(SPACE_MD))
+                                                .py(px(SPACE_XS))
+                                                .rounded(ThemeTokens::radius_md())
+                                                .cursor_pointer()
+                                                .text_size(px(FONT_SM))
+                                                .font_weight(if active {
+                                                    gpui_kit::FontWeight::MEDIUM
+                                                } else {
+                                                    gpui_kit::FontWeight::NORMAL
+                                                })
+                                                .bg(if active {
+                                                    active_bg
+                                                } else {
+                                                    ThemeTokens::transparent()
+                                                })
+                                                .text_color(ThemeTokens::color(if active {
+                                                    tokens.text
+                                                } else {
+                                                    tokens.text_secondary
                                                 }))
+                                                .hover(move |s| {
+                                                    s.bg(if active { active_bg } else { hover_bg })
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        if let Some(ref mut m) = this.export_modal {
+                                                            m.format = fmt;
+                                                            let cur = m.output_path_input.read(cx).value().to_string();
+                                                            let pb = PathBuf::from(&cur);
+                                                            let updated = pb.with_extension(fmt.extension());
+                                                            m.output_path_input.update(cx, |inp, cx| {
+                                                                inp.set_value(updated.display().to_string(), window, cx);
+                                                            });
+                                                            cx.notify();
+                                                        }
+                                                    }),
+                                                )
+                                                .child(lbl)
                                         }),
                                     ),
                                 ),
@@ -1821,12 +1867,12 @@ impl TableWorkspaceView {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.0))
+                                .gap(px(SPACE_XS))
                                 .child(
                                     div()
                                         .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child("最大导出行数："),
+                                        .child("最大导出行数"),
                                 )
                                 .child(Input::new(&max_rows_inp).small()),
                         )
@@ -1834,43 +1880,27 @@ impl TableWorkspaceView {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.0))
+                                .gap(px(SPACE_XS))
                                 .child(
                                     div()
                                         .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child("保存文件路径："),
+                                        .child("保存文件路径"),
                                 )
                                 .child(Input::new(&path_inp).small()),
                         )
                         .when_some(status_msg, |d, msg| {
-                            d.child(
-                                div()
-                                    .p(px(8.0))
-                                    .rounded(ThemeTokens::radius_sm())
-                                    .bg(ThemeTokens::color_alpha(tokens.success, 0.12))
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.success))
-                                    .child(msg),
-                            )
+                            d.child(inline_feedback_banner(true, msg, tokens))
                         })
                         .when_some(err, |d, msg| {
-                            d.child(
-                                div()
-                                    .p(px(8.0))
-                                    .rounded(ThemeTokens::radius_sm())
-                                    .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.danger))
-                                    .child(msg),
-                            )
+                            d.child(inline_feedback_banner(false, msg, tokens))
                         })
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .justify_end()
-                                .gap(px(8.0))
+                                .gap(px(SPACE_MD))
                                 .child(
                                     Button::new("exp-cancel")
                                         .ghost()
@@ -1913,6 +1943,8 @@ impl TableWorkspaceView {
         let previews = modal.preview_statements.clone();
         let status_msg = modal.status_message.clone();
         let err = modal.error.clone();
+        let hover_bg = ThemeTokens::color(tokens.surface_hover);
+        let active_bg = ThemeTokens::color(tokens.surface_active);
 
         Some(
             div()
@@ -1935,7 +1967,7 @@ impl TableWorkspaceView {
                         cx.notify();
                     }
                 }))
-                .bg(ThemeTokens::color_alpha(0x000000, 0.45))
+                .bg(tokens.overlay_scrim())
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1957,11 +1989,11 @@ impl TableWorkspaceView {
                         .bg(ThemeTokens::color(tokens.surface_raised))
                         .border_1()
                         .border_color(ThemeTokens::color(tokens.border))
-                        .shadow_lg()
-                        .p(px(18.0))
+                        .shadow(tokens.popover_shadow())
+                        .p(px(SPACE_XL))
                         .flex()
                         .flex_col()
-                        .gap(px(12.0))
+                        .gap(px(SPACE_LG))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
@@ -1970,16 +2002,19 @@ impl TableWorkspaceView {
                                 .justify_between()
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .flex()
                                         .items_center()
-                                        .gap(px(8.0))
+                                        .gap(px(SPACE_MD))
                                         .child(
                                             Icon::new(IconName::Upload)
-                                                .size(px(16.0))
-                                                .text_color(ThemeTokens::color(tokens.primary)),
+                                                .size(px(ICON_MD))
+                                                .flex_shrink_0()
+                                                .text_color(ThemeTokens::color(tokens.text_secondary)),
                                         )
                                         .child(
                                             div()
+                                                .truncate()
                                                 .text_size(px(FONT_LG))
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .text_color(ThemeTokens::color(tokens.text))
@@ -2002,27 +2037,51 @@ impl TableWorkspaceView {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(8.0))
+                                .gap(px(SPACE_MD))
                                 .child(
-                                    div().flex().items_center().gap(px(4.0)).children(
+                                    div().flex().items_center().gap(px(SPACE_XS)).children(
                                         ALL_IMPORT_FORMATS.iter().enumerate().map(|(i, &(fmt, lbl))| {
                                             let active = format == fmt;
-                                            Button::new(("imp-fmt", i))
-                                                .xsmall()
-                                                .label(lbl)
-                                                .when(active, |b| b.primary())
-                                                .when(!active, |b| b.ghost())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(ref mut m) = this.import_modal {
-                                                        m.format = fmt;
-                                                        cx.notify();
-                                                    }
+                                            div()
+                                                .id(("imp-fmt", i))
+                                                .px(px(SPACE_MD))
+                                                .py(px(SPACE_XS))
+                                                .rounded(ThemeTokens::radius_md())
+                                                .cursor_pointer()
+                                                .text_size(px(FONT_SM))
+                                                .font_weight(if active {
+                                                    gpui_kit::FontWeight::MEDIUM
+                                                } else {
+                                                    gpui_kit::FontWeight::NORMAL
+                                                })
+                                                .bg(if active {
+                                                    active_bg
+                                                } else {
+                                                    ThemeTokens::transparent()
+                                                })
+                                                .text_color(ThemeTokens::color(if active {
+                                                    tokens.text
+                                                } else {
+                                                    tokens.text_secondary
                                                 }))
+                                                .hover(move |s| {
+                                                    s.bg(if active { active_bg } else { hover_bg })
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        if let Some(ref mut m) = this.import_modal {
+                                                            m.format = fmt;
+                                                            cx.notify();
+                                                        }
+                                                    }),
+                                                )
+                                                .child(lbl)
                                         }),
                                     ),
                                 )
                                 .child(
-                                    div().flex().items_center().gap(px(4.0)).children(
+                                    div().flex().items_center().gap(px(SPACE_XS)).children(
                                         [
                                             (ImportConflictMode::Insert, "INSERT"),
                                             (ImportConflictMode::Skip, "SKIP"),
@@ -2032,17 +2091,41 @@ impl TableWorkspaceView {
                                         .enumerate()
                                         .map(|(i, (cm, lbl))| {
                                             let active = conflict == cm;
-                                            Button::new(("imp-cm", i))
-                                                .xsmall()
-                                                .label(lbl)
-                                                .when(active, |b| b.primary())
-                                                .when(!active, |b| b.ghost())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(ref mut m) = this.import_modal {
-                                                        m.conflict_mode = cm;
-                                                        cx.notify();
-                                                    }
+                                            div()
+                                                .id(("imp-cm", i))
+                                                .px(px(SPACE_SM))
+                                                .py(px(SPACE_XS))
+                                                .rounded(ThemeTokens::radius_md())
+                                                .cursor_pointer()
+                                                .text_size(px(FONT_XS))
+                                                .font_weight(if active {
+                                                    gpui_kit::FontWeight::MEDIUM
+                                                } else {
+                                                    gpui_kit::FontWeight::NORMAL
+                                                })
+                                                .bg(if active {
+                                                    active_bg
+                                                } else {
+                                                    ThemeTokens::transparent()
+                                                })
+                                                .text_color(ThemeTokens::color(if active {
+                                                    tokens.text
+                                                } else {
+                                                    tokens.text_secondary
                                                 }))
+                                                .hover(move |s| {
+                                                    s.bg(if active { active_bg } else { hover_bg })
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        if let Some(ref mut m) = this.import_modal {
+                                                            m.conflict_mode = cm;
+                                                            cx.notify();
+                                                        }
+                                                    }),
+                                                )
+                                                .child(lbl)
                                         }),
                                     ),
                                 ),
@@ -2070,7 +2153,7 @@ impl TableWorkspaceView {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(SPACE_SM))
                                 .child(div().flex_1().min_w_0().child(Input::new(&file_inp).small()))
                                 .child(
                                     Button::new("imp-browse-file")
@@ -2120,7 +2203,17 @@ impl TableWorkspaceView {
                         .child(
                             div()
                                 .h(px(140.0))
-                                .child(Editor::new(&text_ed).h_full().bordered(true)),
+                                .rounded(ThemeTokens::radius_md())
+                                .bg(ThemeTokens::color(tokens.surface_inset))
+                                .border_1()
+                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .overflow_hidden()
+                                .child(
+                                    Editor::new(&text_ed)
+                                        .h_full()
+                                        .appearance(false)
+                                        .bordered(false),
+                                ),
                         )
                         .when(!previews.is_empty(), |d| {
                             d.child(
@@ -2128,17 +2221,17 @@ impl TableWorkspaceView {
                                     .id("imp-sql-preview")
                                     .min_h_0()
                                     .max_h(px(110.0))
-                                    .p(px(8.0))
-                                    .rounded(ThemeTokens::radius_sm())
-                                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                                    .p(px(SPACE_MD))
+                                    .rounded(ThemeTokens::radius_md())
+                                    .bg(ThemeTokens::color(tokens.surface_inset))
                                     .border_1()
                                     .border_color(ThemeTokens::color(tokens.border_subtle))
                                     .overflow_y_scrollbar()
                                     .child(
-                                        div().flex().flex_col().gap(px(4.0)).children(
+                                        div().flex().flex_col().gap(px(SPACE_XS)).children(
                                             previews.into_iter().map(|s| {
                                                 div()
-                                                    .text_size(px(FONT_XS))
+                                                    .text_size(px(FONT_SM))
                                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                                     .child(s)
                                             }),
@@ -2147,26 +2240,10 @@ impl TableWorkspaceView {
                             )
                         })
                         .when_some(status_msg, |d, msg| {
-                            d.child(
-                                div()
-                                    .p(px(8.0))
-                                    .rounded(ThemeTokens::radius_sm())
-                                    .bg(ThemeTokens::color_alpha(tokens.success, 0.12))
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.success))
-                                    .child(msg),
-                            )
+                            d.child(inline_feedback_banner(true, msg, tokens))
                         })
                         .when_some(err, |d, msg| {
-                            d.child(
-                                div()
-                                    .p(px(8.0))
-                                    .rounded(ThemeTokens::radius_sm())
-                                    .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.danger))
-                                    .child(msg),
-                            )
+                            d.child(inline_feedback_banner(false, msg, tokens))
                         })
                         .child(
                             div()
@@ -2188,7 +2265,7 @@ impl TableWorkspaceView {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(8.0))
+                                        .gap(px(SPACE_MD))
                                         .child(
                                             Button::new("imp-cancel")
                                                 .ghost()
@@ -2244,7 +2321,7 @@ impl Render for TableWorkspaceView {
         let is_docked = window.viewport_size().width >= px(WIDE_DOCK_BREAKPOINT);
         let total_changes = ins_cnt + upd_cnt + del_cnt;
 
-        // Top toolbar (hidden on wide screens >= 1200px because actions dock into AppHeader)
+        // Top toolbar (hidden on wide screens >= 1200px because actions dock into HeaderDock)
         let toolbar = (!is_docked).then(|| {
             div()
                 .w_full()
@@ -2252,21 +2329,21 @@ impl Render for TableWorkspaceView {
                 .h(px(34.0))
                 .flex_shrink_0()
                 .overflow_hidden()
-                .px(px(10.0))
-                .bg(ThemeTokens::color(tokens.surface_subtle))
+                .px(px(SPACE_LG))
+                .bg(ThemeTokens::color(tokens.surface))
                 .border_b_1()
                 .border_color(ThemeTokens::color(tokens.border))
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(SPACE_MD))
                 // Left: primary browse/edit actions matching ZQL order
                 .child(
                     div()
                         .min_w_0()
                         .flex()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap(px(SPACE_XS))
                         .child(
                             Button::new("tw-query-builder")
                                 .ghost()
@@ -2305,28 +2382,30 @@ impl Render for TableWorkspaceView {
                                 })),
                         )
                         .when(editable, |d| {
-                            d.child(
-                                Button::new("tw-add-row")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Plus)
-                                    .label("新增行")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.editable_table
-                                            .update(cx, |et, cx| et.insert_blank_row(cx));
-                                    })),
-                            )
-                            .child(
-                                Button::new("tw-import")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Upload)
-                                    .label("导入")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_import_modal(window, cx);
-                                    })),
-                            )
+                            d.child(hairline_v(14.0, &tokens))
+                                .child(
+                                    Button::new("tw-add-row")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Plus)
+                                        .label("新增行")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.editable_table
+                                                .update(cx, |et, cx| et.insert_blank_row(cx));
+                                        })),
+                                )
+                                .child(
+                                    Button::new("tw-import")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Upload)
+                                        .label("导入")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_import_modal(window, cx);
+                                        })),
+                                )
                         })
+                        .child(hairline_v(14.0, &tokens))
                         .child(
                             Button::new("tw-structure")
                                 .ghost()
@@ -2343,7 +2422,7 @@ impl Render for TableWorkspaceView {
                                     .clone()
                                     .unwrap_or_else(|| "不可编辑（缺少主键或只读）".into()),
                                 tokens.warning,
-                                tokens.surface_subtle,
+                                tokens.surface_inset,
                             ))
                         }),
                 )
@@ -2353,7 +2432,7 @@ impl Render for TableWorkspaceView {
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap(px(SPACE_XS))
                         .when(can_undo || can_redo, |d| {
                             d.child(
                                 Button::new("tw-undo")
@@ -2377,6 +2456,9 @@ impl Render for TableWorkspaceView {
                                         this.editable_table.update(cx, |et, cx| et.redo(cx));
                                     })),
                             )
+                        })
+                        .when((can_undo || can_redo) && has_changes, |d| {
+                            d.child(hairline_v(14.0, &tokens))
                         })
                         .when(has_changes, |d| {
                             d.child(
@@ -2417,7 +2499,7 @@ impl Render for TableWorkspaceView {
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(SPACE_SM))
                 .child(
                     Button::new("tw-first-page")
                         .ghost()
@@ -2469,7 +2551,7 @@ impl Render for TableWorkspaceView {
             div()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(SPACE_MD))
                 .when_some(self.row_count_error.clone(), |d, err| {
                     d.child(
                         div()
@@ -2489,6 +2571,7 @@ impl Render for TableWorkspaceView {
                             this.run_on_demand_count(window, cx);
                         })),
                 )
+                .child(hairline_v(12.0, &tokens))
                 .child(
                     Button::new("tw-page-size")
                         .ghost()
@@ -2523,7 +2606,7 @@ impl Render for TableWorkspaceView {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(SPACE_XS))
                     .flex_1()
                     .min_w_0();
                 for (ix, rule) in self.query.filters.iter().enumerate() {
@@ -2535,15 +2618,13 @@ impl Render for TableWorkspaceView {
                     let label = format!("{} {:?}{val_part}", rule.column, rule.operator);
                     pills = pills.child(
                         div()
-                            .px(px(6.0))
-                            .py(px(1.5))
-                            .rounded(ThemeTokens::radius_xs())
-                            .bg(ThemeTokens::color(tokens.primary_soft))
-                            .border_1()
-                            .border_color(ThemeTokens::color_alpha(tokens.primary, 0.35))
+                            .px(px(SPACE_SM))
+                            .py(px(SPACE_2XS))
+                            .rounded(ThemeTokens::radius_sm())
+                            .bg(ThemeTokens::color(tokens.surface_inset))
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(px(SPACE_XS))
                             .child(
                                 div()
                                     .text_size(px(FONT_XS))
@@ -2573,15 +2654,13 @@ impl Render for TableWorkspaceView {
                     };
                     pills = pills.child(
                         div()
-                            .px(px(6.0))
-                            .py(px(1.5))
-                            .rounded(ThemeTokens::radius_xs())
-                            .bg(ThemeTokens::color(tokens.surface))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border))
+                            .px(px(SPACE_SM))
+                            .py(px(SPACE_2XS))
+                            .rounded(ThemeTokens::radius_sm())
+                            .bg(ThemeTokens::color(tokens.surface_inset))
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(px(SPACE_XS))
                             .child(
                                 div()
                                     .text_size(px(FONT_XS))
@@ -2607,15 +2686,15 @@ impl Render for TableWorkspaceView {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                    .px(px(SPACE_LG))
+                    .py(px(SPACE_XS))
+                    .bg(ThemeTokens::color(tokens.surface))
                     .border_b_1()
                     .border_color(ThemeTokens::color(tokens.border_subtle))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_MD))
                     .child(pills)
                     .child(
                         Button::new("tw-clear-all-query")
@@ -2636,12 +2715,14 @@ impl Render for TableWorkspaceView {
         } else {
             div()
                 .flex_1()
+                .min_w_0()
                 .min_h_0()
+                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .when_some(self.load_error.clone(), |d, err| {
                     d.child(
-                        div().p(px(8.0)).child(ErrorBanner::render(
+                        div().flex_shrink_0().p(px(SPACE_MD)).child(ErrorBanner::render(
                             "tw-retry-load",
                             err,
                             Some(cx.listener(|this, _, window, cx| {
@@ -2653,7 +2734,7 @@ impl Render for TableWorkspaceView {
                         )),
                     )
                 })
-                .child(div().flex_1().min_h_0().child(self.editable_table.clone()))
+                .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().child(self.editable_table.clone()))
                 .into_any_element()
         };
 

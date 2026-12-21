@@ -16,7 +16,10 @@ use zql_core::{
     WorkspaceStatus,
 };
 use zql_engine::EngineHub;
-use zql_ui_shell::{AppState, FONT_MD, FONT_SM, FONT_XS, ThemeTokens, pill_badge};
+use zql_ui_shell::{
+    AppState, FONT_MD, FONT_SM, ICON_SM, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
+    ThemeTokens, hairline_v, inline_feedback_banner, pill_badge,
+};
 use std::sync::Arc;
 
 /// SQLite and SQL Server do not support writable inline column comments in ZQL.
@@ -734,22 +737,23 @@ impl Render for TableDefinitionEditor {
 
                 let mut row = div()
                     .w_full()
-                    .px(px(8.0))
-                    .py(px(6.0))
+                    .px(px(SPACE_MD))
+                    .py(px(SPACE_SM))
                     .border_b_1()
                     .border_color(ThemeTokens::color(tokens.border_subtle))
                     .when(is_new, |d| {
-                        d.bg(ThemeTokens::color_alpha(tokens.success, 0.06))
+                        d.bg(ThemeTokens::color(tokens.row_insert_bg))
                     })
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(SPACE_SM))
                     .child(
                         div()
                             .w(px(50.0))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap(px(2.0))
+                            .gap(px(SPACE_2XS))
                             .child(
                                 Button::new(("td-up", col_id))
                                     .ghost()
@@ -771,8 +775,8 @@ impl Render for TableDefinitionEditor {
                                     })),
                             ),
                     )
-                    .child(div().w(px(140.0)).child(Input::new(&inp.name).xsmall()))
-                    .child(div().w(px(130.0)).child(Input::new(&inp.type_name).xsmall()))
+                    .child(div().w(px(140.0)).flex_shrink_0().child(Input::new(&inp.name).xsmall()))
+                    .child(div().w(px(130.0)).flex_shrink_0().child(Input::new(&inp.type_name).xsmall()))
                     .child(
                         Button::new(("td-pk", col_id))
                             .xsmall()
@@ -812,7 +816,7 @@ impl Render for TableDefinitionEditor {
                         Button::new(("td-ai", col_id))
                             .xsmall()
                             .label("自增")
-                            .when(is_ai, |b| b.primary())
+                            .when(is_ai, |b| b.secondary())
                             .when(!is_ai, |b| b.ghost())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.sync_from_inputs(cx);
@@ -823,12 +827,12 @@ impl Render for TableDefinitionEditor {
                                 cx.notify();
                             })),
                     )
-                    .child(div().w(px(110.0)).child(Input::new(&inp.default_value).xsmall()));
+                    .child(div().w(px(110.0)).flex_shrink_0().child(Input::new(&inp.default_value).xsmall()));
 
                 if show_comments {
                     row = row.child(div().flex_1().min_w(px(140.0)).child(Input::new(&inp.comment).xsmall()));
                 } else {
-                    row = row.child(div().flex_1());
+                    row = row.child(div().flex_1().min_w_0());
                 }
 
                 row.child(
@@ -852,19 +856,19 @@ impl Render for TableDefinitionEditor {
                 let is_unique = idx.unique;
                 div()
                     .w_full()
-                    .px(px(8.0))
-                    .py(px(6.0))
+                    .px(px(SPACE_MD))
+                    .py(px(SPACE_SM))
                     .border_b_1()
                     .border_color(ThemeTokens::color(tokens.border_subtle))
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(div().w(px(180.0)).child(Input::new(&inp.name).xsmall()))
+                    .gap(px(SPACE_MD))
+                    .child(div().w(px(180.0)).flex_shrink_0().child(Input::new(&inp.name).xsmall()))
                     .child(
                         Button::new(("td-idx-uniq", idx_id))
                             .xsmall()
                             .label(if is_unique { "UNIQUE" } else { "普通索引" })
-                            .when(is_unique, |b| b.primary())
+                            .when(is_unique, |b| b.secondary())
                             .when(!is_unique, |b| b.ghost())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.sync_from_inputs(cx);
@@ -875,7 +879,7 @@ impl Render for TableDefinitionEditor {
                                 cx.notify();
                             })),
                     )
-                    .child(div().flex_1().child(Input::new(&inp.columns_csv).xsmall()))
+                    .child(div().flex_1().min_w_0().child(Input::new(&inp.columns_csv).xsmall()))
                     .child(
                         Button::new(("td-drop-idx", idx_id))
                             .ghost()
@@ -889,24 +893,33 @@ impl Render for TableDefinitionEditor {
 
         div()
             .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             // Designer toolbar
             .child(
                 div()
-                    .px(px(12.0))
-                    .py(px(8.0))
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .px(px(SPACE_LG))
+                    .py(px(SPACE_MD))
+                    .bg(ThemeTokens::color(tokens.surface))
                     .border_b_1()
-                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .border_color(ThemeTokens::color(tokens.border))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_MD))
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_SM))
                             .child(
                                 Button::new("td-add-col")
                                     .ghost()
@@ -928,18 +941,19 @@ impl Render for TableDefinitionEditor {
                                     })),
                             )
                             .when(!show_comments, |d| {
-                                d.child(pill_badge(
+                                d.child(hairline_v(14.0, &tokens)).child(pill_badge(
                                     format!("{} 不支持内联列注释", self.draft.db_type.label()),
                                     tokens.text_secondary,
-                                    tokens.surface_subtle,
+                                    tokens.surface_inset,
                                 ))
                             }),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_SM))
                             .child(
                                 Button::new("td-reset")
                                     .ghost()
@@ -953,6 +967,7 @@ impl Render for TableDefinitionEditor {
                                         cx.notify();
                                     })),
                             )
+                            .child(hairline_v(14.0, &tokens))
                             .child(
                                 Button::new("td-preview")
                                     .secondary()
@@ -981,30 +996,38 @@ impl Render for TableDefinitionEditor {
             .when_some(self.stale_warning.clone(), |d, msg| {
                 d.child(
                     div()
-                        .mx(px(12.0))
-                        .mt(px(8.0))
-                        .px(px(12.0))
-                        .py(px(8.0))
+                        .flex_shrink_0()
+                        .mx(px(SPACE_LG))
+                        .mt(px(SPACE_MD))
+                        .px(px(SPACE_LG))
+                        .py(px(SPACE_MD))
                         .rounded(ThemeTokens::radius_md())
-                        .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
+                        .bg(ThemeTokens::color_alpha(tokens.warning, 0.12))
                         .border_1()
                         .border_color(ThemeTokens::color_alpha(tokens.warning, 0.45))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.0))
+                        .gap(px(SPACE_MD))
                         .child(
                             div()
+                                .min_w_0()
+                                .flex_1()
+                                .overflow_hidden()
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(px(SPACE_MD))
                                 .child(
                                     Icon::new(IconName::TriangleAlert)
-                                        .size(px(15.0))
+                                        .size(px(ICON_SM))
+                                        .flex_shrink_0()
                                         .text_color(ThemeTokens::color(tokens.warning)),
                                 )
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
                                         .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.warning))
                                         .child(format!("[STALE_TABLE_DESIGN] {msg}")),
@@ -1025,14 +1048,10 @@ impl Render for TableDefinitionEditor {
             .when_some(self.error_message.clone(), |d, err| {
                 d.child(
                     div()
-                        .mx(px(12.0))
-                        .mt(px(8.0))
-                        .p(px(8.0))
-                        .rounded(ThemeTokens::radius_md())
-                        .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
-                        .text_size(px(FONT_SM))
-                        .text_color(ThemeTokens::color(tokens.danger))
-                        .child(err),
+                        .flex_shrink_0()
+                        .mx(px(SPACE_LG))
+                        .mt(px(SPACE_MD))
+                        .child(inline_feedback_banner(false, err, &tokens)),
                 )
             })
             // Scrollable designer body
@@ -1042,45 +1061,46 @@ impl Render for TableDefinitionEditor {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
-                    .p(px(12.0))
+                    .p(px(SPACE_LG))
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(14.0))
+                            .gap(px(SPACE_XL))
                             // Columns section
                             .child(
                                 div()
-                                    .rounded(ThemeTokens::radius_md())
+                                    .rounded(ThemeTokens::radius_lg())
                                     .border_1()
                                     .border_color(ThemeTokens::color(tokens.border_subtle))
+                                    .overflow_hidden()
                                     .flex()
                                     .flex_col()
                                     .child(
                                         div()
-                                            .px(px(8.0))
-                                            .py(px(6.0))
+                                            .h(px(28.0))
+                                            .px(px(SPACE_MD))
                                             .bg(ThemeTokens::color(tokens.surface_subtle))
                                             .border_b_1()
-                                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                                            .border_color(ThemeTokens::color(tokens.border))
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.0))
-                                            .text_size(px(FONT_XS))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .gap(px(SPACE_SM))
+                                            .text_size(px(FONT_SM))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child(div().w(px(50.0)).child("顺序"))
-                                            .child(div().w(px(140.0)).child("列名"))
-                                            .child(div().w(px(130.0)).child("数据类型"))
-                                            .child(div().w(px(48.0)).child("主键"))
-                                            .child(div().w(px(46.0)).child("可空"))
-                                            .child(div().w(px(46.0)).child("自增"))
-                                            .child(div().w(px(110.0)).child("默认值"))
+                                            .child(div().w(px(50.0)).flex_shrink_0().child("顺序"))
+                                            .child(div().w(px(140.0)).flex_shrink_0().child("列名"))
+                                            .child(div().w(px(130.0)).flex_shrink_0().child("数据类型"))
+                                            .child(div().w(px(48.0)).flex_shrink_0().child("主键"))
+                                            .child(div().w(px(46.0)).flex_shrink_0().child("可空"))
+                                            .child(div().w(px(46.0)).flex_shrink_0().child("自增"))
+                                            .child(div().w(px(110.0)).flex_shrink_0().child("默认值"))
                                             .when(show_comments, |d| {
-                                                d.child(div().flex_1().child("列注释（清空即移除注释）"))
+                                                d.child(div().flex_1().min_w_0().child("列注释（清空即移除注释）"))
                                             })
-                                            .when(!show_comments, |d| d.child(div().flex_1()))
-                                            .child(div().w(px(28.0)).child("")),
+                                            .when(!show_comments, |d| d.child(div().flex_1().min_w_0()))
+                                            .child(div().w(px(28.0)).flex_shrink_0().child("")),
                                     )
                                     .children(col_rows),
                             )
@@ -1089,7 +1109,7 @@ impl Render for TableDefinitionEditor {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(6.0))
+                                    .gap(px(SPACE_SM))
                                     .child(
                                         div()
                                             .text_size(px(FONT_MD))
@@ -1099,9 +1119,10 @@ impl Render for TableDefinitionEditor {
                                     )
                                     .child(
                                         div()
-                                            .rounded(ThemeTokens::radius_md())
+                                            .rounded(ThemeTokens::radius_lg())
                                             .border_1()
                                             .border_color(ThemeTokens::color(tokens.border_subtle))
+                                            .overflow_hidden()
                                             .flex()
                                             .flex_col()
                                             .children(idx_rows),
@@ -1113,12 +1134,12 @@ impl Render for TableDefinitionEditor {
                                     div()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(6.0))
+                                        .gap(px(SPACE_SM))
                                         .child(
                                             div()
-                                                .text_size(px(FONT_MD))
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .text_color(ThemeTokens::color(tokens.text))
+                                                .text_size(px(FONT_SM))
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(ThemeTokens::color(tokens.text_secondary))
                                                 .child(format!(
                                                     "DDL 预览（{} 条语句）",
                                                     self.preview_statements.len()
@@ -1127,7 +1148,18 @@ impl Render for TableDefinitionEditor {
                                         .child(
                                             div()
                                                 .h(px(180.0))
-                                                .child(Editor::new(&editor).h_full().bordered(true).readonly(true)),
+                                                .rounded(ThemeTokens::radius_md())
+                                                .bg(ThemeTokens::color(tokens.surface_inset))
+                                                .border_1()
+                                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                                .overflow_hidden()
+                                                .child(
+                                                    Editor::new(&editor)
+                                                        .h_full()
+                                                        .appearance(false)
+                                                        .bordered(false)
+                                                        .readonly(true),
+                                                ),
                                         ),
                                 )
                             }),

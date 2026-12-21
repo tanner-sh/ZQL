@@ -17,8 +17,8 @@ use zql_core::{
     TableSortRule,
 };
 use zql_ui_shell::{
-    AppState, DRAWER_FORM_WIDTH, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ThemeTokens,
-    shortcuts::CloseModal,
+    AppState, DRAWER_FORM_WIDTH, FONT_LG, FONT_MD, FONT_SM, ICON_MD, SPACE_LG, SPACE_MD, SPACE_SM,
+    SPACE_XL, SPACE_XS, ThemeTokens, shortcuts::CloseModal,
 };
 use std::sync::Arc;
 
@@ -367,42 +367,94 @@ impl Render for TableQueryBuilderDrawer {
         let columns = self.columns.clone();
         let entity = cx.entity().clone();
 
-        // Filter logic toggle (AND / OR)
+        // Filter logic toggle (AND / OR) — neutral light pills
         let is_and = self.filter_logic == FilterLogic::And;
+        let hover_bg = ThemeTokens::color(tokens.surface_hover);
+        let active_bg = ThemeTokens::color(tokens.surface_active);
         let logic_toggle = div()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(SPACE_SM))
             .child(
                 div()
                     .text_size(px(FONT_SM))
                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child("条件组合逻辑："),
+                    .child("条件组合逻辑"),
             )
             .child(
-                Button::new("qb-logic-and")
-                    .xsmall()
-                    .label("满足全部 (AND)")
-                    .when(is_and, |b| b.primary())
-                    .when(!is_and, |b| b.ghost())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.filter_logic = FilterLogic::And;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("qb-logic-or")
-                    .xsmall()
-                    .label("满足任一 (OR)")
-                    .when(!is_and, |b| b.primary())
-                    .when(is_and, |b| b.ghost())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.filter_logic = FilterLogic::Or;
-                        cx.notify();
-                    })),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
+                    .child(
+                        div()
+                            .id("qb-logic-and")
+                            .px(px(SPACE_MD))
+                            .py(px(SPACE_XS))
+                            .rounded(ThemeTokens::radius_md())
+                            .cursor_pointer()
+                            .text_size(px(FONT_SM))
+                            .font_weight(if is_and {
+                                gpui_kit::FontWeight::MEDIUM
+                            } else {
+                                gpui_kit::FontWeight::NORMAL
+                            })
+                            .bg(if is_and {
+                                active_bg
+                            } else {
+                                ThemeTokens::transparent()
+                            })
+                            .text_color(ThemeTokens::color(if is_and {
+                                tokens.text
+                            } else {
+                                tokens.text_secondary
+                            }))
+                            .hover(move |s| s.bg(if is_and { active_bg } else { hover_bg }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.filter_logic = FilterLogic::And;
+                                    cx.notify();
+                                }),
+                            )
+                            .child("满足全部 (AND)"),
+                    )
+                    .child(
+                        div()
+                            .id("qb-logic-or")
+                            .px(px(SPACE_MD))
+                            .py(px(SPACE_XS))
+                            .rounded(ThemeTokens::radius_md())
+                            .cursor_pointer()
+                            .text_size(px(FONT_SM))
+                            .font_weight(if !is_and {
+                                gpui_kit::FontWeight::MEDIUM
+                            } else {
+                                gpui_kit::FontWeight::NORMAL
+                            })
+                            .bg(if !is_and {
+                                active_bg
+                            } else {
+                                ThemeTokens::transparent()
+                            })
+                            .text_color(ThemeTokens::color(if !is_and {
+                                tokens.text
+                            } else {
+                                tokens.text_secondary
+                            }))
+                            .hover(move |s| s.bg(if !is_and { active_bg } else { hover_bg }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.filter_logic = FilterLogic::Or;
+                                    cx.notify();
+                                }),
+                            )
+                            .child("满足任一 (OR)"),
+                    ),
             );
 
-        // Filter rows
+        // Filter rows (hairline-separated, no redundant boxed cards)
         let filter_cards = self.filters.iter().enumerate().map(|(idx, row)| {
             let row_id = row.id;
             let col_label: SharedString = if row.column.is_empty() {
@@ -418,27 +470,26 @@ impl Render for TableQueryBuilderDrawer {
             let ent_op = entity.clone();
 
             let mut card = div()
-                .p(px(10.0))
-                .rounded(ThemeTokens::radius_md())
-                .bg(ThemeTokens::color(tokens.surface_subtle))
-                .border_1()
+                .py(px(SPACE_MD))
+                .border_b_1()
                 .border_color(ThemeTokens::color(tokens.border_subtle))
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
+                .gap(px(SPACE_MD))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(6.0))
+                        .gap(px(SPACE_SM))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(SPACE_SM))
                                 .flex_1()
                                 .min_w_0()
+                                .overflow_hidden()
                                 .child(
                                     Button::new(("qb-fcol", row_id))
                                         .ghost()
@@ -506,8 +557,8 @@ impl Render for TableQueryBuilderDrawer {
                 FilterValueArity::None => {
                     card = card.child(
                         div()
-                            .text_size(px(FONT_XS))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.text_muted))
                             .child("此操作符无需输入比较值"),
                     );
                 }
@@ -519,15 +570,16 @@ impl Render for TableQueryBuilderDrawer {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(div().flex_1().child(Input::new(&row.value_input).small()))
+                            .gap(px(SPACE_SM))
+                            .child(div().flex_1().min_w_0().child(Input::new(&row.value_input).small()))
                             .child(
                                 div()
-                                    .text_size(px(FONT_XS))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .flex_shrink_0()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_muted))
                                     .child("至"),
                             )
-                            .child(div().flex_1().child(Input::new(&row.second_value_input).small())),
+                            .child(div().flex_1().min_w_0().child(Input::new(&row.second_value_input).small())),
                     );
                 }
                 FilterValueArity::List => {
@@ -535,8 +587,8 @@ impl Render for TableQueryBuilderDrawer {
                         .child(Input::new(&row.value_input).small())
                         .child(
                             div()
-                                .text_size(px(FONT_XS))
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(tokens.text_muted))
                                 .child("多个值请使用英文逗号 `,` 分隔"),
                         );
                 }
@@ -544,7 +596,7 @@ impl Render for TableQueryBuilderDrawer {
             card
         });
 
-        // Sort rows
+        // Sort rows (hairline-separated)
         let sort_count = self.sorts.len();
         let sort_cards = self.sorts.iter().enumerate().map(|(idx, sort)| {
             let row_id = sort.id;
@@ -558,24 +610,24 @@ impl Render for TableQueryBuilderDrawer {
             let ent_col = entity.clone();
 
             div()
-                .p(px(8.0))
-                .rounded(ThemeTokens::radius_md())
-                .bg(ThemeTokens::color(tokens.surface_subtle))
-                .border_1()
+                .py(px(SPACE_MD))
+                .border_b_1()
                 .border_color(ThemeTokens::color(tokens.border_subtle))
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(6.0))
+                .gap(px(SPACE_SM))
                 .child(
                     div()
+                        .min_w_0()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(SPACE_SM))
                         .child(
                             div()
-                                .text_size(px(FONT_XS))
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .flex_shrink_0()
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(tokens.text_muted))
                                 .child(format!("#{}", idx + 1)),
                         )
                         .child(
@@ -606,9 +658,10 @@ impl Render for TableQueryBuilderDrawer {
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap(px(SPACE_XS))
                         .child(
                             Button::new(("qb-sdir", row_id))
                                 .ghost()
@@ -670,7 +723,7 @@ impl Render for TableQueryBuilderDrawer {
                     this.close(window, cx);
                 }
             }))
-            .bg(ThemeTokens::color_alpha(0x000000, 0.35))
+            .bg(tokens.overlay_scrim())
             .flex()
             .justify_end()
             .on_mouse_down(
@@ -685,17 +738,18 @@ impl Render for TableQueryBuilderDrawer {
                     .bg(ThemeTokens::color(tokens.surface_raised))
                     .border_l_1()
                     .border_color(ThemeTokens::color(tokens.border))
-                    .shadow_lg()
+                    .shadow(tokens.popover_shadow())
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     // Header
                     .child(
                         div()
-                            .px(px(16.0))
-                            .py(px(12.0))
+                            .flex_shrink_0()
+                            .px(px(SPACE_XL))
+                            .py(px(SPACE_LG))
                             .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .border_color(ThemeTokens::color(tokens.border))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -703,11 +757,11 @@ impl Render for TableQueryBuilderDrawer {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
                                     .child(
                                         Icon::new(IconName::ListFilter)
-                                            .size(px(16.0))
-                                            .text_color(ThemeTokens::color(tokens.primary)),
+                                            .size(px(ICON_MD))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary)),
                                     )
                                     .child(
                                         div()
@@ -734,20 +788,23 @@ impl Render for TableQueryBuilderDrawer {
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scrollbar()
-                            .p(px(16.0))
+                            .p(px(SPACE_XL))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(16.0))
+                                    .gap(px(SPACE_XL))
                                     // Filter Section
                                     .child(
                                         div()
                                             .flex()
                                             .flex_col()
-                                            .gap(px(10.0))
+                                            .gap(px(SPACE_MD))
                                             .child(
                                                 div()
+                                                    .pb(px(SPACE_SM))
+                                                    .border_b_1()
+                                                    .border_color(ThemeTokens::color(tokens.border))
                                                     .flex()
                                                     .items_center()
                                                     .justify_between()
@@ -771,23 +828,19 @@ impl Render for TableQueryBuilderDrawer {
                                                     ),
                                             )
                                             .child(logic_toggle)
-                                            .children(filter_cards),
-                                    )
-                                    // Divider
-                                    .child(
-                                        div()
-                                            .h(px(1.0))
-                                            .w_full()
-                                            .bg(ThemeTokens::color(tokens.border_subtle)),
+                                            .child(div().flex().flex_col().children(filter_cards)),
                                     )
                                     // Sort Section
                                     .child(
                                         div()
                                             .flex()
                                             .flex_col()
-                                            .gap(px(10.0))
+                                            .gap(px(SPACE_MD))
                                             .child(
                                                 div()
+                                                    .pb(px(SPACE_SM))
+                                                    .border_b_1()
+                                                    .border_color(ThemeTokens::color(tokens.border))
                                                     .flex()
                                                     .items_center()
                                                     .justify_between()
@@ -810,17 +863,18 @@ impl Render for TableQueryBuilderDrawer {
                                                             })),
                                                     ),
                                             )
-                                            .children(sort_cards),
+                                            .child(div().flex().flex_col().children(sort_cards)),
                                     ),
                             ),
                     )
                     // Footer
                     .child(
                         div()
-                            .px(px(16.0))
-                            .py(px(12.0))
+                            .flex_shrink_0()
+                            .px(px(SPACE_XL))
+                            .py(px(SPACE_LG))
                             .border_t_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .border_color(ThemeTokens::color(tokens.border))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -837,7 +891,7 @@ impl Render for TableQueryBuilderDrawer {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_MD))
                                     .child(
                                         Button::new("qb-cancel-btn")
                                             .ghost()
@@ -863,14 +917,6 @@ impl Render for TableQueryBuilderDrawer {
             .into_any_element()
     }
 }
-
-trait WhenExt: Sized {
-    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
-        if cond { f(self) } else { self }
-    }
-}
-
-impl WhenExt for Button {}
 
 #[cfg(test)]
 mod tests {
