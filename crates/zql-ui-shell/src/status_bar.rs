@@ -210,7 +210,7 @@ impl Render for WorkspaceStatusBarView {
                     .child(
                         Button::new("status-active-tx-menu")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .h(px(18.0))
                             .icon(IconName::Lock)
                             .label(tx_label)
@@ -376,7 +376,7 @@ impl Render for WorkspaceStatusBarView {
                 right = right.child(
                     Button::new("status-schema-switcher")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .h(px(CONTROL_SM))
                         .dropdown_caret(true)
                         .tooltip("切换当前 Schema")
@@ -502,7 +502,7 @@ impl Render for WorkspaceStatusBarView {
         let st_settings = self.app_state.clone();
         let settings_btn = Button::new("status-settings-menu")
             .ghost()
-            .xsmall()
+            .small()
             .compact()
             .h(px(CONTROL_SM))
             .w(px(CONTROL_SM))
@@ -764,7 +764,7 @@ impl Render for BackgroundTasksPopoverView {
                             actions = actions.child(
                                 Button::new(SharedString::from(format!("bg-task-open-{ix}")))
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .label("详情")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.app_state.update(cx, |s, cx| {
@@ -777,7 +777,7 @@ impl Render for BackgroundTasksPopoverView {
                                 actions = actions.child(
                                     Button::new(SharedString::from(format!("bg-task-cancel-{ix}")))
                                         .danger()
-                                        .xsmall()
+                                        .small()
                                         .icon(IconName::Square)
                                         .label("取消")
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -834,7 +834,7 @@ impl Render for BackgroundTasksPopoverView {
                         .child(
                             Button::new("bg-popover-copy-mcp")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Copy)
                                 .tooltip("复制服务地址")
                                 .on_click(move |_, _, cx| {
@@ -846,7 +846,7 @@ impl Render for BackgroundTasksPopoverView {
                         .child(
                             Button::new("bg-popover-open-mcp")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .label("管理")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.app_state.update(cx, |s, cx| {
@@ -882,7 +882,7 @@ impl Render for BackgroundTasksPopoverView {
                 .child(
                     Button::new("bg-popover-open-errors")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .label("查看")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.app_state.update(cx, |s, cx| {
@@ -955,7 +955,7 @@ impl Render for BackgroundTasksPopoverView {
                             .child(
                                 Button::new("bg-tasks-close")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(ComponentIconName::Close)
                                     .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                             ),

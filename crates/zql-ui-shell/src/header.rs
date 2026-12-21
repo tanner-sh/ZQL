@@ -148,7 +148,7 @@ impl Render for HeaderDockView {
                     let st_more = self.app_state.clone();
                     let mut more_btn = Button::new("dock-act-sql-more")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::Ellipsis)
                         .dropdown_caret(true)
                         .disabled(action.disabled);
@@ -220,7 +220,7 @@ impl Render for HeaderDockView {
                     });
 
                 let mut btn = Button::new(SharedString::from(format!("dock-act-{action_id}")))
-                    .xsmall()
+                    .small()
                     .disabled(action.disabled)
                     .on_click(cx.listener({
                         let id = action_id.clone();
@@ -302,7 +302,7 @@ impl Render for HeaderDockView {
                     let st_exec_menu = self.app_state.clone();
                     let split_menu = Button::new("dock-act-sql-run-menu")
                         .primary()
-                        .xsmall()
+                        .small()
                         .compact()
                         .rounded_l_none()
                         .icon(IconName::ChevronDown)
@@ -471,7 +471,7 @@ pub fn connection_switcher(
 
     Button::new(id)
         .ghost()
-        .xsmall()
+        .small()
         .compact()
         .dropdown_caret(true)
         .child(trigger)

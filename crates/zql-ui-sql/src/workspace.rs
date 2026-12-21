@@ -1149,7 +1149,7 @@ impl Render for SqlWorkspaceView {
                 .child(
                     Button::new("sql-tb-run")
                         .primary()
-                        .xsmall()
+                        .small()
                         .icon(IconName::Play)
                         .label("执行语句")
                         .tooltip("执行选中或光标所在当前语句 (⌘↵)")
@@ -1161,7 +1161,7 @@ impl Render for SqlWorkspaceView {
                 .child(
                     Button::new("sql-tb-script")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .label("执行全部脚本")
                         .tooltip("按语句切分执行全部脚本 (⌘⇧↵)")
                         .disabled(self.running)
@@ -1172,7 +1172,7 @@ impl Render for SqlWorkspaceView {
                 .child(
                     Button::new("sql-tb-explain")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::Zap)
                         .label("执行计划")
                         .disabled(self.running)
@@ -1181,7 +1181,7 @@ impl Render for SqlWorkspaceView {
                 .child(
                     Button::new("sql-tb-format")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::Sparkles)
                         .label("格式化")
                         .on_click(cx.listener(|this, _, window, cx| this.format_sql(window, cx))),
@@ -1190,7 +1190,7 @@ impl Render for SqlWorkspaceView {
                 left = left.child(
                     Button::new("sql-tb-cancel")
                         .danger()
-                        .xsmall()
+                        .small()
                         .icon(IconName::Square)
                         .label("取消")
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_execution(cx))),
@@ -1220,14 +1220,14 @@ impl Render for SqlWorkspaceView {
                     .child(
                         Button::new("sql-tx-commit")
                             .secondary()
-                            .xsmall()
+                            .small()
                             .label("提交")
                             .on_click(cx.listener(|this, _, _, cx| this.finish_tx(true, cx))),
                     )
                     .child(
                         Button::new("sql-tx-rollback")
                             .danger()
-                            .xsmall()
+                            .small()
                             .label("回滚")
                             .on_click(cx.listener(|this, _, _, cx| this.finish_tx(false, cx))),
                     );
@@ -1235,7 +1235,7 @@ impl Render for SqlWorkspaceView {
                 left = left.child(
                     Button::new("sql-tx-begin")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::Lock)
                         .label("手动事务")
                         .on_click(cx.listener(|this, _, _, cx| this.begin_tx(cx))),
@@ -1251,7 +1251,7 @@ impl Render for SqlWorkspaceView {
                 .child(
                     Button::new("sql-open-history")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::Clock)
                         .label("历史")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1262,7 +1262,7 @@ impl Render for SqlWorkspaceView {
                 .child(
                     Button::new("sql-open-snippets")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::BookOpen)
                         .label("片段")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1272,7 +1272,7 @@ impl Render for SqlWorkspaceView {
                 .child(
                     Button::new("sql-open-files")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::FileCode)
                         .label("大文件")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1361,7 +1361,7 @@ impl Render for SqlWorkspaceView {
                                     .child(
                                         Button::new("sql-res-expand")
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::ChevronUp)
                                             .label("展开")
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1371,7 +1371,7 @@ impl Render for SqlWorkspaceView {
                                     .child(
                                         Button::new("sql-res-max-from-col")
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::Maximize2)
                                             .tooltip("最大化结果区")
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1480,7 +1480,7 @@ impl Render for SqlWorkspaceView {
                         .child(
                             Button::new("sql-tx-banner-commit")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .label("提交 COMMIT")
                                 .disabled(self.running)
                                 .on_click(cx.listener(|this, _, _, cx| this.finish_tx(true, cx))),
@@ -1488,7 +1488,7 @@ impl Render for SqlWorkspaceView {
                         .child(
                             Button::new("sql-tx-banner-rollback")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .label("回滚 ROLLBACK")
                                 .disabled(self.running)
                                 .on_click(cx.listener(|this, _, _, cx| this.finish_tx(false, cx))),

@@ -462,7 +462,7 @@ impl Render for CommandConsoleView {
                     .child(
                         Button::new("cmd-console-run")
                             .primary()
-                            .xsmall()
+                            .small()
                             .icon(IconName::Play)
                             .label("执行脚本")
                             .disabled(self.running)
@@ -471,7 +471,7 @@ impl Render for CommandConsoleView {
                     .children(self.running.then(|| {
                         Button::new("cmd-console-cancel")
                             .danger()
-                            .xsmall()
+                            .small()
                             .icon(IconName::Square)
                             .label("停止")
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_script(cx)))
@@ -480,7 +480,7 @@ impl Render for CommandConsoleView {
                     .child(
                         Button::new("cmd-on-error-toggle")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .label(match self.on_error {
                                 CommandOnError::Stop => "出错策略: 遇错停止 (STOP)",
                                 CommandOnError::Continue => "出错策略: 继续执行 (CONTINUE)",
@@ -505,7 +505,7 @@ impl Render for CommandConsoleView {
                     .child(
                         Button::new("cmd-console-clear")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .icon(IconName::Trash)
                             .label("清空日志")
                             .on_click(cx.listener(|this, _, _, cx| {

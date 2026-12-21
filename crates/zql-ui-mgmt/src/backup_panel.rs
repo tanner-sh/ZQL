@@ -1208,7 +1208,7 @@ impl BackupPanelView {
                                 self.editing_task_id.map(|_| {
                                     Button::new("bk-cancel-edit")
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .label("取消编辑")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.reset_task_form(window, cx);
@@ -1227,13 +1227,13 @@ impl BackupPanelView {
                                         div()
                                             .flex_1()
                                             .min_w(px(180.0))
-                                            .child(Input::new(&self.task_name_input).xsmall()),
+                                            .child(Input::new(&self.task_name_input).small()),
                                     )
                                     .children(["FULL", "SCHEMA", "TABLES"].into_iter().enumerate().map(
                                         |(i, sc)| {
                                             let active = self.task_scope == sc;
                                             Button::new(("bk-sc", i))
-                                                .xsmall()
+                                                .small()
                                                 .label(sc)
                                                 .when(active, |b| b.secondary())
                                                 .when(!active, |b| b.ghost())
@@ -1266,7 +1266,7 @@ impl BackupPanelView {
                                         .map(|(i, (m, lbl))| {
                                             let active = self.task_method == m;
                                             Button::new(("bk-m", i))
-                                                .xsmall()
+                                                .small()
                                                 .label(lbl)
                                                 .when(active, |b| b.secondary())
                                                 .when(!active, |b| b.ghost())
@@ -1283,18 +1283,18 @@ impl BackupPanelView {
                                     .items_center()
                                     .gap(px(SPACE_MD))
                                     .flex_wrap()
-                                    .child(div().w(px(160.0)).child(Input::new(&self.task_schema_input).xsmall()))
+                                    .child(div().w(px(160.0)).child(Input::new(&self.task_schema_input).small()))
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w(px(140.0))
-                                            .child(Input::new(&self.task_tables_input).xsmall()),
+                                            .child(Input::new(&self.task_tables_input).small()),
                                     )
                                     .child(inline_field(
                                         "保留份数",
                                         div()
                                             .w(px(72.0))
-                                            .child(Input::new(&self.task_retention_input).xsmall())
+                                            .child(Input::new(&self.task_retention_input).small())
                                             .into_any_element(),
                                         tokens,
                                     ))
@@ -1302,7 +1302,7 @@ impl BackupPanelView {
                                         "保留天数",
                                         div()
                                             .w(px(90.0))
-                                            .child(Input::new(&self.task_retention_days_input).xsmall())
+                                            .child(Input::new(&self.task_retention_days_input).small())
                                             .into_any_element(),
                                         tokens,
                                     )),
@@ -1313,12 +1313,12 @@ impl BackupPanelView {
                                     .items_center()
                                     .gap(px(SPACE_MD))
                                     .flex_wrap()
-                                    .child(div().w(px(160.0)).child(Input::new(&self.task_cron_input).xsmall()))
-                                    .child(div().w(px(150.0)).child(Input::new(&self.task_tz_input).xsmall()))
+                                    .child(div().w(px(160.0)).child(Input::new(&self.task_cron_input).small()))
+                                    .child(div().w(px(150.0)).child(Input::new(&self.task_tz_input).small()))
                                     .child(
                                         Button::new("bk-cron-preview")
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::Clock)
                                             .label("预览计划")
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1329,12 +1329,11 @@ impl BackupPanelView {
                                         div()
                                             .flex_1()
                                             .min_w(px(120.0))
-                                            .child(Input::new(&self.task_remote_path_input).xsmall()),
+                                            .child(Input::new(&self.task_remote_path_input).small()),
                                     )
                                     .child(
                                         Button::new("bk-create-btn")
                                             .primary()
-                                            .small()
                                             .icon(if self.editing_task_id.is_some() {
                                                 IconName::Save
                                             } else {
@@ -1360,7 +1359,7 @@ impl BackupPanelView {
                                         .child(field_label("目标存储：", tokens))
                                         .child(
                                             Button::new("bk-sp-local")
-                                                .xsmall()
+                                                .small()
                                                 .label("仅本地")
                                                 .when(self.task_storage_id.is_none(), |b| b.secondary())
                                                 .when(self.task_storage_id.is_some(), |b| b.ghost())
@@ -1373,7 +1372,7 @@ impl BackupPanelView {
                                             let spid = sp.id;
                                             let active = self.task_storage_id == Some(spid);
                                             Button::new(("bk-sp", spid as usize))
-                                                .xsmall()
+                                                .small()
                                                 .label(format!("{} ({})", sp.name, sp.storage_type))
                                                 .when(active, |b| b.secondary())
                                                 .when(!active, |b| b.ghost())
@@ -1481,7 +1480,7 @@ impl BackupPanelView {
                                             .child(
                                                 Button::new(("bk-toggle", tid as usize))
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .label(if enabled { "停用" } else { "启用" })
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
@@ -1494,7 +1493,7 @@ impl BackupPanelView {
                                             .child(
                                                 Button::new(("bk-edit", tid as usize))
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(IconName::Pencil)
                                                     .label("编辑")
                                                     .on_click(cx.listener(
@@ -1508,7 +1507,7 @@ impl BackupPanelView {
                                             .child(
                                                 Button::new(("bk-prune", tid as usize))
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .label("清理过期")
                                                     .disabled(self.busy)
                                                     .on_click(cx.listener(
@@ -1522,7 +1521,7 @@ impl BackupPanelView {
                                             .child(
                                                 Button::new(("bk-run", tid as usize))
                                                     .secondary()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(IconName::Play)
                                                     .label("立即备份")
                                                     .loading(self.busy)
@@ -1535,7 +1534,7 @@ impl BackupPanelView {
                                             .child(
                                                 Button::new(("bk-del", tid as usize))
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(IconName::Trash)
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
@@ -1679,7 +1678,7 @@ impl BackupPanelView {
                                                 d.child(
                                                     Button::new(("bkh-cancel", hid as usize))
                                                         .danger()
-                                                        .xsmall()
+                                                        .small()
                                                         .icon(IconName::Square)
                                                         .label("取消任务")
                                                         .on_click(cx.listener(
@@ -1696,7 +1695,7 @@ impl BackupPanelView {
                                             .child(
                                                 Button::new(("bkh-verify", hid as usize))
                                                     .secondary()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(IconName::CircleCheck)
                                                     .label("校验 SHA-256")
                                                     .on_click(cx.listener(
@@ -1712,7 +1711,7 @@ impl BackupPanelView {
                                             .child(
                                                 Button::new(("bkh-restore", hid as usize))
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .label("用于恢复")
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
@@ -1739,7 +1738,7 @@ impl BackupPanelView {
                                             .child(
                                                 Button::new(("bkh-copy", hid as usize))
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(IconName::Copy)
                                                     .on_click(move |_, _, cx| {
                                                         cx.write_to_clipboard(
@@ -1752,7 +1751,7 @@ impl BackupPanelView {
                                             .child(
                                                 Button::new(("bkh-del", hid as usize))
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(IconName::Trash)
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
@@ -1814,11 +1813,10 @@ impl BackupPanelView {
                                     .flex()
                                     .items_center()
                                     .gap(px(SPACE_SM))
-                                    .child(div().flex_1().min_w_0().child(Input::new(&self.restore_file_input).small()))
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.restore_file_input)))
                                     .child(
                                         Button::new("rst-browse-file")
                                             .secondary()
-                                            .small()
                                             .icon(IconName::FolderOpen)
                                             .label("选择文件…")
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1871,7 +1869,7 @@ impl BackupPanelView {
                                             let active = self.restore_format_override.as_deref() == fmt;
                                             let fmt_owned = fmt.map(ToString::to_string);
                                             Button::new(("rst-fmt", i))
-                                                .xsmall()
+                                                .small()
                                                 .label(lbl)
                                                 .when(active, |b| b.secondary())
                                                 .when(!active, |b| b.ghost())
@@ -1885,7 +1883,7 @@ impl BackupPanelView {
                                         d.child(
                                             Button::new("rst-use-native")
                                                 .ghost()
-                                                .xsmall()
+                                                .small()
                                                 .icon(if self.restore_use_native_tool {
                                                     IconName::CircleCheck
                                                 } else {
@@ -1906,7 +1904,7 @@ impl BackupPanelView {
                                     .items_center()
                                     .gap(px(SPACE_MD))
                                     .flex_wrap()
-                                    .child(div().flex_1().min_w(px(180.0)).child(Input::new(&self.restore_ns_map_input).xsmall()))
+                                    .child(div().flex_1().min_w(px(180.0)).child(Input::new(&self.restore_ns_map_input).small()))
                                     .child(field_label("冲突策略：", tokens))
                                     .children(
                                         [
@@ -1919,7 +1917,7 @@ impl BackupPanelView {
                                         .map(|(i, (cm, lbl))| {
                                             let active = self.restore_conflict_mode == cm;
                                             Button::new(("rst-cm", i))
-                                                .xsmall()
+                                                .small()
                                                 .label(lbl)
                                                 .when(
                                                     active && cm == RestoreConflictMode::Overwrite,
@@ -1947,7 +1945,6 @@ impl BackupPanelView {
                                     .child(
                                         Button::new("rst-preflight-btn")
                                             .secondary()
-                                            .small()
                                             .icon(IconName::Eye)
                                             .label("恢复预检 (Preflight)")
                                             .loading(self.busy)
@@ -1958,7 +1955,6 @@ impl BackupPanelView {
                                     .child(
                                         Button::new("rst-submit-bg-btn")
                                             .secondary()
-                                            .small()
                                             .icon(IconName::Clock)
                                             .label("后台提交恢复")
                                             .loading(self.busy)
@@ -1969,7 +1965,6 @@ impl BackupPanelView {
                                     .child(
                                         Button::new("rst-start-btn")
                                             .danger()
-                                            .small()
                                             .icon(IconName::Play)
                                             .label("开始执行恢复")
                                             .loading(self.busy)
@@ -2149,7 +2144,7 @@ impl BackupPanelView {
                                 self.editing_sp_id.map(|_| {
                                     Button::new("sp-cancel-edit")
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .label("取消编辑")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.reset_storage_form(window, cx);
@@ -2164,7 +2159,7 @@ impl BackupPanelView {
                                         |(i, st)| {
                                             let active = self.sp_type == st;
                                             Button::new(("sp-type", i))
-                                                .xsmall()
+                                                .small()
                                                 .label(st)
                                                 .when(active, |b| b.secondary())
                                                 .when(!active, |b| b.ghost())
@@ -2190,24 +2185,24 @@ impl BackupPanelView {
                                     .flex()
                                     .items_center()
                                     .gap(px(SPACE_MD))
-                                    .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(&self.sp_name_input).xsmall()))
-                                    .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(&self.sp_host_input).xsmall()))
-                                    .child(div().w(px(80.0)).child(Input::new(&self.sp_port_input).xsmall())),
+                                    .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(&self.sp_name_input).small()))
+                                    .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(&self.sp_host_input).small()))
+                                    .child(div().w(px(80.0)).child(Input::new(&self.sp_port_input).small())),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap(px(SPACE_MD))
-                                    .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(&self.sp_base_path_input).xsmall()))
+                                    .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(&self.sp_base_path_input).small()))
                                     .when(self.sp_type == "NFS", |row| row
-                                        .child(div().w(px(120.0)).child(Input::new(&self.sp_uid).xsmall()))
-                                        .child(div().w(px(120.0)).child(Input::new(&self.sp_gid).xsmall()))
-                                        .child(div().w(px(160.0)).child(Input::new(&self.sp_groups).xsmall())))
+                                        .child(div().w(px(120.0)).child(Input::new(&self.sp_uid).small()))
+                                        .child(div().w(px(120.0)).child(Input::new(&self.sp_gid).small()))
+                                        .child(div().w(px(160.0)).child(Input::new(&self.sp_groups).small())))
                                     .when(self.sp_type != "NFS", |row| row
-                                        .child(div().w(px(140.0)).child(Input::new(&self.sp_user_input).xsmall()))
+                                        .child(div().w(px(140.0)).child(Input::new(&self.sp_user_input).small()))
                                         .when(self.sp_type != "SFTP" || self.sp_sftp_auth_mode == "PASSWORD", |r2| {
-                                            r2.child(div().w(px(160.0)).child(Input::new(&self.sp_pass_input).xsmall()))
+                                            r2.child(div().w(px(160.0)).child(Input::new(&self.sp_pass_input).small()))
                                         })),
                             )
                             .when(self.sp_type == "SFTP", |form| {
@@ -2221,7 +2216,7 @@ impl BackupPanelView {
                                         .children([("PASSWORD", "密码"), ("PRIVATE_KEY", "私钥 + 密语")].into_iter().enumerate().map(|(i, (mode, lbl))| {
                                             let active = self.sp_sftp_auth_mode == mode;
                                             Button::new(("sp-sftp-auth", i))
-                                                .xsmall()
+                                                .small()
                                                 .label(lbl)
                                                 .when(active, |b| b.secondary())
                                                 .when(!active, |b| b.ghost())
@@ -2230,11 +2225,11 @@ impl BackupPanelView {
                                                     cx.notify();
                                                 }))
                                         }))
-                                        .child(div().flex_1().min_w(px(180.0)).child(Input::new(&self.sp_fingerprint_input).xsmall()))
+                                        .child(div().flex_1().min_w(px(180.0)).child(Input::new(&self.sp_fingerprint_input).small()))
                                         .child(
                                             Button::new("sp-skip-verify-sftp")
                                                 .ghost()
-                                                .xsmall()
+                                                .small()
                                                 .icon(if self.sp_skip_verify { IconName::CircleCheck } else { IconName::Square })
                                                 .label("跳过主机校验")
                                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2250,7 +2245,7 @@ impl BackupPanelView {
                                             .flex_col()
                                             .gap(px(SPACE_SM))
                                             .child(Textarea::new(&self.sp_private_key_input).h(px(72.0)))
-                                            .child(div().w(px(240.0)).child(Input::new(&self.sp_passphrase_input).xsmall())),
+                                            .child(div().w(px(240.0)).child(Input::new(&self.sp_passphrase_input).small())),
                                     )
                                 })
                             })
@@ -2265,7 +2260,7 @@ impl BackupPanelView {
                                         .children([("NONE", "明文 FTP"), ("EXPLICIT", "显式 FTPS"), ("IMPLICIT", "隐式 FTPS")].into_iter().enumerate().map(|(i, (mode, lbl))| {
                                             let active = self.sp_ftp_tls_mode == mode;
                                             Button::new(("sp-ftp-tls", i))
-                                                .xsmall()
+                                                .small()
                                                 .label(lbl)
                                                 .when(active, |b| b.secondary())
                                                 .when(!active, |b| b.ghost())
@@ -2277,7 +2272,7 @@ impl BackupPanelView {
                                         .child(
                                             Button::new("sp-skip-verify-ftp")
                                                 .ghost()
-                                                .xsmall()
+                                                .small()
                                                 .icon(if self.sp_skip_verify { IconName::CircleCheck } else { IconName::Square })
                                                 .label("跳过 TLS 证书校验")
                                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2293,14 +2288,13 @@ impl BackupPanelView {
                                     .items_center()
                                     .gap(px(SPACE_MD))
                                     .when(self.sp_type == "SMB", |row| row
-                                        .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(&self.sp_share).xsmall()))
-                                        .child(div().w(px(140.0)).child(Input::new(&self.sp_domain).xsmall())))
+                                        .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(&self.sp_share).small()))
+                                        .child(div().w(px(140.0)).child(Input::new(&self.sp_domain).small())))
                                     .when(self.sp_type == "NFS", |row| row
-                                        .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(&self.sp_export).xsmall())))
+                                        .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(&self.sp_export).small())))
                                     .child(
                                         Button::new("sp-test-draft-btn")
                                             .secondary()
-                                            .small()
                                             .icon(IconName::Plug)
                                             .label("保存前测试连接")
                                             .loading(self.busy)
@@ -2311,7 +2305,6 @@ impl BackupPanelView {
                                     .child(
                                         Button::new("sp-add-btn")
                                             .primary()
-                                            .small()
                                             .icon(if self.editing_sp_id.is_some() { IconName::Save } else { IconName::Plus })
                                             .label(if self.editing_sp_id.is_some() {
                                                 "更新文件服务"
@@ -2380,7 +2373,7 @@ impl BackupPanelView {
                                             .child(
                                                 Button::new(("sp-edit", spid as usize))
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(IconName::Pencil)
                                                     .label("编辑")
                                                     .on_click(cx.listener(
@@ -2394,7 +2387,7 @@ impl BackupPanelView {
                                             .child(
                                                 Button::new(("sp-test", spid as usize))
                                                     .secondary()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(IconName::Plug)
                                                     .label("测试连接")
                                                     .loading(self.busy)
@@ -2409,7 +2402,7 @@ impl BackupPanelView {
                                             .child(
                                                 Button::new(("sp-del", spid as usize))
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(IconName::Trash)
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
@@ -2452,7 +2445,7 @@ impl BackupPanelView {
                             Some(
                                 Button::new("bk-redetect")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::RefreshCw)
                                     .label("重新探测")
                                     .on_click(cx.listener(|this, _, window, cx| {

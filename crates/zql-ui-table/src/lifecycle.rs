@@ -630,11 +630,11 @@ impl Render for TableLifecyclePanel {
                             .flex()
                             .items_center()
                             .gap(px(SPACE_SM))
-                            .child(div().w(px(130.0)).flex_shrink_0().child(Input::new(&inp.name).xsmall()))
-                            .child(div().w(px(120.0)).flex_shrink_0().child(Input::new(&inp.type_name).xsmall()))
+                            .child(div().w(px(130.0)).flex_shrink_0().child(Input::new(&inp.name).small()))
+                            .child(div().w(px(120.0)).flex_shrink_0().child(Input::new(&inp.type_name).small()))
                             .child(
                                 Button::new(("lc-pk", id))
-                                    .xsmall()
+                                    .small()
                                     .label("PK")
                                     .when(is_pk, |b| b.warning())
                                     .when(!is_pk, |b| b.ghost())
@@ -651,7 +651,7 @@ impl Render for TableLifecyclePanel {
                             )
                             .child(
                                 Button::new(("lc-null", id))
-                                    .xsmall()
+                                    .small()
                                     .label(if is_null { "可空" } else { "非空" })
                                     .disabled(is_pk)
                                     .when(!is_null, |b| b.secondary())
@@ -664,16 +664,16 @@ impl Render for TableLifecyclePanel {
                                         cx.notify();
                                     })),
                             )
-                            .child(div().w(px(90.0)).flex_shrink_0().child(Input::new(&inp.default_value).xsmall()));
+                            .child(div().w(px(90.0)).flex_shrink_0().child(Input::new(&inp.default_value).small()));
                         if show_comments {
-                            r = r.child(div().flex_1().min_w_0().child(Input::new(&inp.comment).xsmall()));
+                            r = r.child(div().flex_1().min_w_0().child(Input::new(&inp.comment).small()));
                         } else {
                             r = r.child(div().flex_1().min_w_0());
                         }
                         r.child(
                             Button::new(("lc-del-col", id))
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Trash)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.sync_create_inputs(cx);
@@ -700,10 +700,10 @@ impl Render for TableLifecyclePanel {
                             .flex()
                             .items_center()
                             .gap(px(SPACE_SM))
-                            .child(div().w(px(160.0)).flex_shrink_0().child(Input::new(&inp.name).xsmall()))
+                            .child(div().w(px(160.0)).flex_shrink_0().child(Input::new(&inp.name).small()))
                             .child(
                                 Button::new(("lc-idx-u", id))
-                                    .xsmall()
+                                    .small()
                                     .label(if is_u { "UNIQUE" } else { "INDEX" })
                                     .when(is_u, |b| b.secondary())
                                     .when(!is_u, |b| b.ghost())
@@ -715,11 +715,11 @@ impl Render for TableLifecyclePanel {
                                         cx.notify();
                                     })),
                             )
-                            .child(div().flex_1().min_w_0().child(Input::new(&inp.columns_csv).xsmall()))
+                            .child(div().flex_1().min_w_0().child(Input::new(&inp.columns_csv).small()))
                             .child(
                                 Button::new(("lc-del-idx", id))
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Trash)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.sync_create_inputs(cx);
@@ -745,7 +745,7 @@ impl Render for TableLifecyclePanel {
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .child("新表名称"),
                             )
-                            .child(Input::new(&self.create_table_input).small()),
+                            .child(Input::new(&self.create_table_input)),
                     )
                     .child(
                         div()
@@ -765,7 +765,7 @@ impl Render for TableLifecyclePanel {
                             .child(
                                 Button::new("lc-add-col")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Plus)
                                     .label("添加列")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -795,7 +795,7 @@ impl Render for TableLifecyclePanel {
                             .child(
                                 Button::new("lc-add-idx")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Plus)
                                     .label("添加索引")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -830,7 +830,7 @@ impl Render for TableLifecyclePanel {
                                 .text_color(ThemeTokens::color(tokens.text_secondary))
                                 .child("新表名"),
                         )
-                        .child(Input::new(&self.rename_input).small()),
+                        .child(Input::new(&self.rename_input)),
                 )
                 .into_any_element(),
             TableLifecycleMode::Drop => div()
@@ -943,7 +943,7 @@ impl Render for TableLifecyclePanel {
                             .child(
                                 Button::new("lc-close-x")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(ComponentIconName::Close)
                                     .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                             ),
@@ -1022,7 +1022,6 @@ impl Render for TableLifecyclePanel {
                             .child(
                                 Button::new("lc-preview-btn")
                                     .secondary()
-                                    .small()
                                     .icon(IconName::Eye)
                                     .label("预览 DDL")
                                     .loading(self.busy)
@@ -1038,13 +1037,11 @@ impl Render for TableLifecyclePanel {
                                     .child(
                                         Button::new("lc-cancel-btn")
                                             .ghost()
-                                            .small()
                                             .label("取消")
                                             .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                                     )
                                     .child(
                                         Button::new("lc-exec-btn")
-                                            .small()
                                             .when(self.mode == TableLifecycleMode::Drop, |b| b.danger())
                                             .when(self.mode != TableLifecycleMode::Drop, |b| b.primary())
                                             .icon(IconName::Check)

@@ -216,7 +216,7 @@ impl Render for TypedConfirmationModal {
                             .child(
                                 Button::new("confirm-copy-sql")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Copy)
                                     .label("复制 SQL")
                                     .on_click(move |_, _, cx| {
@@ -339,7 +339,7 @@ impl Render for TypedConfirmationModal {
                                     .child(if can_submit { "已匹配 ✓" } else { "待核对" }),
                             ),
                     )
-                    .child(Input::new(&self.confirm_input).small()),
+                    .child(Input::new(&self.confirm_input)),
             );
         }
 
@@ -422,7 +422,7 @@ impl Render for TypedConfirmationModal {
                             .child(
                                 Button::new("confirm-close-x")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(ComponentIconName::Close)
                                     .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                             ),
@@ -442,14 +442,12 @@ impl Render for TypedConfirmationModal {
                             .child(
                                 Button::new("confirm-cancel-btn")
                                     .ghost()
-                                    .small()
                                     .label("取消")
                                     .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                             )
                             .child(
                                 Button::new("confirm-ok-btn")
                                     .danger()
-                                    .small()
                                     .label("确认执行")
                                     .disabled(!can_submit)
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -629,7 +627,7 @@ impl Render for ErrorCenterModal {
                                     div().flex_shrink_0().child(
                                         Button::new(("err-copy-single", ix))
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .compact()
                                             .icon(IconName::Copy)
                                             .tooltip("复制此条错误")
@@ -730,7 +728,7 @@ impl Render for ErrorCenterModal {
                                     .child(
                                         Button::new("err-copy-all")
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::Copy)
                                             .label("复制全部")
                                             .on_click(move |_, _, cx| {
@@ -742,7 +740,7 @@ impl Render for ErrorCenterModal {
                                     .child(
                                         Button::new("err-clear-all")
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::Trash)
                                             .label("清空")
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -753,7 +751,7 @@ impl Render for ErrorCenterModal {
                                     .child(
                                         Button::new("err-close-x")
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .icon(ComponentIconName::Close)
                                             .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                                     ),

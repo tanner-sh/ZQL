@@ -757,7 +757,7 @@ impl Render for TableDefinitionEditor {
                             .child(
                                 Button::new(("td-up", col_id))
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::ChevronUp)
                                     .disabled(idx == 0)
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -767,7 +767,7 @@ impl Render for TableDefinitionEditor {
                             .child(
                                 Button::new(("td-dn", col_id))
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::ChevronDown)
                                     .disabled(idx + 1 >= col_count)
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -775,11 +775,11 @@ impl Render for TableDefinitionEditor {
                                     })),
                             ),
                     )
-                    .child(div().w(px(140.0)).flex_shrink_0().child(Input::new(&inp.name).xsmall()))
-                    .child(div().w(px(130.0)).flex_shrink_0().child(Input::new(&inp.type_name).xsmall()))
+                    .child(div().w(px(140.0)).flex_shrink_0().child(Input::new(&inp.name).small()))
+                    .child(div().w(px(130.0)).flex_shrink_0().child(Input::new(&inp.type_name).small()))
                     .child(
                         Button::new(("td-pk", col_id))
-                            .xsmall()
+                            .small()
                             .icon(IconName::Key)
                             .label("PK")
                             .when(is_pk, |b| b.warning())
@@ -798,7 +798,7 @@ impl Render for TableDefinitionEditor {
                     )
                     .child(
                         Button::new(("td-null", col_id))
-                            .xsmall()
+                            .small()
                             .label(if is_nullable { "可空" } else { "非空" })
                             .disabled(is_pk)
                             .when(!is_nullable, |b| b.secondary())
@@ -814,7 +814,7 @@ impl Render for TableDefinitionEditor {
                     )
                     .child(
                         Button::new(("td-ai", col_id))
-                            .xsmall()
+                            .small()
                             .label("自增")
                             .when(is_ai, |b| b.secondary())
                             .when(!is_ai, |b| b.ghost())
@@ -827,10 +827,10 @@ impl Render for TableDefinitionEditor {
                                 cx.notify();
                             })),
                     )
-                    .child(div().w(px(110.0)).flex_shrink_0().child(Input::new(&inp.default_value).xsmall()));
+                    .child(div().w(px(110.0)).flex_shrink_0().child(Input::new(&inp.default_value).small()));
 
                 if show_comments {
-                    row = row.child(div().flex_1().min_w(px(140.0)).child(Input::new(&inp.comment).xsmall()));
+                    row = row.child(div().flex_1().min_w(px(140.0)).child(Input::new(&inp.comment).small()));
                 } else {
                     row = row.child(div().flex_1().min_w_0());
                 }
@@ -838,7 +838,7 @@ impl Render for TableDefinitionEditor {
                 row.child(
                     Button::new(("td-drop-col", col_id))
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::Trash)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.drop_column(col_id, cx);
@@ -863,10 +863,10 @@ impl Render for TableDefinitionEditor {
                     .flex()
                     .items_center()
                     .gap(px(SPACE_MD))
-                    .child(div().w(px(180.0)).flex_shrink_0().child(Input::new(&inp.name).xsmall()))
+                    .child(div().w(px(180.0)).flex_shrink_0().child(Input::new(&inp.name).small()))
                     .child(
                         Button::new(("td-idx-uniq", idx_id))
-                            .xsmall()
+                            .small()
                             .label(if is_unique { "UNIQUE" } else { "普通索引" })
                             .when(is_unique, |b| b.secondary())
                             .when(!is_unique, |b| b.ghost())
@@ -879,11 +879,11 @@ impl Render for TableDefinitionEditor {
                                 cx.notify();
                             })),
                     )
-                    .child(div().flex_1().min_w_0().child(Input::new(&inp.columns_csv).xsmall()))
+                    .child(div().flex_1().min_w_0().child(Input::new(&inp.columns_csv).small()))
                     .child(
                         Button::new(("td-drop-idx", idx_id))
                             .ghost()
-                            .xsmall()
+                            .small()
                             .icon(IconName::Trash)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.drop_index(idx_id, cx);
@@ -923,7 +923,7 @@ impl Render for TableDefinitionEditor {
                             .child(
                                 Button::new("td-add-col")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Plus)
                                     .label("添加列")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -933,7 +933,7 @@ impl Render for TableDefinitionEditor {
                             .child(
                                 Button::new("td-add-idx")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Plus)
                                     .label("添加二级索引")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -957,7 +957,7 @@ impl Render for TableDefinitionEditor {
                             .child(
                                 Button::new("td-reset")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .label("重置草稿")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.draft.reset();
@@ -971,7 +971,7 @@ impl Render for TableDefinitionEditor {
                             .child(
                                 Button::new("td-preview")
                                     .secondary()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Eye)
                                     .label("预览 DDL")
                                     .loading(self.busy)
@@ -982,7 +982,7 @@ impl Render for TableDefinitionEditor {
                             .child(
                                 Button::new("td-execute")
                                     .primary()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Save)
                                     .label("执行表结构变更")
                                     .loading(self.busy)
@@ -1036,7 +1036,7 @@ impl Render for TableDefinitionEditor {
                         .child(
                             Button::new("td-reload-stale")
                                 .warning()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::RefreshCw)
                                 .label("重新加载最新结构")
                                 .on_click(cx.listener(|_, _, _, cx| {

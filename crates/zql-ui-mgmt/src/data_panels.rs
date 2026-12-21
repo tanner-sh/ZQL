@@ -81,7 +81,7 @@ fn conn_picker_row<V: 'static>(
             let active = selected_id == Some(cid);
             let cb = on_pick.clone();
             Button::new((id_prefix, cid as usize))
-                .xsmall()
+                .small()
                 .label(c.name.clone())
                 .when(active, |b| b.secondary())
                 .when(!active, |b| b.ghost())
@@ -242,8 +242,8 @@ impl Render for SchemaDiffPanelView {
                                     .flex()
                                     .items_center()
                                     .gap(px(SPACE_MD))
-                                    .child(div().flex_1().min_w_0().child(Input::new(&self.source_schema_input).xsmall()))
-                                    .child(div().flex_1().min_w_0().child(Input::new(&self.target_schema_input).xsmall())),
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.source_schema_input).small()))
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.target_schema_input).small())),
                             )
                             .child(
                                 div()
@@ -254,7 +254,7 @@ impl Render for SchemaDiffPanelView {
                                     .flex_wrap()
                                     .child(
                                         Button::new("sd-include-drops")
-                                            .xsmall()
+                                            .small()
                                             .icon(if self.include_drops {
                                                 IconName::CircleCheck
                                             } else {
@@ -271,7 +271,6 @@ impl Render for SchemaDiffPanelView {
                                     .child(
                                         Button::new("sd-compare-btn")
                                             .primary()
-                                            .small()
                                             .icon(IconName::Play)
                                             .label("开始结构对比")
                                             .loading(self.busy)
@@ -308,7 +307,7 @@ impl Render for SchemaDiffPanelView {
                                     d2.child(
                                         Button::new("sd-send-sql")
                                             .secondary()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::FileCode)
                                             .label("发送到 SQL 工作台")
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -749,12 +748,12 @@ impl Render for SchemaSnapshotsPanelView {
                                     .flex()
                                     .items_center()
                                     .gap(px(SPACE_MD))
-                                    .child(div().w(px(150.0)).child(Input::new(&self.schema_input).xsmall()))
-                                    .child(div().flex_1().min_w_0().child(Input::new(&self.label_input).xsmall()))
+                                    .child(div().w(px(150.0)).child(Input::new(&self.schema_input).small()))
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.label_input).small()))
                                     .child(
                                         Button::new("snap-capture-btn")
                                             .primary()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::Save)
                                             .label("手动捕获快照")
                                             .loading(self.busy)
@@ -769,20 +768,20 @@ impl Render for SchemaSnapshotsPanelView {
                                     .items_center()
                                     .gap(px(SPACE_MD))
                                     .flex_wrap()
-                                    .child(div().w(px(140.0)).child(Input::new(&self.cron_input).xsmall()))
-                                    .child(div().w(px(140.0)).child(Input::new(&self.tz_input).xsmall()))
+                                    .child(div().w(px(140.0)).child(Input::new(&self.cron_input).small()))
+                                    .child(div().w(px(140.0)).child(Input::new(&self.tz_input).small()))
                                     .child(inline_field(
                                         "保留份数",
                                         div()
                                             .w(px(72.0))
-                                            .child(Input::new(&self.keep_input).xsmall())
+                                            .child(Input::new(&self.keep_input).small())
                                             .into_any_element(),
                                         &tokens,
                                     ))
                                     .child(
                                         Button::new("snap-save-target")
                                             .secondary()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::Clock)
                                             .label("保存定时快照目标")
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -826,7 +825,7 @@ impl Render for SchemaSnapshotsPanelView {
                                     .child(
                                         Button::new(("snap-ttoggle", tid as usize))
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .label(if enabled { "停用" } else { "启用" })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.toggle_target_enabled(&t_toggle, cx);
@@ -835,7 +834,7 @@ impl Render for SchemaSnapshotsPanelView {
                                     .child(
                                         Button::new(("snap-tedit", tid as usize))
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::Pencil)
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.edit_target(&t_edit, window, cx);
@@ -844,7 +843,7 @@ impl Render for SchemaSnapshotsPanelView {
                                     .child(
                                         Button::new(("snap-tdel", tid as usize))
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::Trash)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 let _ = delete_snapshot_target(&this.services.store, tid);
@@ -958,7 +957,7 @@ impl Render for SchemaSnapshotsPanelView {
                                                 d2.child(
                                                     Button::new("snap-compare-ab")
                                                         .primary()
-                                                        .xsmall()
+                                                        .small()
                                                         .label("对比快照 A ↔ B")
                                                         .loading(self.busy)
                                                         .on_click(cx.listener(
@@ -1039,7 +1038,7 @@ impl Render for SchemaSnapshotsPanelView {
                                             .flex_shrink_0()
                                             .child(
                                                 Button::new(("snap-set-a", sid as usize))
-                                                    .xsmall()
+                                                    .small()
                                                     .label("基线 A")
                                                     .when(is_a, |b| b.secondary())
                                                     .when(!is_a, |b| b.ghost())
@@ -1051,7 +1050,7 @@ impl Render for SchemaSnapshotsPanelView {
                                             )
                                             .child(
                                                 Button::new(("snap-set-b", sid as usize))
-                                                    .xsmall()
+                                                    .small()
                                                     .label("目标 B")
                                                     .when(is_b, |b| b.secondary())
                                                     .when(!is_b, |b| b.ghost())
@@ -1064,7 +1063,7 @@ impl Render for SchemaSnapshotsPanelView {
                                             .child(
                                                 Button::new(("snap-drift", sid as usize))
                                                     .secondary()
-                                                    .xsmall()
+                                                    .small()
                                                     .label("与当前漂移")
                                                     .loading(self.busy)
                                                     .on_click(cx.listener(
@@ -1078,7 +1077,7 @@ impl Render for SchemaSnapshotsPanelView {
                                             .child(
                                                 Button::new(("snap-del", sid as usize))
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(IconName::Trash)
                                                     .tooltip("删除此历史快照")
                                                     .on_click(cx.listener(
@@ -1278,10 +1277,10 @@ impl Render for DataDiffPanelView {
                                     .flex()
                                     .items_center()
                                     .gap(px(SPACE_MD))
-                                    .child(div().w(px(120.0)).child(Input::new(&self.src_schema).xsmall()))
-                                    .child(div().flex_1().min_w_0().child(Input::new(&self.src_table).xsmall()))
-                                    .child(div().w(px(120.0)).child(Input::new(&self.dst_schema).xsmall()))
-                                    .child(div().flex_1().min_w_0().child(Input::new(&self.dst_table).xsmall())),
+                                    .child(div().w(px(120.0)).child(Input::new(&self.src_schema).small()))
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.src_table).small()))
+                                    .child(div().w(px(120.0)).child(Input::new(&self.dst_schema).small()))
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.dst_table).small())),
                             )
                             .child(
                                 div()
@@ -1293,7 +1292,7 @@ impl Render for DataDiffPanelView {
                                     .child(
                                         Button::new("dd-inc-del")
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .icon(if self.include_delete {
                                                 IconName::CircleCheck
                                             } else {
@@ -1308,7 +1307,6 @@ impl Render for DataDiffPanelView {
                                     .child(
                                         Button::new("dd-go")
                                             .primary()
-                                            .small()
                                             .icon(IconName::Play)
                                             .label("执行主键哈希对比")
                                             .loading(self.busy)
@@ -1351,7 +1349,7 @@ impl Render for DataDiffPanelView {
                         .map(|(ix, (f_val, lbl))| {
                             let active = self.kind_filter == f_val;
                             Button::new(("dd-flt", ix))
-                                .xsmall()
+                                .small()
                                 .label(lbl)
                                 .when(active, |b| b.secondary())
                                 .when(!active, |b| b.ghost())
@@ -1384,7 +1382,7 @@ impl Render for DataDiffPanelView {
                                     d2.child(
                                         Button::new("dd-send-sql")
                                             .secondary()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::FileCode)
                                             .label("发送同步脚本至 SQL 工作台")
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1590,7 +1588,7 @@ impl Render for DataDiffPanelView {
                                             .child(
                                                 Button::new("dd-load-more-rows")
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .label(format!(
                                                         "显示更多差异行（当前 {} / {}）",
                                                         self.visible_limit, total_filtered
@@ -1772,11 +1770,11 @@ impl Render for SchemaExportPanelView {
                             .flex()
                             .items_center()
                             .gap(px(SPACE_MD))
-                            .child(div().w(px(180.0)).child(Input::new(&self.schema_input).xsmall()))
+                            .child(div().w(px(180.0)).child(Input::new(&self.schema_input).small()))
                             .child(
                                 Button::new("se-load-cands")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::RefreshCw)
                                     .label("加载对象")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1786,7 +1784,7 @@ impl Render for SchemaExportPanelView {
                             .child(
                                 Button::new("se-export-btn")
                                     .primary()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Download)
                                     .label("生成拓扑序 DDL")
                                     .loading(self.busy)
@@ -1841,10 +1839,10 @@ impl Render for SchemaExportPanelView {
                                                 .items_center()
                                                 .gap(px(SPACE_SM))
                                                 .flex_wrap()
-                                                .child(div().w(px(180.0)).child(Input::new(&self.search_input).xsmall().cleanable(true)))
+                                                .child(div().w(px(180.0)).child(Input::new(&self.search_input).small().cleanable(true)))
                                                 .child(
                                                     Button::new("se-ty-all")
-                                                        .xsmall()
+                                                        .small()
                                                         .label(format!("全部 ({total_count})"))
                                                         .when(self.type_filter.is_none(), |b| b.secondary())
                                                         .when(self.type_filter.is_some(), |b| b.ghost())
@@ -1857,7 +1855,7 @@ impl Render for SchemaExportPanelView {
                                                     let active = self.type_filter.as_deref() == Some(ty.as_str());
                                                     let ty_click = ty.clone();
                                                     Button::new(("se-ty", i))
-                                                        .xsmall()
+                                                        .small()
                                                         .label(ty)
                                                         .when(active, |b| b.secondary())
                                                         .when(!active, |b| b.ghost())
@@ -1881,7 +1879,7 @@ impl Render for SchemaExportPanelView {
                                                 .child(
                                                     Button::new("se-sel-all")
                                                         .ghost()
-                                                        .xsmall()
+                                                        .small()
                                                         .label("全选当前")
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             for n in &filtered_names_all {
@@ -1893,7 +1891,7 @@ impl Render for SchemaExportPanelView {
                                                 .child(
                                                     Button::new("se-sel-clear")
                                                         .ghost()
-                                                        .xsmall()
+                                                        .small()
                                                         .label("清空选择")
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.selected.clear();
@@ -1912,7 +1910,7 @@ impl Render for SchemaExportPanelView {
                                                 let nm = name.clone();
                                                 let sel = self.selected.contains(&name);
                                                 Button::new(("se-obj", i))
-                                                    .xsmall()
+                                                    .small()
                                                     .label(format!("{name} ({ty})"))
                                                     .when(sel, |b| b.secondary())
                                                     .when(!sel, |b| b.ghost())
@@ -1942,7 +1940,7 @@ impl Render for SchemaExportPanelView {
                                 .child(
                                     Button::new("se-open-sql")
                                         .secondary()
-                                        .xsmall()
+                                        .small()
                                         .icon(IconName::FileCode)
                                         .label("在 SQL 工作台打开")
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1959,7 +1957,7 @@ impl Render for SchemaExportPanelView {
                                 .child(
                                     Button::new("se-save-file")
                                         .secondary()
-                                        .xsmall()
+                                        .small()
                                         .icon(IconName::Download)
                                         .label("另存为 .sql 文件…")
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -2327,7 +2325,7 @@ impl Render for ScheduledExportsPanelView {
                                 self.editing_task_id.map(|_| {
                                     Button::new("sq-cancel-edit")
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .label("取消编辑")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.reset_form(window, cx);
@@ -2341,13 +2339,13 @@ impl Render for ScheduledExportsPanelView {
                                     .flex()
                                     .items_center()
                                     .gap(px(SPACE_MD))
-                                    .child(div().flex_1().min_w_0().child(Input::new(&self.name_input).xsmall()))
-                                    .child(div().w(px(130.0)).child(Input::new(&self.cron_input).xsmall()))
-                                    .child(div().w(px(140.0)).child(Input::new(&self.tz_input).xsmall()))
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.name_input).small()))
+                                    .child(div().w(px(130.0)).child(Input::new(&self.cron_input).small()))
+                                    .child(div().w(px(140.0)).child(Input::new(&self.tz_input).small()))
                                     .child(
                                         Button::new("sq-cron-preview")
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::Clock)
                                             .label("Cron 预览")
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2370,7 +2368,7 @@ impl Render for ScheduledExportsPanelView {
                                                 let cur_tz = self.tz_input.read(cx).value().trim().to_string();
                                                 let active = cur_tz == tz;
                                                 Button::new(("sq-tz", i))
-                                                    .xsmall()
+                                                    .small()
                                                     .label(tz)
                                                     .when(active, |b| b.secondary())
                                                     .when(!active, |b| b.ghost())
@@ -2402,7 +2400,7 @@ impl Render for ScheduledExportsPanelView {
                                         |(i, f)| {
                                             let active = self.format == f;
                                             Button::new(("sq-fmt", i))
-                                                .xsmall()
+                                                .small()
                                                 .label(f.extension().to_uppercase())
                                                 .when(active, |b| b.secondary())
                                                 .when(!active, |b| b.ghost())
@@ -2415,7 +2413,6 @@ impl Render for ScheduledExportsPanelView {
                                     .child(
                                         Button::new("sq-create")
                                             .primary()
-                                            .small()
                                             .icon(if self.editing_task_id.is_some() {
                                                 IconName::Save
                                             } else {
@@ -2502,7 +2499,7 @@ impl Render for ScheduledExportsPanelView {
                                             .child(
                                                 Button::new(("sq-toggle", tid as usize))
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .label(if enabled { "停用" } else { "启用" })
                                                     .on_click(cx.listener(move |this, _, window, cx| {
                                                         this.toggle_task_enabled(task_toggle.clone(), window, cx);
@@ -2511,7 +2508,7 @@ impl Render for ScheduledExportsPanelView {
                                             .child(
                                                 Button::new(("sq-edit", tid as usize))
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(IconName::Pencil)
                                                     .label("编辑")
                                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -2521,7 +2518,7 @@ impl Render for ScheduledExportsPanelView {
                                             .child(
                                                 Button::new(("sq-run", tid as usize))
                                                     .secondary()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(IconName::Play)
                                                     .label("立即执行")
                                                     .loading(self.busy)
@@ -2532,7 +2529,7 @@ impl Render for ScheduledExportsPanelView {
                                             .child(
                                                 Button::new(("sq-del", tid as usize))
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(IconName::Trash)
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         let _ = delete_scheduled_query(&this.services.store, tid);
@@ -2587,7 +2584,7 @@ impl Render for ScheduledExportsPanelView {
                                                     d2.child(
                                                         Button::new(("sqr-open", r.id as usize))
                                                             .secondary()
-                                                            .xsmall()
+                                                            .small()
                                                             .icon(IconName::ExternalLink)
                                                             .label("打开文件")
                                                             .on_click(move |_, _, cx| {
@@ -2597,7 +2594,7 @@ impl Render for ScheduledExportsPanelView {
                                                     .child(
                                                         Button::new(("sqr-save", r.id as usize))
                                                             .ghost()
-                                                            .xsmall()
+                                                            .small()
                                                             .icon(IconName::Download)
                                                             .label("下载另存")
                                                             .on_click(cx.listener(move |_this, _, window, cx| {
@@ -2630,7 +2627,7 @@ impl Render for ScheduledExportsPanelView {
                                                 .child(
                                                     Button::new(("sqr-cp", r.id as usize))
                                                         .ghost()
-                                                        .xsmall()
+                                                        .small()
                                                         .icon(IconName::Copy)
                                                         .on_click(move |_, _, cx| {
                                                             cx.write_to_clipboard(ClipboardItem::new_string(fp_copy.clone()));
@@ -3205,7 +3202,7 @@ impl Render for DataTransferPanelView {
                                     .gap(px(SPACE_SM))
                                     .child(
                                         Button::new("dt-mode-tbl")
-                                            .xsmall()
+                                            .small()
                                             .label("源表直传")
                                             .when(!self.use_sql_source, |b| b.secondary())
                                             .when(self.use_sql_source, |b| b.ghost())
@@ -3216,7 +3213,7 @@ impl Render for DataTransferPanelView {
                                     )
                                     .child(
                                         Button::new("dt-mode-sql")
-                                            .xsmall()
+                                            .small()
                                             .label("自定义 SELECT 查询")
                                             .when(self.use_sql_source, |b| b.secondary())
                                             .when(!self.use_sql_source, |b| b.ghost())
@@ -3232,11 +3229,11 @@ impl Render for DataTransferPanelView {
                                         .flex()
                                         .items_center()
                                         .gap(px(SPACE_SM))
-                                        .child(div().w(px(120.0)).child(Input::new(&self.src_schema).xsmall()))
+                                        .child(div().w(px(120.0)).child(Input::new(&self.src_schema).small()))
                                         .child(
                                             Button::new("dt-src-sc-pick")
                                                 .ghost()
-                                                .xsmall()
+                                                .small()
                                                 .icon(IconName::ChevronDown)
                                                 .tooltip("选择源 Schema")
                                                 .dropdown_menu(move |mut menu: PopupMenu, _, _| {
@@ -3260,11 +3257,11 @@ impl Render for DataTransferPanelView {
                                                     menu
                                                 }),
                                         )
-                                        .child(div().flex_1().min_w_0().child(Input::new(&self.src_table).xsmall()))
+                                        .child(div().flex_1().min_w_0().child(Input::new(&self.src_table).small()))
                                         .child(
                                             Button::new("dt-src-tbl-pick")
                                                 .secondary()
-                                                .xsmall()
+                                                .small()
                                                 .label("选表")
                                                 .dropdown_caret(true)
                                                 .dropdown_menu(move |mut menu: PopupMenu, _, _| {
@@ -3297,11 +3294,11 @@ impl Render for DataTransferPanelView {
                                     .items_center()
                                     .gap(px(SPACE_SM))
                                     .flex_wrap()
-                                    .child(div().w(px(120.0)).child(Input::new(&self.dst_schema).xsmall()))
+                                    .child(div().w(px(120.0)).child(Input::new(&self.dst_schema).small()))
                                     .child(
                                         Button::new("dt-dst-sc-pick")
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::ChevronDown)
                                             .tooltip("选择目标 Schema")
                                             .dropdown_menu(move |mut menu: PopupMenu, _, _| {
@@ -3325,11 +3322,11 @@ impl Render for DataTransferPanelView {
                                                 menu
                                             }),
                                     )
-                                    .child(div().flex_1().min_w(px(140.0)).child(Input::new(&self.dst_table).xsmall()))
+                                    .child(div().flex_1().min_w(px(140.0)).child(Input::new(&self.dst_table).small()))
                                     .child(
                                         Button::new("dt-dst-tbl-pick")
                                             .secondary()
-                                            .xsmall()
+                                            .small()
                                             .label("选表")
                                             .dropdown_caret(true)
                                             .dropdown_menu(move |mut menu: PopupMenu, _, _| {
@@ -3361,7 +3358,7 @@ impl Render for DataTransferPanelView {
                                         .map(|(i, (cm, lbl))| {
                                             let active = self.conflict_mode == cm;
                                             Button::new(("dt-cm", i))
-                                                .xsmall()
+                                                .small()
                                                 .label(lbl)
                                                 .when(active, |b| b.secondary())
                                                 .when(!active, |b| b.ghost())
@@ -3374,7 +3371,6 @@ impl Render for DataTransferPanelView {
                                     .child(
                                         Button::new("dt-prepare")
                                             .primary()
-                                            .small()
                                             .icon(IconName::FileCode)
                                             .label("准备流式脚本 (阶段 1)")
                                             .loading(self.busy)
@@ -3385,7 +3381,6 @@ impl Render for DataTransferPanelView {
                                     .child(
                                         Button::new("dt-go")
                                             .secondary()
-                                            .small()
                                             .icon(IconName::Play)
                                             .label("直接传输")
                                             .loading(self.busy)
@@ -3443,7 +3438,7 @@ impl Render for DataTransferPanelView {
                                                 .child(
                                                     Button::new("dt-copy-script-path")
                                                         .ghost()
-                                                        .xsmall()
+                                                        .small()
                                                         .icon(IconName::Copy)
                                                         .label("复制脚本路径")
                                                         .on_click(move |_, _, cx| {
@@ -3457,7 +3452,6 @@ impl Render for DataTransferPanelView {
                                                 .child(
                                                     Button::new("dt-exec-prepared")
                                                         .primary()
-                                                        .small()
                                                         .icon(IconName::Play)
                                                         .label(if already_done {
                                                             "已执行"
@@ -3539,7 +3533,7 @@ impl Render for DataTransferPanelView {
                                         .child(
                                             Button::new("dt-cancel-active")
                                                 .danger()
-                                                .xsmall()
+                                                .small()
                                                 .icon(IconName::Square)
                                                 .label("取消传输")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -3716,7 +3710,7 @@ impl Render for TableRelationsPanelView {
                         Some(
                             Button::new("tr-refresh")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::RefreshCw)
                                 .label("重新挖掘")
                                 .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
@@ -3740,20 +3734,20 @@ impl Render for TableRelationsPanelView {
                                     .flex()
                                     .items_center()
                                     .gap(px(SPACE_SM))
-                                    .child(div().flex_1().min_w_0().child(Input::new(&self.left_table_input).xsmall()))
-                                    .child(div().w(px(120.0)).child(Input::new(&self.left_col_input).xsmall()))
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.left_table_input).small()))
+                                    .child(div().w(px(120.0)).child(Input::new(&self.left_col_input).small()))
                                     .child(
                                         div()
                                             .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(tokens.text_muted))
                                             .child("="),
                                     )
-                                    .child(div().flex_1().min_w_0().child(Input::new(&self.right_table_input).xsmall()))
-                                    .child(div().w(px(120.0)).child(Input::new(&self.right_col_input).xsmall()))
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.right_table_input).small()))
+                                    .child(div().w(px(120.0)).child(Input::new(&self.right_col_input).small()))
                                     .child(
                                         Button::new("tr-add-custom")
                                             .primary()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::Plus)
                                             .label("保存关系")
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -3804,7 +3798,7 @@ impl Render for TableRelationsPanelView {
                                     .child(
                                         Button::new(("tr-rm", rid as usize))
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::Trash)
                                             .label("移除")
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -3861,7 +3855,7 @@ impl Render for TableRelationsPanelView {
                                             .child(
                                                 Button::new(("tr-conf", i))
                                                     .secondary()
-                                                    .xsmall()
+                                                    .small()
                                                     .label("确认")
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.decide(&lt, &lc, &rt, &rc, "CONFIRMED", cx);
@@ -3870,7 +3864,7 @@ impl Render for TableRelationsPanelView {
                                             .child(
                                                 Button::new(("tr-rej", i))
                                                     .danger()
-                                                    .xsmall()
+                                                    .small()
                                                     .label("拒绝")
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.decide(&lt2, &lc2, &rt2, &rc2, "REJECTED", cx);
@@ -4043,12 +4037,11 @@ impl Render for DataSearchPanelView {
                                     .flex()
                                     .items_center()
                                     .gap(px(SPACE_MD))
-                                    .child(div().flex_1().min_w_0().child(Input::new(&self.keyword_input).small()))
-                                    .child(div().w(px(140.0)).child(Input::new(&self.schema_input).small()))
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.keyword_input)))
+                                    .child(div().w(px(140.0)).child(Input::new(&self.schema_input)))
                                     .child(
                                         Button::new("ds-go")
                                             .primary()
-                                            .small()
                                             .icon(IconName::Search)
                                             .label("开始检索")
                                             .loading(self.busy)
@@ -4063,9 +4056,9 @@ impl Render for DataSearchPanelView {
                                     .items_center()
                                     .gap(px(SPACE_MD))
                                     .flex_wrap()
-                                    .child(div().w(px(110.0)).child(Input::new(&self.max_tables_input).xsmall()))
-                                    .child(div().w(px(110.0)).child(Input::new(&self.max_rows_input).xsmall()))
-                                    .child(div().w(px(110.0)).child(Input::new(&self.time_budget_input).xsmall()))
+                                    .child(div().w(px(110.0)).child(Input::new(&self.max_tables_input).small()))
+                                    .child(div().w(px(110.0)).child(Input::new(&self.max_rows_input).small()))
+                                    .child(div().w(px(110.0)).child(Input::new(&self.time_budget_input).small()))
                                     .child(
                                         div()
                                             .text_size(px(FONT_SM))
@@ -4143,7 +4136,7 @@ impl Render for DataSearchPanelView {
                                         .child(
                                             Button::new(("ds-open-sql", i))
                                                 .secondary()
-                                                .xsmall()
+                                                .small()
                                                 .icon(IconName::FileCode)
                                                 .label("打开查询")
                                                 .on_click(cx.listener(move |this, _, _, cx| {

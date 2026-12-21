@@ -5,13 +5,23 @@ use gpui_kit::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Typography scale (never < 11px for CJK legibility).
-/// `FONT_XS` is reserved for badges, keycaps and grid meta; body text uses `FONT_MD`.
+/// Typography scale (never < 11px for CJK legibility; interactive labels never < `FONT_SM`).
+/// `FONT_XS` is reserved for badges and keycaps only; body text uses `FONT_MD`.
 pub const FONT_XS: f32 = 11.0;
-pub const FONT_SM: f32 = 12.0;
-pub const FONT_MD: f32 = 13.0;
-pub const FONT_LG: f32 = 14.0;
-pub const FONT_XL: f32 = 16.0;
+pub const FONT_SM: f32 = 13.0;
+pub const FONT_MD: f32 = 14.0;
+pub const FONT_LG: f32 = 15.0;
+pub const FONT_XL: f32 = 18.0;
+/// SQL editor / DDL / command console monospace size.
+pub const FONT_MONO: f32 = 14.0;
+/// Result grid & table data cell text.
+pub const FONT_GRID: f32 = 13.0;
+
+/// gpui-kit rem base. gpui-kit sizes every built-in component (`Button`, `Input`, `Select`, ...)
+/// in rems and `Root` resets `rem_size` to `Theme::font_size` every frame, so this must stay at the
+/// kit's design base of 16px: `.small()` => 14px text / 24px height, default => 14px / 32px.
+/// Shrinking it (as the old 13px did) silently scales every kit control to 0.8125x (9.75px labels).
+pub const REM_BASE: f32 = 16.0;
 
 /// Spacing scale (px): 2 / 4 / 6 / 8 / 12 / 16 / 24.
 pub const SPACE_2XS: f32 = 2.0;
@@ -28,14 +38,19 @@ pub const ICON_SM: f32 = 14.0;
 pub const ICON_MD: f32 = 16.0;
 pub const ICON_LG: f32 = 20.0;
 
-/// Row heights (px): object tree / menu items / command & list rows.
-pub const ROW_TREE: f32 = 22.0;
-pub const ROW_MENU: f32 = 28.0;
-pub const ROW_LIST: f32 = 32.0;
+/// Row heights (px): object tree / menu items / command & list rows / two-line list rows.
+pub const ROW_TREE: f32 = 26.0;
+pub const ROW_MENU: f32 = 30.0;
+pub const ROW_LIST: f32 = 36.0;
+pub const ROW_LIST_TWO_LINE: f32 = 52.0;
+/// Result grid / table data row height.
+pub const ROW_GRID: f32 = 28.0;
 
-/// Control heights (px): icon buttons & segmented control / inputs & form buttons.
-pub const CONTROL_SM: f32 = 22.0;
-pub const CONTROL_MD: f32 = 28.0;
+/// Control heights (px), aligned with gpui-kit at `REM_BASE = 16`:
+/// `CONTROL_SM` = toolbar / inline / icon buttons, segmented control, toolbar inputs (`.small()`);
+/// `CONTROL_MD` = form inputs, selects and form buttons (kit default size).
+pub const CONTROL_SM: f32 = 24.0;
+pub const CONTROL_MD: f32 = 32.0;
 
 /// Drawer / panel width tiers (px).
 pub const DRAWER_FORM_WIDTH: f32 = 460.0;
@@ -49,18 +64,22 @@ pub const MODAL_WIDE_WIDTH: f32 = 860.0;
 /// Winc floating-panel shell dimensions (px).
 /// `app_bg` base plate + `SHELL_INSET` gutters + two rounded panels (sidebar / main) + transparent status bar.
 pub const SHELL_INSET: f32 = 6.0;
-pub const SIDEBAR_HEAD_HEIGHT: f32 = 38.0;
-pub const SIDEBAR_CONN_ROW_HEIGHT: f32 = 32.0;
+pub const SIDEBAR_HEAD_HEIGHT: f32 = 40.0;
+pub const SIDEBAR_CONN_ROW_HEIGHT: f32 = 36.0;
 /// Left safe area reserved for macOS traffic lights inside the first panel row.
 pub const TRAFFIC_LIGHT_SAFE_WIDTH: f32 = 82.0;
 /// macOS traffic-light origin (window coordinates), vertically centred in `SIDEBAR_HEAD_HEIGHT`.
 pub const TRAFFIC_LIGHT_X: f32 = SHELL_INSET + 12.0;
-pub const TRAFFIC_LIGHT_Y: f32 = SHELL_INSET + 13.0;
+pub const TRAFFIC_LIGHT_Y: f32 = SHELL_INSET + 14.0;
 /// Equal to `SIDEBAR_HEAD_HEIGHT` so the tab row aligns with the traffic lights when the sidebar is hidden.
 pub const TAB_STRIP_HEIGHT: f32 = SIDEBAR_HEAD_HEIGHT;
-pub const STATUS_BAR_HEIGHT: f32 = 26.0;
-pub const FOOTER_BAR_HEIGHT: f32 = 28.0;
-pub const BREADCRUMB_HEIGHT: f32 = 26.0;
+pub const STATUS_BAR_HEIGHT: f32 = 28.0;
+pub const FOOTER_BAR_HEIGHT: f32 = 32.0;
+pub const BREADCRUMB_HEIGHT: f32 = 32.0;
+/// Inline (narrow-window) workspace toolbar height.
+pub const TOOLBAR_HEIGHT: f32 = 36.0;
+/// Management page header (title + primary actions) height.
+pub const PAGE_HEADER_HEIGHT: f32 = 52.0;
 pub const WIDE_DOCK_BREAKPOINT: f32 = 1200.0;
 /// Vertical chrome outside the main panel content: top inset + tab strip + status bar.
 pub const SHELL_VERTICAL_CHROME: f32 = SHELL_INSET + TAB_STRIP_HEIGHT + STATUS_BAR_HEIGHT;
@@ -460,8 +479,10 @@ pub fn sync_gpui_theme(mode: ThemeMode, cx: &mut App) {
     let text_muted = ThemeTokens::color(tokens.text_muted);
 
     Theme::update(cx, |theme| {
-        theme.font_size = px(FONT_MD);
-        theme.mono_font_size = px(FONT_SM);
+        // `font_size` doubles as the window rem base (see `REM_BASE`); body text size is set
+        // explicitly on the workbench root via `FONT_MD`.
+        theme.font_size = px(REM_BASE);
+        theme.mono_font_size = px(FONT_MONO);
         theme.radius = ThemeTokens::radius_md();
         theme.radius_lg = ThemeTokens::radius_lg();
 

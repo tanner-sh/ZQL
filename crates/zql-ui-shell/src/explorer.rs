@@ -392,7 +392,7 @@ impl ResourceExplorerView {
             .pb(px(SPACE_SM))
             .child(
                 Input::new(&self.conn_search_input)
-                    .xsmall()
+                    .small()
                     .appearance(false)
                     .bg(ThemeTokens::color(tokens.surface_inset))
                     .rounded(ThemeTokens::radius_md())
@@ -803,7 +803,7 @@ impl ResourceExplorerView {
                     .child(
                         Button::new("sidebar-more-menu")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .compact()
                             .icon(IconName::Ellipsis)
                             .tooltip("更多资源操作")
@@ -966,7 +966,7 @@ impl ResourceExplorerView {
 
         let schema_chip = Button::new("explorer-schema-select")
             .ghost()
-            .xsmall()
+            .small()
             .dropdown_caret(true)
             .tooltip("切换 Schema")
             .child(
@@ -1024,7 +1024,7 @@ impl ResourceExplorerView {
             .child(
                 div().flex_1().min_w_0().child(
                     Input::new(&self.search_input)
-                        .xsmall()
+                        .small()
                         .appearance(false)
                         .bg(ThemeTokens::color(tokens.surface_inset))
                         .rounded(ThemeTokens::radius_md())
@@ -1395,7 +1395,7 @@ impl ResourceExplorerView {
             )
             .child(
                 Input::new(&self.history_input)
-                    .xsmall()
+                    .small()
                     .appearance(false)
                     .bg(ThemeTokens::color(tokens.surface_inset))
                     .rounded(ThemeTokens::radius_md())
@@ -1749,7 +1749,7 @@ impl ResourceExplorerView {
                     .child(
                         Button::new("explorer-server-search")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .w_full()
                             .icon(IconName::Search)
                             .label(format!("在服务端检索「{keyword}」"))
@@ -1787,7 +1787,7 @@ impl ResourceExplorerView {
                     .child(
                         Button::new("explorer-load-more")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .w_full()
                             .icon(IconName::ChevronDown)
                             .label(label)
@@ -2013,7 +2013,7 @@ impl ResourceExplorerView {
                 .child(
                     Button::new(("explorer-row-struct", ix))
                         .ghost()
-                        .xsmall()
+                        .small()
                         .compact()
                         .icon(IconName::Layers)
                         .tooltip("打开表结构")
@@ -2039,7 +2039,7 @@ impl ResourceExplorerView {
                 .child(
                     Button::new(("explorer-row-sql", ix))
                         .ghost()
-                        .xsmall()
+                        .small()
                         .compact()
                         .icon(IconName::FileCode)
                         .tooltip("新建查询 SELECT")
@@ -2068,7 +2068,7 @@ impl ResourceExplorerView {
         quick = quick.child(
             Button::new(("explorer-row-fav", ix))
                 .ghost()
-                .xsmall()
+                .small()
                 .compact()
                 .icon(IconName::Star)
                 .text_color(ThemeTokens::color(if is_fav {

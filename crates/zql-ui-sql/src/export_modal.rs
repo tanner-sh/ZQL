@@ -426,7 +426,7 @@ impl Render for SqlExportModal {
                             .child(
                                 Button::new("sql-export-close")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(ComponentIconName::Close)
                                     .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                             ),
@@ -520,7 +520,7 @@ impl Render for SqlExportModal {
                     .children((self.format == ExportFormat::Csv).then(|| {
                         Button::new("exp-csv-bom")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .label(if self.csv_bom {
                                 "包含 UTF-8 BOM (Excel 兼容) ✓"
                             } else {
@@ -542,7 +542,7 @@ impl Render for SqlExportModal {
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .child("目标表名"),
                             )
-                            .child(Input::new(&self.table_input).small())
+                            .child(Input::new(&self.table_input))
                     }))
                     .children(self.last_message.clone().map(|msg| {
                         div()
@@ -562,7 +562,6 @@ impl Render for SqlExportModal {
                             .child(
                                 Button::new("exp-copy")
                                     .ghost()
-                                    .small()
                                     .icon(IconName::Copy)
                                     .label("复制到剪贴板")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -572,7 +571,6 @@ impl Render for SqlExportModal {
                             .child(
                                 Button::new("exp-file")
                                     .primary()
-                                    .small()
                                     .icon(IconName::Download)
                                     .label("导出到文件")
                                     .loading(self.exporting)

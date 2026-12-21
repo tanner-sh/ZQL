@@ -332,7 +332,7 @@ impl Render for DocumentTabStripView {
                             .child(
                                 Button::new(("doc-tab-close", ix))
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .compact()
                                     .icon(ComponentIconName::Close)
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -456,7 +456,7 @@ impl Render for DocumentTabStripView {
             bar = bar.child(
                 Button::new("tab-scroll-left")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::ChevronLeft)
                     .tooltip("向左滚动标签")
                     .on_click(cx.listener(|this, _, _, _| this.scroll_by(160.0))),
@@ -492,7 +492,7 @@ impl Render for DocumentTabStripView {
             bar = bar.child(
                 Button::new("tab-scroll-right")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::ChevronRight)
                     .tooltip("向右滚动标签")
                     .on_click(cx.listener(|this, _, _, _| this.scroll_by(-160.0))),
@@ -529,7 +529,7 @@ impl Render for DocumentTabStripView {
                 .child(
                     Button::new("tab-list-menu")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::ChevronDown)
                         .tooltip("全部标签页 / 恢复已关闭标签")
                         .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {

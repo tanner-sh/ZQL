@@ -1255,7 +1255,7 @@ impl ObjectDetailWorkspaceView {
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(label),
                 )
-                .child(Input::new(input).small())
+                .child(Input::new(input))
         };
 
         div()
@@ -1286,7 +1286,6 @@ impl ObjectDetailWorkspaceView {
                             .child(
                                 Button::new("mysql-props-preview")
                                     .secondary()
-                                    .small()
                                     .icon(IconName::Eye)
                                     .label("预览 ALTER TABLE")
                                     .disabled(form.busy)
@@ -1297,7 +1296,6 @@ impl ObjectDetailWorkspaceView {
                             .child(
                                 Button::new("mysql-props-exec")
                                     .primary()
-                                    .small()
                                     .icon(IconName::Save)
                                     .label("执行属性变更")
                                     .loading(form.busy)
@@ -1394,7 +1392,7 @@ impl ObjectDetailWorkspaceView {
                             .child(
                                 Button::new(gpui_kit::SharedString::from(format!("{prefix}-data-{i}")))
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Table2)
                                     .label("打开数据")
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1408,7 +1406,7 @@ impl ObjectDetailWorkspaceView {
                             .child(
                                 Button::new(gpui_kit::SharedString::from(format!("{prefix}-struct-{i}")))
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::ExternalLink)
                                     .label("查看结构")
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1509,7 +1507,7 @@ impl ObjectDetailWorkspaceView {
                     .child(
                         Button::new("od-copy-ddl")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .icon(IconName::Copy)
                             .label("复制 DDL")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1531,7 +1529,7 @@ impl ObjectDetailWorkspaceView {
                     .child(
                         Button::new("od-open-sql-ddl")
                             .primary()
-                            .xsmall()
+                            .small()
                             .icon(IconName::FileCode)
                             .label("在 SQL 工作台打开")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1630,7 +1628,7 @@ impl Render for ObjectDetailWorkspaceView {
                         .child(
                             Button::new("od-open-data")
                                 .primary()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Table2)
                                 .label("打开数据")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1643,7 +1641,7 @@ impl Render for ObjectDetailWorkspaceView {
                         .child(
                             Button::new("od-rename-tbl")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Pencil)
                                 .label("重命名")
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1653,7 +1651,7 @@ impl Render for ObjectDetailWorkspaceView {
                         .child(
                             Button::new("od-drop-tbl")
                                 .danger()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Trash)
                                 .label("删除表")
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1664,7 +1662,7 @@ impl Render for ObjectDetailWorkspaceView {
                         .child(
                             Button::new("od-refresh")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::RefreshCw)
                                 .tooltip("刷新结构")
                                 .on_click(cx.listener(|this, _, window, cx| {

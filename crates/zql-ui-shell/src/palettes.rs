@@ -947,7 +947,7 @@ impl Render for CommandPaletteModal {
                             .child(
                                 Button::new("cmd-palette-toggle-shortcuts")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .label(if self.show_shortcuts_guide {
                                         "返回命令"
                                     } else {
@@ -1283,7 +1283,7 @@ impl Render for ObjectSearchModal {
                                 .child(
                                     Button::new(("obj-search-struct", ix))
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .label(if item.kind.is_some() { "源码" } else { "结构" })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();

@@ -201,6 +201,7 @@ impl WorkbenchRootView {
         {
             app_state.update(cx, |s, cx| s.open_management(section, cx));
         }
+        crate::visual_script::spawn_from_env(app_state.clone(), cx);
 
         // Initial metadata catalog load for active connection
         if let Some(cid) = app_state.read(cx).active_connection_id {

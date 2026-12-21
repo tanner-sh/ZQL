@@ -194,12 +194,12 @@ impl Render for SqlParameterModal {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&entry.input).small().disabled(is_null)),
+                        .child(Input::new(&entry.input).disabled(is_null)),
                 )
                 .child(
                     Button::new(SharedString::from(format!("param-type-{ix}")))
                         .ghost()
-                        .xsmall()
+                        .small()
                         .label(type_label)
                         .tooltip("切换参数类型")
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -212,7 +212,7 @@ impl Render for SqlParameterModal {
                 .child(
                     Button::new(SharedString::from(format!("param-null-{ix}")))
                         .ghost()
-                        .xsmall()
+                        .small()
                         .label(if is_null { "NULL ✓" } else { "NULL" })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(e) = this.entries.get_mut(ix) {
@@ -283,7 +283,7 @@ impl Render for SqlParameterModal {
                             .child(
                                 Button::new("param-modal-close")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(ComponentIconName::Close)
                                     .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                             ),
@@ -317,14 +317,12 @@ impl Render for SqlParameterModal {
                             .child(
                                 Button::new("param-cancel")
                                     .ghost()
-                                    .small()
                                     .label("取消")
                                     .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                             )
                             .child(
                                 Button::new("param-run")
                                     .primary()
-                                    .small()
                                     .icon(IconName::Play)
                                     .label("执行查询")
                                     .on_click(cx.listener(|this, _, window, cx| {

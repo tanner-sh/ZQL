@@ -1417,7 +1417,7 @@ impl Render for SqlEditorView {
             let cur_sc = schema_crumb.clone();
             Button::new("sql-ed-crumb-schema")
                 .ghost()
-                .xsmall()
+                .small()
                 .h(px(CONTROL_SM))
                 .dropdown_caret(true)
                 .tooltip("切换本标签页执行 Schema")
@@ -1546,7 +1546,7 @@ impl Render for SqlEditorView {
             .child(
                 Button::new("sql-ed-trigger-comp")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::Sparkles)
                     .tooltip("智能补全 (Ctrl+Space)")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1556,7 +1556,7 @@ impl Render for SqlEditorView {
             .child(
                 Button::new("sql-ed-goto-def")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::ExternalLink)
                     .tooltip("跳转到光标处对象定义 (F12)")
                     .on_click(cx.listener(|this, _, _, cx| {

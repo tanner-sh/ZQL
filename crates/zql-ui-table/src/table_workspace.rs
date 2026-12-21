@@ -1596,7 +1596,7 @@ impl TableWorkspaceView {
                                 .child(
                                     Button::new("commit-modal-close")
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .icon(ComponentIconName::Close)
                                         .disabled(committing)
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1658,7 +1658,6 @@ impl TableWorkspaceView {
                                 .child(
                                     Button::new("commit-cancel-btn")
                                         .ghost()
-                                        .small()
                                         .label("取消")
                                         .disabled(committing)
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1669,7 +1668,6 @@ impl TableWorkspaceView {
                                 .child(
                                     Button::new("commit-exec-btn")
                                         .primary()
-                                        .small()
                                         .icon(IconName::Check)
                                         .label("确认提交事务")
                                         .loading(committing)
@@ -1776,7 +1774,7 @@ impl TableWorkspaceView {
                                 .child(
                                     Button::new("export-close")
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .icon(ComponentIconName::Close)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.export_modal = None;
@@ -1848,7 +1846,7 @@ impl TableWorkspaceView {
                             d.child(
                                 Button::new("exp-csv-bom")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(if csv_bom {
                                         IconName::CircleCheck
                                     } else {
@@ -1874,7 +1872,7 @@ impl TableWorkspaceView {
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
                                         .child("最大导出行数"),
                                 )
-                                .child(Input::new(&max_rows_inp).small()),
+                                .child(Input::new(&max_rows_inp)),
                         )
                         .child(
                             div()
@@ -1887,7 +1885,7 @@ impl TableWorkspaceView {
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
                                         .child("保存文件路径"),
                                 )
-                                .child(Input::new(&path_inp).small()),
+                                .child(Input::new(&path_inp)),
                         )
                         .when_some(status_msg, |d, msg| {
                             d.child(inline_feedback_banner(true, msg, tokens))
@@ -1904,7 +1902,6 @@ impl TableWorkspaceView {
                                 .child(
                                     Button::new("exp-cancel")
                                         .ghost()
-                                        .small()
                                         .label("关闭")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.export_modal = None;
@@ -1914,7 +1911,6 @@ impl TableWorkspaceView {
                                 .child(
                                     Button::new("exp-go")
                                         .primary()
-                                        .small()
                                         .icon(IconName::Download)
                                         .label("开始导出")
                                         .loading(exporting)
@@ -2024,7 +2020,7 @@ impl TableWorkspaceView {
                                 .child(
                                     Button::new("imp-close")
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .icon(ComponentIconName::Close)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.import_modal = None;
@@ -2134,7 +2130,7 @@ impl TableWorkspaceView {
                             d.child(
                                 Button::new("imp-stage-toggle")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(if stage_small {
                                         IconName::CircleCheck
                                     } else {
@@ -2154,11 +2150,10 @@ impl TableWorkspaceView {
                                 .flex()
                                 .items_center()
                                 .gap(px(SPACE_SM))
-                                .child(div().flex_1().min_w_0().child(Input::new(&file_inp).small()))
+                                .child(div().flex_1().min_w_0().child(Input::new(&file_inp)))
                                 .child(
                                     Button::new("imp-browse-file")
                                         .secondary()
-                                        .small()
                                         .icon(IconName::FolderOpen)
                                         .label("选择文件…")
                                         .disabled(importing)
@@ -2253,7 +2248,6 @@ impl TableWorkspaceView {
                                 .child(
                                     Button::new("imp-preview-btn")
                                         .ghost()
-                                        .small()
                                         .icon(IconName::Eye)
                                         .label("预览生成 SQL")
                                         .disabled(importing)
@@ -2269,7 +2263,6 @@ impl TableWorkspaceView {
                                         .child(
                                             Button::new("imp-cancel")
                                                 .ghost()
-                                                .small()
                                                 .label("取消")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.import_modal = None;
@@ -2279,7 +2272,6 @@ impl TableWorkspaceView {
                                         .child(
                                             Button::new("imp-go")
                                                 .primary()
-                                                .small()
                                                 .icon(IconName::Upload)
                                                 .label("执行导入")
                                                 .loading(importing)
@@ -2347,7 +2339,7 @@ impl Render for TableWorkspaceView {
                         .child(
                             Button::new("tw-query-builder")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::ListFilter)
                                 .label(if query_rules > 0 {
                                     format!("筛选与排序 ({query_rules})")
@@ -2361,7 +2353,7 @@ impl Render for TableWorkspaceView {
                         .child(
                             Button::new("tw-export")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Download)
                                 .label("导出")
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -2371,7 +2363,7 @@ impl Render for TableWorkspaceView {
                         .child(
                             Button::new("tw-refresh")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::RefreshCw)
                                 .label("刷新数据")
                                 .disabled(self.loading)
@@ -2386,7 +2378,7 @@ impl Render for TableWorkspaceView {
                                 .child(
                                     Button::new("tw-add-row")
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .icon(IconName::Plus)
                                         .label("新增行")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -2397,7 +2389,7 @@ impl Render for TableWorkspaceView {
                                 .child(
                                     Button::new("tw-import")
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .icon(IconName::Upload)
                                         .label("导入")
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -2409,7 +2401,7 @@ impl Render for TableWorkspaceView {
                         .child(
                             Button::new("tw-structure")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Settings)
                                 .label("表结构")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2437,7 +2429,7 @@ impl Render for TableWorkspaceView {
                             d.child(
                                 Button::new("tw-undo")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Undo)
                                     .tooltip("撤销")
                                     .disabled(!can_undo)
@@ -2448,7 +2440,7 @@ impl Render for TableWorkspaceView {
                             .child(
                                 Button::new("tw-redo")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Redo)
                                     .tooltip("重做")
                                     .disabled(!can_redo)
@@ -2464,7 +2456,7 @@ impl Render for TableWorkspaceView {
                             d.child(
                                 Button::new("tw-discard")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .label("撤销全部")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.editable_table
@@ -2474,7 +2466,7 @@ impl Render for TableWorkspaceView {
                             .child(
                                 Button::new("tw-commit")
                                     .primary()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Save)
                                     .label(format!("提交 {total_changes} (⌘S)"))
                                     .disabled(!editable)
@@ -2503,7 +2495,7 @@ impl Render for TableWorkspaceView {
                 .child(
                     Button::new("tw-first-page")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .label("回到首页")
                         .disabled(self.page_index <= 1 || self.loading)
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -2513,7 +2505,7 @@ impl Render for TableWorkspaceView {
                 .child(
                     Button::new("tw-prev-page")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::ChevronLeft)
                         .label("上一页")
                         .disabled(self.prev_cursor.is_none() || self.loading)
@@ -2536,7 +2528,7 @@ impl Render for TableWorkspaceView {
                 .child(
                     Button::new("tw-next-page")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::ChevronRight)
                         .label("下一页")
                         .disabled(!self.has_more || self.next_cursor.is_none() || self.loading)
@@ -2563,7 +2555,7 @@ impl Render for TableWorkspaceView {
                 .child(
                     Button::new("tw-count-rows")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::Hash)
                         .label(count_label)
                         .loading(self.counting_rows)
@@ -2575,7 +2567,7 @@ impl Render for TableWorkspaceView {
                 .child(
                     Button::new("tw-page-size")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .label(format!("每页 {} 行", self.page_size))
                         .dropdown_caret(true)
                         .dropdown_menu(move |mut menu: PopupMenu, _, _| {
@@ -2634,7 +2626,7 @@ impl Render for TableWorkspaceView {
                             .child(
                                 Button::new(("tw-rm-filter", ix))
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .compact()
                                     .icon(ComponentIconName::Close)
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -2670,7 +2662,7 @@ impl Render for TableWorkspaceView {
                             .child(
                                 Button::new(("tw-rm-sort", ix))
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .compact()
                                     .icon(ComponentIconName::Close)
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -2699,7 +2691,7 @@ impl Render for TableWorkspaceView {
                     .child(
                         Button::new("tw-clear-all-query")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .label("清空条件")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.query.filters.clear();

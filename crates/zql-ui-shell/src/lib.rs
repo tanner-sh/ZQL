@@ -29,7 +29,7 @@ pub use palettes::{
 pub use primitives::{
     ErrorBanner, PaneResizer, PanelEmpty, PanelLoading, SectionHeader, connection_avatar,
     db_type_badge, db_type_monogram, env_badge, hairline_v, icon_button, inline_feedback_banner,
-    kbd_chip, key_badge, matched_text, null_pill, pill_badge, readonly_badge, segmented_icon_item,
+    kbd_chip, key_badge, matched_text, null_pill, pill_badge, readonly_badge, segmented_icon_item, segmented_text_item,
     segmented_trough, status_dot, type_chip, window_drag_area, workspace_footer_bar,
 };
 pub use shortcuts::register_keybindings;
@@ -44,12 +44,13 @@ pub use status_bar::{BackgroundTasksPopoverView, WorkspaceStatusBarView};
 pub use tab_strip::DocumentTabStripView;
 pub use theme::{
     BREADCRUMB_HEIGHT, CONTROL_MD, CONTROL_SM, DRAWER_BROWSE_WIDTH, DRAWER_FORM_WIDTH,
-    DRAWER_WORKSPACE_WIDTH, FONT_LG, FONT_MD, FONT_SM, FONT_XL, FONT_XS, FOOTER_BAR_HEIGHT,
-    ICON_LG, ICON_MD, ICON_SM, ICON_XS, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, ROW_LIST, ROW_MENU,
-    ROW_TREE, SHELL_INSET, SHELL_VERTICAL_CHROME, SIDEBAR_CONN_ROW_HEIGHT, SIDEBAR_HEAD_HEIGHT,
-    SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, STATUS_BAR_HEIGHT,
-    TAB_STRIP_HEIGHT, TRAFFIC_LIGHT_SAFE_WIDTH, TRAFFIC_LIGHT_X, TRAFFIC_LIGHT_Y, ThemeMode,
-    ThemeTokens, WIDE_DOCK_BREAKPOINT, sync_gpui_theme,
+    DRAWER_WORKSPACE_WIDTH, FONT_GRID, FONT_LG, FONT_MD, FONT_MONO, FONT_SM, FONT_XL, FONT_XS,
+    FOOTER_BAR_HEIGHT, ICON_LG, ICON_MD, ICON_SM, ICON_XS, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH,
+    PAGE_HEADER_HEIGHT, REM_BASE, ROW_GRID, ROW_LIST, ROW_LIST_TWO_LINE, ROW_MENU, ROW_TREE,
+    SHELL_INSET, SHELL_VERTICAL_CHROME, SIDEBAR_CONN_ROW_HEIGHT, SIDEBAR_HEAD_HEIGHT, SPACE_2XL,
+    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, STATUS_BAR_HEIGHT,
+    TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, TRAFFIC_LIGHT_SAFE_WIDTH, TRAFFIC_LIGHT_X, TRAFFIC_LIGHT_Y,
+    ThemeMode, ThemeTokens, WIDE_DOCK_BREAKPOINT, sync_gpui_theme,
 };
 
 #[cfg(test)]
@@ -585,7 +586,7 @@ mod tests {
             assert_ne!(t.row_insert_bg, t.row_delete_bg);
             assert_ne!(t.diff_add_bg, t.diff_del_bg);
         }
-        assert_eq!(FOOTER_BAR_HEIGHT, 28.0);
+        assert_eq!(FOOTER_BAR_HEIGHT, 32.0);
 
         let k1 = TableColumnCacheKey::new(1, Some("Public".into()), "Users");
         let k2 = TableColumnCacheKey::new(1, Some("public".into()), "users");
@@ -614,5 +615,45 @@ mod tests {
         let _ = reloaded.apply_close_tab(&t1);
         assert!(!reloaded.is_tab_pinned(&t1));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 视觉刻度守卫：gpui-kit 按 16px rem 设计，`REM_BASE` 不得缩小；正文与控件刻度不得回退到旧的小字号。
+    #[test]
+    fn typography_scale_keeps_kit_rem_base_and_readable_sizes() {
+        assert_eq!(REM_BASE, 16.0);
+        assert!(FONT_XS >= 11.0);
+        assert!(FONT_SM >= 13.0);
+        assert_eq!(FONT_MD, 14.0);
+        assert!(FONT_MONO >= FONT_MD);
+        assert!(FONT_GRID >= FONT_SM);
+        assert!(CONTROL_SM >= 24.0 && CONTROL_MD >= 32.0);
+        assert!(ROW_TREE >= 26.0 && ROW_GRID >= 28.0);
+    }
+
+    /// `xsmall` 档位在 rem=16 下为 12px/20px，属于被淘汰的过小档位；工具栏统一 `.small()`，表单使用默认尺寸。
+    #[test]
+    fn ui_crates_do_not_use_retired_xsmall_control_size() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut offenders = Vec::new();
+        for krate in ["zql-ui-shell", "zql-ui-sql", "zql-ui-table", "zql-ui-mgmt", "zql-app"] {
+            let mut stack = vec![root.join(krate).join("src")];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(&dir).expect("read src dir").flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.extension().is_some_and(|e| e == "rs") {
+                        let text = std::fs::read_to_string(&path).expect("read source");
+                        let needle = [".x", "small()"].concat();
+                        for (i, line) in text.lines().enumerate() {
+                            if line.contains(&needle) {
+                                offenders.push(format!("{}:{}", path.display(), i + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(offenders.is_empty(), "retired control size found:\n{}", offenders.join("\n"));
     }
 }

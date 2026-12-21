@@ -255,7 +255,7 @@ impl Render for SessionsPanelView {
             Some(
                 Button::new("sess-refresh")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::RefreshCw)
                     .label("刷新会话")
                     .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx)))
@@ -419,7 +419,7 @@ impl Render for SessionsPanelView {
                                                 d.child(
                                                     Button::new(("sess-kill", i))
                                                         .danger()
-                                                        .xsmall()
+                                                        .small()
                                                         .label("终止")
                                                         .on_click(cx.listener(
                                                             move |this, _, window, cx| {
@@ -640,7 +640,7 @@ impl Render for ServerInfoPanelView {
                         Some(
                             Button::new("si-refresh")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::RefreshCw)
                                 .label("刷新")
                                 .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx)))
@@ -834,14 +834,14 @@ impl Render for PoolPanelView {
                                                 "单池上限：",
                                                 div()
                                                     .w(px(72.0))
-                                                    .child(Input::new(&self.max_pool_input).xsmall())
+                                                    .child(Input::new(&self.max_pool_input).small())
                                                     .into_any_element(),
                                                 &tokens,
                                             ))
                                             .child(
                                                 Button::new("pool-save-max")
                                                     .primary()
-                                                    .xsmall()
+                                                    .small()
                                                     .label("保存")
                                                     .loading(self.busy)
                                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -851,7 +851,7 @@ impl Render for PoolPanelView {
                                             .child(
                                                 Button::new("pool-refresh")
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(IconName::RefreshCw)
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.reload(window, cx);
@@ -933,7 +933,7 @@ impl Render for PoolPanelView {
                                             .child(
                                                 Button::new(("pool-evict", cid as usize))
                                                     .danger()
-                                                    .xsmall()
+                                                    .small()
                                                     .label("关闭连接池")
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {

@@ -824,7 +824,7 @@ impl SchemaObjectManagerView {
                                 .child(
                                     Button::new("so-prev-close")
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .icon(ComponentIconName::Close)
                                         .disabled(executing)
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -878,7 +878,6 @@ impl SchemaObjectManagerView {
                                 .child(
                                     Button::new("so-prev-cancel")
                                         .ghost()
-                                        .small()
                                         .label("取消")
                                         .disabled(executing)
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -888,7 +887,6 @@ impl SchemaObjectManagerView {
                                 )
                                 .child(
                                     Button::new("so-prev-exec")
-                                        .small()
                                         .when(is_drop, |b| b.danger())
                                         .when(!is_drop, |b| b.primary())
                                         .icon(IconName::Check)
@@ -998,7 +996,7 @@ impl Render for SchemaObjectManagerView {
                     .flex()
                     .flex_col()
                     .gap(px(SPACE_SM))
-                    .child(Input::new(&self.keyword_input).xsmall().cleanable(true))
+                    .child(Input::new(&self.keyword_input).small().cleanable(true))
                     .child(
                         div()
                             .flex()
@@ -1055,7 +1053,7 @@ impl Render for SchemaObjectManagerView {
                             .child(
                                 Button::new("so-refresh-list")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::RefreshCw)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.load_list(window, cx);
@@ -1482,12 +1480,12 @@ impl Render for SchemaObjectManagerView {
                             .flex()
                             .items_center()
                             .gap(px(SPACE_SM))
-                            .child(div().w(px(200.0)).flex_shrink_0().child(Input::new(&self.name_input).xsmall()))
+                            .child(div().w(px(200.0)).flex_shrink_0().child(Input::new(&self.name_input).small()))
                             .when(!is_docked, |d| {
                                 d.child(
                                     Button::new("so-load-template")
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .icon(IconName::FileCode)
                                         .label("载入模板")
                                         .disabled(!can_create)
@@ -1508,7 +1506,7 @@ impl Render for SchemaObjectManagerView {
                                     d.child(
                                         Button::new("so-invoke-btn")
                                             .secondary()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::Play)
                                             .label("调用")
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1520,7 +1518,7 @@ impl Render for SchemaObjectManagerView {
                                     d.child(
                                         Button::new("so-refresh-mv")
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::RefreshCw)
                                             .label("刷新物化视图")
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1537,7 +1535,7 @@ impl Render for SchemaObjectManagerView {
                                     d.child(
                                         Button::new("so-enable-trg")
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .label("启用")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.open_lifecycle_preview(
@@ -1551,7 +1549,7 @@ impl Render for SchemaObjectManagerView {
                                     .child(
                                         Button::new("so-disable-trg")
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .label("禁用")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.open_lifecycle_preview(
@@ -1570,7 +1568,7 @@ impl Render for SchemaObjectManagerView {
                                     d.child(
                                         Button::new("so-create-replace")
                                             .primary()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::Save)
                                             .label("创建 / 替换")
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1587,7 +1585,7 @@ impl Render for SchemaObjectManagerView {
                                     d.child(
                                         Button::new("so-drop")
                                             .danger()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::Trash)
                                             .label("删除")
                                             .on_click(cx.listener(|this, _, window, cx| {

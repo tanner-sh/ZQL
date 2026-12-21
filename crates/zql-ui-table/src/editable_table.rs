@@ -1544,7 +1544,7 @@ impl TableDelegate for EditableTableDelegate {
                 .h_full()
                 .flex()
                 .items_center()
-                .child(Input::new(&self.inline_input).xsmall().bordered(true))
+                .child(Input::new(&self.inline_input).small().bordered(true))
                 .into_any_element();
         }
 
@@ -2253,7 +2253,7 @@ impl EditableTableView {
                         .child(
                             Button::new("batch-col-picker")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .label(if target_col.is_empty() {
                                     "选择列".to_string()
                                 } else {
@@ -2278,11 +2278,11 @@ impl EditableTableView {
                                     menu
                                 }),
                         )
-                        .child(div().w(px(180.0)).flex_shrink_0().child(Input::new(&self.batch_value_input).xsmall()))
+                        .child(div().w(px(180.0)).flex_shrink_0().child(Input::new(&self.batch_value_input).small()))
                         .child(
                             Button::new("batch-apply-val")
                                 .primary()
-                                .xsmall()
+                                .small()
                                 .label("批量更新")
                                 .disabled(!editable || target_col.is_empty())
                                 .on_click(cx.listener({
@@ -2298,7 +2298,7 @@ impl EditableTableView {
                         .child(
                             Button::new("batch-set-null")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .label("设为 NULL")
                                 .disabled(!editable || target_col.is_empty())
                                 .on_click(cx.listener({
@@ -2313,7 +2313,7 @@ impl EditableTableView {
                         .child(
                             Button::new("batch-set-empty")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .label(if oracle_hint { "设为 \"\" (Oracle=NULL)" } else { "设为 \"\"" })
                                 .disabled(!editable || target_col.is_empty())
                                 .on_click(cx.listener({
@@ -2335,7 +2335,7 @@ impl EditableTableView {
                         .child(
                             Button::new("batch-duplicate")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Copy)
                                 .label("批量复制行")
                                 .disabled(!editable)
@@ -2348,7 +2348,7 @@ impl EditableTableView {
                         .child(
                             Button::new("batch-delete")
                                 .danger()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Trash)
                                 .label("批量删除")
                                 .disabled(!editable)
@@ -2362,7 +2362,7 @@ impl EditableTableView {
                         .child(
                             Button::new("batch-clear-sel")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .label("取消选择")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.table_state.update(cx, |state, cx| {
@@ -2476,7 +2476,7 @@ impl EditableTableView {
                                         .child(
                                             Button::new("cell-modal-fmt-json")
                                                 .ghost()
-                                                .xsmall()
+                                                .small()
                                                 .icon(IconName::Sparkles)
                                                 .label("格式化 JSON")
                                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -2503,7 +2503,7 @@ impl EditableTableView {
                                         .child(
                                             Button::new("cell-modal-close")
                                                 .ghost()
-                                                .xsmall()
+                                                .small()
                                                 .icon(ComponentIconName::Close)
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.cell_modal = None;
@@ -2576,7 +2576,6 @@ impl EditableTableView {
                                         .child(
                                             Button::new("cell-modal-set-null")
                                                 .ghost()
-                                                .small()
                                                 .label("设为 NULL")
                                                 .disabled(!editable || !nullable)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2593,7 +2592,6 @@ impl EditableTableView {
                                         .child(
                                             Button::new("cell-modal-set-empty")
                                                 .ghost()
-                                                .small()
                                                 .label("设为空字符串 \"\"")
                                                 .disabled(!editable)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2623,7 +2621,6 @@ impl EditableTableView {
                                         .child(
                                             Button::new("cell-modal-cancel")
                                                 .ghost()
-                                                .small()
                                                 .label("取消")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.cell_modal = None;
@@ -2633,7 +2630,6 @@ impl EditableTableView {
                                         .child(
                                             Button::new("cell-modal-save")
                                                 .primary()
-                                                .small()
                                                 .icon(IconName::Check)
                                                 .label("应用修改")
                                                 .disabled(!editable)
@@ -2716,7 +2712,7 @@ impl Render for EditableTableView {
                 .child(
                     Button::new("et-clear-val-errs")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .label("清除提示")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.update_store(cx, |s| s.validation_errors.clear());
@@ -2745,7 +2741,7 @@ impl Render for EditableTableView {
             .child(
                 div().flex_1().min_w_0().min_h_0().overflow_hidden().child(
                     DataTable::new(&self.table_state)
-                        .xsmall()
+                        .small()
                         .header_row_height(px(28.0))
                         .stripe(false)
                         .bordered(true)
@@ -2985,14 +2981,12 @@ pub fn render_conflict_resolution_modal(
                         .child(
                             Button::new("conflict-cancel")
                                 .ghost()
-                                .small()
                                 .label("取消")
                                 .on_click(move |_, window, cx| cancel_btn(window, cx)),
                         )
                         .child(
                             Button::new("conflict-take-latest")
                                 .secondary()
-                                .small()
                                 .icon(IconName::RefreshCw)
                                 .label("采用最新值 (Take Latest)")
                                 .on_click(on_take_latest),
@@ -3000,7 +2994,6 @@ pub fn render_conflict_resolution_modal(
                         .child(
                             Button::new("conflict-keep-mine")
                                 .primary()
-                                .small()
                                 .icon(IconName::Save)
                                 .label(if deleted_remotely {
                                     "保留我的修改（该行已被删除）"

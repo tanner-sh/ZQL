@@ -1011,7 +1011,7 @@ impl ConnectionsPanelView {
                                 .child(
                                     Button::new(("conn-fav", cid as usize))
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .icon(IconName::Star)
                                         .when(is_fav, |b| b.warning())
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1080,7 +1080,7 @@ impl ConnectionsPanelView {
                         .child(
                             Button::new(("conn-use", cid as usize))
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .label(if is_active { "当前连接" } else { "切换" })
                                 .disabled(is_active)
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1091,7 +1091,7 @@ impl ConnectionsPanelView {
                         .child(
                             Button::new(("conn-test", cid as usize))
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Plug)
                                 .label("测试")
                                 .disabled(self.busy)
@@ -1102,7 +1102,7 @@ impl ConnectionsPanelView {
                         .child(
                             Button::new(("conn-edit", cid as usize))
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Pencil)
                                 .label("编辑")
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1112,7 +1112,7 @@ impl ConnectionsPanelView {
                         .child(
                             Button::new(("conn-clone", cid as usize))
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Copy)
                                 .tooltip("克隆连接")
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1122,7 +1122,7 @@ impl ConnectionsPanelView {
                         .child(
                             Button::new(("conn-del", cid as usize))
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Trash)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.delete_connection(cid, c_del_name.clone(), window, cx);
@@ -1151,13 +1151,13 @@ impl ConnectionsPanelView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.search_input).xsmall().cleanable(true)),
+                            .child(Input::new(&self.search_input).small().cleanable(true)),
                     )
                     .child(
                         div().w(px(112.0)).flex_shrink_0().child(
                             Button::new("conn-env-filter")
                                 .outline()
-                                .xsmall()
+                                .small()
                                 .w_full()
                                 .label(env_label)
                                 .dropdown_caret(true)
@@ -1186,11 +1186,11 @@ impl ConnectionsPanelView {
                         div()
                             .w(px(136.0))
                             .flex_shrink_0()
-                            .child(Input::new(&self.group_filter_input).xsmall().cleanable(true)),
+                            .child(Input::new(&self.group_filter_input).small().cleanable(true)),
                     )
                     .child(
                         Button::new("conn-fav-only")
-                            .xsmall()
+                            .small()
                             .icon(IconName::Star)
                             .label("收藏")
                             .when(self.favorites_only, |b| b.secondary())
@@ -1203,7 +1203,7 @@ impl ConnectionsPanelView {
                     .child(
                         Button::new("conn-refresh-list")
                             .outline()
-                            .xsmall()
+                            .small()
                             .icon(IconName::RefreshCw)
                             .tooltip("刷新连接列表")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1244,7 +1244,7 @@ impl ConnectionsPanelView {
                 .flex_col()
                 .gap(px(SPACE_XS))
                 .child(field_label(label, tokens))
-                .child(Input::new(input).small())
+                .child(Input::new(input))
         };
 
         div()
@@ -1278,7 +1278,6 @@ impl ConnectionsPanelView {
                                     .child(
                                         Button::new("cf-test-draft")
                                             .secondary()
-                                            .small()
                                             .icon(IconName::Plug)
                                             .label("测试连接")
                                             .loading(self.busy)
@@ -1289,7 +1288,6 @@ impl ConnectionsPanelView {
                                     .child(
                                         Button::new("cf-save")
                                             .primary()
-                                            .small()
                                             .icon(IconName::Save)
                                             .label("保存连接")
                                             .loading(self.busy)
@@ -1313,7 +1311,7 @@ impl ConnectionsPanelView {
                                 DbType::ALL.iter().enumerate().map(|(i, &dt)| {
                                     let active = self.db_type == dt;
                                     Button::new(("cf-dbtype", i))
-                                        .xsmall()
+                                        .small()
                                         .label(dt.label())
                                         .when(active, |b| b.secondary())
                                         .when(!active, |b| b.ghost())
@@ -1342,7 +1340,7 @@ impl ConnectionsPanelView {
                                     .child(
                                         Button::new("cf-open-driver-runtime")
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::Layers)
                                             .label("管理驱动")
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1354,7 +1352,7 @@ impl ConnectionsPanelView {
                                 DriverMode::ALL.iter().enumerate().map(|(i, &mode)| {
                                     let active = self.driver_mode == mode;
                                     Button::new(("cf-drv-mode", i))
-                                        .xsmall()
+                                        .small()
                                         .label(mode.label())
                                         .when(active, |b| b.secondary())
                                         .when(!active, |b| b.ghost())
@@ -1381,7 +1379,6 @@ impl ConnectionsPanelView {
                                     .child(
                                         Button::new("cf-build-url")
                                             .secondary()
-                                            .small()
                                             .label("生成 URL")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.apply_url_builder(window, cx);
@@ -1418,7 +1415,7 @@ impl ConnectionsPanelView {
                                     .map(|(i, (env, lbl))| {
                                         let active = self.environment == env;
                                         Button::new(("cf-env", i))
-                                            .xsmall()
+                                            .small()
                                             .label(lbl)
                                             .when(active && env == Environment::Prod, |b| b.danger())
                                             .when(active && env != Environment::Prod, |b| b.secondary())
@@ -1432,7 +1429,7 @@ impl ConnectionsPanelView {
                             )
                             .child(
                                 Button::new("cf-ro-toggle")
-                                    .xsmall()
+                                    .small()
                                     .icon(if self.readonly { IconName::Lock } else { IconName::Square })
                                     .label(if self.readonly { "只读连接（已启用）" } else { "允许写入" })
                                     .when(self.readonly, |b| b.warning())
@@ -1472,7 +1469,7 @@ impl ConnectionsPanelView {
                                 None,
                                 Some(
                                     Button::new("cf-ssh-toggle")
-                                        .xsmall()
+                                        .small()
                                         .label(if self.ssh_enabled {
                                             "已启用 SSH 隧道"
                                         } else {
@@ -1505,7 +1502,7 @@ impl ConnectionsPanelView {
                                         .gap(px(SPACE_SM))
                                         .child(
                                             Button::new("cf-ssh-auth-pwd")
-                                                .xsmall()
+                                                .small()
                                                 .label("密码认证")
                                                 .when(self.ssh_auth_mode == SshAuthMode::Password, |b| b.secondary())
                                                 .when(self.ssh_auth_mode != SshAuthMode::Password, |b| b.ghost())
@@ -1516,7 +1513,7 @@ impl ConnectionsPanelView {
                                         )
                                         .child(
                                             Button::new("cf-ssh-auth-key")
-                                                .xsmall()
+                                                .small()
                                                 .label("私钥认证")
                                                 .when(self.ssh_auth_mode == SshAuthMode::PrivateKey, |b| b.secondary())
                                                 .when(self.ssh_auth_mode != SshAuthMode::PrivateKey, |b| b.ghost())
@@ -1527,7 +1524,7 @@ impl ConnectionsPanelView {
                                         )
                                         .child(
                                             Button::new("cf-ssh-skip-host")
-                                                .xsmall()
+                                                .small()
                                                 .label("跳过主机指纹校验")
                                                 .when(self.ssh_skip_host_key, |b| b.warning())
                                                 .when(!self.ssh_skip_host_key, |b| b.ghost())
@@ -1592,7 +1589,7 @@ impl ConnectionsPanelView {
                                     let cid = c.id;
                                     let sel = self.archive_selected_ids.contains(&cid);
                                     Button::new(("arch-sel", cid as usize))
-                                        .xsmall()
+                                        .small()
                                         .label(c.name)
                                         .when(sel, |b| b.secondary())
                                         .when(!sel, |b| b.ghost())
@@ -1611,7 +1608,7 @@ impl ConnectionsPanelView {
                             .flex_col()
                             .gap(px(SPACE_XS))
                             .child(field_label("加密 / 解密口令（至少 12 位）", tokens))
-                            .child(Input::new(&self.archive_passphrase_input).small()),
+                            .child(Input::new(&self.archive_passphrase_input)),
                     )
                     .child(
                         div()
@@ -1619,7 +1616,7 @@ impl ConnectionsPanelView {
                             .flex_col()
                             .gap(px(SPACE_XS))
                             .child(field_label("归档文件路径 (.json)", tokens))
-                            .child(Input::new(&self.archive_path_input).small()),
+                            .child(Input::new(&self.archive_path_input)),
                     )
                     .child(
                         section_stack()
@@ -1627,7 +1624,7 @@ impl ConnectionsPanelView {
                             .child(
                                 Button::new("arch-include-mcp")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(if self.archive_include_mcp {
                                         IconName::CircleCheck
                                     } else {
@@ -1660,7 +1657,7 @@ impl ConnectionsPanelView {
                                         .map(|(i, (strategy, lbl))| {
                                             let active = self.archive_conflict_strategy == strategy;
                                             Button::new(("arch-conflict", i))
-                                                .xsmall()
+                                                .small()
                                                 .label(lbl)
                                                 .when(
                                                     active
@@ -1692,7 +1689,6 @@ impl ConnectionsPanelView {
                             .child(
                                 Button::new("arch-export-btn")
                                     .primary()
-                                    .small()
                                     .icon(IconName::Download)
                                     .label("导出加密归档")
                                     .loading(self.busy)
@@ -1703,7 +1699,6 @@ impl ConnectionsPanelView {
                             .child(
                                 Button::new("arch-import-btn")
                                     .secondary()
-                                    .small()
                                     .icon(IconName::Upload)
                                     .label("导入加密归档")
                                     .loading(self.busy)
@@ -1796,7 +1791,7 @@ impl ConnectionsPanelView {
                 );
             if progress.is_some() {
                 row = row.child(
-                    Button::new(("drv-cancel", i)).ghost().xsmall().label("取消")
+                    Button::new(("drv-cancel", i)).ghost().small().label("取消")
                         .on_click(cx.listener(move |this, _, _, _| {
                             let coordinator = this.services.ops.coordinator.clone();
                             crate::runtime::tokio_handle().spawn(async move {
@@ -1819,7 +1814,7 @@ impl ConnectionsPanelView {
                     "下载并安装"
                 };
                 row = row.child(
-                    Button::new(("drv-prepare", i)).secondary().xsmall()
+                    Button::new(("drv-prepare", i)).secondary().small()
                         .icon(IconName::Download).label(action).disabled(busy)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.prepare_driver(db, window, cx);
@@ -1843,7 +1838,7 @@ impl ConnectionsPanelView {
                 flat_row(tokens)
                     .child(field_label(format!("{title} · {count} 个"), tokens))
                     .child(
-                        Button::new(title).ghost().xsmall().icon(IconName::Copy).label("复制目录路径")
+                        Button::new(title).ghost().small().icon(IconName::Copy).label("复制目录路径")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
                                 this.driver_feedback = Some((true, format!("已复制{title}目录路径")));
@@ -1852,7 +1847,7 @@ impl ConnectionsPanelView {
                     ),
             );
         }
-        let import = Button::new("drv-import-jdbc").secondary().xsmall()
+        let import = Button::new("drv-import-jdbc").secondary().small()
             .icon(IconName::Upload).label("导入 JAR")
             .loading(self.driver_importing).disabled(busy)
             .on_click(cx.listener(|this, _, window, cx| this.import_driver_jar(window, cx)));
@@ -2024,7 +2019,7 @@ impl ConnectionsPanelView {
                                 .child(
                                     Button::new(("conn-md-fav", cid as usize))
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .compact()
                                         .icon(IconName::Star)
                                         .text_color(ThemeTokens::color(if is_fav {
@@ -2043,7 +2038,7 @@ impl ConnectionsPanelView {
                                 .child(
                                     Button::new(("conn-md-use", cid as usize))
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .compact()
                                         .icon(IconName::Play)
                                         .tooltip("切换并打开此连接")
@@ -2058,7 +2053,7 @@ impl ConnectionsPanelView {
                                 .child(
                                     Button::new(("conn-md-test", cid as usize))
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .compact()
                                         .icon(IconName::Plug)
                                         .tooltip("测试连通性")
@@ -2071,7 +2066,7 @@ impl ConnectionsPanelView {
                                 .child(
                                     Button::new(("conn-md-clone", cid as usize))
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .compact()
                                         .icon(IconName::Copy)
                                         .tooltip("克隆连接")
@@ -2083,7 +2078,7 @@ impl ConnectionsPanelView {
                                 .child(
                                     Button::new(("conn-md-del", cid as usize))
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .compact()
                                         .icon(IconName::Trash)
                                         .tooltip("删除连接")
@@ -2121,7 +2116,7 @@ impl ConnectionsPanelView {
                     .flex()
                     .flex_col()
                     .gap(px(SPACE_SM))
-                    .child(Input::new(&self.search_input).xsmall().cleanable(true))
+                    .child(Input::new(&self.search_input).small().cleanable(true))
                     .child(
                         div()
                             .flex()
@@ -2130,7 +2125,7 @@ impl ConnectionsPanelView {
                             .child(
                                 Button::new("conn-md-env-filter")
                                     .outline()
-                                    .xsmall()
+                                    .small()
                                     .label(env_label)
                                     .dropdown_caret(true)
                                     .dropdown_menu(move |mut menu: PopupMenu, _, _| {
@@ -2155,7 +2150,7 @@ impl ConnectionsPanelView {
                             )
                             .child(
                                 Button::new("conn-md-fav-only")
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Star)
                                     .label("仅收藏")
                                     .when(self.favorites_only, |b| b.secondary())
@@ -2169,7 +2164,7 @@ impl ConnectionsPanelView {
                             .child(
                                 Button::new("conn-md-refresh")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::RefreshCw)
                                     .tooltip("刷新列表")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2243,7 +2238,7 @@ impl ConnectionsPanelView {
                                 d.child(
                                     Button::new("conn-md-activate-cur")
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .icon(IconName::Play)
                                         .label("切入工作台")
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -2255,7 +2250,7 @@ impl ConnectionsPanelView {
                             .child(
                                 Button::new("cf-md-test-draft")
                                     .secondary()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Plug)
                                     .label("测试连接")
                                     .loading(self.busy)
@@ -2266,7 +2261,7 @@ impl ConnectionsPanelView {
                             .child(
                                 Button::new("cf-md-save")
                                     .primary()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Save)
                                     .label("保存连接")
                                     .loading(self.busy)
@@ -2327,7 +2322,7 @@ impl Render for ConnectionsPanelView {
                         .child(
                             Button::new("conn-open-drivers")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Layers)
                                 .label("驱动管理")
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -2337,7 +2332,7 @@ impl Render for ConnectionsPanelView {
                         .child(
                             Button::new("conn-open-archive")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Download)
                                 .label("导出 / 导入")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2349,7 +2344,7 @@ impl Render for ConnectionsPanelView {
                         .child(
                             Button::new("conn-header-new")
                                 .primary()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Plus)
                                 .label("新建连接")
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -2367,7 +2362,7 @@ impl Render for ConnectionsPanelView {
                 .child(
                     Button::new("conn-open-drivers")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::Layers)
                         .label("驱动管理")
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -2377,7 +2372,7 @@ impl Render for ConnectionsPanelView {
                 .child(
                     Button::new("conn-open-archive")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::Download)
                         .label("导出 / 导入")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -2389,7 +2384,7 @@ impl Render for ConnectionsPanelView {
                 .child(
                     Button::new("conn-header-new")
                         .primary()
-                        .xsmall()
+                        .small()
                         .icon(IconName::Plus)
                         .label("新建连接")
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -2411,7 +2406,7 @@ impl Render for ConnectionsPanelView {
                         .child(
                             Button::new("conn-back-list-form")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::ChevronLeft)
                                 .label("返回连接列表")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2446,7 +2441,7 @@ impl Render for ConnectionsPanelView {
                         .child(
                             Button::new("conn-back-list-arch")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::ChevronLeft)
                                 .label("返回连接列表")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2477,7 +2472,7 @@ impl Render for ConnectionsPanelView {
                         .child(
                             Button::new("conn-back-list-drv")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::ChevronLeft)
                                 .label(if self.driver_return_tab == ConnPanelTab::Form { "返回连接编辑" } else { "返回连接列表" })
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2496,7 +2491,7 @@ impl Render for ConnectionsPanelView {
                 .child(
                     Button::new("conn-refresh-drivers")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::RefreshCw)
                         .label("刷新检测")
                         .loading(self.driver_refreshing)

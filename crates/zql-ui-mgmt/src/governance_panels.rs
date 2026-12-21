@@ -321,17 +321,17 @@ impl Render for AuditLogPanelView {
                                     .flex()
                                     .items_center()
                                     .gap(px(SPACE_SM))
-                                    .child(div().w(px(110.0)).child(Input::new(&self.actor_input).xsmall()))
-                                    .child(div().w(px(140.0)).child(Input::new(&self.action_input).xsmall()))
-                                    .child(div().w(px(80.0)).child(Input::new(&self.conn_id_input).xsmall()))
+                                    .child(div().w(px(110.0)).child(Input::new(&self.actor_input).small()))
+                                    .child(div().w(px(140.0)).child(Input::new(&self.action_input).small()))
+                                    .child(div().w(px(80.0)).child(Input::new(&self.conn_id_input).small()))
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .child(Input::new(&self.keyword_input).xsmall()),
+                                            .child(Input::new(&self.keyword_input).small()),
                                     )
-                                    .child(div().w(px(120.0)).child(Input::new(&self.from_date_input).xsmall()))
-                                    .child(div().w(px(120.0)).child(Input::new(&self.to_date_input).xsmall())),
+                                    .child(div().w(px(120.0)).child(Input::new(&self.from_date_input).small()))
+                                    .child(div().w(px(120.0)).child(Input::new(&self.to_date_input).small())),
                             )
                             .child(
                                 div()
@@ -348,7 +348,7 @@ impl Render for AuditLogPanelView {
                                             .child(
                                                 Button::new("audit-search")
                                                     .primary()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(IconName::Search)
                                                     .label("查询审计日志")
                                                     .on_click(cx.listener(|this, _, _, cx| this.query(cx))),
@@ -356,7 +356,7 @@ impl Render for AuditLogPanelView {
                                             .child(
                                                 Button::new("audit-verify-chain")
                                                     .secondary()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(IconName::CircleCheck)
                                                     .label("SHA-256 哈希链校验")
                                                     .loading(self.busy)
@@ -367,7 +367,7 @@ impl Render for AuditLogPanelView {
                                             .child(
                                                 Button::new("audit-export-csv")
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(IconName::Download)
                                                     .label("导出 CSV（上限 10,000 行）")
                                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -380,12 +380,12 @@ impl Render for AuditLogPanelView {
                                             .flex()
                                             .items_center()
                                             .gap(px(SPACE_XS))
-                                            .child(div().w(px(190.0)).child(Input::new(&self.webhook_url_input).xsmall()))
-                                            .child(div().w(px(110.0)).child(Input::new(&self.webhook_secret_input).xsmall()))
+                                            .child(div().w(px(190.0)).child(Input::new(&self.webhook_url_input).small()))
+                                            .child(div().w(px(110.0)).child(Input::new(&self.webhook_secret_input).small()))
                                             .child(
                                                 Button::new("audit-webhook-ping")
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .label("测试 Webhook")
                                                     .loading(self.busy)
                                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -611,18 +611,18 @@ impl Render for UserManagementPanelView {
                                     .items_center()
                                     .gap(px(SPACE_SM))
                                     .flex_wrap()
-                                    .child(div().w(px(140.0)).child(Input::new(&self.username_input).xsmall()))
-                                    .child(div().w(px(140.0)).child(Input::new(&self.display_name_input).xsmall()))
+                                    .child(div().w(px(140.0)).child(Input::new(&self.username_input).small()))
+                                    .child(div().w(px(140.0)).child(Input::new(&self.display_name_input).small()))
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w(px(140.0))
-                                            .child(Input::new(&self.password_input).xsmall()),
+                                            .child(Input::new(&self.password_input).small()),
                                     )
                                     .children(ALL_USER_ROLES.iter().copied().enumerate().map(|(i, r)| {
                                         let active = self.new_role == r;
                                         Button::new(("usr-role", i))
-                                            .xsmall()
+                                            .small()
                                             .label(r)
                                             .when(active, |b| b.secondary())
                                             .when(!active, |b| b.ghost())
@@ -634,7 +634,7 @@ impl Render for UserManagementPanelView {
                                     .child(
                                         Button::new("usr-create")
                                             .primary()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::Plus)
                                             .label("新建用户")
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -646,7 +646,7 @@ impl Render for UserManagementPanelView {
                                 "重置密码缓冲区：",
                                 div()
                                     .w(px(220.0))
-                                    .child(Input::new(&self.reset_pass_input).xsmall())
+                                    .child(Input::new(&self.reset_pass_input).small())
                                     .into_any_element(),
                                 &tokens,
                             )),
@@ -714,7 +714,7 @@ impl Render for UserManagementPanelView {
                                                 Button::new(gpui_kit::SharedString::from(format!(
                                                     "usr-role-{uid}-{target_role}"
                                                 )))
-                                                .xsmall()
+                                                .small()
                                                 .label(target_role)
                                                 .when(is_cur, |b| b.secondary())
                                                 .when(!is_cur, |b| b.ghost())
@@ -732,7 +732,7 @@ impl Render for UserManagementPanelView {
                                             }))
                                             .child(
                                                 Button::new(("usr-toggle-en", uid as usize))
-                                                    .xsmall()
+                                                    .small()
                                                     .label(if enabled { "禁用" } else { "启用" })
                                                     .when(enabled, |b| b.warning())
                                                     .when(!enabled, |b| b.secondary())
@@ -750,7 +750,7 @@ impl Render for UserManagementPanelView {
                                                 d.child(
                                                     Button::new(("usr-reset-pw", uid as usize))
                                                         .secondary()
-                                                        .xsmall()
+                                                        .small()
                                                         .icon(IconName::Key)
                                                         .label("重置密码")
                                                         .on_click(cx.listener(
@@ -994,7 +994,7 @@ impl Render for AccessTokenModal {
                             .child(
                                 Button::new("pat-close-x")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(ComponentIconName::Close)
                                     .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                             ),
@@ -1022,7 +1022,7 @@ impl Render for AccessTokenModal {
                                                 let uid = u.id;
                                                 let active = self.selected_user_id == Some(uid);
                                                 Button::new(("pat-usr", uid as usize))
-                                                    .xsmall()
+                                                    .small()
                                                     .label(u.username.clone())
                                                     .when(active, |b| b.secondary())
                                                     .when(!active, |b| b.ghost())
@@ -1041,19 +1041,19 @@ impl Render for AccessTokenModal {
                                                 div()
                                                     .flex_1()
                                                     .min_w_0()
-                                                    .child(Input::new(&self.token_name_input).xsmall()),
+                                                    .child(Input::new(&self.token_name_input).small()),
                                             )
                                             .child(inline_field(
                                                 "有效天数",
                                                 div()
                                                     .w(px(76.0))
-                                                    .child(Input::new(&self.expiry_days_input).xsmall())
+                                                    .child(Input::new(&self.expiry_days_input).small())
                                                     .into_any_element(),
                                                 &tokens,
                                             ))
                                             .child(
                                                 Button::new("pat-scope-toggle")
-                                                    .xsmall()
+                                                    .small()
                                                     .label(if self.scope_selected {
                                                         "指定连接"
                                                     } else {
@@ -1069,7 +1069,7 @@ impl Render for AccessTokenModal {
                                             .child(
                                                 Button::new("pat-create-btn")
                                                     .primary()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(IconName::Plus)
                                                     .label("签发 PAT")
                                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1083,7 +1083,7 @@ impl Render for AccessTokenModal {
                                                 let cid = c.id;
                                                 let sel = self.scoped_conn_ids.contains(&cid);
                                                 Button::new(("pat-conn", cid as usize))
-                                                    .xsmall()
+                                                    .small()
                                                     .label(c.name)
                                                     .when(sel, |b| b.secondary())
                                                     .when(!sel, |b| b.ghost())
@@ -1122,7 +1122,7 @@ impl Render for AccessTokenModal {
                                                     .child(
                                                         Button::new("pat-copy")
                                                             .secondary()
-                                                            .xsmall()
+                                                            .small()
                                                             .icon(IconName::Copy)
                                                             .label("复制")
                                                             .on_click(move |_, _, cx| {
@@ -1177,7 +1177,7 @@ impl Render for AccessTokenModal {
                                                     .child(
                                                         Button::new(("pat-rev", i))
                                                             .danger()
-                                                            .xsmall()
+                                                            .small()
                                                             .label("吊销")
                                                             .disabled(revoked)
                                                             .on_click(cx.listener(
@@ -1330,7 +1330,7 @@ impl Render for AccessManagementPanelView {
                                 Some(
                                     Button::new("acc-open-pat")
                                         .secondary()
-                                        .xsmall()
+                                        .small()
                                         .icon(IconName::Key)
                                         .label("管理个人访问令牌 (PAT)")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1357,17 +1357,17 @@ impl Render for AccessManagementPanelView {
                                             .flex()
                                             .items_center()
                                             .gap(px(SPACE_SM))
-                                            .child(div().w(px(180.0)).child(Input::new(&self.group_name_input).xsmall()))
+                                            .child(div().w(px(180.0)).child(Input::new(&self.group_name_input).small()))
                                             .child(
                                                 div()
                                                     .flex_1()
                                                     .min_w_0()
-                                                    .child(Input::new(&self.group_desc_input).xsmall()),
+                                                    .child(Input::new(&self.group_desc_input).small()),
                                             )
                                             .child(
                                                 Button::new("grp-create")
                                                     .primary()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(IconName::Plus)
                                                     .label("新建用户组")
                                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1416,7 +1416,7 @@ impl Render for AccessManagementPanelView {
                                                     .child(
                                                         Button::new(("grp-del", gid as usize))
                                                             .ghost()
-                                                            .xsmall()
+                                                            .small()
                                                             .icon(IconName::Trash)
                                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                                 let _ = delete_user_group(&this.services.store, gid);
@@ -1429,7 +1429,7 @@ impl Render for AccessManagementPanelView {
                                                     let uid = u.id;
                                                     let is_mem = members.contains(&uid);
                                                     Button::new(gpui_kit::SharedString::from(format!("grp-{gid}-u-{uid}")))
-                                                        .xsmall()
+                                                        .small()
                                                         .label(u.username.clone())
                                                         .when(is_mem, |b| b.secondary())
                                                         .when(!is_mem, |b| b.ghost())
@@ -1460,7 +1460,7 @@ impl Render for AccessManagementPanelView {
                                                 let cid = c.id;
                                                 let active = self.selected_conn_id == Some(cid);
                                                 Button::new(("acc-conn", cid as usize))
-                                                    .xsmall()
+                                                    .small()
                                                     .label(c.name)
                                                     .when(active, |b| b.secondary())
                                                     .when(!active, |b| b.ghost())
@@ -1480,7 +1480,7 @@ impl Render for AccessManagementPanelView {
                                                 .child(field_label("访问模式：", &tokens))
                                                 .child(
                                                     Button::new("acc-mode-open")
-                                                        .xsmall()
+                                                        .small()
                                                         .label("OPEN（开放）")
                                                         .when(access_mode == "OPEN", |b| b.secondary())
                                                         .when(access_mode != "OPEN", |b| b.ghost())
@@ -1491,7 +1491,7 @@ impl Render for AccessManagementPanelView {
                                                 )
                                                 .child(
                                                     Button::new("acc-mode-rest")
-                                                        .xsmall()
+                                                        .small()
                                                         .label("RESTRICTED（受控授权）")
                                                         .when(access_mode == "RESTRICTED", |b| b.warning())
                                                         .when(access_mode != "RESTRICTED", |b| b.ghost())
@@ -1509,7 +1509,7 @@ impl Render for AccessManagementPanelView {
                                                 .flex_wrap()
                                                 .child(
                                                     Button::new("acc-gt-user")
-                                                        .xsmall()
+                                                        .small()
                                                         .label("按用户授权")
                                                         .when(!self.selected_grantee_is_group, |b| b.secondary())
                                                         .when(self.selected_grantee_is_group, |b| b.ghost())
@@ -1521,7 +1521,7 @@ impl Render for AccessManagementPanelView {
                                                 )
                                                 .child(
                                                     Button::new("acc-gt-grp")
-                                                        .xsmall()
+                                                        .small()
                                                         .label("按用户组授权")
                                                         .when(self.selected_grantee_is_group, |b| b.secondary())
                                                         .when(!self.selected_grantee_is_group, |b| b.ghost())
@@ -1546,7 +1546,7 @@ impl Render for AccessManagementPanelView {
                                                 .map(|(gid, name)| {
                                                     let active = self.selected_grantee_id == Some(gid);
                                                     Button::new(("acc-gid", gid as usize))
-                                                        .xsmall()
+                                                        .small()
                                                         .label(name)
                                                         .when(active, |b| b.secondary())
                                                         .when(!active, |b| b.ghost())
@@ -1566,7 +1566,7 @@ impl Render for AccessManagementPanelView {
                                                     .child(
                                                         Button::new("acc-tpl-ro")
                                                             .ghost()
-                                                            .xsmall()
+                                                            .small()
                                                             .label("只读查询")
                                                             .on_click(cx.listener(|this, _, _, cx| {
                                                                 this.apply_template("readonly", cx);
@@ -1575,7 +1575,7 @@ impl Render for AccessManagementPanelView {
                                                     .child(
                                                         Button::new("acc-tpl-dev")
                                                             .ghost()
-                                                            .xsmall()
+                                                            .small()
                                                             .label("开发读写")
                                                             .on_click(cx.listener(|this, _, _, cx| {
                                                                 this.apply_template("dev", cx);
@@ -1584,7 +1584,7 @@ impl Render for AccessManagementPanelView {
                                                     .child(
                                                         Button::new("acc-tpl-full")
                                                             .ghost()
-                                                            .xsmall()
+                                                            .small()
                                                             .label("完整管理")
                                                             .on_click(cx.listener(|this, _, _, cx| {
                                                                 this.apply_template("full", cx);
@@ -1600,7 +1600,7 @@ impl Render for AccessManagementPanelView {
                                                                 && g.permission == perm
                                                         });
                                                         Button::new(("acc-perm", i))
-                                                            .xsmall()
+                                                            .small()
                                                             .label(lbl)
                                                             .when(granted, |b| b.secondary())
                                                             .when(!granted, |b| b.ghost())

@@ -368,7 +368,7 @@ impl McpPanelView {
                 .flex_col()
                 .gap(px(SPACE_XS))
                 .child(field_label(label, tokens))
-                .child(Input::new(input).xsmall())
+                .child(Input::new(input).small())
         };
 
         div()
@@ -396,7 +396,6 @@ impl McpPanelView {
                                     .gap(px(SPACE_MD))
                                     .child(
                                         Button::new("mcp-enabled-toggle")
-                                            .small()
                                             .when(self.settings.enabled, |b| b.secondary())
                                             .when(!self.settings.enabled, |b| b.ghost())
                                             .label(if self.settings.enabled {
@@ -414,7 +413,6 @@ impl McpPanelView {
                             .child(
                                 Button::new("mcp-save-settings")
                                     .primary()
-                                    .small()
                                     .icon(IconName::Save)
                                     .label("保存配置")
                                     .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
@@ -463,12 +461,12 @@ impl McpPanelView {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .child(Input::new(&self.new_origin_input).xsmall()),
+                                            .child(Input::new(&self.new_origin_input).small()),
                                     )
                                     .child(
                                         Button::new("mcp-add-origin")
                                             .secondary()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::Plus)
                                             .label("添加 Origin")
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -496,7 +494,7 @@ impl McpPanelView {
                                         .child(
                                             Button::new(("mcp-del-orig", i))
                                                 .ghost()
-                                                .xsmall()
+                                                .small()
                                                 .icon(IconName::Trash)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     let _ = this.services.store.remove_mcp_allowed_origin(&orig_del);
@@ -539,11 +537,11 @@ impl McpPanelView {
                                     .child(
                                         div()
                                             .w(px(220.0))
-                                            .child(Input::new(&self.new_agent_id_input).xsmall()),
+                                            .child(Input::new(&self.new_agent_id_input).small()),
                                     )
                                     .child(
                                         Button::new("mcp-new-prod")
-                                            .xsmall()
+                                            .small()
                                             .label("允许生产环境")
                                             .when(self.new_agent_allow_prod, |b| b.danger())
                                             .when(!self.new_agent_allow_prod, |b| b.ghost())
@@ -555,7 +553,7 @@ impl McpPanelView {
                                     )
                                     .child(
                                         Button::new("mcp-new-cmgmt")
-                                            .xsmall()
+                                            .small()
                                             .label("允许连接管理")
                                             .when(self.new_agent_allow_conn_mgmt, |b| b.warning())
                                             .when(!self.new_agent_allow_conn_mgmt, |b| b.ghost())
@@ -568,7 +566,7 @@ impl McpPanelView {
                                     .child(
                                         Button::new("mcp-create-agent")
                                             .primary()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::Plus)
                                             .label("创建 Agent 并签发 Key")
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -615,7 +613,7 @@ impl McpPanelView {
                                     .child(
                                         Button::new("mcp-copy-key")
                                             .secondary()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::Copy)
                                             .label("复制 Key")
                                             .on_click(move |_, _, cx| {
@@ -690,7 +688,7 @@ impl McpPanelView {
                                                     .flex_wrap()
                                                     .child(
                                                         Button::new(("mcp-ag-en", ag_id_row))
-                                                            .xsmall()
+                                                            .small()
                                                             .label(if en { "已启用" } else { "已禁用" })
                                                             .when(en, |b| b.secondary())
                                                             .when(!en, |b| b.ghost())
@@ -709,7 +707,7 @@ impl McpPanelView {
                                                     )
                                                     .child(
                                                         Button::new(("mcp-ag-prod", ag_id_row))
-                                                            .xsmall()
+                                                            .small()
                                                             .label("生产权限")
                                                             .when(allow_p, |b| b.danger())
                                                             .when(!allow_p, |b| b.ghost())
@@ -728,7 +726,7 @@ impl McpPanelView {
                                                     )
                                                     .child(
                                                         Button::new(("mcp-ag-cm", ag_id_row))
-                                                            .xsmall()
+                                                            .small()
                                                             .label("连接管理")
                                                             .when(allow_c, |b| b.warning())
                                                             .when(!allow_c, |b| b.ghost())
@@ -748,7 +746,7 @@ impl McpPanelView {
                                                     .child(
                                                         Button::new(("mcp-ag-rot", ag_id_row))
                                                             .secondary()
-                                                            .xsmall()
+                                                            .small()
                                                             .icon(IconName::RefreshCw)
                                                             .label("轮换 Key")
                                                             .on_click(cx.listener(
@@ -789,7 +787,7 @@ impl McpPanelView {
                                                     .child(
                                                         Button::new(("mcp-ag-del", ag_id_row))
                                                             .ghost()
-                                                            .xsmall()
+                                                            .small()
                                                             .icon(IconName::Trash)
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
@@ -828,7 +826,7 @@ impl McpPanelView {
                                                 Button::new(gpui_kit::SharedString::from(format!(
                                                     "mcp-gr-{ag_id_row}-{cid}"
                                                 )))
-                                                .xsmall()
+                                                .small()
                                                 .label(format!("{}: {lvl_str}", c.name))
                                                 .when(lvl == Some(McpAccessLevel::Full), |b| {
                                                     b.danger()
@@ -884,7 +882,7 @@ impl McpPanelView {
                             .map(|(i, (gk, lbl))| {
                                 let active = self.guide_kind == gk;
                                 Button::new(("mcp-gk", i))
-                                    .xsmall()
+                                    .small()
                                     .label(lbl)
                                     .when(active, |b| b.secondary())
                                     .when(!active, |b| b.ghost())
@@ -899,7 +897,7 @@ impl McpPanelView {
                     .child(
                         Button::new("mcp-copy-guide")
                             .primary()
-                            .xsmall()
+                            .small()
                             .icon(IconName::Copy)
                             .label("复制配置片段")
                             .on_click(move |_, _, cx| {

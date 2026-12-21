@@ -210,7 +210,7 @@ impl Render for SqlHistoryDrawer {
                                                         "hist-load-{ix}"
                                                     )))
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .label("载入编辑器")
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
@@ -414,7 +414,7 @@ impl Render for SqlHistoryDrawer {
                                 .child(
                                     Button::new("hist-tab-records")
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .label("历史记录")
                                         .bg(if self.tab == HistoryDrawerTab::Records {
                                             ThemeTokens::color(tokens.surface_active)
@@ -429,7 +429,7 @@ impl Render for SqlHistoryDrawer {
                                 .child(
                                     Button::new("hist-tab-stats")
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .label("SQL 统计")
                                         .bg(if self.tab == HistoryDrawerTab::Stats {
                                             ThemeTokens::color(tokens.surface_active)
@@ -458,7 +458,7 @@ impl Render for SqlHistoryDrawer {
                                     let next_val = val.map(ToString::to_string);
                                     Button::new(id)
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .label(lbl)
                                         .bg(if active {
                                             ThemeTokens::color(tokens.surface_active)
@@ -474,7 +474,7 @@ impl Render for SqlHistoryDrawer {
                         .child(
                             div()
                                 .w(px(200.0))
-                                .child(Input::new(&self.search_input).small().cleanable(true)),
+                                .child(Input::new(&self.search_input).cleanable(true)),
                         ),
                 )
                 .child(body),
@@ -649,7 +649,7 @@ impl Render for SqlSnippetDrawer {
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .child("片段名称"),
                             )
-                            .child(Input::new(&self.name_input).small()),
+                            .child(Input::new(&self.name_input)),
                     )
                     .child(
                         div()
@@ -664,7 +664,7 @@ impl Render for SqlSnippetDrawer {
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .child("标签"),
                             )
-                            .child(Input::new(&self.tags_input).small()),
+                            .child(Input::new(&self.tags_input)),
                     ),
             )
             .child(
@@ -693,7 +693,6 @@ impl Render for SqlSnippetDrawer {
                     .children(self.editing_id.is_some().then(|| {
                         Button::new("snip-cancel-edit")
                             .ghost()
-                            .small()
                             .label("取消编辑")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.editing_id = None;
@@ -707,7 +706,6 @@ impl Render for SqlSnippetDrawer {
                     .child(
                         Button::new("snip-save")
                             .primary()
-                            .small()
                             .icon(IconName::Save)
                             .label(if self.editing_id.is_some() {
                                 "更新片段"
@@ -794,7 +792,7 @@ impl Render for SqlSnippetDrawer {
                                                         "snip-ins-{sid}"
                                                     )))
                                                     .secondary()
-                                                    .xsmall()
+                                                    .small()
                                                     .label("插入")
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
@@ -814,7 +812,7 @@ impl Render for SqlSnippetDrawer {
                                                         "snip-edit-{sid}"
                                                     )))
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(IconName::Pencil)
                                                     .label("编辑")
                                                     .on_click(cx.listener(
@@ -839,7 +837,7 @@ impl Render for SqlSnippetDrawer {
                                                         "snip-del-{sid}"
                                                     )))
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(IconName::Trash)
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         let _ =
@@ -878,7 +876,7 @@ impl Render for SqlSnippetDrawer {
                 .flex()
                 .flex_col()
                 .gap(px(SPACE_LG))
-                .child(Input::new(&self.search_input).small().cleanable(true))
+                .child(Input::new(&self.search_input).cleanable(true))
                 .child(form)
                 .child(list),
         )
@@ -1448,11 +1446,10 @@ impl Render for SqlFileExecutionDrawer {
                             .flex()
                             .items_center()
                             .gap(px(SPACE_SM))
-                            .child(div().flex_1().min_w_0().child(Input::new(&self.file_path_input).small()))
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.file_path_input)))
                             .child(
                                 Button::new("sqlfile-browse")
                                     .secondary()
-                                    .small()
                                     .icon(IconName::FolderOpen)
                                     .label("选择文件…")
                                     .disabled(self.running)
@@ -1492,7 +1489,7 @@ impl Render for SqlFileExecutionDrawer {
                             .child(
                                 Button::new("sqlfile-tx-mode")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .label(match self.tx_mode {
                                         ScriptTransactionMode::Autocommit => "事务模式: 自动 (AUTOCOMMIT)",
                                         ScriptTransactionMode::Script => "事务模式: 单事务 (SCRIPT)",
@@ -1508,7 +1505,7 @@ impl Render for SqlFileExecutionDrawer {
                             .child(
                                 Button::new("sqlfile-eof-act")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .label(match self.eof_action {
                                         ScriptEofAction::Commit => "文件结束: COMMIT",
                                         ScriptEofAction::Rollback => "文件结束: ROLLBACK",
@@ -1529,14 +1526,12 @@ impl Render for SqlFileExecutionDrawer {
                             .children(self.running.then(|| {
                                 Button::new("sqlfile-cancel")
                                     .danger()
-                                    .small()
                                     .label("取消")
                                     .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
                             }))
                             .child(
                                 Button::new("sqlfile-run")
                                     .primary()
-                                    .small()
                                     .icon(IconName::Play)
                                     .label("执行 SQL 文件")
                                     .disabled(self.running)
@@ -1755,7 +1750,7 @@ fn drawer_shell(
                         .child(
                             Button::new(SharedString::from(format!("{id}-close")))
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(ComponentIconName::Close)
                                 .on_click(move |_, window, cx| on_close(window, cx)),
                         ),

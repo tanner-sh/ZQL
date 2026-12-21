@@ -1633,7 +1633,7 @@ impl Render for ResultGridView {
             .child(
                 Button::new("res-pane-collapse")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .compact()
                     .icon(IconName::ChevronDown)
                     .tooltip("折叠结果区")
@@ -1646,7 +1646,7 @@ impl Render for ResultGridView {
             .child(
                 Button::new("res-pane-normal")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .compact()
                     .icon(IconName::PanelBottom)
                     .tooltip("标准分屏")
@@ -1664,7 +1664,7 @@ impl Render for ResultGridView {
             .child(
                 Button::new("res-pane-maximize")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .compact()
                     .icon(if cur_mode == ResultsPaneMode::Maximized {
                         IconName::Minimize2
@@ -1853,7 +1853,7 @@ impl Render for ResultGridView {
             right_tools = right_tools.child(
                 div()
                     .w(px(150.0))
-                    .child(Input::new(&self.filter_input).xsmall().cleanable(true)),
+                    .child(Input::new(&self.filter_input).small().cleanable(true)),
             );
             let filter_badge = if col_filters.is_empty() {
                 "列筛选".to_string()
@@ -1863,7 +1863,7 @@ impl Render for ResultGridView {
             right_tools = right_tools.child(
                 Button::new("res-toggle-col-filters")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::ListFilter)
                     .label(filter_badge)
                     .bg(if self.show_filter_builder || !col_filters.is_empty() {
@@ -1880,7 +1880,7 @@ impl Render for ResultGridView {
                 right_tools = right_tools.child(
                     Button::new("res-pushdown-filter")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::Search)
                         .tooltip("应用服务端筛选/排序")
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1893,7 +1893,7 @@ impl Render for ResultGridView {
                 right_tools = right_tools.child(
                     Button::new("res-view-cell-btn")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::Braces)
                         .tooltip("查看完整单元格 / JSON 格式化")
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1906,7 +1906,7 @@ impl Render for ResultGridView {
                 right_tools = right_tools.child(
                     Button::new("res-inline-edit-btn")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::Pencil)
                         .label("编辑")
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1920,7 +1920,7 @@ impl Render for ResultGridView {
                     .child(
                         Button::new("res-inline-discard")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .label("放弃")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.editing_cell = None;
@@ -1934,7 +1934,7 @@ impl Render for ResultGridView {
                     .child(
                         Button::new("res-inline-commit")
                             .primary()
-                            .xsmall()
+                            .small()
                             .icon(IconName::Save)
                             .label(format!("提交 ({pending_edit_count})"))
                             .on_click(cx.listener(|this, _, _, cx| this.commit_inline_edits(cx))),
@@ -1946,7 +1946,7 @@ impl Render for ResultGridView {
                 .child(
                     Button::new("res-toggle-inspector")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::PanelRight)
                         .label("检视")
                         .tooltip("切换右侧行/单元格垂直检视面板")
@@ -1963,7 +1963,7 @@ impl Render for ResultGridView {
                 .child(
                     Button::new("res-export-btn")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::Download)
                         .label("导出")
                         .on_click(move |_, window, cx| {
@@ -2069,7 +2069,7 @@ impl Render for ResultGridView {
                 .child(
                     Button::new("res-page-prev")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::ChevronLeft)
                         .label("上一页")
                         .disabled(disable_prev)
@@ -2089,7 +2089,7 @@ impl Render for ResultGridView {
                 .child(
                     Button::new("res-page-next")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::ChevronRight)
                         .label("下一页")
                         .disabled(disable_next)
@@ -2141,12 +2141,12 @@ impl Render for ResultGridView {
                     div()
                         .flex_1()
                         .min_w(px(160.0))
-                        .child(Input::new(&self.cell_edit_input).xsmall()),
+                        .child(Input::new(&self.cell_edit_input).small()),
                 )
                 .child(
                     Button::new("res-cell-edit-apply")
                         .primary()
-                        .xsmall()
+                        .small()
                         .label("应用")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.apply_inline_cell_edit(cx);
@@ -2155,7 +2155,7 @@ impl Render for ResultGridView {
                 .child(
                     Button::new("res-cell-edit-null")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .label("设为 NULL")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.stage_cell_value(raw_row, data_col, CellValue::Null, cx);
@@ -2164,7 +2164,7 @@ impl Render for ResultGridView {
                 .child(
                     Button::new("res-cell-edit-empty")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .label("空字符串")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.stage_cell_value(
@@ -2178,7 +2178,7 @@ impl Render for ResultGridView {
                 .child(
                     Button::new("res-cell-edit-cancel")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .label("取消")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.editing_cell = None;
@@ -2291,7 +2291,7 @@ impl Render for ResultGridView {
                                 .overflow_hidden()
                                 .child(
                                     DataTable::new(&self.table_state)
-                                        .xsmall()
+                                        .small()
                                         .header_row_height(px(28.0))
                                         .stripe(true)
                                         .bordered(true)
@@ -2470,7 +2470,7 @@ impl Render for ResultGridView {
                                                                 .child(
                                                                     Button::new("res-insp-copy")
                                                                         .ghost()
-                                                                        .xsmall()
+                                                                        .small()
                                                                         .compact()
                                                                         .icon(IconName::Copy)
                                                                         .tooltip("复制当前单元格")
@@ -2485,7 +2485,7 @@ impl Render for ResultGridView {
                                                                 .child(
                                                                     Button::new("res-insp-expand")
                                                                         .ghost()
-                                                                        .xsmall()
+                                                                        .small()
                                                                         .compact()
                                                                         .icon(IconName::Maximize2)
                                                                         .tooltip("弹窗完整查看")
@@ -2601,7 +2601,7 @@ impl Render for ResultGridView {
                                             .child(
                                                 Button::new("res-insp-close")
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .compact()
                                                     .icon(ComponentIconName::Close)
                                                     .tooltip("关闭检视器")
@@ -2844,7 +2844,7 @@ impl Render for ResultGridView {
                                             .child(
                                                 Button::new("res-conflict-close-x")
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(ComponentIconName::Close)
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.conflict_modal = None;
@@ -2912,7 +2912,6 @@ impl Render for ResultGridView {
                                             .child(
                                                 Button::new("res-conflict-dismiss")
                                                     .ghost()
-                                                    .small()
                                                     .label("稍后处理")
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.conflict_modal = None;
@@ -2923,7 +2922,6 @@ impl Render for ResultGridView {
                                             .child(
                                                 Button::new("res-conflict-refresh")
                                                     .primary()
-                                                    .small()
                                                     .icon(IconName::RefreshCw)
                                                     .label("放弃修改并刷新最新行")
                                                     .on_click(cx.listener(
@@ -2989,7 +2987,7 @@ impl Render for ResultGridView {
                         .child(
                             Button::new("res-cf-logic")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .label(if col_filter_logic == FilterLogic::And {
                                     "逻辑: AND"
                                 } else {
@@ -3018,7 +3016,7 @@ impl Render for ResultGridView {
                         .child(
                             Button::new("res-cf-col-select")
                                 .secondary()
-                                .xsmall()
+                                .small()
                                 .label(sel_col_name)
                                 .dropdown_caret(true)
                                 .dropdown_menu(move |mut menu: PopupMenu, _, _| {
@@ -3040,7 +3038,7 @@ impl Render for ResultGridView {
                         .child(
                             Button::new("res-cf-op-select")
                                 .secondary()
-                                .xsmall()
+                                .small()
                                 .label(filter_operator_label(sel_op))
                                 .dropdown_caret(true)
                                 .dropdown_menu(move |mut menu: PopupMenu, _, _| {
@@ -3062,12 +3060,12 @@ impl Render for ResultGridView {
                         .children(takes_val.then(|| {
                             div()
                                 .w(px(180.0))
-                                .child(Input::new(&self.draft_filter_val_input).xsmall())
+                                .child(Input::new(&self.draft_filter_val_input).small())
                         }))
                         .child(
                             Button::new("res-cf-add")
                                 .primary()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Plus)
                                 .label("添加条件")
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -3077,7 +3075,7 @@ impl Render for ResultGridView {
                         .children((!col_filters.is_empty()).then(|| {
                             Button::new("res-cf-clear")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .label("清空全部")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.clear_column_filters(window, cx);
@@ -3123,7 +3121,7 @@ impl Render for ResultGridView {
                                 .child(
                                     Button::new(("res-cf-rm", ix))
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .compact()
                                         .icon(ComponentIconName::Close)
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -3221,7 +3219,7 @@ impl Render for ResultGridView {
                                         .child(
                                             Button::new("res-cv-fmt-json")
                                                 .ghost()
-                                                .xsmall()
+                                                .small()
                                                 .icon(IconName::Sparkles)
                                                 .label("格式化 JSON")
                                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -3255,7 +3253,7 @@ impl Render for ResultGridView {
                                         .child(
                                             Button::new("res-cv-close")
                                                 .ghost()
-                                                .xsmall()
+                                                .small()
                                                 .icon(ComponentIconName::Close)
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.cell_viewer = None;
@@ -3307,7 +3305,6 @@ impl Render for ResultGridView {
                                 .child(
                                     Button::new("res-cv-copy-raw")
                                         .ghost()
-                                        .small()
                                         .icon(IconName::Copy)
                                         .label("复制原值")
                                         .on_click(move |_, _, cx| {
@@ -3319,7 +3316,6 @@ impl Render for ResultGridView {
                                 .child(
                                     Button::new("res-cv-copy-formatted")
                                         .primary()
-                                        .small()
                                         .icon(IconName::Copy)
                                         .label("复制当前文本")
                                         .on_click(move |_, _, cx| {

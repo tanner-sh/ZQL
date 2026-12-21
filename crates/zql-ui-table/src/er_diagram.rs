@@ -689,7 +689,7 @@ impl Render for ErDiagramView {
                         d.child(
                             Button::new("er-back-sql")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::ChevronLeft)
                                 .label("返回 SQL 工作台")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -727,12 +727,12 @@ impl Render for ErDiagramView {
                         div()
                             .w(px(160.0))
                             .flex_shrink_0()
-                            .child(Input::new(&self.search_input).xsmall().cleanable(true)),
+                            .child(Input::new(&self.search_input).small().cleanable(true)),
                     )
                     .child(
                         Button::new("er-focus-btn")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .icon(IconName::Search)
                             .label("定位")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -749,7 +749,7 @@ impl Render for ErDiagramView {
                     .child(
                         Button::new("er-edge-style")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .label(match self.edge_style {
                                 ErEdgeStyle::Orthogonal => "正交连线",
                                 ErEdgeStyle::Bezier => "贝塞尔曲线",
@@ -766,7 +766,7 @@ impl Render for ErDiagramView {
                     .child(
                         Button::new("er-zoom-out")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .icon(IconName::Minus)
                             .tooltip("缩小")
                             .on_click(cx.listener(|this, _, _, cx| this.zoom_step(0.85, cx))),
@@ -782,7 +782,7 @@ impl Render for ErDiagramView {
                     .child(
                         Button::new("er-zoom-in")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .icon(IconName::Plus)
                             .tooltip("放大")
                             .on_click(cx.listener(|this, _, _, cx| this.zoom_step(1.18, cx))),
@@ -792,7 +792,7 @@ impl Render for ErDiagramView {
                             .child(
                                 Button::new("er-fit")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Maximize2)
                                     .label("适应画布")
                                     .on_click(cx.listener(|this, _, _, cx| this.fit_canvas(cx))),
@@ -800,7 +800,7 @@ impl Render for ErDiagramView {
                             .child(
                                 Button::new("er-export-svg")
                                     .secondary()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Download)
                                     .label("导出 SVG")
                                     .on_click(cx.listener(|this, _, _, cx| this.export_svg(cx))),
@@ -808,7 +808,7 @@ impl Render for ErDiagramView {
                             .child(
                                 Button::new("er-refresh")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::RefreshCw)
                                     .tooltip("重新加载 ER 图")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1079,7 +1079,7 @@ impl Render for ErDiagramView {
                         .child(
                             Button::new("er-open-data")
                                 .primary()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Table2)
                                 .label("打开表数据")
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1089,7 +1089,7 @@ impl Render for ErDiagramView {
                         .child(
                             Button::new("er-open-struct")
                                 .secondary()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Settings)
                                 .label("查看表结构")
                                 .on_click(cx.listener(move |this, _, _, cx| {

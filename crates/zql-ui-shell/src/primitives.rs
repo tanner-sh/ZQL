@@ -1,5 +1,5 @@
 use crate::theme::{
-    CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, FOOTER_BAR_HEIGHT, ICON_LG, ICON_MD, ICON_SM, SPACE_2XL,
+    CONTROL_MD, CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, FOOTER_BAR_HEIGHT, ICON_LG, ICON_MD, ICON_SM, SPACE_2XL,
     SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens,
 };
 use std::{cell::Cell, rc::Rc};
@@ -406,7 +406,7 @@ impl PanelLoading {
             .justify_center()
             .gap(px(SPACE_MD))
             .p(px(SPACE_2XL))
-            .child(Spinner::new().small())
+            .child(Spinner::new())
             .child(
                 div()
                     .text_size(px(FONT_SM))
@@ -468,7 +468,7 @@ impl ErrorBanner {
                 div().flex_shrink_0().child(
                     Button::new(id)
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::RefreshCw)
                         .label("重试")
                         .on_click(handler),
@@ -686,6 +686,44 @@ pub fn segmented_icon_item(
         item = item
             .bg(ThemeTokens::color(tokens.surface_raised))
             .shadow(tokens.thumb_shadow());
+    }
+    item
+}
+
+/// One text segment inside [`segmented_trough`] (2–4 mutually exclusive choices, e.g. environment,
+/// driver mode). `danger` tints the selected thumb for production-like choices. Caller attaches
+/// `on_click`. Height = `CONTROL_MD - 4` so a trough lines up with 32px form controls.
+pub fn segmented_text_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    danger: bool,
+    tokens: &ThemeTokens,
+) -> Stateful<Div> {
+    let hover_fg = ThemeTokens::color(tokens.text);
+    let mut item = div()
+        .id(id)
+        .h(px(CONTROL_MD - SPACE_XS))
+        .px(px(SPACE_LG))
+        .rounded(ThemeTokens::radius_sm())
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .cursor_pointer()
+        .whitespace_nowrap()
+        .text_size(px(FONT_MD))
+        .text_color(ThemeTokens::color(if selected { tokens.text } else { tokens.text_secondary }))
+        .hover(move |s| s.text_color(hover_fg))
+        .child(label.into());
+    if selected {
+        item = item
+            .font_weight(gpui_kit::FontWeight::MEDIUM)
+            .bg(ThemeTokens::color(tokens.surface_raised))
+            .shadow(tokens.thumb_shadow());
+        if danger {
+            item = item.text_color(ThemeTokens::color(tokens.danger));
+        }
     }
     item
 }

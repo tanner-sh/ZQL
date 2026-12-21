@@ -8,6 +8,7 @@ mod workbench;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod tray;
 mod updates;
+mod visual_script;
 
 use runtime::DesktopRuntime;
 

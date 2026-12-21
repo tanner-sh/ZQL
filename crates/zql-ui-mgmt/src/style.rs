@@ -8,7 +8,7 @@ use gpui_kit::{
     div, px,
 };
 use zql_ui_shell::{
-    FONT_MD, FONT_SM, FONT_XS, ICON_SM, ROW_LIST, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD,
+    CONTROL_MD, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_SM, PAGE_HEADER_HEIGHT, ROW_LIST, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD,
     SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
 };
 
@@ -260,4 +260,101 @@ pub fn inline_field(label: impl Into<SharedString>, control: AnyElement, tokens:
                 .child(label.into()),
         )
         .child(control)
+}
+
+/// Panel-level action toolbar (first row of a management panel): left = filters / context text,
+/// right = actions. Fixed `CONTROL_MD` row, never shrinks. Replaces ad-hoc hint rows.
+pub fn panel_toolbar() -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .min_h(px(CONTROL_MD))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(SPACE_MD))
+}
+
+/// Semantic form section: `FONT_LG` semibold title (+ optional `FONT_SM` muted description),
+/// then the caller's fields stacked with `SPACE_LG`. Sections are separated by whitespace, not cards.
+pub fn form_section(
+    title: impl Into<SharedString>,
+    description: Option<SharedString>,
+    tokens: &ThemeTokens,
+) -> Div {
+    let mut head = div().flex().flex_col().gap(px(SPACE_2XS)).child(
+        div()
+            .text_size(px(FONT_LG))
+            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+            .text_color(ThemeTokens::color(tokens.text))
+            .child(title.into()),
+    );
+    if let Some(desc) = description {
+        head = head.child(
+            div()
+                .text_size(px(FONT_SM))
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child(desc),
+        );
+    }
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_LG))
+        .child(head)
+}
+
+/// Two-column form grid row; every child should be a `form_cell()` (or a fixed-width cell).
+pub fn form_row() -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_start()
+        .gap(px(SPACE_LG))
+}
+
+/// Flexible cell inside [`form_row`].
+pub fn form_cell() -> Div {
+    div().flex_1().min_w_0().flex().flex_col().gap(px(SPACE_XS))
+}
+
+/// Label-over-control field (`FONT_SM` secondary label, optional `FONT_SM` muted hint below).
+pub fn labeled_field(
+    label: impl Into<SharedString>,
+    control: AnyElement,
+    hint: Option<SharedString>,
+    tokens: &ThemeTokens,
+) -> Div {
+    let mut cell = form_cell().child(field_label(label, tokens)).child(control);
+    if let Some(h) = hint {
+        cell = cell.child(
+            div()
+                .text_size(px(FONT_SM))
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child(h),
+        );
+    }
+    cell
+}
+
+/// Sticky form action bar (bottom of a form / detail pane): hairline top, `PAGE_HEADER_HEIGHT` tall,
+/// left = secondary actions (e.g. 测试连接), right = 取消 + single primary action.
+pub fn action_bar(tokens: &ThemeTokens) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .h(px(PAGE_HEADER_HEIGHT))
+        .px(px(SPACE_XL))
+        .border_t_1()
+        .border_color(ThemeTokens::color(tokens.border))
+        .bg(ThemeTokens::color(tokens.surface))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(SPACE_MD))
 }

@@ -667,10 +667,10 @@ impl Render for RoutineInvokeModal {
                 .flex()
                 .items_center()
                 .gap(px(SPACE_SM))
-                .child(div().w(px(130.0)).flex_shrink_0().child(Input::new(&p.name_input).xsmall()))
+                .child(div().w(px(130.0)).flex_shrink_0().child(Input::new(&p.name_input).small()))
                 .child(
                     Button::new(("ri-mode", pid))
-                        .xsmall()
+                        .small()
                         .secondary()
                         .label(mode_label)
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -691,11 +691,11 @@ impl Render for RoutineInvokeModal {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&p.value_input).xsmall().disabled(is_null || is_out_only)),
+                        .child(Input::new(&p.value_input).small().disabled(is_null || is_out_only)),
                 )
                 .child(
                     Button::new(("ri-null", pid))
-                        .xsmall()
+                        .small()
                         .label("NULL")
                         .disabled(is_out_only)
                         .when(is_null, |b| b.warning())
@@ -710,7 +710,7 @@ impl Render for RoutineInvokeModal {
                 .child(
                     Button::new(("ri-del", pid))
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::Trash)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.params.retain(|r| r.id != pid);
@@ -885,7 +885,7 @@ impl Render for RoutineInvokeModal {
                                     d.child(
                                         Button::new("ri-copy-out")
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::Copy)
                                             .label("复制输出")
                                             .on_click(move |_, _, cx| {
@@ -1001,7 +1001,7 @@ impl Render for RoutineInvokeModal {
                             .child(
                                 Button::new("ri-close")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(ComponentIconName::Close)
                                     .disabled(self.running)
                                     .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
@@ -1059,7 +1059,7 @@ impl Render for RoutineInvokeModal {
                                             .child(
                                                 Button::new("ri-add-param")
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(IconName::Plus)
                                                     .label("添加参数")
                                                     .disabled(self.running)
@@ -1088,7 +1088,6 @@ impl Render for RoutineInvokeModal {
                             .child(
                                 Button::new("ri-bg-invoke")
                                     .secondary()
-                                    .small()
                                     .icon(IconName::Terminal)
                                     .label("后台调用（派发至命令窗口）")
                                     .disabled(self.running)
@@ -1105,7 +1104,6 @@ impl Render for RoutineInvokeModal {
                                         d.child(
                                             Button::new("ri-cancel-exec")
                                                 .danger()
-                                                .small()
                                                 .icon(IconName::Square)
                                                 .label("取消执行")
                                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1116,7 +1114,6 @@ impl Render for RoutineInvokeModal {
                                     .child(
                                         Button::new("ri-close-btn")
                                             .ghost()
-                                            .small()
                                             .label("关闭")
                                             .disabled(self.running)
                                             .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
@@ -1124,7 +1121,6 @@ impl Render for RoutineInvokeModal {
                                     .child(
                                         Button::new("ri-fg-invoke")
                                             .primary()
-                                            .small()
                                             .icon(IconName::Play)
                                             .label("前台立即调用")
                                             .loading(self.running)

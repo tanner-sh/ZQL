@@ -16,7 +16,7 @@ use gpui_kit::{
     MouseButton, ParentElement as _, Render, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        Icon, Sizable as _,
+        Icon,
         button::{Button, ButtonVariants as _},
         scroll::ScrollableElement as _,
     },
@@ -636,7 +636,6 @@ impl Render for ManagementDrawerView {
                 .child(
                     Button::new("mgmt-goto-conns")
                         .primary()
-                        .small()
                         .label("前往连接管理")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.select_section(ManagementSection::Connections, cx);

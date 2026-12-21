@@ -493,7 +493,7 @@ impl Render for TableQueryBuilderDrawer {
                                 .child(
                                     Button::new(("qb-fcol", row_id))
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .label(col_label)
                                         .dropdown_caret(true)
                                         .dropdown_menu(move |mut menu: PopupMenu, _, _| {
@@ -518,7 +518,7 @@ impl Render for TableQueryBuilderDrawer {
                                 .child(
                                     Button::new(("qb-fop", row_id))
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .label(op_label)
                                         .dropdown_caret(true)
                                         .dropdown_menu(move |mut menu: PopupMenu, _, _| {
@@ -545,7 +545,7 @@ impl Render for TableQueryBuilderDrawer {
                         .child(
                             Button::new(("qb-fdel", idx))
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Trash)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.remove_filter_rule(row_id, cx);
@@ -563,7 +563,7 @@ impl Render for TableQueryBuilderDrawer {
                     );
                 }
                 FilterValueArity::Single => {
-                    card = card.child(Input::new(&row.value_input).small());
+                    card = card.child(Input::new(&row.value_input));
                 }
                 FilterValueArity::Between => {
                     card = card.child(
@@ -571,7 +571,7 @@ impl Render for TableQueryBuilderDrawer {
                             .flex()
                             .items_center()
                             .gap(px(SPACE_SM))
-                            .child(div().flex_1().min_w_0().child(Input::new(&row.value_input).small()))
+                            .child(div().flex_1().min_w_0().child(Input::new(&row.value_input)))
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -579,12 +579,12 @@ impl Render for TableQueryBuilderDrawer {
                                     .text_color(ThemeTokens::color(tokens.text_muted))
                                     .child("至"),
                             )
-                            .child(div().flex_1().min_w_0().child(Input::new(&row.second_value_input).small())),
+                            .child(div().flex_1().min_w_0().child(Input::new(&row.second_value_input))),
                     );
                 }
                 FilterValueArity::List => {
                     card = card
-                        .child(Input::new(&row.value_input).small())
+                        .child(Input::new(&row.value_input))
                         .child(
                             div()
                                 .text_size(px(FONT_SM))
@@ -633,7 +633,7 @@ impl Render for TableQueryBuilderDrawer {
                         .child(
                             Button::new(("qb-scol", row_id))
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .label(col_label)
                                 .dropdown_caret(true)
                                 .dropdown_menu(move |mut menu: PopupMenu, _, _| {
@@ -665,7 +665,7 @@ impl Render for TableQueryBuilderDrawer {
                         .child(
                             Button::new(("qb-sdir", row_id))
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(if is_asc { IconName::ArrowUp } else { IconName::ArrowDown })
                                 .label(if is_asc { "ASC 升序" } else { "DESC 降序" })
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -682,7 +682,7 @@ impl Render for TableQueryBuilderDrawer {
                         .child(
                             Button::new(("qb-sup", row_id))
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::ChevronUp)
                                 .disabled(idx == 0)
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -692,7 +692,7 @@ impl Render for TableQueryBuilderDrawer {
                         .child(
                             Button::new(("qb-sdown", row_id))
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::ChevronDown)
                                 .disabled(idx + 1 >= sort_count)
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -702,7 +702,7 @@ impl Render for TableQueryBuilderDrawer {
                         .child(
                             Button::new(("qb-sdel", row_id))
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Trash)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.remove_sort_rule(row_id, cx);
@@ -774,7 +774,7 @@ impl Render for TableQueryBuilderDrawer {
                             .child(
                                 Button::new("qb-close-btn")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(ComponentIconName::Close)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close(window, cx);
@@ -818,7 +818,7 @@ impl Render for TableQueryBuilderDrawer {
                                                     .child(
                                                         Button::new("qb-add-filter")
                                                             .ghost()
-                                                            .xsmall()
+                                                            .small()
                                                             .icon(IconName::Plus)
                                                             .label("添加筛选")
                                                             .disabled(self.columns.is_empty())
@@ -854,7 +854,7 @@ impl Render for TableQueryBuilderDrawer {
                                                     .child(
                                                         Button::new("qb-add-sort")
                                                             .ghost()
-                                                            .xsmall()
+                                                            .small()
                                                             .icon(IconName::Plus)
                                                             .label("添加排序")
                                                             .disabled(self.columns.is_empty())
@@ -881,7 +881,6 @@ impl Render for TableQueryBuilderDrawer {
                             .child(
                                 Button::new("qb-reset-btn")
                                     .ghost()
-                                    .small()
                                     .label("重置全部")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.reset_all(cx);
@@ -895,7 +894,6 @@ impl Render for TableQueryBuilderDrawer {
                                     .child(
                                         Button::new("qb-cancel-btn")
                                             .ghost()
-                                            .small()
                                             .label("取消")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.close(window, cx);
@@ -904,7 +902,6 @@ impl Render for TableQueryBuilderDrawer {
                                     .child(
                                         Button::new("qb-apply-btn")
                                             .primary()
-                                            .small()
                                             .icon(IconName::Check)
                                             .label("应用查询")
                                             .on_click(cx.listener(|this, _, window, cx| {
