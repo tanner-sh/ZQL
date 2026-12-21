@@ -51,6 +51,20 @@ ZQL_QUIT_AFTER_MS=2500 \
 cargo run -p zql-app
 ```
 
+### 视觉验收脚本（`ZQL_VISUAL_SCRIPT`）
+
+无法模拟鼠标点击时（例如未授权辅助功能的自动化环境），可用 `ZQL_VISUAL_SCRIPT` 在启动后按顺序到达指定页面状态，再配合系统截图（macOS 可用 `screencapture -l <窗口号>` 仅截取 ZQL 窗口）逐屏核对。步骤以 `;` 分隔，每步间隔 `ZQL_VISUAL_STEP_MS`（默认 `900`）：`table:<表>`、`object:<表>`、`er`、`sql:<SQL>`、`cmd:<命令 id>`、`mgmt:<分区>`、`palette`、`objsearch`、`sidebar`、`wait:<毫秒>`。脚本只复用既有 `AppState` 入口与命令面板命令，`cmd:sql.execute` 与界面执行路径完全一致、仍经由 `ExecutionGuard`。
+
+```sh
+tmp_home=$(mktemp -d)
+ZQL_HOME="$tmp_home" ZQL_MASTER_KEY="zql-smoke-key" ZQL_PORT=0 \
+ZQL_WINDOW_SIZE=1440x900 \
+ZQL_VISUAL_SCRIPT="sql:SELECT 1;cmd:sql.execute;wait:1500" \
+cargo run -p zql-app
+```
+
+截图只使用隔离 `ZQL_HOME` 与模拟 SQLite 数据，每轮至少覆盖宽屏（`>=1200px`）与窄窗（`<1200px`）、浅色与深色。
+
 ---
 
 ## 3. 证据边界与反自评规则

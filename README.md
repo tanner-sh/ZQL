@@ -142,6 +142,7 @@ zql repl
 | `ZQL_THEME`、`ZQL_TRAY` | 启动主题选 `light` 或 `dark`。设 `ZQL_TRAY=0` 可关闭托盘功能 |
 | `ZQL_UPDATE_URL` | 可选的 HTTPS 更新源，使用 GitHub Releases 响应格式。默认不联网检查更新 |
 | `ZQL_OPEN_MGMT`、`ZQL_QUIT_AFTER_MS` | 启动时打开指定管理分区，或在指定毫秒数后自动退出，便于桌面冒烟测试 |
+| `ZQL_WINDOW_SIZE`、`ZQL_VISUAL_SCRIPT`、`ZQL_VISUAL_STEP_MS` | 视觉验收用：指定初始窗口尺寸（如 `1440x900`），并按脚本依次打开表、SQL、管理分区或执行命令面板命令，详见[验证规范](docs/agents/verification.md) |
 | `ZQL_ALLOW_MULTI_INSTANCE` | 设为 `1` 可跳过同一数据目录的单实例锁 |
 | `ZQL_AUDIT_ALERT_ENABLED` | 设为 `true` 并重启以启用审计告警，默认关闭 |
 | `ZQL_AUDIT_ALERT_WEBHOOK_URL`、`ZQL_AUDIT_ALERT_SIGNING_SECRET` | 告警接收地址与可选签名密钥。建议使用 HTTPS，接收地址不能重定向 |
