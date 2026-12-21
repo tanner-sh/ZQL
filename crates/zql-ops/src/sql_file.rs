@@ -22,6 +22,7 @@ use uuid::Uuid;
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct SqlFileSubmitRequest {
+    pub schema_name: Option<String>,
     pub connection_id: i64,
     pub file_name: String,
     pub file_path: String,
@@ -614,10 +615,10 @@ impl SqlFileExecutionService {
         let meta = std::fs::metadata(path)
             .map_err(|e| ZqlError::bad_request(format!("无法访问 SQL 文件「{}」：{e}", rec.file_path)))?;
         let file_size = meta.len() as i64;
-        if !unscoped_mutation_confirmed {
-            self.preflight_unscoped_scan(path, profile.db_type, rec.statement_delimiter.as_deref())?;
-        }
         let tx_mode = parse_tx_mode(&rec.transaction_mode);
+        self.preflight_file(
+            path, profile.db_type, rec.statement_delimiter.as_deref(), tx_mode, unscoped_mutation_confirmed,
+        )?;
         let eof_action = parse_eof_action(&rec.end_of_file_action);
         rec.started_at = Some(Utc::now().to_rfc3339());
         rec.status = "RUNNING".into();
@@ -628,6 +629,7 @@ impl SqlFileExecutionService {
             rec,
             profile,
             file_size,
+            None,
             tx_mode,
             eof_action,
             unscoped_mutation_confirmed,
@@ -636,16 +638,24 @@ impl SqlFileExecutionService {
         .await
     }
 
-    fn preflight_unscoped_scan(
+    fn preflight_file(
         &self,
         path: &Path,
         db_type: DbType,
         delimiter: Option<&str>,
+        mode: ScriptTransactionMode,
+        unscoped_confirmed: bool,
     ) -> ZqlResult<()> {
+        if unscoped_confirmed && mode != ScriptTransactionMode::Script {
+            return Ok(());
+        }
         let (mut preflight_reader, _) = StreamingSqlFileReader::open(path, db_type, delimiter)?;
         let mut unscoped = Vec::new();
         while let Some(stmt) = preflight_reader.next_statement()? {
-            if has_unscoped_mutation_in_stmt(&stmt.sql, db_type) {
+            if mode == ScriptTransactionMode::Script {
+                zql_engine::validate_managed_statement(&stmt.sql, db_type)?;
+            }
+            if !unscoped_confirmed && has_unscoped_mutation_in_stmt(&stmt.sql, db_type) {
                 if unscoped.len() < 20 {
                     unscoped.push(stmt.sql.chars().take(500).collect());
                 } else {
@@ -675,9 +685,9 @@ impl SqlFileExecutionService {
 
         // Streaming pre-flight scan for unscoped UPDATE/DELETE BEFORE opening a DB session or
         // executing any statement (prevents partial AUTOCOMMIT execution and returns HTTP 409).
-        if !req.unscoped_mutation_confirmed {
-            self.preflight_unscoped_scan(path, profile.db_type, req.delimiter.as_deref())?;
-        }
+        self.preflight_file(
+            path, profile.db_type, req.delimiter.as_deref(), req.transaction_mode, req.unscoped_mutation_confirmed,
+        )?;
 
         let actor = req.actor.as_deref().unwrap_or("desktop");
         let now = Utc::now().to_rfc3339();
@@ -722,6 +732,7 @@ impl SqlFileExecutionService {
             rec,
             profile,
             file_size,
+            req.schema_name.as_deref(),
             req.transaction_mode,
             req.end_of_file_action,
             req.unscoped_mutation_confirmed,
@@ -736,6 +747,7 @@ impl SqlFileExecutionService {
         mut rec: SqlFileExecutionRecord,
         profile: zql_core::ConnectionProfile,
         file_size: i64,
+        schema_name: Option<&str>,
         transaction_mode: ScriptTransactionMode,
         end_of_file_action: ScriptEofAction,
         unscoped_mutation_confirmed: bool,
@@ -782,6 +794,10 @@ impl SqlFileExecutionService {
 
         let setup_res: ZqlResult<(_, _, StreamingSqlFileReader)> = async {
             let (session, tunnel) = self.engine.pools.open_dedicated(profile.id).await?;
+            self.engine.pools.ensure_current(&profile)?;
+            if let Some(ns) = schema_name.filter(|ns| !ns.is_empty()) {
+                session.activate_namespace(ns).await?;
+            }
             if use_tx {
                 session.begin_transaction().await?;
             }
@@ -860,10 +876,13 @@ impl SqlFileExecutionService {
                 rec.opaque_count += 1;
             }
 
-            if let Err(err) = session
-                .execute_update(&stmt.sql, &[], 3600, cancel.clone())
-                .await
-            {
+            let result = async {
+                if use_tx {
+                    zql_engine::validate_managed_statement(&stmt.sql, profile.db_type)?;
+                }
+                session.execute_update(&stmt.sql, &[], 3600, cancel.clone()).await
+            }.await;
+            if let Err(err) = result {
                 failed = true;
                 rec.failed_start_line = Some(stmt.start_line);
                 rec.failed_end_line = Some(stmt.end_line);
@@ -873,7 +892,7 @@ impl SqlFileExecutionService {
             }
             stmt_done += 1;
 
-            if is_tx_ctrl {
+            if is_tx_ctrl && !use_tx {
                 let lead = leading_sql_keyword(&stmt.sql);
                 if lead == "COMMIT" {
                     rec.commit_count += 1;
@@ -906,9 +925,10 @@ impl SqlFileExecutionService {
 
         if use_tx {
             if failed || cancel.is_cancelled() || end_of_file_action == ScriptEofAction::Rollback {
-                let _ = session.rollback_transaction().await;
-                rec.rollback_count += 1;
-                rec.transaction_outcome = Some("ROLLED_BACK".into());
+                if let Err(err) = rollback_script(session.as_ref(), &mut rec).await {
+                    failed = true;
+                    rec.message = Some(err.message);
+                }
             } else if let Err(err) = session.commit_transaction().await {
                 failed = true;
                 rec.message = Some(format!("提交 SQL 文件事务失败：{}", err.message));
@@ -928,7 +948,9 @@ impl SqlFileExecutionService {
         rec.statement_done = stmt_done;
         rec.phase = Some("FINISHED".into());
         rec.finished_at = Some(Utc::now().to_rfc3339());
-        rec.status = if cancel.is_cancelled() {
+        rec.status = if cancel.is_cancelled()
+            && !matches!(rec.transaction_outcome.as_deref(), Some("ROLLBACK_FAILED" | "COMMIT_FAILED"))
+        {
             "CANCELLED".into()
         } else if failed {
             "FAILED".into()
@@ -1063,7 +1085,9 @@ impl SqlFileExecutionService {
         };
         let cancel = op_guard.cancel_token();
 
-        let (session, _tunnel) = match self.engine.pools.open_dedicated(profile.id).await {
+        let opened = self.engine.pools.open_dedicated(profile.id).await
+            .and_then(|pair| self.engine.pools.ensure_current(&profile).map(|()| pair));
+        let (session, _tunnel) = match opened {
             Ok(v) => v,
             Err(err) => {
                 rec.status = "FAILED".into();
@@ -1243,6 +1267,22 @@ fn parse_eof_action(raw: &str) -> ScriptEofAction {
         "ROLLBACK" => ScriptEofAction::Rollback,
         _ => ScriptEofAction::Commit,
     }
+}
+
+/// 流式文件和后台脚本共用同一回滚结果，保留原始失败原因。
+pub async fn rollback_script(
+    session: &dyn DbSession,
+    rec: &mut SqlFileExecutionRecord,
+) -> ZqlResult<()> {
+    if let Err(mut err) = session.rollback_transaction().await {
+        rec.transaction_outcome = Some("ROLLBACK_FAILED".into());
+        let cause = rec.message.as_deref().unwrap_or("脚本请求回滚");
+        err.message = format!("{cause}。事务回滚失败：{}", err.message);
+        return Err(err);
+    }
+    rec.rollback_count += 1;
+    rec.transaction_outcome = Some("ROLLED_BACK".into());
+    Ok(())
 }
 
 fn leading_sql_keyword(sql: &str) -> String {

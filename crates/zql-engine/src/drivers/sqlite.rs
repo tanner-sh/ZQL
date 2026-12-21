@@ -536,8 +536,11 @@ impl DbSession for SqliteSession {
         Ok(Some("main".into()))
     }
 
-    async fn activate_namespace(&self, _namespace: &str) -> ZqlResult<()> {
-        Ok(())
+    async fn activate_namespace(&self, namespace: &str) -> ZqlResult<()> {
+        if namespace.eq_ignore_ascii_case("main") {
+            return Ok(());
+        }
+        Err(ZqlError::bad_request("SQLite 不支持切换默认命名空间，请使用限定表名。"))
     }
 
     async fn list_namespaces(&self) -> ZqlResult<Vec<String>> {

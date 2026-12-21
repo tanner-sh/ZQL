@@ -223,6 +223,7 @@ impl DataEditService {
 
         let started = Instant::now();
         let pooled = self.pools.borrow(profile.id).await?;
+        self.pools.ensure_current(&profile)?;
         let mut raw = pooled
             .session()
             .execute_query(&paged_sql, &bind_vals, page_size + 1, 60, CancellationToken::new())
@@ -456,6 +457,7 @@ impl DataEditService {
         }
         let sql = format!("SELECT * FROM {qualified} WHERE {}", where_parts.join(" AND "));
         let pooled = self.pools.borrow(connection_id).await?;
+        self.pools.ensure_current(&profile)?;
         let raw = pooled
             .session()
             .execute_query(&sql, &binds, 1, 30, CancellationToken::new())
@@ -505,6 +507,7 @@ impl DataEditService {
         let started = Instant::now();
 
         let (session, _tunnel) = self.pools.open_dedicated(profile.id).await?;
+        self.pools.ensure_current(&profile)?;
         session.begin_transaction().await?;
 
         let tx_res: ZqlResult<(usize, usize, usize)> = async {
@@ -701,6 +704,7 @@ impl DataEditService {
         let max_rows = req.max_rows.unwrap_or(10_000).clamp(1, 100_000);
 
         let pooled = self.pools.borrow(profile.id).await?;
+        self.pools.ensure_current(&profile)?;
         let raw = pooled
             .session()
             .execute_query(&pushed_sql, &binds, max_rows, 120, CancellationToken::new())
@@ -773,18 +777,14 @@ impl DataEditService {
         let actor = req.actor.as_deref().unwrap_or("desktop");
         let started = Instant::now();
 
-        let pooled = self.pools.borrow(profile.id).await?;
-        let orig_ns = pooled.session().current_namespace().await.ok().flatten();
-        if let Some(ns) = req.schema_name.as_deref().filter(|s| !s.is_empty()) {
-            let _ = pooled.session().activate_namespace(ns).await;
-        }
+        let mut pooled = self.pools.borrow(profile.id).await?;
+        self.pools.ensure_current(&profile)?;
+        let orig_ns = pooled.select_namespace(req.schema_name.as_deref()).await?;
         let raw_res = pooled
             .session()
             .execute_query(sql, values, max_rows, 120, cancel)
             .await;
-        if let Some(ns) = orig_ns.as_deref() {
-            let _ = pooled.session().activate_namespace(ns).await;
-        }
+        pooled.restore_namespace(orig_ns.as_deref()).await;
         let raw = match raw_res {
             Ok(r) => r,
             Err(err) => {

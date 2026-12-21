@@ -220,6 +220,49 @@ async fn jdbc_agent_real_h2_end_to_end_query_metadata_tx_and_guard() {
         .unwrap();
     assert_eq!(script_res.status, "SUCCESS");
 
+    // 显式 Schema 失败时不能在 PUBLIC 上执行同名表写入。
+    let init = hub.sql.execute_script(&SqlScriptRequest {
+        connection_id: dev_conn.id,
+        script: "CREATE SCHEMA OTHER; CREATE TABLE OTHER.departments (id INT PRIMARY KEY, name VARCHAR(64));".into(),
+        ..Default::default()
+    }).await.unwrap();
+    assert_eq!(init.status, "SUCCESS");
+    let mut write = SqlExecuteRequest {
+        connection_id: dev_conn.id,
+        schema_name: Some("MISSING".into()),
+        sql: "INSERT INTO departments VALUES (3, 'test')".into(),
+        ..Default::default()
+    };
+    assert!(hub.sql.execute(&write, false).await.is_err());
+    assert!(hub.sql.begin_transaction(dev_conn.id, write.schema_name.clone(), "tester", None).await.is_err());
+    assert!(hub.sql.execute_script(&SqlScriptRequest {
+        connection_id: dev_conn.id,
+        schema_name: write.schema_name.clone(),
+        script: write.sql.clone(),
+        ..Default::default()
+    }).await.is_err());
+    write.schema_name = Some("OTHER".into());
+    assert_eq!(hub.sql.execute(&write, false).await.unwrap().affected_rows, 1);
+    let counts = hub.sql.execute(&SqlExecuteRequest {
+        connection_id: dev_conn.id,
+        sql: "SELECT (SELECT COUNT(*) FROM departments), (SELECT COUNT(*) FROM OTHER.departments)".into(),
+        ..Default::default()
+    }, true).await.unwrap();
+    assert_eq!(counts.rows[0], vec![CellValue::Int(2), CellValue::Int(1)]);
+
+    // 覆盖原预览阈值的前一位、等值和超一位，比较完整内容。
+    for delta in [-1, 0, 1] {
+        let chars = (262_144 + delta) as usize;
+        let bytes = (65_536 + delta) as usize;
+        let result = hub.sql.execute(&SqlExecuteRequest {
+            connection_id: dev_conn.id,
+            sql: format!("SELECT CAST(REPEAT('a', {chars}) AS CLOB), CAST(REPEAT('b', {bytes}) AS BLOB)"),
+            ..Default::default()
+        }, true).await.unwrap();
+        assert!(result.rows[0][0] == CellValue::String("a".repeat(chars)));
+        assert!(result.rows[0][1] == CellValue::String(format!("0x{}", "62".repeat(bytes))));
+    }
+
     // 3. Parameterized query + exact DECIMAL string decoding
     let mut params = HashMap::new();
     params.insert("min_id".into(), CellValue::Int(101));

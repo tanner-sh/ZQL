@@ -129,10 +129,8 @@ impl RoutineInvocationService {
         let started = Instant::now();
 
         let mut pooled = self.pools.borrow(profile.id).await?;
-        let orig_ns = pooled.session().current_namespace().await.ok().flatten();
-        if let Some(ns) = req.schema_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let _ = pooled.session().activate_namespace(ns).await;
-        }
+        self.pools.ensure_current(&profile)?;
+        let orig_ns = pooled.select_namespace(req.schema_name.as_deref().map(str::trim)).await?;
         // Clear any stale session warnings/notices before executing this routine
         pooled.session().clear_session_warnings().await;
 
@@ -165,9 +163,7 @@ impl RoutineInvocationService {
 
         match agent_attempt {
             Ok(Some(agent_res)) => {
-                if let Some(ns) = orig_ns.as_deref() {
-                    let _ = pooled.session().activate_namespace(ns).await;
-                }
+                pooled.restore_namespace(orig_ns.as_deref()).await;
                 drop(lease);
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 let mut output_lines = agent_res.output_lines;
@@ -208,8 +204,8 @@ impl RoutineInvocationService {
                     zql_core::ErrorCode::SqlCancelled | zql_core::ErrorCode::SqlTimeout
                 ) {
                     pooled.mark_broken();
-                } else if let Some(ns) = orig_ns.as_deref() {
-                    let _ = pooled.session().activate_namespace(ns).await;
+                } else {
+                    pooled.restore_namespace(orig_ns.as_deref()).await;
                 }
                 drop(lease);
                 let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -323,9 +319,7 @@ impl RoutineInvocationService {
                 .execute_update(&set_sql, &set_binds, 10, cancel.clone())
                 .await
             {
-                if let Some(ns) = orig_ns.as_deref() {
-                    let _ = pooled.session().activate_namespace(ns).await;
-                }
+                pooled.restore_namespace(orig_ns.as_deref()).await;
                 drop(lease);
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 self.record_failure(
@@ -441,11 +435,7 @@ impl RoutineInvocationService {
                     }
                 }
 
-                if !pooled.is_broken()
-                    && let Some(ns) = orig_ns.as_deref()
-                {
-                    let _ = pooled.session().activate_namespace(ns).await;
-                }
+                pooled.restore_namespace(orig_ns.as_deref()).await;
 
                 let return_value = if req.kind == SchemaObjectKind::Function {
                     all_sets
@@ -483,11 +473,7 @@ impl RoutineInvocationService {
                 })
             }
             Err(err) => {
-                if !pooled.is_broken()
-                    && let Some(ns) = orig_ns.as_deref()
-                {
-                    let _ = pooled.session().activate_namespace(ns).await;
-                }
+                pooled.restore_namespace(orig_ns.as_deref()).await;
                 self.record_failure(
                     profile.id,
                     req.kind,

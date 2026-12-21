@@ -479,6 +479,9 @@ async fn prepare_components_inner(
 
 /// Factory creating a live `DbSession` for the given `ConnectParams` using ZQL's tiered driver routing.
 pub async fn open_session(params: &ConnectParams) -> ZqlResult<Arc<dyn DbSession>> {
+    if let Some(sql) = &params.init_sql {
+        crate::execution_policy::validate_init_sql(sql, params.db_type, None)?;
+    }
     let root = registry::resolve_drivers_root(params.drivers_dir.as_deref());
     if uses_jdbc(params.db_type, &params.jdbc_url, params.driver_mode, &root)
         && registry::find_jdbc_agent_jar(&root).is_some()
@@ -553,13 +556,8 @@ pub async fn open_session(params: &ConnectParams) -> ZqlResult<Arc<dyn DbSession
     };
 
     if let Some(init_sql) = params.init_sql.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let spans = SqlSplitter::split(init_sql, params.db_type, None);
-        let stmts: Vec<&str> = if spans.is_empty() {
-            vec![init_sql]
-        } else {
-            spans.iter().map(|s| s.sql.as_str()).collect()
-        };
-        for stmt in stmts {
+        for span in SqlSplitter::split_for_classification(init_sql, params.db_type) {
+            let stmt = span.sql.as_str();
             session
                 .execute_update(stmt, &[], params.connect_timeout_secs, CancellationToken::new())
                 .await
@@ -574,7 +572,7 @@ pub async fn open_session(params: &ConnectParams) -> ZqlResult<Arc<dyn DbSession
     }
 
     if let Some(ns) = params.default_schema.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let _ = session.activate_namespace(ns).await;
+        session.activate_namespace(ns).await?;
     }
 
     Ok(session)

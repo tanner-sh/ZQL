@@ -53,6 +53,33 @@ enum TabView {
     Management(Entity<ManagementDrawerView>),
 }
 
+#[derive(Default)]
+struct CloseGuard {
+    dirty: usize,
+    running: usize,
+    transactions: usize,
+    submitting: usize,
+}
+
+impl CloseGuard {
+    fn reasons(&self) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if self.dirty > 0 {
+            reasons.push(format!("{} 个标签页包含未保存的修改，关闭将放弃这些修改", self.dirty));
+        }
+        if self.running > 0 {
+            reasons.push(format!("{} 个 SQL 查询正在执行，关闭将请求取消", self.running));
+        }
+        if self.transactions > 0 {
+            reasons.push(format!("{} 个未结束的手动 SQL 事务，关闭将回滚", self.transactions));
+        }
+        if self.submitting > 0 {
+            reasons.push(format!("{} 个标签页正在提交数据或切换事务状态", self.submitting));
+        }
+        reasons
+    }
+}
+
 impl TabView {
     fn render_any(&self) -> gpui_kit::AnyElement {
         match self {
@@ -214,33 +241,38 @@ impl WorkbenchRootView {
         view
     }
 
-    /// Return human-readable guard reasons if closing now could interrupt active work.
-    pub fn quit_guard_reasons(&self, cx: &App) -> Vec<String> {
-        let mut reasons = Vec::new();
-        let state = self.app_state.read(cx);
+    fn close_guard<'a>(&self, tabs: impl Iterator<Item = &'a DocumentTab>, cx: &App) -> CloseGuard {
+        let mut guard = CloseGuard::default();
+        for tab in tabs {
+            let mut dirty = tab.dirty;
+            match self.tab_views.get(&tab.id) {
+                Some(TabView::Sql(view)) => {
+                    let ws = view.read(cx);
+                    let grid = ws.results.read(cx);
+                    dirty |= grid.has_pending_edits(cx);
+                    guard.submitting += usize::from(ws.transaction_changing() || grid.committing);
+                    guard.transactions += usize::from(ws.active_tx.is_some());
+                    guard.running += usize::from(ws.running && !ws.transaction_changing());
+                }
+                Some(TabView::TableData(view)) => {
+                    let table = view.read(cx);
+                    dirty |= table.has_pending_edits(cx);
+                    guard.submitting += usize::from(table.is_committing());
+                }
+                _ => {}
+            }
+            guard.dirty += usize::from(dirty);
+        }
+        guard
+    }
 
+    pub fn quit_guard_reasons(&self, cx: &App) -> Vec<String> {
+        let state = self.app_state.read(cx);
+        let mut reasons = self.close_guard(state.tabs.iter(), cx).reasons();
         let active_ops = state.active_operations.count();
         if active_ops > 0 {
             reasons.push(format!("仍有 {active_ops} 个后台任务正在运行"));
         }
-
-        let open_tx_count = self
-            .tab_views
-            .values()
-            .filter(|tv| match tv {
-                TabView::Sql(sql_view) => sql_view.read(cx).active_tx.is_some(),
-                _ => false,
-            })
-            .count();
-        if open_tx_count > 0 {
-            reasons.push(format!("仍有 {open_tx_count} 个未提交/未回滚的手动 SQL 事务"));
-        }
-
-        let dirty_tabs = state.tabs.iter().filter(|t| t.dirty).count();
-        if dirty_tabs > 0 {
-            reasons.push(format!("仍有 {dirty_tabs} 个标签页包含未保存的修改"));
-        }
-
         reasons
     }
 
@@ -489,55 +521,54 @@ impl WorkbenchRootView {
         .detach();
     }
 
-    /// Close a tab safely: if it is a SQL tab with an open manual transaction or a running query,
-    /// prompt the user with a blocking confirmation modal before cancelling/rolling back and closing.
     fn request_close_tab_guarded(&mut self, id: DocumentTabId, cx: &mut Context<Self>) {
-        if let Some(TabView::Sql(sql_view)) = self.tab_views.get(&id).cloned() {
-            let (has_tx, running) = {
-                let ws = sql_view.read(cx);
-                (ws.active_tx.is_some(), ws.running)
-            };
-            if has_tx || running {
-                let mut reasons = Vec::new();
-                if has_tx {
-                    reasons.push("存在未提交/未回滚的手动 SQL 事务（关闭将自动回滚）");
-                }
-                if running {
-                    reasons.push("存在正在执行中的 SQL 查询（关闭将中断取消执行）");
-                }
-                let prompt = ConfirmationPrompt::DangerAction {
-                    title: "确认关闭 SQL 标签页".to_string(),
-                    description: format!(
-                        "当前标签页检测到未完成操作：\n• {}\n\n确认继续关闭该标签页吗？",
-                        reasons.join("\n• ")
-                    ),
-                    confirm_text: "CLOSE".to_string(),
-                };
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                self.app_state
-                    .update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
-                cx.spawn(async move |this, cx| {
-                    if let Ok(Some(_)) = rx.await {
-                        let _ = this.update(cx, |this, cx| {
-                            if let Some(TabView::Sql(sv)) = this.tab_views.get(&id).cloned() {
-                                sv.update(cx, |ws, cx| {
-                                    if ws.running {
-                                        ws.cancel_execution(cx);
-                                    }
-                                    if ws.active_tx.is_some() {
-                                        ws.trigger_finish_tx(false, cx);
-                                    }
-                                });
-                            }
-                            this.app_state.update(cx, |s, cx| s.close_tab(&id, cx));
-                        });
-                    }
-                })
-                .detach();
-                return;
+        self.request_close_tabs_guarded(vec![id], cx);
+    }
+
+    fn request_close_tabs_guarded(&mut self, ids: Vec<DocumentTabId>, cx: &mut Context<Self>) {
+        let tabs = self.app_state.read(cx).tabs.iter().filter(|tab| ids.contains(&tab.id));
+        let guard = self.close_guard(tabs, cx);
+        if guard.submitting > 0 {
+            self.app_state.update(cx, |s, cx| {
+                s.set_status(WorkspaceStatus {
+                    kind: StatusKind::Info,
+                    text: "正在提交数据或切换事务状态，请在完成后关闭标签页".into(),
+                    detail: None,
+                }, cx);
+            });
+            return;
+        }
+        let reasons = guard.reasons();
+        if reasons.is_empty() {
+            self.close_confirmed_tabs(ids, cx);
+            return;
+        }
+        // 每批关闭共用一次确认。取消时连同未修改的标签也保持原样。
+        let prompt = ConfirmationPrompt::DangerAction {
+            title: format!("确认关闭 {} 个标签页", ids.len()),
+            description: format!(
+                "• {}\n\n若要先提交修改，请取消关闭并返回标签页提交。",
+                reasons.join("\n• ")
+            ),
+            confirm_text: "CLOSE".to_string(),
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.app_state.update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(_)) = rx.await {
+                let _ = this.update(cx, |this, cx| this.close_confirmed_tabs(ids, cx));
+            }
+        }).detach();
+    }
+
+    fn close_confirmed_tabs(&self, ids: Vec<DocumentTabId>, cx: &mut Context<Self>) {
+        for id in ids {
+            if let Some(TabView::Sql(view)) = self.tab_views.get(&id) {
+                view.update(cx, |ws, cx| ws.close_confirmed(cx));
+            } else {
+                self.app_state.update(cx, |s, cx| s.close_tab(&id, cx));
             }
         }
-        self.app_state.update(cx, |s, cx| s.close_tab(&id, cx));
     }
 
     fn ensure_tab_view(
@@ -582,6 +613,7 @@ impl WorkbenchRootView {
                                     .unwrap_or_else(|| req.file_path.clone());
                                 let ops_req = zql_ops::SqlFileSubmitRequest {
                                     connection_id: req.connection_id,
+                                    schema_name: req.schema_name,
                                     file_name,
                                     file_path: req.file_path,
                                     delimiter: None,
@@ -1137,9 +1169,7 @@ impl WorkbenchRootView {
                         .map(|t| t.id.clone())
                         .collect()
                 };
-                for tid in to_close {
-                    self.request_close_tab_guarded(tid, cx);
-                }
+                self.request_close_tabs_guarded(to_close, cx);
             }
             WorkbenchEvent::RequestCloseRightTabs(anchor_id) => {
                 let to_close: Vec<DocumentTabId> = {
@@ -1154,9 +1184,7 @@ impl WorkbenchRootView {
                         None => Vec::new(),
                     }
                 };
-                for tid in to_close {
-                    self.request_close_tab_guarded(tid, cx);
-                }
+                self.request_close_tabs_guarded(to_close, cx);
             }
             WorkbenchEvent::InsertTextIntoActiveSql(text) => {
                 let active_id = self.app_state.read(cx).active_tab_id.clone();
@@ -1606,7 +1634,7 @@ impl Render for WorkbenchRootView {
                 !s.tabs.is_empty(),
                 s.active_tab_id.clone(),
                 s.active_tab().cloned(),
-                s.active_connection()
+                s.execution_connection()
                     .is_some_and(|c| c.environment == Environment::Prod),
                 overlay,
             )
@@ -1996,5 +2024,21 @@ fn map_active_op_to_summary(item: &ActiveOperationItem, state: &AppState) -> Bac
         progress_pct,
         status_text,
         cancellable: true,
+    }
+}
+
+#[cfg(test)]
+mod close_guard_tests {
+    use super::*;
+
+    #[test]
+    fn closing_a_batch_accounts_for_all_unfinished_work_together() {
+        assert!(CloseGuard::default().reasons().is_empty());
+        let guard = CloseGuard { dirty: 3, running: 1, transactions: 1, submitting: 0 };
+        let reasons = guard.reasons();
+        assert_eq!(reasons.len(), 3);
+        assert!(reasons.iter().any(|s| s.contains("3 个标签页")));
+        assert!(reasons.iter().any(|s| s.contains("请求取消")));
+        assert!(reasons.iter().any(|s| s.contains("回滚")));
     }
 }

@@ -29,6 +29,10 @@ pub trait BackupStorage: Send + Sync {
     async fn test_connection(&self) -> ZqlResult<String>;
     /// Upload a local staged file via temp file + atomic rename.
     async fn upload_atomic(&self, local_path: &Path, remote_name: &str) -> ZqlResult<String>;
+    /// 上传目标是否实际复用了暂存文件。远端路径不能当作本机路径判断。
+    fn reuses_staging(&self, _staged: &Path, _remote: &str) -> bool {
+        false
+    }
     async fn download(&self, remote_path: &str, local_dest: &Path) -> ZqlResult<u64>;
     async fn delete(&self, remote_path: &str) -> ZqlResult<()>;
     async fn size(&self, remote_path: &str) -> ZqlResult<u64>;
@@ -135,8 +139,14 @@ impl BackupStorage for LocalBackupStorage {
         tokio::fs::create_dir_all(&self.base_dir)
             .await
             .map_err(|e| ZqlError::internal(format!("创建目标目录失败：{e}")))?;
-        let dest = self.base_dir.join(remote_name);
-        let tmp = self.base_dir.join(format!(".{remote_name}.tmp"));
+        let base = tokio::fs::canonicalize(&self.base_dir)
+            .await
+            .map_err(|e| ZqlError::internal(format!("解析目标目录失败：{e}")))?;
+        let dest = base.join(remote_name);
+        if self.reuses_staging(local_path, &dest.to_string_lossy()) {
+            return Ok(dest.display().to_string());
+        }
+        let tmp = base.join(format!(".{remote_name}.{}.tmp", uuid::Uuid::new_v4()));
         let res: ZqlResult<String> = async {
             tokio::fs::copy(local_path, &tmp)
                 .await
@@ -151,6 +161,13 @@ impl BackupStorage for LocalBackupStorage {
             let _ = tokio::fs::remove_file(&tmp).await;
         }
         res
+    }
+
+    fn reuses_staging(&self, staged: &Path, remote: &str) -> bool {
+        matches!(
+            (std::fs::canonicalize(staged), self.resolve_existing(remote)),
+            (Ok(a), Ok(b)) if a == b
+        )
     }
 
     async fn download(&self, remote_path: &str, local_dest: &Path) -> ZqlResult<u64> {

@@ -22,6 +22,18 @@ use zql_ui_shell::{
 use std::path::PathBuf;
 use std::sync::Arc;
 
+const FULL_EXPORT_LIMIT: usize = 100_000;
+
+fn validate_complete_export(truncated: bool, row_limit: Option<usize>) -> Result<(), String> {
+    if truncated {
+        return Err(format!(
+            "完整导出失败：查询结果超过 {} 行上限，未写入文件。请缩小查询范围。",
+            row_limit.unwrap_or(FULL_EXPORT_LIMIT)
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SqlExportScope {
     LoadedBatch,
@@ -199,7 +211,7 @@ impl SqlExportModal {
             format,
             csv_bom,
             target_table: Some(table_name.clone()),
-            max_rows: Some(100_000),
+            max_rows: Some(FULL_EXPORT_LIMIT),
             production_confirmation: prod_confirm,
             actor: Some("desktop".to_string()),
         };
@@ -211,7 +223,16 @@ impl SqlExportModal {
                 Ok(Ok(artifact)) => {
                     let _ = this.update(cx, |this, cx| {
                         this.exporting = false;
-                        if let Err(e) = std::fs::write(&file_path, &artifact.bytes) {
+                        if let Err(msg) = validate_complete_export(artifact.truncated, artifact.row_limit) {
+                            this.last_message = Some(msg.clone());
+                            app_state.update(cx, |s, cx| {
+                                s.set_status(WorkspaceStatus {
+                                    kind: StatusKind::Error,
+                                    text: msg,
+                                    detail: None,
+                                }, cx);
+                            });
+                        } else if let Err(e) = std::fs::write(&file_path, &artifact.bytes) {
                             this.last_message = Some(format!("写入文件失败: {e}"));
                         } else {
                             let msg = format!(
@@ -469,7 +490,7 @@ impl Render for SqlExportModal {
                                     .children(
                                         [
                                             (SqlExportScope::LoadedBatch, "导出当前已加载批次"),
-                                            (SqlExportScope::FullQuery, "重新执行完整查询导出"),
+                                            (SqlExportScope::FullQuery, "重新执行完整查询导出（最多 10 万行）"),
                                         ]
                                         .into_iter()
                                         .map(|(sc, lbl)| {
@@ -594,5 +615,18 @@ fn format_ext(format: ExportFormat) -> &'static str {
         ExportFormat::Xml => "xml",
         ExportFormat::Markdown => "md",
         ExportFormat::Xlsx => "xlsx",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_limit_is_complete_but_overflow_blocks_writing() {
+        assert_eq!(validate_complete_export(false, Some(100_000)), Ok(()));
+        let error = validate_complete_export(true, Some(100_000)).unwrap_err();
+        assert!(error.contains("100000"));
+        assert!(error.contains("未写入文件"));
     }
 }

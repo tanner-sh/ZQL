@@ -180,8 +180,6 @@ async fn execute_sql_query_with_params(
     }
     if let Some(p) = page {
         body.insert("page".into(), json!(p));
-        let ps = effective_size.unwrap_or(100);
-        body.insert("offset".into(), json!(p.saturating_mul(ps)));
     }
 
     let mut opts = RequestOptions::post();
@@ -232,8 +230,6 @@ pub async fn handle_sql_exec(ctx: &CommandContext, args: &SqlExecArgs) -> CliRes
     }
     if let Some(p) = args.page {
         body.insert("page".into(), json!(p));
-        let ps = effective_size.unwrap_or(100);
-        body.insert("offset".into(), json!(p.saturating_mul(ps)));
     }
 
     let mut opts = RequestOptions::post();
@@ -264,8 +260,9 @@ pub async fn handle_sql_exec(ctx: &CommandContext, args: &SqlExecArgs) -> CliRes
         body.insert("params".into(), Value::Object(params_to_json_map(&params)));
     }
     opts.json_body = Some(Value::Object(body));
-    let result: SqlResultDto =
-        request_json_cancellable(&ctx.client, "/api/sql/execute", &opts, &execution_id).await?;
+    // 带页码的单条语句使用只读分页入口，由服务端按实际页大小计算偏移。
+    let path = if args.page.is_some() { "/api/sql/query" } else { "/api/sql/execute" };
+    let result: SqlResultDto = request_json_cancellable(&ctx.client, path, &opts, &execution_id).await?;
     render_sql_result(ctx, &result);
     Ok(())
 }
@@ -523,7 +520,7 @@ pub async fn handle_script_command(ctx: &CommandContext, action: &ScriptCommand)
                 task = poll_script_until_done(ctx, task, *poll_interval_ms).await?;
             }
             render_script_task(ctx, &task);
-            if *wait && matches!(task.status.to_ascii_uppercase().as_str(), "FAILED" | "CANCELLED") {
+            if *wait && task.is_unsuccessful() {
                 return Err(CliError::execution(
                     "SCRIPT_EXECUTION_FAILED",
                     task.message
@@ -594,7 +591,7 @@ async fn handle_script_submit(ctx: &CommandContext, args: &ScriptSubmitArgs) -> 
     }
 
     render_script_task(ctx, &task);
-    if matches!(task.status.to_ascii_uppercase().as_str(), "FAILED" | "CANCELLED") {
+    if task.is_unsuccessful() {
         return Err(CliError::execution(
             "SCRIPT_SUBMIT_FAILED",
             task.message

@@ -190,6 +190,12 @@ impl ScheduledQueryService {
                         "定时导出已取消。",
                     ));
                 }
+                if art.truncated {
+                    return Err(ZqlError::bad_request(format!(
+                        "查询结果超过 {} 行上限，未生成导出文件。请缩小查询范围。",
+                        art.row_limit.unwrap_or(art.row_count)
+                    )));
+                }
                 std::fs::create_dir_all(&task_dir)
                     .map_err(|e| ZqlError::internal(format!("创建导出产物目录失败：{e}")))?;
                 let file_name = format!(

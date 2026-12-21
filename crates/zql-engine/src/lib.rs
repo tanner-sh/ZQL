@@ -1,6 +1,8 @@
 pub mod data_edit;
 pub mod design;
 pub mod drivers;
+mod execution_policy;
+pub use execution_policy::validate_managed_statement;
 pub mod import;
 pub mod metadata;
 pub mod pool;
@@ -612,6 +614,9 @@ fn canonical_relation_pair(
         (right.0, right.1, left.0, left.1)
     }
 }
+
+#[cfg(test)]
+mod execution_regression;
 
 #[cfg(test)]
 mod tests {

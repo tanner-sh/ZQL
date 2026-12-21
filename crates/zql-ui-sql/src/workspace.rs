@@ -42,6 +42,65 @@ pub enum ResultsPaneMode {
     Maximized,
 }
 
+fn script_status(
+    status: &str,
+    statements: &[zql_engine::SqlStatementResult],
+    elapsed_ms: u64,
+    transaction_outcome: Option<&str>,
+) -> WorkspaceStatus {
+    let successful = statements.iter().filter(|s| s.status == "SUCCESS").count();
+    let failure = statements.iter().find(|s| s.status != "SUCCESS");
+    let tx = match transaction_outcome {
+        Some("ROLLED_BACK") => "已回滚",
+        Some("COMMITTED") => "已提交",
+        Some(other) => other,
+        None => "自动提交",
+    };
+    let ok = status == "SUCCESS" && failure.is_none();
+    let summary = match failure {
+        Some(stmt) => format!("第 {} 条失败（第 {} 行）", stmt.index + 1, stmt.start_line),
+        None if ok => "脚本执行完成".into(),
+        None => format!("脚本未完成（{status}）"),
+    };
+    WorkspaceStatus {
+        kind: if ok { StatusKind::Success } else { StatusKind::Error },
+        text: format!("{summary} · 成功 {successful} 条 · {tx} · {elapsed_ms} ms"),
+        detail: failure.and_then(|stmt| stmt.error.clone()),
+    }
+}
+
+#[derive(Default)]
+struct ExecutionState {
+    id: Option<String>,
+    cancelling: bool,
+}
+
+impl ExecutionState {
+    fn start(&mut self) -> String {
+        let id = format!("sql-{}", uuid::Uuid::new_v4().simple());
+        self.id = Some(id.clone());
+        self.cancelling = false;
+        id
+    }
+
+    fn cancel(&mut self) -> Option<String> {
+        if self.cancelling {
+            return None;
+        }
+        let id = self.id.clone()?;
+        self.cancelling = true;
+        Some(id)
+    }
+
+    fn complete(&mut self, id: &str) -> bool {
+        if self.id.as_deref() != Some(id) {
+            return false;
+        }
+        *self = Self::default();
+        true
+    }
+}
+
 /// Complete SQL Workbench view bound to a `DocumentTabId::Sql`:
 /// combines `SqlEditorView`, `ResultGridView` (Grid / Chart / Explain / ScriptLog),
 /// manual transaction controls, `:param` modal, Production/Unscoped confirmation gates,
@@ -65,7 +124,8 @@ pub struct SqlWorkspaceView {
     pub editor_split_ratio: f32,
     resizing_split: bool,
     pub running: bool,
-    pub active_exec_id: Option<String>,
+    execution: ExecutionState,
+    close_requested: bool,
     pub started_at: Option<Instant>,
     pub active_tx: Option<SqlTransactionInfo>,
     pub last_executed_sql: String,
@@ -127,15 +187,24 @@ impl SqlWorkspaceView {
         results.update(cx, |r, _| {
             let w1 = this_weak.clone();
             r.on_retry = Some(Arc::new(move |window, cx| {
-                let _ = w1.update(cx, |this, cx| this.trigger_execute(false, window, cx));
+                let workspace = w1.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = workspace.update(cx, |this, cx| this.trigger_execute(false, window, cx));
+                });
             }));
             let w2 = this_weak.clone();
             r.on_page = Some(Arc::new(move |offset, query, _window, cx| {
-                let _ = w2.update(cx, |this, cx| this.load_page(offset, query, cx));
+                let workspace = w2.clone();
+                cx.defer(move |cx| {
+                    let _ = workspace.update(cx, |this, cx| this.load_page(offset, query, cx));
+                });
             }));
             let w3 = this_weak.clone();
             r.on_export = Some(Arc::new(move |window, cx| {
-                let _ = w3.update(cx, |this, cx| this.open_export_modal(window, cx));
+                let workspace = w3.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = workspace.update(cx, |this, cx| this.open_export_modal(window, cx));
+                });
             }));
             let w4 = this_weak.clone();
             r.on_pane_mode = Some(Rc::new(move |mode, _window, cx| {
@@ -147,7 +216,7 @@ impl SqlWorkspaceView {
         let app_sub = cx.subscribe_in(&app_state, window, move |this, _, ev: &WorkbenchEvent, window, cx| {
             match ev {
                 WorkbenchEvent::SelectTabSchema { tab_id, schema } if tab_id == &tid_for_sub => {
-                    if this.active_tx.is_some() {
+                    if this.active_tx.is_some() || this.running {
                         // Lock execution schema while a manual transaction is open
                         let locked = this.execution_schema.clone();
                         let tid = this.tab_id.clone();
@@ -158,7 +227,7 @@ impl SqlWorkspaceView {
                             s.set_status(
                                 WorkspaceStatus {
                                     kind: StatusKind::Error,
-                                    text: "手动事务进行中，已锁定执行 Schema，请先提交或回滚事务"
+                                    text: "执行或手动事务进行中，暂时无法切换 Schema"
                                         .to_string(),
                                     detail: None,
                                 },
@@ -275,7 +344,8 @@ impl SqlWorkspaceView {
             editor_split_ratio: 0.48,
             resizing_split: false,
             running: false,
-            active_exec_id: None,
+            execution: ExecutionState::default(),
+            close_requested: false,
             started_at: None,
             active_tx: None,
             last_executed_sql: String::new(),
@@ -386,14 +456,14 @@ impl SqlWorkspaceView {
             });
         }
 
-        if self.running {
+        if self.execution.id.is_some() {
             actions.push(HeaderDockAction {
                 id: "sql.cancel".into(),
-                label: "取消".into(),
+                label: if self.execution.cancelling { "取消中" } else { "取消" }.into(),
                 shortcut: None,
                 primary: false,
                 danger: true,
-                disabled: false,
+                disabled: self.execution.cancelling,
             });
         }
 
@@ -489,7 +559,6 @@ impl SqlWorkspaceView {
                         &defaults,
                         move |params, _window, cx| {
                             let _ = this_weak.update(cx, |this, cx| {
-                                this.last_params = params.clone();
                                 this.execute_with_confirmations(
                                     sql_owned.clone(),
                                     false,
@@ -520,18 +589,10 @@ impl SqlWorkspaceView {
         unscoped_confirm: bool,
         cx: &mut Context<Self>,
     ) {
-        let exec_id = format!("sql-{}", uuid::Uuid::new_v4().simple());
-        self.running = true;
-        self.active_exec_id = Some(exec_id.clone());
-        self.started_at = Some(Instant::now());
-        self.last_executed_sql = sql.clone();
-        self.results.update(cx, |r, cx| {
-            r.loading = true;
-            cx.notify();
-        });
-        self.sync_header_dock(cx);
-        cx.notify();
-
+        let Some(request_id) = self.start_execution(cx) else {
+            return;
+        };
+        let exec_id = request_id.clone();
         let engine = self.engine.clone();
         let app_state = self.app_state.clone();
         let conn_id = self.connection_id;
@@ -561,7 +622,9 @@ impl SqlWorkspaceView {
                     if let Some(tx_id) = active_tx_id {
                         match engine
                             .sql
-                            .execute_in_transaction(&tx_id, &sql_clone, "desktop", unscoped_confirm)
+                            .execute_in_transaction_cancellable(
+                                &tx_id, &sql_clone, "desktop", unscoped_confirm, Some(&exec_id),
+                            )
                             .await
                         {
                             Ok(resp) => ExecOutcome::Tx(resp),
@@ -607,11 +670,17 @@ impl SqlWorkspaceView {
                 })
                 .await;
 
+            if !this
+                .update(cx, |this, cx| this.complete_execution(&request_id, cx))
+                .unwrap_or(false)
+            {
+                return;
+            }
             match outcome {
                 Ok(ExecOutcome::Single(multi)) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.running = false;
-                        this.active_exec_id = None;
+                        this.last_executed_sql = sql;
+                        this.last_params = params.unwrap_or_default();
                         let rows = multi.primary.rows.len();
                         let ms = multi.primary.elapsed_ms;
                         let extra_cnt = multi.extra_result_sets.len();
@@ -644,10 +713,11 @@ impl SqlWorkspaceView {
                 }
                 Ok(ExecOutcome::Script(resp)) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.running = false;
-                        this.active_exec_id = None;
-                        let count = resp.executed_count;
-                        let ms = resp.elapsed_ms;
+                        this.last_executed_sql = sql;
+                        this.last_params.clear();
+                        let status = script_status(
+                            &resp.status, &resp.results, resp.elapsed_ms, resp.transaction_outcome.as_deref(),
+                        );
                         this.results.update(cx, |r, cx| {
                             r.set_script_results(conn_id, schema.clone(), resp.results, cx);
                         });
@@ -659,25 +729,21 @@ impl SqlWorkspaceView {
                                 });
                             });
                         }
-                        app_state.update(cx, |s, cx| {
-                            s.set_status(
-                                WorkspaceStatus {
-                                    kind: StatusKind::Success,
-                                    text: format!("脚本执行完成 · {count} 条语句 · {ms} ms"),
-                                    detail: None,
-                                },
-                                cx,
-                            );
-                        });
+                        app_state.update(cx, |s, cx| s.set_status(status, cx));
                         this.sync_header_dock(cx);
                         cx.notify();
                     });
                 }
                 Ok(ExecOutcome::Tx(resp)) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.running = false;
-                        this.active_exec_id = None;
+                        this.last_executed_sql = sql;
+                        this.last_params.clear();
+                        let status = script_status(
+                            &resp.status, &resp.results, resp.elapsed_ms, Some("手动事务尚未结束"),
+                        );
+                        app_state.update(cx, |s, cx| s.set_status(status, cx));
                         this.active_tx = Some(resp.transaction);
+                        this.sync_status_bar_tx(cx);
                         this.results.update(cx, |r, cx| {
                             r.set_script_results(conn_id, schema.clone(), resp.results, cx);
                         });
@@ -711,8 +777,6 @@ impl SqlWorkspaceView {
 
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let _ = this.update(cx, |this, cx| {
-                        this.running = false;
-                        this.active_exec_id = None;
                         this.results.update(cx, |r, cx| {
                             r.loading = false;
                             cx.notify();
@@ -745,8 +809,6 @@ impl SqlWorkspaceView {
                 Ok(ExecOutcome::Err(err)) => {
                     let msg = format!("[{}] {}", err.code, err.message);
                     let _ = this.update(cx, |this, cx| {
-                        this.running = false;
-                        this.active_exec_id = None;
                         this.results.update(cx, |r, cx| r.set_error(msg.clone(), cx));
                         app_state.update(cx, |s, cx| {
                             s.push_error("SQL 工作区", Some(err.code.to_string()), err.message, cx);
@@ -758,8 +820,6 @@ impl SqlWorkspaceView {
                 Err(e) => {
                     let msg = format!("执行任务异常: {e}");
                     let _ = this.update(cx, |this, cx| {
-                        this.running = false;
-                        this.active_exec_id = None;
                         this.results.update(cx, |r, cx| r.set_error(msg, cx));
                         this.sync_header_dock(cx);
                         cx.notify();
@@ -782,12 +842,9 @@ impl SqlWorkspaceView {
     }
 
     fn run_explain(&mut self, sql: String, prod_confirm: Option<String>, cx: &mut Context<Self>) {
-        self.running = true;
-        self.results.update(cx, |r, cx| {
-            r.loading = true;
-            cx.notify();
-        });
-        self.sync_header_dock(cx);
+        let Some(request_id) = self.start_execution(cx) else {
+            return;
+        };
         let engine = self.engine.clone();
         let app_state = self.app_state.clone();
         let conn_id = self.connection_id;
@@ -800,6 +857,7 @@ impl SqlWorkspaceView {
             connection_id: conn_id,
             schema_name: self.execution_schema.clone(),
             sql: sql.clone(),
+            execution_id: Some(request_id.clone()),
             production_confirmation: prod_confirm,
             actor: Some("desktop".to_string()),
             ..Default::default()
@@ -808,10 +866,15 @@ impl SqlWorkspaceView {
             let outcome = tokio::runtime::Handle::current()
                 .spawn(async move { engine.sql.explain(&req).await })
                 .await;
+            if !this
+                .update(cx, |this, cx| this.complete_execution(&request_id, cx))
+                .unwrap_or(false)
+            {
+                return;
+            }
             match outcome {
                 Ok(Ok(resp)) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.running = false;
                         this.results.update(cx, |r, cx| r.set_explain(resp, cx));
                         this.sync_header_dock(cx);
                         cx.notify();
@@ -828,7 +891,6 @@ impl SqlWorkspaceView {
                     };
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let _ = this.update(cx, |this, cx| {
-                        this.running = false;
                         this.results.update(cx, |r, cx| {
                             r.loading = false;
                             cx.notify();
@@ -845,7 +907,6 @@ impl SqlWorkspaceView {
                 }
                 Ok(Err(e)) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.running = false;
                         this.results.update(cx, |r, cx| {
                             r.set_error(format!("[{}] {}", e.code, e.message), cx)
                         });
@@ -855,7 +916,6 @@ impl SqlWorkspaceView {
                 }
                 Err(e) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.running = false;
                         this.results
                             .update(cx, |r, cx| r.set_error(format!("EXPLAIN 失败: {e}"), cx));
                         this.sync_header_dock(cx);
@@ -881,12 +941,9 @@ impl SqlWorkspaceView {
         prod_confirm: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.running = true;
-        self.results.update(cx, |r, cx| {
-            r.loading = true;
-            cx.notify();
-        });
-        self.sync_header_dock(cx);
+        let Some(request_id) = self.start_execution(cx) else {
+            return;
+        };
         let engine = self.engine.clone();
         let app_state = self.app_state.clone();
         let conn_id = self.connection_id;
@@ -904,7 +961,7 @@ impl SqlWorkspaceView {
             page_size: 500,
             query: query.clone(),
             params: (!self.last_params.is_empty()).then(|| self.last_params.clone()),
-            execution_id: None,
+            execution_id: Some(request_id.clone()),
             production_confirmation: prod_confirm,
             actor: Some("desktop".to_string()),
         };
@@ -912,10 +969,15 @@ impl SqlWorkspaceView {
             let outcome = tokio::runtime::Handle::current()
                 .spawn(async move { engine.sql.query_page(&req).await })
                 .await;
+            if !this
+                .update(cx, |this, cx| this.complete_execution(&request_id, cx))
+                .unwrap_or(false)
+            {
+                return;
+            }
             match outcome {
                 Ok(Ok(res)) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.running = false;
                         this.results
                             .update(cx, |r, cx| r.set_page_result(conn_id, schema, res, cx));
                         this.sync_header_dock(cx);
@@ -933,7 +995,6 @@ impl SqlWorkspaceView {
                     };
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let _ = this.update(cx, |this, cx| {
-                        this.running = false;
                         this.results.update(cx, |r, cx| {
                             r.loading = false;
                             cx.notify();
@@ -955,7 +1016,6 @@ impl SqlWorkspaceView {
                 }
                 Ok(Err(e)) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.running = false;
                         this.results.update(cx, |r, cx| {
                             r.set_error(format!("[{}] {}", e.code, e.message), cx)
                         });
@@ -965,7 +1025,6 @@ impl SqlWorkspaceView {
                 }
                 Err(e) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.running = false;
                         this.results
                             .update(cx, |r, cx| r.set_error(format!("分页失败: {e}"), cx));
                         this.sync_header_dock(cx);
@@ -977,20 +1036,75 @@ impl SqlWorkspaceView {
         .detach();
     }
 
-    pub fn cancel_execution(&mut self, cx: &mut Context<Self>) {
-        if let Some(eid) = self.active_exec_id.take() {
-            let engine = self.engine.clone();
-            tokio::runtime::Handle::current().spawn(async move {
-                let _ = engine.sql.cancel(&eid).await;
-            });
+    fn start_execution(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        if self.running || !self.results.update(cx, |r, cx| r.can_replace_results(cx)) {
+            return None;
+        }
+        let request_id = self.execution.start();
+        self.running = true;
+        self.started_at = Some(Instant::now());
+        self.results.update(cx, |r, cx| {
+            r.loading = true;
+            cx.notify();
+        });
+        self.sync_header_dock(cx);
+        cx.notify();
+        Some(request_id)
+    }
+
+    fn complete_execution(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        if !self.execution.complete(id) {
+            return false;
         }
         self.running = false;
+        self.started_at = None;
         self.results.update(cx, |r, cx| {
             r.loading = false;
             cx.notify();
         });
         self.sync_header_dock(cx);
         cx.notify();
+        if self.close_requested {
+            self.close_confirmed(cx);
+            return false;
+        }
+        self.results.update(cx, |r, cx| r.can_replace_results(cx))
+    }
+
+    pub fn transaction_changing(&self) -> bool {
+        self.running && self.execution.id.is_none()
+    }
+
+    pub fn close_confirmed(&mut self, cx: &mut Context<Self>) {
+        self.close_requested = true;
+        if self.running {
+            self.cancel_execution(cx);
+        } else if self.active_tx.is_some() {
+            self.finish_tx(false, cx);
+        } else {
+            self.app_state.update(cx, |s, cx| s.close_tab(&self.tab_id, cx));
+        }
+    }
+
+    pub fn cancel_execution(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.execution.cancel() else {
+            return;
+        };
+        let engine = self.engine.clone();
+        self.sync_header_dock(cx);
+        cx.notify();
+        // 用户可能在驱动注册取消令牌前点击取消。仅在同一请求仍运行时重试。
+        cx.spawn(async move |this, cx| {
+            while this
+                .update(cx, |this, _| this.execution.id.as_ref() == Some(&id))
+                .unwrap_or(false)
+            {
+                if engine.sql.cancel(&id).await {
+                    break;
+                }
+                cx.background_executor().timer(std::time::Duration::from_millis(30)).await;
+            }
+        }).detach();
     }
 
     fn begin_tx(&mut self, cx: &mut Context<Self>) {
@@ -998,6 +1112,12 @@ impl SqlWorkspaceView {
     }
 
     fn begin_tx_with_confirm(&mut self, prod_confirm: Option<String>, cx: &mut Context<Self>) {
+        if self.running || self.active_tx.is_some() {
+            return;
+        }
+        self.running = true;
+        self.sync_header_dock(cx);
+        cx.notify();
         let engine = self.engine.clone();
         let app_state = self.app_state.clone();
         let conn_id = self.connection_id;
@@ -1016,6 +1136,11 @@ impl SqlWorkspaceView {
                         .await
                 })
                 .await;
+            let _ = this.update(cx, |this, cx| {
+                this.running = false;
+                this.sync_header_dock(cx);
+                cx.notify();
+            });
             match outcome {
                 Ok(Ok(info)) => {
                     let _ = this.update(cx, |this, cx| {
@@ -1065,9 +1190,15 @@ impl SqlWorkspaceView {
     }
 
     fn finish_tx(&mut self, commit: bool, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
         let Some(tx) = self.active_tx.clone() else {
             return;
         };
+        self.running = true;
+        self.sync_header_dock(cx);
+        cx.notify();
         let engine = self.engine.clone();
         let app_state = self.app_state.clone();
         cx.spawn(async move |this, cx| {
@@ -1075,6 +1206,9 @@ impl SqlWorkspaceView {
                 .spawn(async move { engine.sql.finish_transaction(&tx.id, commit, "desktop").await })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.running = false;
+                this.sync_header_dock(cx);
+                let close = std::mem::take(&mut this.close_requested);
                 match outcome {
                     Ok(Ok(_)) => {
                         this.active_tx = None;
@@ -1094,10 +1228,18 @@ impl SqlWorkspaceView {
                                 cx,
                             );
                         });
+                        if close {
+                            this.close_confirmed(cx);
+                        }
                     }
-                    Ok(Err(e)) => this
-                        .results
-                        .update(cx, |r, cx| r.set_error(format!("[{}] {}", e.code, e.message), cx)),
+                    Ok(Err(e)) => {
+                        if e.code == ErrorCode::TransactionNotFound {
+                            this.active_tx = None;
+                            this.sync_header_dock(cx);
+                            this.sync_status_bar_tx(cx);
+                        }
+                        this.results.update(cx, |r, cx| r.set_error(format!("[{}] {}", e.code, e.message), cx));
+                    }
                     Err(e) => this
                         .results
                         .update(cx, |r, cx| r.set_error(format!("结束事务失败: {e}"), cx)),
@@ -1186,13 +1328,14 @@ impl Render for SqlWorkspaceView {
                         .label("格式化")
                         .on_click(cx.listener(|this, _, window, cx| this.format_sql(window, cx))),
                 );
-            if self.running {
+            if self.execution.id.is_some() {
                 left = left.child(
                     Button::new("sql-tb-cancel")
                         .danger()
                         .xsmall()
                         .icon(IconName::Square)
-                        .label("取消")
+                        .label(if self.execution.cancelling { "取消中" } else { "取消" })
+                        .disabled(self.execution.cancelling)
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_execution(cx))),
                 );
             }
@@ -1222,6 +1365,7 @@ impl Render for SqlWorkspaceView {
                             .secondary()
                             .xsmall()
                             .label("提交")
+                            .disabled(self.running)
                             .on_click(cx.listener(|this, _, _, cx| this.finish_tx(true, cx))),
                     )
                     .child(
@@ -1229,6 +1373,7 @@ impl Render for SqlWorkspaceView {
                             .danger()
                             .xsmall()
                             .label("回滚")
+                            .disabled(self.running)
                             .on_click(cx.listener(|this, _, _, cx| this.finish_tx(false, cx))),
                     );
             } else {
@@ -1238,6 +1383,7 @@ impl Render for SqlWorkspaceView {
                         .xsmall()
                         .icon(IconName::Lock)
                         .label("手动事务")
+                        .disabled(self.running)
                         .on_click(cx.listener(|this, _, _, cx| this.begin_tx(cx))),
                 );
             }
@@ -1539,5 +1685,41 @@ impl Render for SqlWorkspaceView {
             .child(self.history_drawer.clone())
             .child(self.snippet_drawer.clone())
             .child(self.file_drawer.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelling_keeps_execution_until_its_own_completion() {
+        let mut state = ExecutionState::default();
+        let id = state.start();
+        assert_eq!(state.cancel().as_ref(), Some(&id));
+        assert!(state.cancelling);
+        assert_eq!(state.id.as_ref(), Some(&id));
+        assert!(state.cancel().is_none());
+        assert!(!state.complete("late"));
+        assert!(state.complete(&id));
+        let next = state.start();
+        assert!(!state.complete(&id));
+        assert_eq!(state.id, Some(next));
+        assert!(!state.cancelling);
+    }
+
+    #[test]
+    fn failed_script_reports_location_success_count_and_rollback() {
+        let statement = |index, status: &str| zql_engine::SqlStatementResult {
+            index, sql: String::new(), start_line: index + 1, end_line: index + 1,
+            status: status.into(), result: None, error: None,
+        };
+        let log = [statement(0, "SUCCESS"), statement(1, "FAILED")];
+        let status = script_status("FAILED", &log, 1, Some("ROLLED_BACK"));
+        assert_eq!(status.kind, StatusKind::Error);
+        for message in ["第 2 条失败", "第 2 行", "成功 1 条", "已回滚"] {
+            assert!(status.text.contains(message));
+        }
+        assert_eq!(script_status("SUCCESS", &log[..1], 1, None).kind, StatusKind::Success);
     }
 }

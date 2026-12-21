@@ -756,6 +756,50 @@ mod tests {
         assert_eq!(err.status, 501);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn installer_does_not_shadow_jdbc_with_diagnostic_binaries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("zql-install-{}", Uuid::new_v4()));
+        let tools = dir.join("tools");
+        let binaries = dir.join("native-agent/target/release");
+        let root = dir.join("drivers");
+        for directory in [&tools, &binaries, &root.join("jre/bin"), &root.join("jdbc"), &root.join("agents")] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        for file in ["agents/zql-jdbc-agent.jar", "jre/bin/java", "jdbc/ojdbc11.jar",
+            "jdbc/orai18n.jar", "jdbc/DmJdbcDriver18.jar"] {
+            std::fs::write(root.join(file), b"test").unwrap();
+        }
+        for name in ["zql-agent-oracle", "zql-agent-dm", "zql-agent-h2"] {
+            std::fs::write(binaries.join(name), b"test").unwrap();
+        }
+        let cargo = tools.join("cargo");
+        std::fs::write(&cargo, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = dir.join("install_agents.sh");
+        std::fs::write(&script, include_str!("../../../../agents/install_agents.sh")).unwrap();
+        let install = |extra: &[&str]| {
+            let output = Command::new("sh").arg(&script).arg("--skip-jdbc").args(extra)
+                .env("PATH", format!("{}:/bin:/usr/bin", tools.display()))
+                .env("ZQL_HOME", &dir)
+                .output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        };
+        install(&[]);
+        for db in [DbType::Oracle, DbType::Dameng] {
+            let params = sample_params(db, db.default_url(), DriverMode::Auto, root.clone());
+            assert!(matches!(resolve_driver_route(&params).unwrap(), DriverRoute::JdbcAgent { .. }));
+        }
+        install(&["--features", "oci,dpi"]);
+        for db in [DbType::Oracle, DbType::Dameng] {
+            let params = sample_params(db, db.default_url(), DriverMode::ExternalAgent, root.clone());
+            assert!(matches!(resolve_driver_route(&params).unwrap(), DriverRoute::ExternalBinaryAgent { .. }));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn external_agent_slot_takes_priority_in_auto_for_tier2() {
         let dir = std::env::temp_dir().join(format!("zql-drv-agent-{}", Uuid::new_v4()));

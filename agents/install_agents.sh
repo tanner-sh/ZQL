@@ -89,7 +89,20 @@ if [ "$SKIP_NATIVE" -eq 0 ]; then
         "$@"
 
         BIN_SRC_DIR="$SCRIPT_DIR/native-agent/target/$PROFILE"
+        # 不将仅提供诊断的程序安装到自动路由目录，以免遮蔽可用的 JDBC 驱动。
+        enabled=$(printf '%s' "$FEATURES" | tr ' ' ',')
         for bin in zql-agent-oracle zql-agent-dm zql-agent-h2; do
+            case "$bin" in
+                zql-agent-oracle) required=oci ;;
+                zql-agent-dm) required=dpi ;;
+                *) required="" ;;
+            esac
+            if [ -n "$required" ]; then
+                case ",$enabled," in
+                    *,full,*|*,"$required",*) ;;
+                    *) printf '  跳过仅诊断模式的 %s，启用 %s 特性后可安装。\n' "$bin" "$required"; continue ;;
+                esac
+            fi
             if [ -f "$BIN_SRC_DIR/$bin" ]; then
                 cp "$BIN_SRC_DIR/$bin" "$AGENTS_DIR/$bin"
                 chmod +x "$AGENTS_DIR/$bin"

@@ -1460,7 +1460,12 @@ impl DbSession for PostgresSession {
         self.client
             .batch_execute(&q)
             .await
-            .map_err(|e| self.handle_pg_err(e))
+            .map_err(|e| self.handle_pg_err(e))?;
+        // PostgreSQL 接受不存在的 search_path 项，必须确认实际生效的 Schema。
+        if self.current_namespace().await?.as_deref() != Some(namespace) {
+            return Err(ZqlError::bad_request("目标 Schema 不存在或无访问权限。"));
+        }
+        Ok(())
     }
 
     async fn list_namespaces(&self) -> ZqlResult<Vec<String>> {

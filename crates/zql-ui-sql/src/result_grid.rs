@@ -198,6 +198,26 @@ pub struct SqlResultTableDelegate {
     pub tokens: ThemeTokens,
 }
 
+type InlineEdits = HashMap<(usize, usize), CellValue>;
+
+fn acknowledge_inline(
+    baseline: &mut [Vec<CellValue>],
+    visible: &mut [Vec<CellValue>],
+    pending: &mut InlineEdits,
+    submitted: InlineEdits,
+) {
+    for ((row, col), value) in submitted {
+        if pending.get(&(row, col)) == Some(&value) {
+            pending.remove(&(row, col));
+        }
+        for rows in [&mut *baseline, &mut *visible] {
+            if let Some(cell) = rows.get_mut(row).and_then(|r| r.get_mut(col)) {
+                *cell = value.clone();
+            }
+        }
+    }
+}
+
 impl SqlResultTableDelegate {
     pub fn empty(tokens: ThemeTokens) -> Self {
         Self {
@@ -799,6 +819,7 @@ pub struct ResultGridView {
     pub results: Vec<SqlResult>,
     pub result_labels: Vec<Option<String>>,
     pub active_result_idx: usize,
+    pub committing: bool,
     pub script_log: Vec<SqlStatementResult>,
     pub stale_error: Option<String>,
     pub loading: bool,
@@ -837,8 +858,10 @@ impl ResultGridView {
             }));
             let w_push = this_weak.clone();
             delegate.on_pushdown_change = Some(Rc::new(move |window, cx| {
-                let _ = w_push.update(cx, |this, cx| {
-                    this.trigger_pushdown(window, cx);
+                // 排序回调仍持有表格的可变借用，延后读取筛选与排序条件。
+                let grid = w_push.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = grid.update(cx, |this, cx| this.trigger_pushdown(window, cx));
                 });
             }));
             TableState::new(delegate, window, cx)
@@ -972,6 +995,7 @@ impl ResultGridView {
             results: Vec::new(),
             result_labels: Vec::new(),
             active_result_idx: 0,
+            committing: false,
             script_log: Vec::new(),
             stale_error: None,
             loading: false,
@@ -984,6 +1008,25 @@ impl ResultGridView {
             on_pane_mode: None,
             _subscriptions: vec![filter_sub, table_sub, cell_edit_sub, draft_filter_sub, app_obs],
         }
+    }
+
+    pub fn has_pending_edits(&self, cx: &App) -> bool {
+        self.committing || self.editing_cell.is_some()
+            || !self.table_state.read(cx).delegate().pending_edits.is_empty()
+    }
+
+    pub fn can_replace_results(&self, cx: &mut App) -> bool {
+        if !self.has_pending_edits(cx) {
+            return true;
+        }
+        self.app_state.update(cx, |s, cx| {
+            s.set_status(WorkspaceStatus {
+                kind: StatusKind::Info,
+                text: "请先提交或放弃当前结果集的行内修改".into(),
+                detail: None,
+            }, cx);
+        });
+        false
     }
 
     pub fn active_result(&self) -> Option<&SqlResult> {
@@ -1264,7 +1307,9 @@ impl ResultGridView {
         self.result_labels = vec![None; self.results.len()];
         self.script_log = stmts;
         self.active_result_idx = 0;
-        self.sub_tab = if self.results.is_empty() {
+        self.sub_tab = if self.results.is_empty()
+            || self.script_log.iter().any(|s| s.status != "SUCCESS")
+        {
             ResultSubTab::ScriptLog
         } else {
             ResultSubTab::Grid
@@ -1310,6 +1355,9 @@ impl ResultGridView {
         prod_confirm: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if self.committing || self.loading {
+            return;
+        }
         let Some(res) = self.active_result().cloned() else {
             return;
         };
@@ -1321,14 +1369,19 @@ impl ResultGridView {
             return;
         }
         let mut by_row: HashMap<usize, HashMap<String, CellValue>> = HashMap::new();
-        for ((row_ix, col_ix), val) in pending {
-            if let Some(col) = res.columns.get(col_ix) {
-                let col_name = col
-                    .source_column
-                    .clone()
-                    .unwrap_or_else(|| col.label.clone());
-                by_row.entry(row_ix).or_default().insert(col_name, val);
+        for (&(row_ix, col_ix), val) in &pending {
+            let Some(name) = res.columns.get(col_ix)
+                .filter(|col| col.editable)
+                .and_then(|col| col.source_column.clone())
+            else {
+                self.set_error("列来源不明确，无法提交修改".into(), cx);
+                return;
+            };
+            if !matches!(res.row_locators.get(row_ix), Some(Some(_))) {
+                self.set_error("缺少行定位信息，无法提交修改".into(), cx);
+                return;
             }
+            by_row.entry(row_ix).or_default().insert(name, val.clone());
         }
         let updates: Vec<RowUpdateChange> = by_row
             .into_iter()
@@ -1337,12 +1390,10 @@ impl ResultGridView {
                 let mut original_values = HashMap::new();
                 if let Some(orig_row) = res.rows.get(rix) {
                     for (ci, col) in res.columns.iter().enumerate() {
-                        if let Some(val) = orig_row.get(ci) {
-                            let cname = col
-                                .source_column
-                                .clone()
-                                .unwrap_or_else(|| col.label.clone());
-                            original_values.insert(cname, val.clone());
+                        if col.editable
+                            && let (Some(name), Some(val)) = (&col.source_column, orig_row.get(ci))
+                        {
+                            original_values.insert(name.clone(), val.clone());
                         }
                     }
                 }
@@ -1367,7 +1418,8 @@ impl ResultGridView {
         let col_names: Vec<String> = res
             .columns
             .iter()
-            .map(|c| c.source_column.clone().unwrap_or_else(|| c.label.clone()))
+            .filter(|c| c.editable)
+            .filter_map(|c| c.source_column.clone())
             .collect();
         struct ConflictCandidate {
             locator: String,
@@ -1401,28 +1453,33 @@ impl ResultGridView {
         };
         let engine = self.engine.clone();
         let app_state = self.app_state.clone();
+        self.committing = true;
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let eng_commit = engine.clone();
             let outcome = tokio::runtime::Handle::current()
                 .spawn(async move { eng_commit.data_edit.commit_changes(&batch).await })
                 .await;
+            let _ = this.update(cx, |this, cx| {
+                this.committing = false;
+                cx.notify();
+            });
             match outcome {
                 Ok(Ok(resp)) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.editing_cell = None;
                         this.conflict_modal = None;
+                        let result = &mut this.results[this.active_result_idx];
                         this.table_state.update(cx, |st, cx| {
-                            let edits: Vec<_> =
-                                st.delegate_mut().pending_edits.drain().collect();
-                            for ((r, c), v) in edits {
-                                if let Some(row) = st.delegate_mut().all_rows.get_mut(r)
-                                    && let Some(cell) = row.get_mut(c)
-                                {
-                                    *cell = v;
-                                }
-                            }
+                            let delegate = st.delegate_mut();
+                            acknowledge_inline(
+                                &mut result.rows,
+                                &mut delegate.all_rows,
+                                &mut delegate.pending_edits,
+                                pending,
+                            );
                             st.refresh(cx);
                         });
+                        this.chart_view.update(cx, |cv, cx| cv.set_result(Some(result.clone()), cx));
                         app_state.update(cx, |s, cx| {
                             s.set_status(
                                 WorkspaceStatus {
@@ -1791,10 +1848,14 @@ impl Render for ResultGridView {
                     active,
                     &tokens,
                     Box::new(move |this, _, cx| {
-                        this.active_result_idx = idx;
+                        if this.active_result_idx != idx {
+                            if !this.can_replace_results(cx) {
+                                return;
+                            }
+                            this.active_result_idx = idx;
+                            this.sync_active_result_to_views(false, cx);
+                        }
                         this.sub_tab = ResultSubTab::Grid;
-                        this.editing_cell = None;
-                        this.sync_active_result_to_views(false, cx);
                         cx.notify();
                     }),
                     cx,
@@ -1922,6 +1983,7 @@ impl Render for ResultGridView {
                             .ghost()
                             .xsmall()
                             .label("放弃")
+                            .disabled(self.committing)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.editing_cell = None;
                                 this.table_state.update(cx, |st, cx| {
@@ -1937,6 +1999,7 @@ impl Render for ResultGridView {
                             .xsmall()
                             .icon(IconName::Save)
                             .label(format!("提交 ({pending_edit_count})"))
+                            .disabled(self.committing || self.loading)
                             .on_click(cx.listener(|this, _, _, cx| this.commit_inline_edits(cx))),
                     );
             }
@@ -2245,7 +2308,7 @@ impl Render for ResultGridView {
                                             }))
                                             .child(format!(
                                                 "#{} [行 {}-{}] {}",
-                                                s.index, s.start_line, s.end_line, s.status
+                                                s.index + 1, s.start_line, s.end_line, s.status
                                             ))
                                             .child(
                                                 s.result
@@ -3374,6 +3437,22 @@ impl Render for ResultGridView {
 mod multi_result_tests {
     use super::*;
     use zql_core::ExtraResultSet;
+
+    #[test]
+    fn successful_inline_commit_rebases_only_the_sent_cells() {
+        let mut baseline = vec![vec![CellValue::Int(1), CellValue::Null, CellValue::Null]];
+        let mut visible = baseline.clone();
+        let sent = HashMap::from([((0, 0), CellValue::Int(2)), ((0, 1), CellValue::Int(3))]);
+        let mut pending = sent.clone();
+        pending.insert((0, 0), CellValue::Int(4));
+        pending.insert((0, 2), CellValue::Int(5));
+        acknowledge_inline(&mut baseline, &mut visible, &mut pending, sent);
+        assert_eq!(baseline, visible);
+        assert_eq!(baseline[0], vec![CellValue::Int(2), CellValue::Int(3), CellValue::Null]);
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[&(0, 0)], CellValue::Int(4));
+        assert_eq!(pending[&(0, 2)], CellValue::Int(5));
+    }
 
     #[test]
     fn flattens_primary_and_extra_result_sets_into_independent_tabs() {

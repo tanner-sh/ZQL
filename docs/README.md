@@ -21,6 +21,8 @@
 
 以下记录对应特定提交基线的历史上下文或阶段审计，不替代当前工作树的实时核验：
 
+- [2026-12-21 全仓代码审查](reviews/2026-12-21-full-code-review.md)：基线 `2ba0cf3`，记录 32 项原始问题、源码位置及回归条件。
+- [2026-12-21 全仓审查修复与回归](reviews/2026-12-21-review-fixes.md) 逐项对应原报告，列出行为变更、实测范围与限制。
 - [2026-12-20 产品安装包体积构成分析与全栈性能测试报告](reviews/2026-12-20-package-size-and-performance.md)：对照基线 `1c0da29` 的 macOS arm64 打包体积构成剖析、分层 `[profile.release]` 与 `scripts/package_macos.sh` 落地对比，以及核心计算、存储/加密/审计、SQLite 驱动、`.zqlpkg` 与 HTTP/MCP 并发性能实测。
 - [2026-12-20 全栈多轮测试、缺陷修复与独立回归验收报告](reviews/full-qa-report-2026-12-20.md)：对照起点基线 `0f7b609` 完成的三轮全栈实测与 35/36 缺陷修复闭环验收（后端静态与 205 单测、6 真库 + SSH/SFTP 运维、HTTP/RBAC/审计、MCP 20 工具、CLI 10 命令与 GPUI 桌面宽窄屏双主题实机验收）。
 - [2026-12-20 UI 布局差异审查与对齐记录](reviews/2026-12-20-ui-layout-audit.md)：早期布局审查与代码落地记录。

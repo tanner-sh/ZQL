@@ -1423,10 +1423,22 @@ impl Render for SqlFileExecutionDrawer {
             self.was_open = true;
             window.focus(&self.focus_handle, cx);
         }
-        let tokens = self.app_state.read(cx).tokens();
+        let state = self.app_state.read(cx);
+        let tokens = state.tokens();
+        let profile = state.connection_by_id(self.connection_id);
+        let schema = self.schema_name.as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| profile.and_then(|p| p.default_schema.as_deref()))
+            .unwrap_or("连接默认");
+        let target = format!(
+            "执行目标  {}  ·  Schema  {}",
+            profile.map(|p| p.name.as_str()).unwrap_or("连接不可用"),
+            schema
+        );
 
         let controls = div()
             .pb(px(SPACE_LG))
+            .child(div().text_size(px(FONT_MD)).text_color(ThemeTokens::color(tokens.text)).child(target))
             .border_b_1()
             .border_color(ThemeTokens::color(tokens.border))
             .flex()

@@ -698,6 +698,22 @@ async fn mcp_all_20_tools_auth_origin_access_levels_and_null_preservation() {
     .await
     .unwrap();
     assert_eq!(exp["result"]["structuredContent"]["encoding"], "utf-8");
+    assert_eq!(exp["result"]["structuredContent"]["truncated"], false);
+    assert!(exp["result"]["structuredContent"]["rowLimit"].as_u64().unwrap() > 1);
+    let clipped: Value = mcp_call(
+        &client, &url, &ro_agent.api_key, Some(&sid), None,
+        json!({
+            "jsonrpc":"2.0", "id":"limited-export", "method":"tools/call",
+            "params":{"name":"db_export_query","arguments":{
+                "connectionId":dev_conn.id, "query":"SELECT id FROM users ORDER BY id",
+                "format":"csv", "maxRows":1
+            }}
+        }),
+    ).await.json().await.unwrap();
+    let data = &clipped["result"]["structuredContent"];
+    assert_eq!(data["rowCount"], 1);
+    assert_eq!(data["rowLimit"], 1);
+    assert_eq!(data["truncated"], true);
     assert!(
         exp["result"]["structuredContent"]["content"]
             .as_str()
@@ -1746,6 +1762,44 @@ async fn metadata_overview_and_script_task_have_no_duplicate_aliased_json_fields
     let parsed_meta: CliMetadataOverview = serde_json::from_str(&meta_raw).unwrap();
     assert!(!parsed_meta.namespaces.is_empty());
     assert!(parsed_meta.objects.iter().any(|o| o.name == "widgets" && o.r#type == "TABLE"));
+
+    let rejected = client
+        .post(format!("{base}/api/sql-file-executions/scripts"))
+        .json(&json!({
+            "connectionId": conn.id, "transactionMode":"SCRIPT", "endOfFileAction":"ROLLBACK",
+            "sql":"INSERT INTO widgets VALUES(1, 'unexpected'); COMMIT;"
+        })).send().await.unwrap();
+    assert_eq!(rejected.status(), 400);
+    let bad: Value = rejected.json().await.unwrap();
+    assert_eq!(bad["code"], "TRANSACTION_STATEMENT_UNSUPPORTED");
+
+    for (sql, status, outcome, count) in [
+        ("INSERT INTO widgets VALUES(1,'ok');", "SUCCESS", "ROLLED_BACK", 1),
+        ("INSERT INTO widgets VALUES(1,'ok'); INSERT OR ROLLBACK INTO widgets VALUES(1,'dup'); INSERT INTO widgets VALUES(2,'after');",
+         "FAILED", "ROLLBACK_FAILED", 0),
+    ] {
+        let task: Value = client.post(format!("{base}/api/sql-file-executions/scripts"))
+            .json(&json!({
+                "connectionId": conn.id, "transactionMode":"SCRIPT", "endOfFileAction":"ROLLBACK",
+                "sql":sql, "onError":"CONTINUE"
+            })).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        let url = format!("{base}/api/sql-file-executions/{}", task["id"]);
+        let done = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let record: Value = client.get(&url).send().await.unwrap()
+                    .error_for_status().unwrap().json().await.unwrap();
+                if record["status"] != "RUNNING" { break record; }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(done["status"], status);
+        assert_eq!(done["transaction"]["outcome"], outcome);
+        assert_eq!(done["transaction"]["rollbackCount"], count);
+        let result: Value = client.post(format!("{base}/api/sql/query"))
+            .json(&json!({"connectionId": conn.id, "sql":"SELECT COUNT(*) FROM widgets"}))
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(result["rows"][0][0], 0);
+    }
 
     // POST /api/sql-file-executions/scripts must deserialize cleanly into zql-cli's aliased SqlFileTaskDto
     let task_raw = client
@@ -4947,4 +5001,127 @@ async fn system_drivers_overview_and_connection_driver_mode_roundtrip() {
 
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn contiguous_query_pages_and_partial_script_exit_codes() {
+    init_tls();
+    let (home, dir) = temp_home("cli-pages");
+    let store = Store::open_with_crypto(
+        home,
+        Arc::new(zql_store::CryptoService::new("test-only-pages")),
+    )
+    .unwrap();
+    let services = AppServices::from_store(Arc::new(store));
+    let conn = services
+        .store
+        .create_connection(&ConnectionRequest {
+            name: "pages".into(),
+            db_type: DbType::Sqlite,
+            jdbc_url: temp_sqlite_url(&dir, "pages"),
+            username: String::new(),
+            password: None,
+            environment: Environment::Dev,
+            readonly: false,
+            driver_mode: zql_core::DriverMode::Auto,
+            group_name: None,
+            tags: None,
+            default_schema: None,
+            init_sql: None,
+            description: None,
+            ssh: None,
+        })
+        .unwrap();
+    services.engine.sql.execute(&zql_engine::SqlExecuteRequest {
+        connection_id: conn.id,
+        sql: "CREATE TABLE nums AS WITH RECURSIVE s(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM s WHERE id<10001) SELECT id FROM s".into(),
+        ..Default::default()
+    }, false).await.unwrap();
+    let handle = ZqlServer::start(services, ephemeral_loopback())
+        .await
+        .unwrap();
+    let base = handle.base_url();
+    let client = Client::new();
+    let query = "SELECT id FROM nums ORDER BY id";
+    for (size, effective) in [(None, 200), (Some(17), 17), (Some(10001), 10000)] {
+        for page in 0..=1 {
+            let result: Value = client
+                .post(format!("{base}/api/sql/query"))
+                .json(&json!({"connectionId":conn.id,"sql":query,"page":page,"pageSize":size}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let rows = result["rows"].as_array().unwrap();
+            assert_eq!(rows.first().unwrap()[0], page * effective + 1);
+            assert_eq!(rows.last().unwrap()[0], ((page + 1) * effective).min(10001));
+            assert_eq!(result["offset"], page * effective);
+        }
+    }
+
+    // 可选的跨进程回归。显式指定本轮构建的可执行文件，避免调用系统安装的其他版本。
+    if let Some(binary) = std::env::var_os("ZQL_TEST_CLI_BIN") {
+        let cli = |args: &[&str]| {
+            let mut command = tokio::process::Command::new(&binary);
+            command
+                .env_remove("ZQL_TOKEN")
+                .env("HOME", &dir)
+                .env("ZQL_HOME", &dir)
+                .args(["--server", base, "--format", "json"])
+                .args(args);
+            async move {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    command.kill_on_drop(true).output(),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+            }
+        };
+        for (page, first) in [("0", 1), ("1", 201)] {
+            let out = cli(&["sql", "query", "pages", "-c", query, "--page", page]).await;
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let data: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(data["rows"][0][0], first);
+            assert_eq!(data["rows"][199][0], first + 199);
+        }
+        let out = cli(&[
+            "sql",
+            "script",
+            "submit",
+            "pages",
+            "-c",
+            "SELECT 1; SELECT * FROM missing; SELECT 2;",
+            "--on-error",
+            "continue",
+            "--wait",
+            "--poll-interval-ms",
+            "100",
+        ])
+        .await;
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let task: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(task["status"], "PARTIAL_SUCCESS");
+        assert_eq!(task["failedCount"], 1);
+        let status = cli(&["sql", "script", "status", &task["id"].to_string(), "--wait"]).await;
+        assert_eq!(status.status.code(), Some(1));
+        let second: Value = serde_json::from_slice(&status.stdout).unwrap();
+        assert_eq!(second, task);
+    }
+    handle.shutdown().await;
+    std::fs::remove_dir_all(dir).unwrap();
 }

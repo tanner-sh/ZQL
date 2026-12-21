@@ -59,17 +59,19 @@ impl Render for WorkspaceStatusBarView {
             is_dark,
         ) = {
             let state = self.app_state.read(cx);
-            let active_schema = state
-                .active_tab()
-                .and_then(|t| t.execution_schema.clone())
-                .or_else(|| state.explorer_schema.clone());
-            let schemas = state
-                .active_catalog()
+            let connection = state.execution_connection();
+            let active_schema = match state.active_tab().filter(|t| t.id.is_connection_scoped()) {
+                Some(tab) => tab.execution_schema.clone()
+                    .or_else(|| connection.and_then(|c| c.default_schema.clone())),
+                None => state.explorer_schema.clone(),
+            };
+            let schemas = connection
+                .and_then(|c| state.catalogs.get(&c.id))
                 .map(|c| c.schemas.clone())
                 .unwrap_or_default();
             (
                 state.tokens(),
-                state.active_connection().cloned(),
+                connection.cloned(),
                 state.status.clone(),
                 state.active_tab_id.clone(),
                 active_schema,
@@ -78,7 +80,10 @@ impl Render for WorkspaceStatusBarView {
                 state.error_logs.len(),
                 state.bg_tasks_open,
                 state.editor_cursor.clone(),
-                state.active_tx_badge.clone(),
+                state.active_tx_badge.clone().filter(|tx| {
+                    matches!(state.active_tab_id, Some(DocumentTabId::Sql(_)))
+                        && connection.is_some_and(|c| c.id == tx.connection_id)
+                }),
                 state.theme_mode.is_dark(),
             )
         };
@@ -368,7 +373,9 @@ impl Render for WorkspaceStatusBarView {
         }
 
         if let Some(schema) = active_schema {
-            if !schemas.is_empty() {
+            if !schemas.is_empty() && active_tab_id.as_ref().is_none_or(|id| {
+                matches!(id, DocumentTabId::Sql(_)) || !id.is_connection_scoped()
+            }) {
                 let st_sc = self.app_state.clone();
                 let tid_opt = active_tab_id.clone();
                 let schemas_list = schemas.clone();

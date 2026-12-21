@@ -1080,6 +1080,8 @@ async fn dispatch_mcp_tool(
                 "encoding": encoding,
                 "byteLength": artifact.bytes.len(),
                 "rowCount": artifact.row_count,
+                "truncated": artifact.truncated,
+                "rowLimit": artifact.row_limit,
                 "content": content,
             }))
         }
@@ -2095,6 +2097,8 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "encoding": { "type": "string" },
                 "byteLength": { "type": "integer" },
                 "rowCount": { "type": "integer" },
+                "truncated": { "type": "boolean" },
+                "rowLimit": { "type": ["integer", "null"] },
                 "content": { "type": "string" }
             }),
         ),

@@ -739,8 +739,11 @@ impl DbSession for MsSqlSession {
         let res = self.execute_query("SELECT SCHEMA_NAME()", &[], 1, 15, CancellationToken::new()).await?;
         Ok(res.rows.first().and_then(|r| r.first()).map(|v| v.as_display_string()))
     }
-    async fn activate_namespace(&self, _namespace: &str) -> ZqlResult<()> {
-        Ok(())
+    async fn activate_namespace(&self, namespace: &str) -> ZqlResult<()> {
+        if self.current_namespace().await?.as_deref() == Some(namespace) {
+            return Ok(());
+        }
+        Err(ZqlError::bad_request("SQL Server 不支持切换当前用户的默认 Schema，请使用限定表名。"))
     }
     async fn list_namespaces(&self) -> ZqlResult<Vec<String>> {
         let res = self

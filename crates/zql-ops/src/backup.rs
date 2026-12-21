@@ -6,7 +6,7 @@ use crate::native_tools::{
 use crate::storage::BackupStorageRegistry;
 use chrono::{Duration, Utc};
 use zql_core::cron_eval::{parse_timezone, CronSchedule};
-use zql_core::{BackupTask, CellValue, ErrorCode, ZqlError, ZqlResult};
+use zql_core::{BackupTask, CellValue, DbType, ErrorCode, ZqlError, ZqlResult};
 use zql_dialects::DialectRegistry;
 use zql_engine::{uses_postgres_wire_protocol, EngineHub};
 use zql_store::{BackupHistoryRecord, BackupTaskRequest, NewAuditEvent, Store};
@@ -246,9 +246,12 @@ impl BackupService {
                         let secrets = self.store.get_storage_profile_secrets(sp_id)?;
                         let storage = BackupStorageRegistry::for_profile(sp, secrets)?;
                         let remote_path = storage.upload_atomic(&local_path, &file_name).await?;
+                        let reused = storage.reuses_staging(&local_path, &remote_path);
                         let remote_size = storage.size(&remote_path).await?;
                         if remote_size != size {
-                            let _ = storage.delete(&remote_path).await;
+                            if !reused {
+                                let _ = storage.delete(&remote_path).await;
+                            }
                             return Err(ZqlError::new(
                                 502,
                                 ErrorCode::StorageConnectionFailed,
@@ -257,13 +260,15 @@ impl BackupService {
                                 ),
                             ));
                         }
-                        Ok(remote_path)
+                        Ok((remote_path, reused))
                     }.await;
                     match upload {
-                        Ok(remote_path) => {
+                        Ok((remote_path, reused)) => {
                             history.remote_path = Some(remote_path);
                             history.upload_status = Some("UPLOADED".into());
-                            let _ = std::fs::remove_file(&local_path);
+                            if !reused {
+                                let _ = std::fs::remove_file(&local_path);
+                            }
                             history.file_path = None;
                         }
                         Err(up_err) => {
@@ -328,6 +333,7 @@ impl BackupService {
         op_id: &str,
         cancel: CancellationToken,
     ) -> ZqlResult<(u64, String)> {
+        self.engine.pools.ensure_current(profile)?;
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let schema = task.schema_name.as_deref();
         let tables: Vec<String> = if !task.table_names.is_empty() {
@@ -368,8 +374,6 @@ impl BackupService {
 
         let sep = dialect.script_statement_separator();
         let batch_size = if dialect.supports_multi_row_values() { 100 } else { 1 };
-        let pooled = self.engine.pools.borrow(profile.id).await?;
-
         for (idx, table) in tables.iter().enumerate() {
             if cancel.is_cancelled() {
                 return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "备份任务已取消。"));
@@ -388,9 +392,24 @@ impl BackupService {
             write_chunk(&format!("-- Table: {}\n{}\n", table.replace(['\r','\n'], " "), ddl.trim_end_matches(';')))?;
             write_chunk(&format!("{sep}\n\n"))?;
 
-            // Data
+            // 元数据读取也要借连接，等 DDL 读取结束再借数据会话。
+            let pooled = self.engine.pools.borrow(profile.id).await?;
+            self.engine.pools.ensure_current(profile)?;
             let qualified = dialect.qualified_name(schema, table);
-            let select_sql = format!("SELECT * FROM {qualified}");
+            let projection = if profile.db_type == DbType::Sqlite {
+                // SQLite 同列可混存文本和二进制，必须在驱动转成显示字符串之前逐值标记。
+                pooled.session().inspect_columns(schema, table).await?
+                    .into_iter()
+                    .map(|column| {
+                        let q = dialect.quote_identifier(&column.name);
+                        format!("CASE typeof({q}) WHEN 'blob' THEN 'B'||hex({q}) WHEN 'text' THEN 'T'||{q} ELSE {q} END AS {q}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                "*".into()
+            };
+            let select_sql = format!("SELECT {projection} FROM {qualified}");
             let raw = pooled
                 .session()
                 .execute_query(&select_sql, &[], 0, 3600, cancel.clone())
@@ -406,13 +425,16 @@ impl BackupService {
                     let tuples: Vec<String> = chunk
                         .iter()
                         .map(|r| {
-                            let vals = (0..raw.columns.len())
-                                .map(|i| dialect.script_literal(r.get(i).unwrap_or(&CellValue::Null)))
-                                .collect::<Vec<_>>()
+                            let vals = raw.columns.iter().enumerate()
+                                .map(|(i, col)| {
+                                    let value = r.get(i).ok_or_else(|| ZqlError::internal("备份行缺少列值。"))?;
+                                    backup_literal(profile.db_type, col.type_name.as_deref(), value, &*dialect)
+                                })
+                                .collect::<ZqlResult<Vec<_>>>()?
                                 .join(", ");
-                            format!("({vals})")
+                            Ok(format!("({vals})"))
                         })
-                        .collect();
+                        .collect::<ZqlResult<_>>()?;
                     write_chunk(&format!(
                         "INSERT INTO {qualified} ({col_list}) VALUES {}{sep}\n",
                         tuples.join(", ")
@@ -423,7 +445,7 @@ impl BackupService {
         }
 
         write_chunk("-- End of ZQL Logical Backup\n")?;
-        file.flush().ok();
+        file.flush().map_err(|e| ZqlError::internal(format!("刷新备份文件失败：{e}")))?;
         Ok((total_bytes, format!("{:x}", hasher.finalize())))
     }
 
@@ -575,6 +597,7 @@ impl BackupService {
             }
         }
 
+        self.engine.pools.ensure_current(profile)?;
         let mut child = cmd.spawn().map_err(|e| {
             ZqlError::internal(format!("启动原生工具 {} 失败：{e}", kind.display_name()))
         })?;
@@ -670,9 +693,12 @@ impl BackupService {
         )?;
         let name = file.path.file_name().and_then(|s|s.to_str()).ok_or_else(||ZqlError::bad_request("备份文件名无效。"))?;
         let remote = storage.upload_atomic(&file.path, name).await?;
+        let reused = storage.reuses_staging(&file.path, &remote);
         let remote_size = storage.size(&remote).await?;
         if remote_size != verified.actual_size {
-            let _ = storage.delete(&remote).await;
+            if !reused {
+                let _ = storage.delete(&remote).await;
+            }
             return Err(ZqlError::new(
                 502,
                 ErrorCode::StorageConnectionFailed,
@@ -683,7 +709,9 @@ impl BackupService {
             ));
         }
         let result = self.store.backup_uploaded(history.id, &remote)?;
-        let _ = std::fs::remove_file(&file.path);
+        if !reused {
+            let _ = std::fs::remove_file(&file.path);
+        }
         Ok(result)
     }
 
@@ -760,8 +788,18 @@ impl BackupService {
             ) {
                 continue;
             }
-            completed_seen += 1;
-            let exceeds_count = keep_count.is_some_and(|keep| completed_seen > keep);
+            // 上传失败时的本地文件会按暂存策略过期，不能占用正常备份名额。
+            let recoverable = old.status.eq_ignore_ascii_case("SUCCESS")
+                && !old.cancel_requested
+                && match old.upload_status.as_deref() {
+                    Some("UPLOADED") => old.remote_path.is_some(),
+                    None => old.file_path.as_deref().is_some_and(|p| Path::new(p).is_file()),
+                    _ => false,
+                };
+            if recoverable {
+                completed_seen += 1;
+            }
+            let exceeds_count = recoverable && keep_count.is_some_and(|keep| completed_seen > keep);
             let exceeds_age = cutoff.is_some_and(|cut| {
                 let ts = old.finished_at.as_deref().unwrap_or(&old.started_at);
                 chrono::DateTime::parse_from_rfc3339(ts)
@@ -799,6 +837,38 @@ impl BackupService {
         }
         pruned
     }
+}
+
+fn backup_literal(
+    db_type: DbType,
+    type_name: Option<&str>,
+    value: &CellValue,
+    dialect: &dyn zql_dialects::DatabaseDialect,
+) -> ZqlResult<String> {
+    let binary = match (db_type, value) {
+        (_, CellValue::Null) => return Ok("NULL".into()),
+        (DbType::Sqlite, CellValue::String(s)) => {
+            if let Some(text) = s.strip_prefix('T') {
+                if text.contains('\0') {
+                    let hex: String = text.as_bytes().iter().map(|b| format!("{b:02X}")).collect();
+                    return Ok(format!("CAST(X'{hex}' AS TEXT)"));
+                }
+                return Ok(dialect.script_literal(&CellValue::String(text.into())));
+            }
+            s.strip_prefix('B')
+        }
+        (_, _) if type_name.is_some_and(|t| matches!(
+            t.to_ascii_uppercase().as_str(), "BLOB" | "BINARY LARGE OBJECT"
+        )) => match (db_type, value) {
+            (DbType::H2, CellValue::String(s)) => s.strip_prefix("0x"),
+            _ => None,
+        },
+        _ => return Ok(dialect.script_literal(value)),
+    };
+    let hex = binary
+        .filter(|s| s.len().is_multiple_of(2) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| ZqlError::bad_request("无法生成可还原的二进制字面量，已中止备份。"))?;
+    Ok(format!("X'{hex}'"))
 }
 
 fn pg_dump_has_explicit_format(args: &[String]) -> bool {

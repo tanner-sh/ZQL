@@ -189,6 +189,7 @@ impl DataImportService {
             let mut unscoped = Vec::new();
             let mut worst_kind = StatementKind::Mutation;
             for stmt in &statements {
+                crate::validate_managed_statement(stmt, profile.db_type)?;
                 let (cls, stmt_unscoped, _) = classify_sql_batch(stmt, profile.db_type);
                 if cls.detailed_kind == DetailedStatementKind::Ddl {
                     has_ddl = true;
@@ -215,6 +216,12 @@ impl DataImportService {
         }
 
         let (session, _tunnel) = self.pools.open_dedicated(profile.id).await?;
+        self.pools.ensure_current(&profile)?;
+        if req.format == ImportFormat::Sql
+            && let Some(ns) = req.schema_name.as_deref().filter(|s| !s.is_empty())
+        {
+            session.activate_namespace(ns).await?;
+        }
         session.begin_transaction().await?;
         for stmt in &statements {
             if let Err(e) = session
