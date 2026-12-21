@@ -11,6 +11,7 @@
 #   --skip-build            复用已有 target/release 二进制，跳过 cargo build
 #   --no-export-trim        禁用 macOS 链接期符号导出表裁剪（排障用）
 # 环境变量：
+#   ZQL_JDBC_AGENT_JAR      已构建的通用 JDBC Agent，默认由 agents/jdbc-agent/build.sh 预先生成
 #   ZQL_CODESIGN_IDENTITY   代码签名证书名；未设置时执行 ad-hoc 签名（`-`）
 
 set -euo pipefail
@@ -62,7 +63,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -110,6 +111,19 @@ fi
 ICON_SRC="assets/icons/zql.icns"
 if [[ ! -f "$ICON_SRC" ]]; then
   echo "错误：缺少图标文件 $ICON_SRC（可先运行 python3 scripts/generate_icons.py 生成）。" >&2
+  exit 1
+fi
+
+# 打包只消费独立构建的代理产物，无需在 Rust 构建机安装 Java。
+JDBC_AGENT_JAR="${ZQL_JDBC_AGENT_JAR:-agents/jdbc-agent/target/zql-jdbc-agent.jar}"
+if [[ ! -f "$JDBC_AGENT_JAR" ]]; then
+  echo "错误：缺少通用 JDBC Agent。请先运行 sh agents/jdbc-agent/build.sh，或将 ZQL_JDBC_AGENT_JAR 指向预构建产物。" >&2
+  exit 1
+fi
+if ! unzip -tq "$JDBC_AGENT_JAR" >/dev/null ||
+   ! unzip -p "$JDBC_AGENT_JAR" dev/zql/agent/Main.class >/dev/null ||
+   ! unzip -p "$JDBC_AGENT_JAR" META-INF/MANIFEST.MF | grep -Eq '^Main-Class: dev\.zql\.agent\.Main[[:space:]]*$'; then
+  echo "错误：通用 JDBC Agent 的 JAR 无效或缺少入口类，请重新构建。" >&2
   exit 1
 fi
 
@@ -192,6 +206,9 @@ EOF
 cp "$ICON_SRC" "${APP_BUNDLE}/Contents/Resources/zql.icns"
 cp "$APP_BIN" "${APP_BUNDLE}/Contents/MacOS/zql-app"
 chmod +x "${APP_BUNDLE}/Contents/MacOS/zql-app"
+
+mkdir -p "${APP_BUNDLE}/Contents/Resources/agents"
+cp "$JDBC_AGENT_JAR" "${APP_BUNDLE}/Contents/Resources/agents/zql-jdbc-agent.jar"
 
 if [[ "$INCLUDE_CLI" -eq 1 ]]; then
   cp "$CLI_BIN" "${APP_BUNDLE}/Contents/MacOS/zql"

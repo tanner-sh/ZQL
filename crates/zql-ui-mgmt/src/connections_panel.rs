@@ -1179,7 +1179,7 @@ impl ConnectionsPanelView {
                             .flex()
                             .flex_col()
                             .gap(px(SPACE_SM))
-                            .child(field_label("数据库类型（支持全部 11 种方言）", tokens))
+                            .child(field_label("数据库类型", tokens))
                             .child(div().flex().flex_wrap().gap(px(SPACE_XS)).children(
                                 DbType::ALL.iter().enumerate().map(|(i, &dt)| {
                                     let active = self.db_type == dt;
@@ -1241,7 +1241,7 @@ impl ConnectionsPanelView {
                                     .justify_between()
                                     .gap(px(SPACE_MD))
                                     .child(field_label(
-                                        "驱动执行模式（按数据库成熟度分级路由）",
+                                        "驱动模式",
                                         tokens,
                                     ))
                                     .child(
@@ -1249,7 +1249,7 @@ impl ConnectionsPanelView {
                                             .ghost()
                                             .xsmall()
                                             .icon(IconName::Layers)
-                                            .label("驱动运行时状态")
+                                            .label("管理驱动")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.refresh_driver_overview(cx);
                                                 this.sub_tab = ConnPanelTab::Drivers;
@@ -1647,12 +1647,13 @@ impl ConnectionsPanelView {
 
         let java_label = match (&ov.java_bin, &ov.java_version) {
             (Some(_), Some(ver)) => format!("已就绪（{ver}）"),
-            (Some(bin), None) => format!("已检测到（{bin}）"),
-            (None, _) => "未检测到 Java 17+ 运行时".to_string(),
+            (Some(_), None) => "检测到 Java，版本未知".to_string(),
+            (None, _) => "尚未准备".to_string(),
         };
-        let agent_label = match &ov.jdbc_agent_jar {
-            Some(jar) => format!("已就绪（{jar}）"),
-            None => "未找到 zql-jdbc-agent.jar（可通过 ./agents/jdbc-agent/build.sh 构建）".to_string(),
+        let agent_label = if ov.jdbc_agent_jar.is_some() {
+            "已就绪"
+        } else {
+            "缺少内置代理，请重新安装 ZQL"
         };
 
         let entry_cards = ov.entries.iter().map(|entry| {
@@ -1738,7 +1739,7 @@ impl ConnectionsPanelView {
                                             .text_size(px(FONT_MD))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(ThemeTokens::color(tokens.text))
-                                            .child("外置驱动代理运行时（主程序保持纯 Rust 零外部编译依赖）"),
+                                            .child("JDBC 连接组件"),
                                     )
                                     .child(soft_pill(
                                         if ov.jdbc_agent_ready {
@@ -1753,6 +1754,12 @@ impl ConnectionsPanelView {
                                         },
                                         tokens,
                                     )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child("首次使用 JDBC 时可自动下载或自行导入 Java 运行时和驱动。组件仅供 ZQL 使用。"),
                             )
                             .child(
                                 div()
@@ -1781,8 +1788,7 @@ impl ConnectionsPanelView {
                                             .text_color(ThemeTokens::color(tokens.text_secondary))
                                             .truncate()
                                             .child(format!(
-                                                "厂商 JDBC JAR 目录：{}（已扫描 {} 个 JAR）",
-                                                ov.jdbc_drivers_dir,
+                                                "JDBC 驱动（已检测到 {} 个 JAR）",
                                                 ov.installed_jdbc_jars.len()
                                             )),
                                     )
@@ -1816,8 +1822,7 @@ impl ConnectionsPanelView {
                                             .text_color(ThemeTokens::color(tokens.text_secondary))
                                             .truncate()
                                             .child(format!(
-                                                "独立原生 Agent 目录：{}（已发现 {} 个）",
-                                                ov.agents_dir,
+                                                "独立原生 Agent（已检测到 {} 个）",
                                                 ov.installed_external_agents.len()
                                             )),
                                     )
@@ -2295,7 +2300,7 @@ impl Render for ConnectionsPanelView {
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Layers)
-                                .label("驱动运行时")
+                                .label("驱动管理")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.refresh_driver_overview(cx);
                                     this.sub_tab = ConnPanelTab::Drivers;
@@ -2338,7 +2343,7 @@ impl Render for ConnectionsPanelView {
                         .ghost()
                         .xsmall()
                         .icon(IconName::Layers)
-                        .label("驱动运行时")
+                        .label("驱动管理")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.refresh_driver_overview(cx);
                             this.sub_tab = ConnPanelTab::Drivers;
@@ -2462,7 +2467,7 @@ impl Render for ConnectionsPanelView {
                                 .text_size(px(FONT_MD))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(ThemeTokens::color(tokens.text))
-                                .child("分级驱动运行时与 JDBC 代理状态"),
+                                .child("驱动管理"),
                         ),
                 )
                 .child(
@@ -2473,7 +2478,7 @@ impl Render for ConnectionsPanelView {
                         .label("刷新检测")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.refresh_driver_overview(cx);
-                            this.status_msg = Some((true, "已重新扫描驱动运行时与 JDBC 目录".into()));
+                            this.status_msg = Some((true, "已刷新驱动状态".into()));
                             cx.notify();
                         })),
                 ),
