@@ -5,32 +5,32 @@ use crate::menus::{
 };
 use crate::runtime::DesktopShutdownHandle;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement as _, Render,
-    Styled as _, Subscription, Window,
+    App, AppContext as _, Context, CursorStyle, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window,
     assets::IconName,
-    component::{
-        Sizable as _,
-        button::{Button, ButtonVariants as _},
-    },
-    div, px,
+    component::Icon,
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
 use zql_core::{Environment, ManagementSection, SchemaObjectKind, StatusKind, WorkspaceStatus};
 use zql_ops::{ActiveOperationItem, AppServices, BackendEvent, OperationKind};
 use zql_ui_mgmt::ManagementDrawerView;
 use zql_ui_shell::{
-    ACTIVITY_RAIL_WIDTH, ActiveOperations, ActivityRailView, AppHeaderView, AppState,
-    BackgroundTaskSummary, BackgroundTasksPopoverView, CatalogObjectItem, CommandPaletteModal,
-    ConfirmationPrompt, DocumentTab, DocumentTabId, DocumentTabStripView, ErrorCenterModal,
-    ExplorerColumnItem, FONT_MD, FONT_SM, FONT_XL, FONT_XS, HeaderDockState, ObjectSearchModal,
-    PaneResizer, ResourceExplorerView, SchemaCatalog, ThemeTokens, TypedConfirmationModal,
-    WorkbenchEvent, WorkspaceStatusBarView, db_type_badge, env_badge, kbd_chip, readonly_badge,
-    status_dot, zql_brand_glyph,
+    ActiveOperations, AppState, BackgroundTaskSummary, BackgroundTasksPopoverView,
+    CatalogObjectItem, CommandPaletteModal, ConfirmationPrompt, DocumentTab, DocumentTabId,
+    DocumentTabStripView, ErrorCenterModal, ExplorerColumnItem, FONT_LG, FONT_MD, FONT_SM,
+    FONT_XS, HeaderDockState, HeaderDockView, ICON_MD, ObjectSearchModal, ROW_LIST,
+    ResourceExplorerView, SHELL_INSET, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SchemaCatalog,
+    TAB_STRIP_HEIGHT, ThemeTokens, TypedConfirmationModal, WorkbenchEvent, WorkspaceStatusBarView,
+    db_type_badge, env_badge, kbd_chip, readonly_badge, status_dot,
     shortcuts::{
         ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
         ActivateTab7, ActivateTab8, ActivateTab9, CloseActiveTab, CloseModal, ExecuteScript,
-        ExecuteSql, FormatSql, NewSqlTab, OpenCommandPalette, OpenObjectSearch, RefreshExplorer,
-        SaveActiveTab, ToggleExplorer, ToggleTheme,
+        ExecuteSql, FormatSql, NewSqlTab, OpenCommandPalette, OpenManagementCenter,
+        OpenObjectSearch, RefreshExplorer, SaveActiveTab, ToggleExplorer, ToggleTheme,
     },
 };
 use zql_ui_sql::{CommandConsoleView, SqlFileSubmitRequest, SqlWorkspaceView};
@@ -78,8 +78,7 @@ pub struct WorkbenchRootView {
     server_base_url: String,
     focus_handle: FocusHandle,
 
-    header: Entity<AppHeaderView>,
-    activity_rail: Entity<ActivityRailView>,
+    header_dock: Entity<HeaderDockView>,
     explorer: Entity<ResourceExplorerView>,
     tab_strip: Entity<DocumentTabStripView>,
     status_bar: Entity<WorkspaceStatusBarView>,
@@ -120,8 +119,7 @@ impl WorkbenchRootView {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
-        let header = cx.new(|cx| AppHeaderView::new(app_state.clone(), cx));
-        let activity_rail = cx.new(|cx| ActivityRailView::new(app_state.clone(), cx));
+        let header_dock = cx.new(|cx| HeaderDockView::new(app_state.clone(), cx));
         let explorer = cx.new(|cx| ResourceExplorerView::new(app_state.clone(), window, cx));
         let tab_strip = cx.new(|cx| DocumentTabStripView::new(app_state.clone(), cx));
         let status_bar = cx.new(|cx| WorkspaceStatusBarView::new(app_state.clone(), cx));
@@ -152,8 +150,7 @@ impl WorkbenchRootView {
             shutdown_handle,
             server_base_url: server_base_url.clone(),
             focus_handle,
-            header,
-            activity_rail,
+            header_dock,
             explorer,
             tab_strip,
             status_bar,
@@ -742,6 +739,31 @@ impl WorkbenchRootView {
         .detach();
     }
 
+    fn load_sidebar_history(&mut self, connection_id: Option<i64>, cx: &mut Context<Self>) {
+        let services = self.services.clone();
+        let app_state = self.app_state.clone();
+        let rt = self.tokio_rt.clone();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn_blocking(move || {
+                    services
+                        .store
+                        .list_sql_history(&zql_store::SqlHistoryQuery {
+                            connection_id,
+                            limit: Some(80),
+                            ..Default::default()
+                        })
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            app_state.update(cx, |s, cx| match res {
+                Ok(r) => s.set_sidebar_history(r, cx),
+                Err(e) => s.set_sidebar_history(Err(format!("加载历史失败: {e}")), cx),
+            });
+        })
+        .detach();
+    }
+
     fn load_explorer_table_columns(
         &mut self,
         connection_id: i64,
@@ -1078,6 +1100,9 @@ impl WorkbenchRootView {
             } => {
                 self.load_explorer_table_columns(*connection_id, schema.clone(), table.clone(), cx);
             }
+            WorkbenchEvent::LoadSidebarHistory { connection_id } => {
+                self.load_sidebar_history(*connection_id, cx);
+            }
             WorkbenchEvent::DuplicateSqlTab(src_id) => {
                 let src = self
                     .app_state
@@ -1329,62 +1354,73 @@ impl WorkbenchRootView {
             (
                 s.sorted_connections()
                     .into_iter()
-                    .take(6)
+                    .take(3)
                     .cloned()
                     .collect::<Vec<_>>(),
                 s.favorite_connection_ids.clone(),
             )
         };
 
-        let shortcut_row = |label: &'static str, keys: &'static str| {
+        type WelcomeAction =
+            Box<dyn Fn(&mut WorkbenchRootView, &mut Window, &mut Context<WorkbenchRootView>) + 'static>;
+        let hover_bg = ThemeTokens::color(tokens.surface_hover);
+        let cmd_row = |id: &'static str,
+                       icon: IconName,
+                       label: &'static str,
+                       keys: Option<&'static str>,
+                       on_click: WelcomeAction,
+                       cx: &mut Context<Self>| {
             div()
-                .w(px(280.0))
-                .h(px(26.0))
-                .px(px(10.0))
+                .id(id)
+                .w(px(360.0))
+                .h(px(ROW_LIST + 4.0))
+                .px(px(SPACE_LG))
+                .rounded(ThemeTokens::radius_md())
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(SPACE_LG))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
                 .child(
                     div()
-                        .text_size(px(FONT_SM))
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(label),
-                )
-                .child(kbd_chip(keys, tokens))
-        };
-
-        let quick_connect_card = (!quick_conns.is_empty()).then(|| {
-            let mut list = div()
-                .w(px(360.0))
-                .rounded(ThemeTokens::radius_lg())
-                .bg(ThemeTokens::color(tokens.surface_subtle))
-                .border_1()
-                .border_color(ThemeTokens::color(tokens.border))
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .h(px(28.0))
-                        .px(px(12.0))
-                        .border_b_1()
-                        .border_color(ThemeTokens::color(tokens.border_subtle))
                         .flex()
                         .items_center()
-                        .justify_between()
+                        .gap(px(SPACE_LG))
                         .child(
-                            div()
-                                .text_size(px(FONT_XS))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child("快速进入工作台"),
+                            Icon::new(icon)
+                                .size(px(ICON_MD))
+                                .flex_shrink_0()
+                                .text_color(ThemeTokens::color(tokens.text_secondary)),
                         )
                         .child(
                             div()
-                                .text_size(px(FONT_XS))
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child(format!("{} 个连接", quick_conns.len())),
+                                .text_size(px(FONT_LG))
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(label),
                         ),
+                )
+                .children(keys.map(|k| kbd_chip(k, tokens)))
+        };
+
+        let recent_conns_block = (!quick_conns.is_empty()).then(|| {
+            let mut block = div()
+                .w(px(360.0))
+                .pb(px(SPACE_MD))
+                .mb(px(SPACE_SM))
+                .border_b_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .px(px(SPACE_LG))
+                        .pb(px(SPACE_XS))
+                        .text_size(px(FONT_XS))
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .child("最近连接"),
                 );
             for (ix, conn) in quick_conns.into_iter().enumerate() {
                 let cid = conn.id;
@@ -1394,146 +1430,139 @@ impl WorkbenchRootView {
                     Environment::Test => tokens.warning,
                     Environment::Dev => tokens.success,
                 };
-                let hover_bg = ThemeTokens::color(tokens.surface_hover);
-                let mut row = div()
-                    .id(("welcome-quick-conn", ix))
-                    .h(px(32.0))
-                    .px(px(12.0))
-                    .border_b_1()
-                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                let mut badges = div()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.app_state
-                                .update(cx, |s, cx| s.select_connection(cid, cx));
-                        }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .min_w_0()
-                            .flex_1()
-                            .child(status_dot(dot_hex))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(FONT_SM))
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(ThemeTokens::color(tokens.text))
-                                    .child(if is_fav {
-                                        format!("★ {}", conn.name)
-                                    } else {
-                                        conn.name
-                                    }),
-                            ),
-                    );
-                let mut badges = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
-                badges = badges.child(db_type_badge(conn.db_type, tokens));
+                    .gap(px(SPACE_XS))
+                    .flex_shrink_0()
+                    .child(db_type_badge(conn.db_type, tokens));
                 if conn.environment != Environment::Dev {
                     badges = badges.child(env_badge(conn.environment, tokens));
                 }
                 if conn.readonly {
                     badges = badges.child(readonly_badge(tokens));
                 }
-                row = row.child(badges);
-                list = list.child(row);
+                block = block.child(
+                    div()
+                        .id(SharedString::from(format!("welcome-quick-conn-{ix}")))
+                        .w_full()
+                        .h(px(ROW_LIST))
+                        .px(px(SPACE_LG))
+                        .rounded(ThemeTokens::radius_md())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(SPACE_MD))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.app_state
+                                .update(cx, |s, cx| s.select_connection(cid, cx));
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_MD))
+                                .min_w_0()
+                                .flex_1()
+                                .child(status_dot(dot_hex))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(FONT_SM))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(ThemeTokens::color(tokens.text))
+                                        .child(if is_fav {
+                                            format!("★ {}", conn.name)
+                                        } else {
+                                            conn.name
+                                        }),
+                                ),
+                        )
+                        .child(badges),
+                );
             }
-            list
+            block
         });
 
-        let mut root = div()
+        let commands = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(cmd_row(
+                "welcome-open-conn",
+                IconName::FolderOpen,
+                "新建或打开连接",
+                None,
+                Box::new(|this, _, cx| {
+                    this.app_state.update(cx, |s, cx| {
+                        s.open_management(ManagementSection::Connections, cx);
+                    });
+                }),
+                cx,
+            ))
+            .child(cmd_row(
+                "welcome-new-sql",
+                IconName::FilePlus,
+                "新建 SQL 查询",
+                Some("⌥N"),
+                Box::new(|this, _, cx| this.open_new_sql_tab_action(cx)),
+                cx,
+            ))
+            .child(cmd_row(
+                "welcome-obj-search",
+                IconName::Layers,
+                "跳转到对象",
+                Some("⌘P"),
+                Box::new(|this, _, cx| {
+                    this.app_state.update(cx, |s, cx| s.open_object_search(cx));
+                }),
+                cx,
+            ))
+            .child(cmd_row(
+                "welcome-cmd-palette",
+                IconName::Search,
+                "命令面板",
+                Some("⌘K"),
+                Box::new(|this, _, cx| {
+                    this.app_state
+                        .update(cx, |s, cx| s.open_command_palette(cx));
+                }),
+                cx,
+            ))
+            .child(cmd_row(
+                "welcome-toggle-sidebar",
+                IconName::PanelLeft,
+                "显示或隐藏侧栏",
+                Some("⌘B"),
+                Box::new(|this, _, cx| {
+                    this.app_state.update(cx, |s, cx| s.toggle_explorer(cx));
+                }),
+                cx,
+            ))
+            .child(cmd_row(
+                "welcome-open-settings",
+                IconName::Settings,
+                "设置 / 管理中心",
+                Some("⌘,"),
+                Box::new(|this, _, cx| {
+                    this.app_state.update(cx, |s, cx| {
+                        s.open_management(ManagementSection::Connections, cx);
+                    });
+                }),
+                cx,
+            ));
+
+        div()
             .size_full()
             .bg(ThemeTokens::color(tokens.surface))
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(16.0))
-            .p(px(24.0))
-            .child(zql_brand_glyph(38.0, ThemeTokens::color(tokens.text_muted)))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_size(px(FONT_XL))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(ThemeTokens::color(tokens.text))
-                            .child("ZQL"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child("选择或新建数据库连接即可进入 SQL 工作台"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        Button::new("welcome-open-conn-mgmt")
-                            .primary()
-                            .small()
-                            .icon(IconName::Plus)
-                            .label("连接管理")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.app_state.update(cx, |s, cx| {
-                                    s.open_management(ManagementSection::Connections, cx);
-                                });
-                            })),
-                    )
-                    .child(
-                        Button::new("welcome-open-cmd")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Search)
-                            .label("命令面板")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.app_state
-                                    .update(cx, |s, cx| s.open_command_palette(cx));
-                            })),
-                    ),
-            );
-
-        if let Some(card) = quick_connect_card {
-            root = root.child(card);
-        }
-
-        root.child(
-            div()
-                .mt(px(2.0))
-                .py(px(6.0))
-                .rounded(ThemeTokens::radius_md())
-                .bg(ThemeTokens::color(tokens.surface_subtle))
-                .border_1()
-                .border_color(ThemeTokens::color(tokens.border_subtle))
-                .flex()
-                .flex_col()
-                .child(shortcut_row("命令面板", "⌘K"))
-                .child(shortcut_row("快速跳转对象", "⌘P"))
-                .child(shortcut_row("切换侧栏", "⌘B"))
-                .child(shortcut_row("新建 SQL 查询", "Alt+N")),
-        )
-        .child(
-            div()
-                .text_size(px(FONT_XS))
-                .text_color(ThemeTokens::color(tokens.text_muted))
-                .child(format!("Pure-Rust GPUI · {}", self.server_base_url)),
-        )
+            .children(recent_conns_block)
+            .child(commands)
     }
 }
 
@@ -1560,6 +1589,7 @@ impl Render for WorkbenchRootView {
             has_tabs,
             active_tab_id,
             active_tab_opt,
+            is_prod_active,
             any_overlay_open,
         ) = {
             let s = self.app_state.read(cx);
@@ -1576,6 +1606,8 @@ impl Render for WorkbenchRootView {
                 !s.tabs.is_empty(),
                 s.active_tab_id.clone(),
                 s.active_tab().cloned(),
+                s.active_connection()
+                    .is_some_and(|c| c.environment == Environment::Prod),
                 overlay,
             )
         };
@@ -1615,40 +1647,95 @@ impl Render for WorkbenchRootView {
             .flex_1()
             .min_h_0()
             .w_full()
+            .pt(px(SHELL_INSET))
+            .px(px(SHELL_INSET))
             .flex()
             .flex_row()
-            .overflow_hidden()
-            .child(self.activity_rail.clone());
+            .overflow_hidden();
 
         if !explorer_collapsed {
-            body_row = body_row
-                .child(
-                    div()
-                        .w(px(explorer_width))
-                        .h_full()
-                        .flex_shrink_0()
-                        .child(self.explorer.clone()),
-                )
-                .child(PaneResizer::vertical_state(
-                    "workbench-explorer-resizer",
-                    &tokens,
-                    self.resizing_explorer,
+            let resizing = self.resizing_explorer;
+            let primary = ThemeTokens::color(tokens.primary);
+            let resizer_line = if resizing {
+                primary
+            } else {
+                ThemeTokens::transparent()
+            };
+            let sidebar_panel = div()
+                .w(px(explorer_width))
+                .h_full()
+                .flex_shrink_0()
+                .rounded(ThemeTokens::radius_panel())
+                .bg(ThemeTokens::color(tokens.panel))
+                .shadow(tokens.panel_shadow())
+                .overflow_hidden()
+                .child(self.explorer.clone());
+
+            let gutter_resizer = div()
+                .id("workbench-explorer-resizer")
+                .group("shell-gutter-resizer")
+                .w(px(SHELL_INSET))
+                .h_full()
+                .flex_shrink_0()
+                .cursor(CursorStyle::ResizeLeftRight)
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         this.resizing_explorer = true;
                         cx.notify();
                     }),
-                ));
+                )
+                .child(
+                    div()
+                        .w(px(2.0))
+                        .h_full()
+                        .my(px(10.0))
+                        .rounded(px(1.0))
+                        .bg(resizer_line)
+                        .group_hover("shell-gutter-resizer", move |s| s.bg(primary)),
+                );
+
+            body_row = body_row.child(sidebar_panel).child(gutter_resizer);
         }
 
-        let main_pane = div()
+        let main_top_row = div()
+            .w_full()
+            .h(px(TAB_STRIP_HEIGHT))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .when(has_tabs, |d| {
+                d.border_b_1().border_color(ThemeTokens::color(tokens.border))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .child(self.tab_strip.clone()),
+            )
+            .children(has_tabs.then(|| self.header_dock.clone()));
+
+        let mut main_pane = div()
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
+            .rounded(ThemeTokens::radius_panel())
             .bg(ThemeTokens::color(tokens.surface))
+            .shadow(tokens.panel_shadow())
+            .when(is_prod_active, |d| {
+                d.border_1()
+                    .border_color(ThemeTokens::color_alpha(tokens.danger, 0.40))
+            })
             .flex()
             .flex_col()
             .overflow_hidden()
-            .children(has_tabs.then(|| self.tab_strip.clone()))
+            .child(main_top_row)
             .child(
                 div()
                     .flex_1()
@@ -1657,6 +1744,18 @@ impl Render for WorkbenchRootView {
                     .overflow_hidden()
                     .child(workspace_content),
             );
+
+        if is_prod_active {
+            main_pane = main_pane.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(2.0))
+                    .bg(ThemeTokens::color(tokens.danger)),
+            );
+        }
 
         body_row = body_row.child(main_pane);
 
@@ -1675,7 +1774,7 @@ impl Render for WorkbenchRootView {
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if this.resizing_explorer {
                     let x: f32 = ev.position.x.into();
-                    let dock_w = x - ACTIVITY_RAIL_WIDTH;
+                    let dock_w = x - SHELL_INSET;
                     this.app_state
                         .update(cx, |s, cx| s.set_explorer_width(dock_w, cx));
                 }
@@ -1706,6 +1805,11 @@ impl Render for WorkbenchRootView {
             .on_action(cx.listener(|this, _: &OpenObjectSearch, _, cx| {
                 this.app_state
                     .update(cx, |s, cx| s.toggle_object_search(cx));
+            }))
+            .on_action(cx.listener(|this, _: &OpenManagementCenter, _, cx| {
+                this.app_state.update(cx, |s, cx| {
+                    s.open_management(ManagementSection::Connections, cx);
+                });
             }))
             .on_action(cx.listener(|this, _: &NewSqlTab, _, cx| {
                 this.open_new_sql_tab_action(cx);
@@ -1847,8 +1951,7 @@ impl Render for WorkbenchRootView {
                 this.app_state
                     .update(cx, |s, cx| s.open_management(ManagementSection::Audit, cx));
             }))
-            // Main workbench layout: 38px integrated TitleBar + flex_1 Body (ActivityRail | Dock | MainPane) + 24px full-width StatusBar
-            .child(self.header.clone())
+            // Winc floating dual-panel shell on `app_bg` + transparent bottom StatusBar
             .child(body_row)
             .child(self.status_bar.clone())
             // Overlay stack: Lifecycle Panel, Palettes, Error Center, Background Tasks Popover, Confirmation Modal (topmost)

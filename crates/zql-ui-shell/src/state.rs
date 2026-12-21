@@ -17,6 +17,7 @@ pub enum LeftDockMode {
     #[default]
     Explorer,
     Connections,
+    History,
 }
 
 /// Unique identifier for a flat multi-connection workbench document tab.
@@ -453,6 +454,10 @@ pub enum WorkbenchEvent {
         schema: Option<String>,
         table: String,
     },
+    /// Load recent SQL history for the sidebar "历史" segment (`None` = all connections).
+    LoadSidebarHistory {
+        connection_id: Option<i64>,
+    },
     InsertTextIntoActiveSql(String),
     DuplicateSqlTab(DocumentTabId),
     RequestCloseOtherTabs(DocumentTabId),
@@ -491,6 +496,10 @@ pub struct AppState {
     pub editor_cursor: Option<EditorCursorStatus>,
     pub active_tx_badge: Option<ActiveTxStatus>,
     pub explorer_table_columns: HashMap<TableColumnCacheKey, TableColumnsEntry>,
+    /// Recent SQL history shown in the sidebar "历史" segment (loaded on demand by `zql-app`).
+    pub sidebar_history: Vec<zql_store::SqlHistoryRecord>,
+    pub sidebar_history_loading: bool,
+    pub sidebar_history_error: Option<String>,
     pub error_logs: Vec<ErrorLogEntry>,
 
     pub management_open: bool,
@@ -590,6 +599,9 @@ impl AppState {
             editor_cursor: None,
             active_tx_badge: None,
             explorer_table_columns: HashMap::new(),
+            sidebar_history: Vec::new(),
+            sidebar_history_loading: false,
+            sidebar_history_error: None,
             error_logs: Vec::new(),
             management_open: false,
             management_section: ManagementSection::Connections,
@@ -740,6 +752,9 @@ impl AppState {
             .and_then(|c| c.default_schema.clone());
         self.persist_preferences();
         cx.emit(WorkbenchEvent::SelectConnection(connection_id));
+        if self.left_dock_mode == LeftDockMode::History && !self.explorer_collapsed {
+            self.request_sidebar_history(cx);
+        }
         cx.notify();
     }
 
@@ -828,6 +843,47 @@ impl AppState {
         }
         self.persist_preferences();
         cx.emit(WorkbenchEvent::ToggleExplorer);
+        cx.notify();
+    }
+
+    /// Switch the sidebar segment without collapsing (segmented control semantics).
+    pub fn set_left_dock_mode(&mut self, mode: LeftDockMode, cx: &mut Context<Self>) {
+        let changed = self.left_dock_mode != mode || self.explorer_collapsed;
+        self.left_dock_mode = mode;
+        self.explorer_collapsed = false;
+        if mode == LeftDockMode::History {
+            self.request_sidebar_history(cx);
+        }
+        if changed {
+            self.persist_preferences();
+            cx.emit(WorkbenchEvent::ToggleExplorer);
+        }
+        cx.notify();
+    }
+
+    /// Ask `zql-app` to (re)load the sidebar SQL history for the active connection.
+    pub fn request_sidebar_history(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_history_loading = true;
+        self.sidebar_history_error = None;
+        cx.emit(WorkbenchEvent::LoadSidebarHistory {
+            connection_id: self.active_connection_id,
+        });
+        cx.notify();
+    }
+
+    pub fn set_sidebar_history(
+        &mut self,
+        result: Result<Vec<zql_store::SqlHistoryRecord>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_history_loading = false;
+        match result {
+            Ok(records) => {
+                self.sidebar_history = records;
+                self.sidebar_history_error = None;
+            }
+            Err(err) => self.sidebar_history_error = Some(err),
+        }
         cx.notify();
     }
 

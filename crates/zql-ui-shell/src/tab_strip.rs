@@ -1,8 +1,12 @@
 use crate::{
-    primitives::status_dot,
+    primitives::{icon_button, status_dot, window_drag_area},
     state::{AppState, DocumentTabId, WorkbenchEvent},
-    theme::{FONT_SM, FONT_XS, TAB_STRIP_HEIGHT, ThemeTokens},
+    theme::{
+        CONTROL_SM, FONT_MD, FONT_XS, ICON_SM, SPACE_2XS, SPACE_MD, SPACE_SM, SPACE_XS,
+        TAB_STRIP_HEIGHT, TRAFFIC_LIGHT_SAFE_WIDTH, ThemeTokens,
+    },
 };
+use std::{cell::Cell, rc::Rc};
 use gpui_kit::{
     ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Render, ScrollEvent, ScrollHandle, SharedString,
@@ -12,15 +16,16 @@ use gpui_kit::{
         Icon, IconName as ComponentIconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
+        tooltip::Tooltip,
     },
     div, point, px,
 };
 use zql_core::Environment;
 
-/// Winc-inspired `32px` seamless flat precision document tab strip:
-/// - `app_bg` trough with `1px` hairline vertical dividers
-/// - Active tab seamlessly bridges the bottom `1px` border into `surface` canvas + crisp `2px` top accent line
-///   (danger red when the tab targets a `PROD` connection!)
+/// Winc tab row at the top of the floating main panel (`TAB_STRIP_HEIGHT`, aligned with the traffic lights):
+/// - Light pill tabs: inactive = text only, active = `surface_active` 6px pill; `PROD` tabs get a red dot
+/// - Always-visible `+`, an app-owned window drag filler, and (when the sidebar is hidden) a
+///   traffic-light safe area + sidebar toggle at the leading edge
 /// - Middle-click to close, mouse wheel horizontal scroll, right-click context menu (pin/duplicate/close others/close right)
 /// - Same-slot dirty indicator (`●`) ↔ close (`×`) hover transition with hover-reveal on inactive tabs
 pub struct DocumentTabStripView {
@@ -30,6 +35,8 @@ pub struct DocumentTabStripView {
     last_tab_count: usize,
     pending_scroll_ix: Option<usize>,
     scroll_retry_frames: u8,
+    drag_armed: Rc<Cell<bool>>,
+    leading_drag_armed: Rc<Cell<bool>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -43,6 +50,8 @@ impl DocumentTabStripView {
             last_tab_count: 0,
             pending_scroll_ix: None,
             scroll_retry_frames: 0,
+            drag_armed: Rc::new(Cell::new(false)),
+            leading_drag_armed: Rc::new(Cell::new(false)),
             _subscriptions: vec![obs],
         }
     }
@@ -59,17 +68,11 @@ impl DocumentTabStripView {
         }
     }
 
-    fn tab_icon_color(id: &DocumentTabId, is_active: bool, tokens: &ThemeTokens) -> u32 {
-        if !is_active {
-            return tokens.text_muted;
-        }
-        match id {
-            DocumentTabId::Sql(_) | DocumentTabId::CommandWindow(_) => tokens.primary,
-            DocumentTabId::TableData { .. } => tokens.success,
-            DocumentTabId::ObjectDetail { .. } | DocumentTabId::SchemaObject { .. } => {
-                tokens.warning
-            }
-            DocumentTabId::ErDiagram { .. } | DocumentTabId::Management => tokens.primary,
+    fn tab_icon_color(_id: &DocumentTabId, is_active: bool, tokens: &ThemeTokens) -> u32 {
+        if is_active {
+            tokens.text_secondary
+        } else {
+            tokens.text_muted
         }
     }
 
@@ -92,6 +95,7 @@ impl Render for DocumentTabStripView {
             closed_tabs,
             active_conn_id,
             conn_map,
+            explorer_collapsed,
         ) = {
             let state = self.app_state.read(cx);
             let conn_map = state
@@ -108,6 +112,7 @@ impl Render for DocumentTabStripView {
                 state.closed_tabs.clone(),
                 state.active_connection_id,
                 conn_map,
+                state.explorer_collapsed,
             )
         };
 
@@ -136,6 +141,8 @@ impl Render for DocumentTabStripView {
         }
 
         let total_tabs = tabs.len();
+        let has_any_tabs = total_tabs > 0;
+        let has_menu_entries = has_any_tabs || !closed_tabs.is_empty();
         let sql_tab_count = tabs
             .iter()
             .filter(|t| matches!(t.id, DocumentTabId::Sql(_)))
@@ -164,42 +171,37 @@ impl Render for DocumentTabStripView {
                     .is_some_and(|(_, env)| *env == Environment::Prod);
 
             let bg = if is_active {
-                ThemeTokens::color(tokens.surface)
+                ThemeTokens::color(tokens.surface_active)
             } else {
-                ThemeTokens::color(tokens.app_bg)
+                ThemeTokens::transparent()
             };
             let hover_bg = if is_active {
-                ThemeTokens::color(tokens.surface)
+                ThemeTokens::color(tokens.surface_active)
             } else {
                 ThemeTokens::color(tokens.surface_hover)
             };
             let text_color = if is_active {
                 ThemeTokens::color(tokens.text)
             } else {
-                ThemeTokens::color(tokens.text_secondary)
+                ThemeTokens::color(tokens.text_muted)
             };
             let icon_color = Self::tab_icon_color(&tab.id, is_active, &tokens);
-            let top_accent = if is_prod_tab {
-                tokens.danger
-            } else {
-                tokens.primary
-            };
             let group_name = SharedString::from(format!("doc-tab-g-{ix}"));
 
             let mut item = div()
                 .id(("doc-tab", ix))
                 .group(group_name.clone())
                 .relative()
-                .h_full()
-                .min_w(px(if is_pinned { 72.0 } else { 88.0 }))
-                .max_w(px(210.0))
-                .px(px(10.0))
+                .h(px(26.0))
+                .min_w(px(if is_pinned { 64.0 } else { 80.0 }))
+                .max_w(px(220.0))
+                .pl(px(SPACE_MD + 2.0))
+                .pr(px(SPACE_XS))
+                .rounded(ThemeTokens::radius_md())
                 .bg(bg)
-                .border_r_1()
-                .border_color(ThemeTokens::color(tokens.border_subtle))
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(SPACE_SM))
                 .flex_shrink_0()
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
@@ -227,36 +229,26 @@ impl Render for DocumentTabStripView {
                     } else {
                         Self::tab_icon(&tab.id)
                     })
-                    .size(px(12.0))
+                    .size(px(ICON_SM))
                     .flex_shrink_0()
-                    .text_color(ThemeTokens::color(if is_pinned && is_active {
-                        tokens.primary
-                    } else {
-                        icon_color
-                    })),
+                    .text_color(ThemeTokens::color(icon_color)),
                 );
 
-            // Crisp 2px TOP indicator bar + 1px bottom canvas bridge on active tab
-            if is_active {
-                item = item
-                    .child(
+            // PROD tabs: red marker dot before the title (plus a left danger rail when active)
+            if is_prod_tab {
+                item = item.child(status_dot(tokens.danger));
+                if is_active {
+                    item = item.child(
                         div()
                             .absolute()
-                            .top_0()
                             .left_0()
-                            .right_0()
-                            .h(px(2.0))
-                            .bg(ThemeTokens::color(top_accent)),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom(px(-1.0))
-                            .left_0()
-                            .right_0()
-                            .h(px(1.5))
-                            .bg(ThemeTokens::color(tokens.surface)),
+                            .top(px(SPACE_SM))
+                            .bottom(px(SPACE_SM))
+                            .w(px(2.0))
+                            .rounded(px(1.0))
+                            .bg(ThemeTokens::color(tokens.danger)),
                     );
+                }
             }
 
             // Compact connection prefix only when tabs span >1 connection
@@ -287,9 +279,9 @@ impl Render for DocumentTabStripView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .max_w(px(156.0))
+                    .max_w(px(160.0))
                     .truncate()
-                    .text_size(px(FONT_SM))
+                    .text_size(px(FONT_MD))
                     .text_color(text_color)
                     .font_weight(if is_active {
                         gpui_kit::FontWeight::MEDIUM
@@ -304,8 +296,8 @@ impl Render for DocumentTabStripView {
             if can_close || tab.dirty {
                 let mut trailing = div()
                     .relative()
-                    .w(px(18.0))
-                    .h(px(18.0))
+                    .w(px(CONTROL_SM - SPACE_XS))
+                    .h(px(CONTROL_SM - SPACE_XS))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -329,7 +321,7 @@ impl Render for DocumentTabStripView {
                     let default_op = if tab.dirty {
                         0.0
                     } else if is_active {
-                        0.72
+                        0.6
                     } else {
                         0.0
                     };
@@ -432,33 +424,50 @@ impl Render for DocumentTabStripView {
             .w_full()
             .h(px(TAB_STRIP_HEIGHT))
             .flex_shrink_0()
-            .bg(ThemeTokens::color(tokens.app_bg))
-            .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border))
             .flex()
-            .items_center();
+            .items_center()
+            .pl(px(SPACE_SM))
+            .gap(px(SPACE_2XS));
 
-        if show_overflow_arrows {
+        // Sidebar hidden: reserve the traffic-light safe area and surface the sidebar toggle here.
+        if explorer_collapsed {
             bar = bar.child(
-                div()
-                    .px(px(2.0))
-                    .border_r_1()
-                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                window_drag_area("tab-strip-leading-drag", self.leading_drag_armed.clone())
+                    .h_full()
+                    .flex_shrink_0()
+                    .pl(px(TRAFFIC_LIGHT_SAFE_WIDTH - SPACE_SM))
+                    .pr(px(SPACE_SM))
+                    .flex()
+                    .items_center()
                     .child(
-                        Button::new("tab-scroll-left")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::ChevronLeft)
-                            .tooltip("向左滚动标签")
-                            .on_click(cx.listener(|this, _, _, _| this.scroll_by(160.0))),
+                        icon_button("tab-strip-show-sidebar", IconName::PanelLeft, &tokens)
+                            .tooltip(|window, cx| Tooltip::new("展开侧栏 (⌘B)").build(window, cx))
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.prevent_default()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.app_state.update(cx, |s, cx| s.toggle_explorer(cx));
+                            })),
                     ),
             );
         }
 
-        bar = bar.child(
-            div()
-                .id("doc-tabs-scroll")
-                .flex_1()
+        if show_overflow_arrows {
+            bar = bar.child(
+                Button::new("tab-scroll-left")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ChevronLeft)
+                    .tooltip("向左滚动标签")
+                    .on_click(cx.listener(|this, _, _, _| this.scroll_by(160.0))),
+            );
+        }
+
+        if has_any_tabs {
+            bar = bar.child(
+                div()
+                    .id("doc-tabs-scroll")
+                .flex_shrink(1.0)
                 .min_w_0()
                 .h_full()
                 .overflow_x_scroll()
@@ -474,50 +483,49 @@ impl Render for DocumentTabStripView {
                 }))
                 .flex()
                 .items_center()
+                .gap(px(SPACE_2XS))
                 .children(tab_elements),
-        );
+            );
+        }
 
         if show_overflow_arrows {
             bar = bar.child(
-                div()
-                    .px(px(2.0))
-                    .border_l_1()
-                    .border_color(ThemeTokens::color(tokens.border_subtle))
-                    .child(
-                        Button::new("tab-scroll-right")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::ChevronRight)
-                            .tooltip("向右滚动标签")
-                            .on_click(cx.listener(|this, _, _, _| this.scroll_by(-160.0))),
-                    ),
+                Button::new("tab-scroll-right")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ChevronRight)
+                    .tooltip("向右滚动标签")
+                    .on_click(cx.listener(|this, _, _, _| this.scroll_by(-160.0))),
             );
         }
 
         bar.child(
+            icon_button("tab-new-sql", IconName::Plus, &tokens)
+                .tooltip(|window, cx| Tooltip::new("新建 SQL 标签页 (⌥N)").build(window, cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(cid) = active_conn_id {
+                        this.app_state.update(cx, |s, cx| {
+                            s.open_new_sql_tab(cid, None, None, None, cx);
+                        });
+                    } else {
+                        this.app_state.update(cx, |s, cx| {
+                            s.open_management(zql_core::ManagementSection::Connections, cx);
+                        });
+                    }
+                })),
+        )
+        .child(
+            window_drag_area("tab-strip-drag-filler", self.drag_armed.clone())
+                .flex_1()
+                .min_w(px(SPACE_MD * 3.0))
+                .h_full(),
+        )
+        .children(has_menu_entries.then(|| {
             div()
-                .px(px(6.0))
-                .h_full()
-                .border_l_1()
-                .border_color(ThemeTokens::color(tokens.border_subtle))
                 .flex()
                 .items_center()
-                .gap(px(2.0))
                 .flex_shrink_0()
-                .child(
-                    Button::new("tab-new-sql")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Plus)
-                        .tooltip("新建 SQL 标签页 (Alt+N)")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(cid) = active_conn_id {
-                                this.app_state.update(cx, |s, cx| {
-                                    s.open_new_sql_tab(cid, None, None, None, cx);
-                                });
-                            }
-                        })),
-                )
+                .pr(px(SPACE_XS))
                 .child(
                     Button::new("tab-list-menu")
                         .ghost()
@@ -558,7 +566,7 @@ impl Render for DocumentTabStripView {
                             }
                             menu
                         }),
-                ),
-        )
+                )
+        }))
     }
 }

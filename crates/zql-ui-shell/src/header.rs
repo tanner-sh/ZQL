@@ -1,14 +1,14 @@
 use crate::{
-    primitives::{db_type_badge, env_badge, hairline_v, readonly_badge, status_dot},
-    state::{AppState, DocumentTabId, WorkbenchEvent},
-    theme::{FONT_SM, FONT_XS, HEADER_HEIGHT, ThemeTokens, WIDE_DOCK_BREAKPOINT},
+    primitives::{connection_avatar, env_badge, hairline_v, readonly_badge},
+    state::{AppState, WorkbenchEvent},
+    theme::{FONT_MD, FONT_SM, FONT_XS, SPACE_SM, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT},
 };
 use gpui_kit::{
-    Context, Entity, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    App, Context, Entity, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
     Subscription, Window,
     assets::IconName,
     component::{
-        Disableable as _, Sizable as _, TitleBar,
+        Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     },
@@ -16,16 +16,15 @@ use gpui_kit::{
 };
 use zql_core::{Environment, ManagementSection};
 
-/// Unified `38px` integrated transparent TitleBar (Zed × Winc precision chrome):
-/// - Left: macOS traffic-light safe padding (via `TitleBar`) + Sidebar toggle + path-style `conn / schema` context switcher
-/// - Center: Wide-screen contextual `HeaderDock` (`>= 1200px`, zero duplicate toolbars)
-/// - Right: `⌘K` command trigger chip + Background Tasks + Error count + Theme toggle
-pub struct AppHeaderView {
+/// Wide-screen contextual `HeaderDock` rendered at the right end of the main panel's tab row
+/// (`>= 1200px`, zero duplicate toolbars). The Winc shell has no standalone title bar: the
+/// connection switcher lives in the sidebar head and global indicators live in the status bar.
+pub struct HeaderDockView {
     app_state: Entity<AppState>,
     _subscriptions: Vec<Subscription>,
 }
 
-impl AppHeaderView {
+impl HeaderDockView {
     pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let obs = cx.observe(&app_state, |_, _, cx| cx.notify());
         Self {
@@ -88,312 +87,33 @@ fn icon_for_dock_action(id: &str) -> Option<IconName> {
     }
 }
 
-impl Render for AppHeaderView {
+impl Render for HeaderDockView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport_w: f32 = window.viewport_size().width.into();
         let is_wide = viewport_w >= WIDE_DOCK_BREAKPOINT;
-        let show_secondary_labels = viewport_w >= 1340.0;
-        let show_secondary_keycaps = viewport_w >= 1520.0;
-        let show_db_type_tag = viewport_w >= 1660.0;
-
-        let (
-            tokens,
-            explorer_collapsed,
-            active_conn,
-            sorted_conns,
-            fav_conns,
-            active_tab,
-            schemas,
-            header_dock,
-            active_ops,
-            error_count,
-            is_dark,
-        ) = {
+        let show_secondary_labels = viewport_w >= 1440.0;
+        let show_secondary_keycaps = viewport_w >= 1640.0;
+        let (tokens, header_dock) = {
             let state = self.app_state.read(cx);
-            let schemas = state
-                .active_catalog()
-                .map(|c| c.schemas.clone())
-                .unwrap_or_default();
-            (
-                state.tokens(),
-                state.explorer_collapsed,
-                state.active_connection().cloned(),
-                state
-                    .sorted_connections()
-                    .into_iter()
-                    .cloned()
-                    .collect::<Vec<_>>(),
-                state.favorite_connection_ids.clone(),
-                state.active_tab().cloned(),
-                schemas,
-                state.header_dock.clone(),
-                state.active_operations.clone(),
-                state.error_logs.len(),
-                state.theme_mode.is_dark(),
-            )
+            (state.tokens(), state.header_dock.clone())
         };
 
-        let app_state_for_conn = self.app_state.clone();
-        let app_state_for_schema = self.app_state.clone();
-        let app_state_for_ops = self.app_state.clone();
-
-        // Left: Sidebar toggle + Zed-style inline path context (`● conn [PROD] / schema ▾`)
-        let conn_label = active_conn
-            .as_ref()
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| "无连接".to_string());
-        let conn_dot_color = match active_conn.as_ref() {
-            Some(c) if c.environment == Environment::Prod => tokens.danger,
-            Some(c) if c.environment == Environment::Test => tokens.warning,
-            Some(_) => tokens.success,
-            None => tokens.text_muted,
-        };
-
-        let mut conn_trigger_row = div()
+        let mut dock = div()
+            .h_full()
             .flex()
             .items_center()
-            .gap(px(6.0))
-            .min_w_0()
-            .child(status_dot(conn_dot_color))
-            .child(
-                div()
-                    .max_w(px(160.0))
-                    .truncate()
-                    .text_size(px(FONT_SM))
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(ThemeTokens::color(if active_conn.is_some() {
-                        tokens.text
-                    } else {
-                        tokens.text_secondary
-                    }))
-                    .child(conn_label),
-            );
-        if let Some(ref c) = active_conn {
-            if show_db_type_tag {
-                conn_trigger_row = conn_trigger_row.child(db_type_badge(c.db_type, &tokens));
-            }
-            if c.environment == Environment::Prod || c.environment == Environment::Test {
-                conn_trigger_row = conn_trigger_row.child(env_badge(c.environment, &tokens));
-            }
-            if c.readonly {
-                conn_trigger_row = conn_trigger_row.child(readonly_badge(&tokens));
-            }
-        }
-
-        let active_conn_id = active_conn.as_ref().map(|c| c.id);
-        let is_prod_active = active_conn
-            .as_ref()
-            .is_some_and(|c| c.environment == Environment::Prod);
-        let conn_switcher = Button::new("header-conn-switcher")
-            .ghost()
-            .xsmall()
-            .dropdown_caret(true)
-            .child(conn_trigger_row)
-            .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
-                menu = menu.min_w(px(290.0)).max_h(px(380.0)).scrollable(true);
-                if sorted_conns.is_empty() {
-                    menu = menu.item(PopupMenuItem::new("暂无连接 — 打开连接管理新建").disabled(true));
-                } else {
-                    let append_group = |m: PopupMenu,
-                                            heading: &str,
-                                            items: &[&zql_core::ConnectionProfile],
-                                            has_prev: bool|
-                     -> PopupMenu {
-                        if items.is_empty() {
-                            return m;
-                        }
-                        let mut m = if has_prev { m.separator() } else { m };
-                        m = m.label(heading.to_string());
-                        for c in items {
-                            let cid = c.id;
-                            let selected = active_conn_id == Some(cid);
-                            let is_fav = fav_conns.contains(&cid);
-                            let prefix = if is_fav { "★ " } else { "" };
-                            let env_suffix = match c.environment {
-                                Environment::Prod => " [PROD]",
-                                Environment::Test => " [TEST]",
-                                Environment::Dev => "",
-                            };
-                            let ro_suffix = if c.readonly { " [只读]" } else { "" };
-                            let label = format!(
-                                "{}{} · {}{}{}",
-                                prefix,
-                                c.name,
-                                c.db_type.label(),
-                                env_suffix,
-                                ro_suffix
-                            );
-                            let state = app_state_for_conn.clone();
-                            m = m.item(
-                                PopupMenuItem::new(label)
-                                    .checked(selected)
-                                    .on_click(move |_, _, cx| {
-                                        state.update(cx, |s, cx| s.select_connection(cid, cx));
-                                    }),
-                            );
-                        }
-                        m
-                    };
-
-                    let fav_group: Vec<&zql_core::ConnectionProfile> = sorted_conns
-                        .iter()
-                        .filter(|c| fav_conns.contains(&c.id))
-                        .collect();
-                    let prod_group: Vec<&zql_core::ConnectionProfile> = sorted_conns
-                        .iter()
-                        .filter(|c| !fav_conns.contains(&c.id) && c.environment == Environment::Prod)
-                        .collect();
-                    let test_group: Vec<&zql_core::ConnectionProfile> = sorted_conns
-                        .iter()
-                        .filter(|c| !fav_conns.contains(&c.id) && c.environment == Environment::Test)
-                        .collect();
-                    let dev_group: Vec<&zql_core::ConnectionProfile> = sorted_conns
-                        .iter()
-                        .filter(|c| !fav_conns.contains(&c.id) && c.environment == Environment::Dev)
-                        .collect();
-
-                    let mut wrote = false;
-                    if !fav_group.is_empty() {
-                        menu = append_group(menu, "收藏连接", &fav_group, wrote);
-                        wrote = true;
-                    }
-                    if !prod_group.is_empty() {
-                        menu = append_group(menu, "生产环境 (PROD)", &prod_group, wrote);
-                        wrote = true;
-                    }
-                    if !test_group.is_empty() {
-                        menu = append_group(menu, "测试环境 (TEST)", &test_group, wrote);
-                        wrote = true;
-                    }
-                    if !dev_group.is_empty() {
-                        menu = append_group(menu, "开发环境 (DEV)", &dev_group, wrote);
-                    }
-                }
-                let state_mgmt = app_state_for_conn.clone();
-                menu.separator().item(
-                    PopupMenuItem::new("管理数据库连接…")
-                        .icon(IconName::Settings)
-                        .on_click(move |_, _, cx| {
-                            state_mgmt.update(cx, |s, cx| {
-                                s.open_management(ManagementSection::Connections, cx);
-                            });
-                        }),
-                )
-            });
-
-        // SQL-only inline Schema selector styled as a path segment (`/ public ▾`)
-        let schema_selector = active_tab.as_ref().and_then(|tab| {
-            if !matches!(tab.id, DocumentTabId::Sql(_)) {
-                return None;
-            }
-            if schemas.is_empty() && tab.execution_schema.is_none() {
-                return None;
-            }
-            let current_schema = tab
-                .execution_schema
-                .clone()
-                .unwrap_or_else(|| "default".to_string());
-            let tab_id = tab.id.clone();
-            let schemas_clone = schemas.clone();
-            Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.0))
-                    .flex_shrink_0()
-                    .child(
-                        div()
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child("/"),
-                    )
-                    .child(
-                        Button::new("header-tab-schema")
-                            .ghost()
-                            .xsmall()
-                            .dropdown_caret(true)
-                            .child(
-                                div()
-                                    .max_w(px(120.0))
-                                    .truncate()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(current_schema),
-                            )
-                            .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
-                                menu = menu.min_w(px(190.0)).max_h(px(300.0)).scrollable(true);
-                                if schemas_clone.is_empty() {
-                                    menu =
-                                        menu.item(PopupMenuItem::new("暂无 Schema").disabled(true));
-                                } else {
-                                    for sc in &schemas_clone {
-                                        let sc_val = sc.clone();
-                                        let tid = tab_id.clone();
-                                        let st = app_state_for_schema.clone();
-                                        menu = menu.item(PopupMenuItem::new(sc.clone()).on_click(
-                                            move |_, _, cx| {
-                                                st.update(cx, |s, cx| {
-                                                    s.set_tab_execution_schema(
-                                                        &tid,
-                                                        Some(sc_val.clone()),
-                                                        cx,
-                                                    );
-                                                });
-                                            },
-                                        ));
-                                    }
-                                }
-                                menu
-                            }),
-                    ),
-            )
-        });
-
-        let mut left_group = div()
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .flex_shrink_0()
-            .child(
-                Button::new("header-toggle-explorer")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::PanelLeft)
-                    .tooltip(if explorer_collapsed {
-                        "展开侧栏 (⌘B)"
-                    } else {
-                        "收起侧栏 (⌘B)"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.app_state.update(cx, |s, cx| s.toggle_explorer(cx));
-                    })),
-            )
-            .child(hairline_v(14.0, &tokens))
-            .child(conn_switcher);
-        if let Some(sc_el) = schema_selector {
-            left_group = left_group.child(sc_el);
-        }
-
-        // Center: Wide-screen contextual HeaderDock (`>= 1200px`, flat 26px precision buttons)
-        let mut center_dock = div()
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(4.0));
+            .gap(px(SPACE_XS))
+            .flex_shrink_0();
 
         if is_wide && (!header_dock.actions.is_empty() || header_dock.badge_text.is_some()) {
+            dock = dock.pr(px(SPACE_SM + 2.0)).child(hairline_v(14.0, &tokens));
             if let Some(badge) = header_dock.badge_text {
-                center_dock = center_dock.child(
+                dock = dock.child(
                     div()
-                        .px(px(6.0))
+                        .px(px(SPACE_SM))
                         .py(px(2.0))
                         .rounded(ThemeTokens::radius_xs())
                         .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
-                        .border_1()
-                        .border_color(ThemeTokens::color_alpha(tokens.warning, 0.35))
                         .text_size(px(FONT_XS))
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(tokens.warning))
@@ -418,7 +138,7 @@ impl Render for AppHeaderView {
                 if let Some(pg) = prev_group
                     && pg != group_id
                 {
-                    center_dock = center_dock.child(hairline_v(14.0, &tokens));
+                    dock = dock.child(hairline_v(14.0, &tokens));
                 }
                 prev_group = Some(group_id);
 
@@ -485,7 +205,7 @@ impl Render for AppHeaderView {
                                     }),
                             )
                     });
-                    center_dock = center_dock.child(more_el);
+                    dock = dock.child(more_el);
                     continue;
                 }
 
@@ -548,7 +268,7 @@ impl Render for AppHeaderView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
+                            .gap(px(SPACE_SM))
                             .child(
                                 div()
                                     .text_size(px(FONT_SM))
@@ -557,9 +277,9 @@ impl Render for AppHeaderView {
                             )
                             .child(
                                 div()
-                                    .px(px(4.0))
-                                    .py(px(0.5))
-                                    .rounded(ThemeTokens::radius_xs())
+                                    .px(px(SPACE_XS))
+                                    .py(px(1.0))
+                                    .rounded(ThemeTokens::radius_sm())
                                     .bg(kbd_bg)
                                     .text_size(px(FONT_XS))
                                     .text_color(kbd_fg)
@@ -659,7 +379,7 @@ impl Render for AppHeaderView {
                                     });
                                 }))
                         });
-                    center_dock = center_dock.child(
+                    dock = dock.child(
                         div()
                             .flex()
                             .items_center()
@@ -678,140 +398,171 @@ impl Render for AppHeaderView {
                             .child(split_menu),
                     );
                 } else {
-                    center_dock = center_dock.child(btn);
+                    dock = dock.child(btn);
                 }
             }
         }
 
-        // Right: Conditional Background Tasks + Errors + Theme toggle (minimal Winc chrome)
-        let mut right_group = div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .flex_shrink_0()
-            .pr(px(6.0));
-
-        if !active_ops.is_empty() {
-            let task_count = active_ops.count();
-            let tasks = active_ops.tasks.clone();
-            right_group = right_group.child(
-                div()
-                    .rounded(ThemeTokens::radius_sm())
-                    .bg(ThemeTokens::color(tokens.primary_soft))
-                    .border_1()
-                    .border_color(ThemeTokens::color_alpha(tokens.primary, 0.30))
-                    .child(
-                        Button::new("header-bg-tasks")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Clock)
-                            .label(format!("{task_count}"))
-                            .tooltip(format!("后台任务 ({task_count})"))
-                            .dropdown_caret(true)
-                            .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
-                                menu = menu.min_w(px(280.0));
-                                for t in &tasks {
-                                    let pct = t
-                                        .progress_pct
-                                        .map(|p| format!(" {p}%"))
-                                        .unwrap_or_default();
-                                    let lbl = format!("{} — {}{}", t.title, t.status_text, pct);
-                                    let section = management_section_for_task_kind(&t.kind);
-                                    let st = app_state_for_ops.clone();
-                                    menu = menu.item(PopupMenuItem::new(lbl).on_click(
-                                        move |_, _, cx| {
-                                            st.update(cx, |s, cx| {
-                                                s.open_management(section, cx);
-                                            });
-                                        },
-                                    ));
-                                    if t.cancellable {
-                                        let tid = t.task_id.clone();
-                                        let st_cancel = app_state_for_ops.clone();
-                                        menu = menu.item(
-                                            PopupMenuItem::new(format!("  取消：{}", t.title))
-                                                .on_click(move |_, _, cx| {
-                                                    st_cancel.update(cx, |_, cx| {
-                                                        cx.emit(
-                                                            WorkbenchEvent::CancelBackgroundTask(
-                                                                tid.clone(),
-                                                            ),
-                                                        );
-                                                    });
-                                                }),
-                                        );
-                                    }
-                                }
-                                menu
-                            }),
-                    ),
-            );
-        }
-
-        if error_count > 0 {
-            right_group = right_group.child(
-                Button::new("header-error-center")
-                    .danger()
-                    .xsmall()
-                    .icon(IconName::CircleAlert)
-                    .label(format!("{error_count}"))
-                    .tooltip("打开错误中心")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.app_state.update(cx, |s, cx| {
-                            s.error_center_open = true;
-                            cx.notify();
-                        });
-                    })),
-            );
-        }
-
-        right_group = right_group.child(
-            Button::new("header-theme-toggle")
-                .ghost()
-                .xsmall()
-                .icon(if is_dark { IconName::Sun } else { IconName::Moon })
-                .tooltip(if is_dark {
-                    "切换为浅色主题"
-                } else {
-                    "切换为深色主题"
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.app_state.update(cx, |s, cx| s.toggle_theme(cx));
-                })),
-        );
-
-        let mut bar_inner = div()
-            .relative()
-            .w_full()
-            .h_full()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .min_w_0()
-            .overflow_hidden()
-            .child(left_group)
-            .child(center_dock)
-            .child(right_group);
-
-        if is_prod_active {
-            bar_inner = bar_inner.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(2.0))
-                    .bg(ThemeTokens::color(tokens.danger)),
-            );
-        }
-
-        TitleBar::new()
-            .h(px(HEADER_HEIGHT))
-            .bg(ThemeTokens::color(tokens.app_bg))
-            .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border))
-            .child(bar_inner)
+        dock
     }
+}
+
+/// Sidebar connection switcher: Winc-style monogram avatar + connection name + caret, opening the
+/// grouped (收藏 / PROD / TEST / DEV) connection menu.
+pub fn connection_switcher(
+    id: impl Into<gpui_kit::ElementId>,
+    app_state: Entity<AppState>,
+    tokens: &ThemeTokens,
+    cx: &App,
+) -> impl IntoElement {
+    let (active_conn, sorted_conns, fav_conns) = {
+        let state = app_state.read(cx);
+        (
+            state.active_connection().cloned(),
+            state
+                .sorted_connections()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            state.favorite_connection_ids.clone(),
+        )
+    };
+    let app_state_for_conn = app_state;
+    let active_conn_id = active_conn.as_ref().map(|c| c.id);
+    let conn_label = active_conn
+        .as_ref()
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| "选择连接".to_string());
+
+    let mut trigger = div()
+        .flex()
+        .items_center()
+        .gap(px(SPACE_SM + 2.0))
+        .min_w_0()
+        .child(connection_avatar(
+            active_conn.as_ref().map(|c| c.db_type),
+            active_conn.as_ref().map(|c| c.environment),
+            20.0,
+            tokens,
+        ))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(FONT_MD))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(ThemeTokens::color(if active_conn.is_some() {
+                    tokens.text
+                } else {
+                    tokens.text_secondary
+                }))
+                .child(conn_label),
+        );
+    if let Some(ref c) = active_conn {
+        if c.environment == Environment::Prod {
+            trigger = trigger.child(env_badge(c.environment, tokens));
+        }
+        if c.readonly {
+            trigger = trigger.child(readonly_badge(tokens));
+        }
+    }
+
+    Button::new(id)
+        .ghost()
+        .small()
+        .dropdown_caret(true)
+        .child(trigger)
+            .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
+                menu = menu.min_w(px(290.0)).max_h(px(380.0)).scrollable(true);
+                if sorted_conns.is_empty() {
+                    menu = menu.item(PopupMenuItem::new("暂无连接 — 打开连接管理新建").disabled(true));
+                } else {
+                    let append_group = |m: PopupMenu,
+                                            heading: &str,
+                                            items: &[&zql_core::ConnectionProfile],
+                                            has_prev: bool|
+                     -> PopupMenu {
+                        if items.is_empty() {
+                            return m;
+                        }
+                        let mut m = if has_prev { m.separator() } else { m };
+                        m = m.label(heading.to_string());
+                        for c in items {
+                            let cid = c.id;
+                            let selected = active_conn_id == Some(cid);
+                            let is_fav = fav_conns.contains(&cid);
+                            let prefix = if is_fav { "★ " } else { "" };
+                            let env_suffix = match c.environment {
+                                Environment::Prod => " [PROD]",
+                                Environment::Test => " [TEST]",
+                                Environment::Dev => "",
+                            };
+                            let ro_suffix = if c.readonly { " [只读]" } else { "" };
+                            let label = format!(
+                                "{}{} · {}{}{}",
+                                prefix,
+                                c.name,
+                                c.db_type.label(),
+                                env_suffix,
+                                ro_suffix
+                            );
+                            let state = app_state_for_conn.clone();
+                            m = m.item(
+                                PopupMenuItem::new(label)
+                                    .checked(selected)
+                                    .on_click(move |_, _, cx| {
+                                        state.update(cx, |s, cx| s.select_connection(cid, cx));
+                                    }),
+                            );
+                        }
+                        m
+                    };
+
+                    let fav_group: Vec<&zql_core::ConnectionProfile> = sorted_conns
+                        .iter()
+                        .filter(|c| fav_conns.contains(&c.id))
+                        .collect();
+                    let prod_group: Vec<&zql_core::ConnectionProfile> = sorted_conns
+                        .iter()
+                        .filter(|c| !fav_conns.contains(&c.id) && c.environment == Environment::Prod)
+                        .collect();
+                    let test_group: Vec<&zql_core::ConnectionProfile> = sorted_conns
+                        .iter()
+                        .filter(|c| !fav_conns.contains(&c.id) && c.environment == Environment::Test)
+                        .collect();
+                    let dev_group: Vec<&zql_core::ConnectionProfile> = sorted_conns
+                        .iter()
+                        .filter(|c| !fav_conns.contains(&c.id) && c.environment == Environment::Dev)
+                        .collect();
+
+                    let mut wrote = false;
+                    if !fav_group.is_empty() {
+                        menu = append_group(menu, "收藏连接", &fav_group, wrote);
+                        wrote = true;
+                    }
+                    if !prod_group.is_empty() {
+                        menu = append_group(menu, "生产环境 (PROD)", &prod_group, wrote);
+                        wrote = true;
+                    }
+                    if !test_group.is_empty() {
+                        menu = append_group(menu, "测试环境 (TEST)", &test_group, wrote);
+                        wrote = true;
+                    }
+                    if !dev_group.is_empty() {
+                        menu = append_group(menu, "开发环境 (DEV)", &dev_group, wrote);
+                    }
+                }
+                let state_mgmt = app_state_for_conn.clone();
+                menu.separator().item(
+                    PopupMenuItem::new("管理数据库连接…")
+                        .icon(IconName::Settings)
+                        .on_click(move |_, _, cx| {
+                            state_mgmt.update(cx, |s, cx| {
+                                s.open_management(ManagementSection::Connections, cx);
+                            });
+                        }),
+                )
+            })
 }
 
 /// Map a background task kind to the management section it belongs to.

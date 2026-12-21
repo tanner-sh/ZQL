@@ -1,28 +1,32 @@
 use crate::{
     header::management_section_for_task_kind,
-    primitives::{PanelEmpty, hairline_v, status_dot},
+    primitives::{PanelEmpty, icon_button, status_dot},
     shortcuts::CloseModal,
-    state::{AppState, DocumentTabId, WorkbenchEvent},
-    theme::{FONT_SM, FONT_XS, STATUS_BAR_HEIGHT, ThemeTokens},
+    state::{AppState, DocumentTabId, LeftDockMode, WorkbenchEvent},
+    theme::{
+        CONTROL_SM, FONT_SM, FONT_XS, ICON_MD, ICON_SM, ICON_XS, SHELL_INSET, SPACE_2XS, SPACE_LG,
+        SPACE_MD, SPACE_SM, SPACE_XS, STATUS_BAR_HEIGHT, ThemeTokens,
+    },
 };
 use gpui_kit::{
     ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    MouseButton, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Icon, IconName as ComponentIconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
+        tooltip::Tooltip,
     },
     div, px,
 };
 use zql_core::{Environment, ManagementSection, StatusKind};
 
-/// Full-width `24px` precision bottom status bar (Zed × Winc style):
-/// - Far-left high-contrast environment anchor (`PROD` solid danger block, `TEST` amber, `DEV` neutral) + `RO`
-/// - Live execution status (clickable to open Error Center on errors)
-/// - Right-aligned monospace metrics: live background task progress (clickable popover), Schema, open tabs, MCP/CLI loopback port
+/// Winc transparent bottom status bar (`STATUS_BAR_HEIGHT`, sits directly on `app_bg`, no top border):
+/// - Left: high-contrast `PROD`/`TEST` + `RO` anchor pills, cursor position, dialect, active tx pill, concise status
+/// - Right: `Schema ▾`, Notifications (tasks/errors/MCP), Object Search (`⌘P`), History, Command Window, Settings & Theme
 pub struct WorkspaceStatusBarView {
     app_state: Entity<AppState>,
     _subscriptions: Vec<Subscription>,
@@ -44,15 +48,15 @@ impl Render for WorkspaceStatusBarView {
             tokens,
             active_conn,
             status,
-            trailing,
-            tab_count,
             active_tab_id,
             active_schema,
             schemas,
             active_ops,
+            error_count,
             bg_open,
             editor_cursor,
             active_tx,
+            is_dark,
         ) = {
             let state = self.app_state.read(cx);
             let active_schema = state
@@ -67,153 +71,127 @@ impl Render for WorkspaceStatusBarView {
                 state.tokens(),
                 state.active_connection().cloned(),
                 state.status.clone(),
-                state.trailing_status.clone(),
-                state.tabs.len(),
                 state.active_tab_id.clone(),
                 active_schema,
                 schemas,
                 state.active_operations.clone(),
+                state.error_logs.len(),
                 state.bg_tasks_open,
                 state.editor_cursor.clone(),
                 state.active_tx_badge.clone(),
+                state.theme_mode.is_dark(),
             )
         };
 
         let is_error = status.kind == StatusKind::Error;
-        let (status_color, status_icon): (u32, Icon) = match status.kind {
-            StatusKind::Info => (tokens.text_secondary, Icon::new(IconName::Info)),
-            StatusKind::Success => (tokens.success, Icon::new(IconName::CircleCheck)),
-            StatusKind::Loading => (tokens.primary, Icon::new(ComponentIconName::LoaderCircle)),
-            StatusKind::Error => (tokens.danger, Icon::new(IconName::CircleAlert)),
-        };
 
-        // Far-left environment anchor block (high-contrast solid danger red for PROD)
-        let env_block = match active_conn {
-            Some(ref conn) => {
-                let (block_bg, block_fg, env_tag) = match conn.environment {
-                    Environment::Prod => (
-                        ThemeTokens::color(tokens.danger_button_bg()),
-                        ThemeTokens::color(tokens.danger_foreground()),
-                        "PROD",
-                    ),
-                    Environment::Test => (
-                        ThemeTokens::color_alpha(tokens.warning, 0.22),
-                        ThemeTokens::color(tokens.warning),
-                        "TEST",
-                    ),
-                    Environment::Dev => (
-                        ThemeTokens::color(tokens.surface_active),
-                        ThemeTokens::color(tokens.text_secondary),
-                        "DEV",
-                    ),
-                };
-                let mut block = div()
-                    .id("status-env-anchor")
-                    .h_full()
-                    .px(px(8.0))
-                    .bg(block_bg)
-                    .text_color(block_fg)
-                    .text_size(px(FONT_XS))
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.app_state.update(cx, |s, cx| {
-                                s.open_management(ManagementSection::Connections, cx);
-                            });
-                        }),
-                    )
-                    .child(env_tag)
-                    .child(
-                        div()
-                            .max_w(px(140.0))
-                            .truncate()
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .child(conn.name.clone()),
-                    );
-                if conn.readonly {
-                    block = block.child(
-                        div()
-                            .px(px(3.5))
-                            .rounded(ThemeTokens::radius_xs())
-                            .bg(ThemeTokens::color_alpha(0x000000, 0.22))
-                            .child("RO"),
-                    );
-                }
-                block
-            }
-            None => div()
-                .id("status-env-empty")
-                .h_full()
-                .px(px(8.0))
-                .bg(ThemeTokens::color(tokens.surface_subtle))
-                .text_color(ThemeTokens::color(tokens.text_muted))
-                .text_size(px(FONT_XS))
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .flex_shrink_0()
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.app_state.update(cx, |s, cx| {
-                            s.open_management(ManagementSection::Connections, cx);
-                        });
-                    }),
-                )
-                .child("未连接"),
-        };
-
+        // Left: safety anchors + live editor / execution status
         let mut left = div()
-            .id("status-bar-msg")
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(SPACE_MD))
             .min_w_0()
             .flex_1()
-            .overflow_hidden()
-            .px(px(8.0))
-            .child(
-                status_icon
-                    .size(px(11.5))
-                    .flex_shrink_0()
-                    .text_color(ThemeTokens::color(status_color)),
-            )
-            .child(
-                div()
-                    .truncate()
-                    .text_size(px(FONT_XS))
-                    .text_color(ThemeTokens::color(if is_error {
-                        tokens.danger
-                    } else {
-                        tokens.text_secondary
-                    }))
-                    .child(status.text),
-            );
-        if is_error {
-            left = left.cursor_pointer().on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.app_state.update(cx, |s, cx| {
-                        s.error_center_open = true;
-                        cx.notify();
-                    });
-                }),
-            );
+            .overflow_hidden();
+
+        if let Some(ref conn) = active_conn {
+            match conn.environment {
+                Environment::Prod => {
+                    left = left.child(
+                        div()
+                            .id("status-env-prod")
+                            .h(px(18.0))
+                            .px(px(SPACE_SM))
+                            .rounded(ThemeTokens::radius_sm())
+                            .bg(ThemeTokens::color(tokens.danger_button_bg()))
+                            .text_color(ThemeTokens::color(tokens.danger_foreground()))
+                            .text_size(px(FONT_XS))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_XS))
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .tooltip(|window, cx| {
+                                Tooltip::new("当前为生产环境连接 — 点击管理连接").build(window, cx)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.app_state.update(cx, |s, cx| {
+                                    s.open_management(ManagementSection::Connections, cx);
+                                });
+                            }))
+                            .child("PROD"),
+                    );
+                }
+                Environment::Test => {
+                    left = left.child(
+                        div()
+                            .id("status-env-test")
+                            .h(px(18.0))
+                            .px(px(SPACE_SM))
+                            .rounded(ThemeTokens::radius_sm())
+                            .bg(ThemeTokens::color_alpha(tokens.warning, 0.16))
+                            .text_color(ThemeTokens::color(tokens.warning))
+                            .text_size(px(FONT_XS))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.app_state.update(cx, |s, cx| {
+                                    s.open_management(ManagementSection::Connections, cx);
+                                });
+                            }))
+                            .child("TEST"),
+                    );
+                }
+                Environment::Dev => {}
+            }
+
+            if conn.readonly {
+                left = left.child(
+                    div()
+                        .h(px(18.0))
+                        .px(px(SPACE_SM))
+                        .rounded(ThemeTokens::radius_sm())
+                        .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
+                        .text_color(ThemeTokens::color(tokens.warning))
+                        .text_size(px(FONT_XS))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .child("RO"),
+                );
+            }
         }
-        if let Some(detail) = status.detail {
+
+        if let Some(cursor) = editor_cursor {
+            let pos_text = if cursor.selected_chars > 0 {
+                format!(
+                    "行 {}, 列 {} (已选 {})",
+                    cursor.line, cursor.column, cursor.selected_chars
+                )
+            } else {
+                format!("行 {}, 列 {}", cursor.line, cursor.column)
+            };
             left = left.child(
                 div()
-                    .truncate()
-                    .text_size(px(FONT_XS))
+                    .flex_shrink_0()
+                    .text_size(px(FONT_SM))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(pos_text),
+            );
+        }
+
+        if let Some(ref conn) = active_conn {
+            left = left.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(FONT_SM))
                     .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child(detail),
+                    .child(conn.db_type.label()),
             );
         }
 
@@ -226,10 +204,8 @@ impl Render for WorkspaceStatusBarView {
             };
             left = left.child(
                 div()
-                    .rounded(ThemeTokens::radius_xs())
-                    .bg(ThemeTokens::color_alpha(tokens.warning, 0.16))
-                    .border_1()
-                    .border_color(ThemeTokens::color_alpha(tokens.warning, 0.40))
+                    .rounded(ThemeTokens::radius_sm())
+                    .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
                     .flex_shrink_0()
                     .child(
                         Button::new("status-active-tx-menu")
@@ -243,7 +219,7 @@ impl Render for WorkspaceStatusBarView {
                             .dropdown_menu(move |menu: PopupMenu, _, _| {
                                 let s1 = st_tx.clone();
                                 let s2 = st_tx.clone();
-                                menu.min_w(px(170.0))
+                                menu.min_w(px(176.0))
                                     .item(
                                         PopupMenuItem::new("提交事务 (COMMIT)")
                                             .icon(IconName::Save)
@@ -275,123 +251,120 @@ impl Render for WorkspaceStatusBarView {
             );
         }
 
+        // Concise execution / error status message
+        if is_error || status.kind == StatusKind::Loading || !status.text.is_empty() {
+            let status_color = match status.kind {
+                StatusKind::Info => tokens.text_muted,
+                StatusKind::Success => tokens.text_secondary,
+                StatusKind::Loading => tokens.primary,
+                StatusKind::Error => tokens.danger,
+            };
+            let mut msg_row = div()
+                .id("status-bar-msg")
+                .flex()
+                .items_center()
+                .gap(px(SPACE_XS))
+                .min_w_0()
+                .flex_1()
+                .overflow_hidden();
+            if is_error {
+                msg_row = msg_row
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.app_state.update(cx, |s, cx| {
+                            s.error_center_open = true;
+                            cx.notify();
+                        });
+                    }))
+                    .child(
+                        Icon::new(IconName::CircleAlert)
+                            .size(px(ICON_XS))
+                            .flex_shrink_0()
+                            .text_color(ThemeTokens::color(tokens.danger)),
+                    );
+            } else if status.kind == StatusKind::Loading {
+                msg_row = msg_row.child(
+                    Icon::new(ComponentIconName::LoaderCircle)
+                        .size(px(ICON_XS))
+                        .flex_shrink_0()
+                        .text_color(ThemeTokens::color(tokens.primary)),
+                );
+            }
+            msg_row = msg_row.child(
+                div()
+                    .truncate()
+                    .text_size(px(FONT_SM))
+                    .text_color(ThemeTokens::color(status_color))
+                    .child(status.text),
+            );
+            if let Some(detail) = status.detail {
+                msg_row = msg_row.child(
+                    div()
+                        .truncate()
+                        .text_size(px(FONT_XS))
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .child(detail),
+                );
+            }
+            left = left.child(msg_row);
+        }
+
+        // Right: Winc rhythm — `Schema ▾` + 5 crisp 16px utility icons (Bell / Search / History / Terminal / Settings)
         let mut right = div()
             .flex()
             .items_center()
-            .gap(px(8.0))
-            .pr(px(10.0))
-            .flex_shrink_0()
-            .text_size(px(FONT_XS))
-            .text_color(ThemeTokens::color(tokens.text_secondary));
+            .gap(px(SPACE_XS))
+            .flex_shrink_0();
 
         if let Some(first_task) = active_ops.tasks.first() {
-            let total_ops = active_ops.count();
-            let pct = first_task.progress_pct;
-            let bar_fill_w = pct.map(|p| (p as f32 / 100.0) * 52.0).unwrap_or(18.0);
-            let pct_label = pct
+            let pct_label = first_task
+                .progress_pct
                 .map(|p| format!("{p}%"))
                 .unwrap_or_else(|| "运行中".to_string());
             let hover_bg = ThemeTokens::color(tokens.surface_hover);
-
-            let mut task_chip = div()
-                .id("status-bg-tasks-trigger")
-                .h(px(18.0))
-                .px(px(6.0))
-                .rounded(ThemeTokens::radius_xs())
-                .bg(if bg_open {
-                    ThemeTokens::color(tokens.surface_active)
-                } else {
-                    ThemeTokens::color(tokens.primary_soft)
-                })
-                .border_1()
-                .border_color(ThemeTokens::color_alpha(tokens.primary, 0.35))
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
+            right = right.child(
+                div()
+                    .id("status-bg-task-pill")
+                    .h(px(CONTROL_SM - 2.0))
+                    .px(px(SPACE_SM))
+                    .rounded(ThemeTokens::radius_sm())
+                    .bg(if bg_open {
+                        ThemeTokens::color(tokens.surface_active)
+                    } else {
+                        ThemeTokens::color(tokens.primary_soft)
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(|this, _, _, cx| {
                         this.app_state.update(cx, |s, cx| {
                             s.bg_tasks_open = !s.bg_tasks_open;
                             cx.notify();
                         });
-                    }),
-                )
-                .child(
-                    Icon::new(ComponentIconName::LoaderCircle)
-                        .size(px(11.0))
-                        .flex_shrink_0()
-                        .text_color(ThemeTokens::color(tokens.primary)),
-                )
-                .child(
-                    div()
-                        .max_w(px(130.0))
-                        .truncate()
-                        .text_color(ThemeTokens::color(tokens.text))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .child(first_task.title.clone()),
-                )
-                .child(
-                    div()
-                        .w(px(52.0))
-                        .h(px(5.0))
-                        .rounded(px(3.0))
-                        .bg(ThemeTokens::color(tokens.border))
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h_full()
-                                .w(px(bar_fill_w.clamp(3.0, 52.0)))
-                                .bg(ThemeTokens::color(tokens.primary)),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_color(ThemeTokens::color(tokens.primary))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .child(pct_label),
-                );
-            if total_ops > 1 {
-                task_chip = task_chip.child(
-                    div()
-                        .px(px(3.5))
-                        .rounded(ThemeTokens::radius_xs())
-                        .bg(ThemeTokens::color(tokens.surface_subtle))
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(format!("+{}", total_ops - 1)),
-                );
-            }
-            right = right.child(task_chip).child(hairline_v(11.0, &tokens));
-        }
-        if let Some(cursor) = editor_cursor {
-            let pos_text = if cursor.selected_chars > 0 {
-                format!(
-                    "行 {}, 列 {} (已选 {})",
-                    cursor.line, cursor.column, cursor.selected_chars
-                )
-            } else {
-                format!("行 {}, 列 {}", cursor.line, cursor.column)
-            };
-            right = right
-                .child(
-                    div()
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(pos_text),
-                )
-                .child(hairline_v(11.0, &tokens));
-        }
-
-        if let Some(ref conn) = active_conn {
-            right = right
-                .child(
-                    div()
-                        .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child(conn.db_type.label()),
-                )
-                .child(hairline_v(11.0, &tokens));
+                    }))
+                    .child(
+                        Icon::new(ComponentIconName::LoaderCircle)
+                            .size(px(ICON_XS))
+                            .text_color(ThemeTokens::color(tokens.primary)),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(120.0))
+                            .truncate()
+                            .text_size(px(FONT_XS))
+                            .text_color(ThemeTokens::color(tokens.text))
+                            .child(first_task.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(FONT_XS))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(ThemeTokens::color(tokens.primary))
+                            .child(pct_label),
+                    ),
+            );
         }
 
         if let Some(schema) = active_schema {
@@ -400,143 +373,246 @@ impl Render for WorkspaceStatusBarView {
                 let tid_opt = active_tab_id.clone();
                 let schemas_list = schemas.clone();
                 let cur_sc = schema.clone();
-                right = right
-                    .child(
-                        Button::new("status-schema-switcher")
-                            .ghost()
-                            .xsmall()
-                            .h(px(18.0))
-                            .label(format!("Schema: {schema}"))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .dropdown_caret(true)
-                            .tooltip("点击切换当前 Schema")
-                            .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                                menu = menu.min_w(px(180.0)).max_h(px(280.0)).scrollable(true);
-                                for sc in &schemas_list {
-                                    let sc_val = sc.clone();
-                                    let st = st_sc.clone();
-                                    let tid = tid_opt.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(sc.clone())
-                                            .checked(sc == &cur_sc)
-                                            .on_click(move |_, _, cx| {
-                                                st.update(cx, |s, cx| {
-                                                    if let Some(ref id) = tid
-                                                        && matches!(id, DocumentTabId::Sql(_))
-                                                    {
-                                                        s.set_tab_execution_schema(
-                                                            id,
-                                                            Some(sc_val.clone()),
-                                                            cx,
-                                                        );
-                                                    } else {
-                                                        s.set_explorer_schema(
-                                                            Some(sc_val.clone()),
-                                                            cx,
-                                                        );
-                                                    }
-                                                });
-                                            }),
-                                    );
-                                }
-                                menu
-                            }),
-                    )
-                    .child(hairline_v(11.0, &tokens));
+                right = right.child(
+                    Button::new("status-schema-switcher")
+                        .ghost()
+                        .xsmall()
+                        .h(px(CONTROL_SM))
+                        .dropdown_caret(true)
+                        .tooltip("切换当前 Schema")
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_XS))
+                                .child(
+                                    Icon::new(IconName::GitBranch)
+                                        .size(px(ICON_SM))
+                                        .text_color(ThemeTokens::color(tokens.text_secondary)),
+                                )
+                                .child(
+                                    div()
+                                        .max_w(px(120.0))
+                                        .truncate()
+                                        .text_size(px(FONT_SM))
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .child(schema),
+                                ),
+                        )
+                        .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                            menu = menu.min_w(px(190.0)).max_h(px(280.0)).scrollable(true);
+                            for sc in &schemas_list {
+                                let sc_val = sc.clone();
+                                let st = st_sc.clone();
+                                let tid = tid_opt.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(sc.clone())
+                                        .checked(sc == &cur_sc)
+                                        .on_click(move |_, _, cx| {
+                                            st.update(cx, |s, cx| {
+                                                if let Some(ref id) = tid
+                                                    && matches!(id, DocumentTabId::Sql(_))
+                                                {
+                                                    s.set_tab_execution_schema(
+                                                        id,
+                                                        Some(sc_val.clone()),
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    s.set_explorer_schema(
+                                                        Some(sc_val.clone()),
+                                                        cx,
+                                                    );
+                                                }
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
+                );
             } else {
-                right = right
-                    .child(
-                        div()
-                            .max_w(px(160.0))
-                            .min_w_0()
-                            .overflow_hidden()
-                            .truncate()
-                            .child(format!("Schema: {schema}")),
-                    )
-                    .child(hairline_v(11.0, &tokens));
+                right = right.child(
+                    div()
+                        .px(px(SPACE_XS))
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_XS))
+                        .text_size(px(FONT_SM))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(Icon::new(IconName::GitBranch).size(px(ICON_SM)))
+                        .child(div().max_w(px(120.0)).truncate().child(schema)),
+                );
             }
         }
-        if tab_count > 0 {
-            right = right.child(
-                div()
-                    .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child(format!("{tab_count} 标签")),
-            );
-        }
-        if let Some(t) = trailing {
-            let url_copy = t.trim_start_matches("MCP/CLI: ").to_string();
-            let short_label = url_copy
-                .rsplit_once(':')
-                .map(|(_, port)| format!("MCP :{port}"))
-                .unwrap_or_else(|| t.clone());
-            let st_mcp = self.app_state.clone();
-            right = right.child(hairline_v(11.0, &tokens)).child(
-                Button::new("status-mcp-endpoint")
-                    .ghost()
-                    .xsmall()
-                    .h(px(18.0))
-                    .tooltip(format!("本地 MCP / CLI 服务：{url_copy}"))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(status_dot(tokens.success))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_XS))
-                                    .text_color(ThemeTokens::color(tokens.text_muted))
-                                    .child(short_label),
-                            ),
-                    )
-                    .dropdown_menu(move |menu: PopupMenu, _, _| {
-                        let u = url_copy.clone();
-                        let s = st_mcp.clone();
-                        menu.min_w(px(220.0))
-                            .item(
-                                PopupMenuItem::new(format!("复制服务地址 ({u})"))
-                                    .icon(IconName::Copy)
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(u.clone()));
-                                    }),
-                            )
-                            .item(
-                                PopupMenuItem::new("打开 MCP Server 管理")
-                                    .icon(IconName::ShieldCheck)
-                                    .on_click(move |_, _, cx| {
-                                        s.update(cx, |state, cx| {
-                                            state.open_management(ManagementSection::Mcp, cx);
-                                        });
-                                    }),
-                            )
-                    }),
-            );
-        }
 
-        let bar_bg = if is_error {
-            ThemeTokens::color_alpha(tokens.danger, 0.08)
+        let has_notifications = error_count > 0 || !active_ops.is_empty();
+        let notify_dot_color = if error_count > 0 {
+            tokens.danger
         } else {
-            ThemeTokens::color(tokens.app_bg)
+            tokens.primary
         };
+        let bell_btn = icon_button("status-notifications", IconName::Bell, &tokens)
+            .relative()
+            .tooltip(move |window, cx| {
+                let tip = if error_count > 0 {
+                    format!("通知与后台任务（{error_count} 条错误）")
+                } else {
+                    "通知、后台任务与 MCP 服务".to_string()
+                };
+                Tooltip::new(tip).build(window, cx)
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.app_state.update(cx, |s, cx| {
+                    s.bg_tasks_open = !s.bg_tasks_open;
+                    cx.notify();
+                });
+            }))
+            .children(has_notifications.then(|| {
+                div()
+                    .absolute()
+                    .top(px(3.0))
+                    .right(px(3.0))
+                    .size(px(6.0))
+                    .rounded(px(99.0))
+                    .bg(ThemeTokens::color(notify_dot_color))
+            }));
+
+        let obj_search_btn = icon_button("status-object-search", IconName::Layers, &tokens)
+            .tooltip(|window, cx| Tooltip::new("快速跳转对象 (⌘P)").build(window, cx))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.app_state.update(cx, |s, cx| s.toggle_object_search(cx));
+            }));
+
+        let history_btn = icon_button("status-history", IconName::Clock, &tokens)
+            .tooltip(|window, cx| Tooltip::new("查询历史").build(window, cx))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.app_state
+                    .update(cx, |s, cx| s.set_left_dock_mode(LeftDockMode::History, cx));
+            }));
+
+        let cmd_window_btn = icon_button("status-cmd-window", IconName::Terminal, &tokens)
+            .tooltip(|window, cx| Tooltip::new("新建命令窗口").build(window, cx))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.app_state.update(cx, |_, cx| {
+                    cx.emit(WorkbenchEvent::ExecuteCommand("sql.new_cmd_window".into()));
+                });
+            }));
+
+        let st_settings = self.app_state.clone();
+        let settings_btn = Button::new("status-settings-menu")
+            .ghost()
+            .xsmall()
+            .compact()
+            .h(px(CONTROL_SM))
+            .w(px(CONTROL_SM))
+            .tooltip("设置与管理中心 (⌘,)")
+            .child(
+                Icon::new(IconName::Settings)
+                    .size(px(ICON_MD))
+                    .text_color(ThemeTokens::color(tokens.text_secondary)),
+            )
+            .dropdown_menu(move |menu: PopupMenu, _, _| {
+                let s_theme = st_settings.clone();
+                let s_conn = st_settings.clone();
+                let s_backup = st_settings.clone();
+                let s_mcp = st_settings.clone();
+                let s_audit = st_settings.clone();
+                let s_cmd = st_settings.clone();
+                let s_err = st_settings.clone();
+                menu.min_w(px(210.0))
+                    .item(
+                        PopupMenuItem::new(if is_dark {
+                            "切换为浅色主题"
+                        } else {
+                            "切换为深色主题"
+                        })
+                        .icon(if is_dark { IconName::Sun } else { IconName::Moon })
+                        .on_click(move |_, _, cx| {
+                            s_theme.update(cx, |s, cx| s.toggle_theme(cx));
+                        }),
+                    )
+                    .separator()
+                    .label("管理中心 (⌘,)")
+                    .item(
+                        PopupMenuItem::new("数据库连接")
+                            .icon(IconName::Database)
+                            .on_click(move |_, _, cx| {
+                                s_conn.update(cx, |s, cx| {
+                                    s.open_management(ManagementSection::Connections, cx);
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("备份与恢复")
+                            .icon(IconName::HardDrive)
+                            .on_click(move |_, _, cx| {
+                                s_backup.update(cx, |s, cx| {
+                                    s.open_management(ManagementSection::Backups, cx);
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("MCP Server")
+                            .icon(IconName::ShieldCheck)
+                            .on_click(move |_, _, cx| {
+                                s_mcp.update(cx, |s, cx| {
+                                    s.open_management(ManagementSection::Mcp, cx);
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("安全审计日志")
+                            .icon(IconName::FileText)
+                            .on_click(move |_, _, cx| {
+                                s_audit.update(cx, |s, cx| {
+                                    s.open_management(ManagementSection::Audit, cx);
+                                });
+                            }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("命令面板 (⌘K)")
+                            .icon(IconName::Search)
+                            .on_click(move |_, _, cx| {
+                                s_cmd.update(cx, |s, cx| s.open_command_palette(cx));
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("错误中心")
+                            .icon(IconName::CircleAlert)
+                            .on_click(move |_, _, cx| {
+                                s_err.update(cx, |s, cx| {
+                                    s.error_center_open = true;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+            });
+
+        right = right
+            .child(bell_btn)
+            .child(obj_search_btn)
+            .child(history_btn)
+            .child(cmd_window_btn)
+            .child(settings_btn);
 
         div()
             .w_full()
             .h(px(STATUS_BAR_HEIGHT))
             .flex_shrink_0()
-            .bg(bar_bg)
-            .border_t_1()
-            .border_color(ThemeTokens::color(tokens.border))
+            .px(px(SHELL_INSET + SPACE_XS))
             .flex()
             .items_center()
             .justify_between()
-            .child(env_block)
+            .gap(px(SPACE_MD))
             .child(left)
             .child(right)
     }
 }
 
-/// Floating popover panel anchored above the bottom-right status bar displaying all active
-/// background operations with live progress bars and one-click task cancellation.
+/// Floating popover anchored above the bottom-right status bar displaying active background tasks,
+/// recent errors summary, and the local MCP/CLI loopback endpoint.
 pub struct BackgroundTasksPopoverView {
     app_state: Entity<AppState>,
     _subscriptions: Vec<Subscription>,
@@ -562,12 +638,14 @@ impl BackgroundTasksPopoverView {
 
 impl Render for BackgroundTasksPopoverView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (open, tokens, tasks) = {
+        let (open, tokens, tasks, error_count, trailing) = {
             let state = self.app_state.read(cx);
             (
                 state.bg_tasks_open,
                 state.tokens(),
                 state.active_operations.tasks.clone(),
+                state.error_logs.len(),
+                state.trailing_status.clone(),
             )
         };
         if !open {
@@ -587,8 +665,8 @@ impl Render for BackgroundTasksPopoverView {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(8.0))
-                        .p(px(10.0))
+                        .gap(px(SPACE_MD))
+                        .p(px(SPACE_LG))
                         .children(tasks.into_iter().enumerate().map(|(ix, t)| {
                             let pct = t.progress_pct;
                             let pct_f = pct.map(|p| (p as f32).clamp(0.0, 100.0)).unwrap_or(20.0);
@@ -598,25 +676,25 @@ impl Render for BackgroundTasksPopoverView {
                             let tid_cancel = t.task_id.clone();
                             let section = management_section_for_task_kind(&t.kind);
                             let mut card = div()
-                                .p(px(10.0))
+                                .p(px(SPACE_MD + 2.0))
                                 .rounded(ThemeTokens::radius_md())
                                 .bg(ThemeTokens::color(tokens.surface_subtle))
                                 .border_1()
                                 .border_color(ThemeTokens::color(tokens.border_subtle))
                                 .flex()
                                 .flex_col()
-                                .gap(px(6.0))
+                                .gap(px(SPACE_SM))
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .gap(px(6.0))
+                                        .gap(px(SPACE_SM))
                                         .child(
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(6.0))
+                                                .gap(px(SPACE_SM))
                                                 .min_w_0()
                                                 .flex_1()
                                                 .child(
@@ -629,14 +707,10 @@ impl Render for BackgroundTasksPopoverView {
                                                 )
                                                 .children(t.connection_name.map(|cn| {
                                                     div()
-                                                        .px(px(4.5))
+                                                        .px(px(SPACE_XS))
                                                         .py(px(1.0))
                                                         .rounded(ThemeTokens::radius_xs())
-                                                        .bg(ThemeTokens::color(tokens.surface))
-                                                        .border_1()
-                                                        .border_color(ThemeTokens::color(
-                                                            tokens.border_subtle,
-                                                        ))
+                                                        .bg(ThemeTokens::color(tokens.surface_inset))
                                                         .text_size(px(FONT_XS))
                                                         .text_color(ThemeTokens::color(
                                                             tokens.text_secondary,
@@ -655,8 +729,8 @@ impl Render for BackgroundTasksPopoverView {
                                 .child(
                                     div()
                                         .w_full()
-                                        .h(px(6.0))
-                                        .rounded(px(3.0))
+                                        .h(px(4.0))
+                                        .rounded(px(2.0))
                                         .bg(ThemeTokens::color(tokens.border))
                                         .overflow_hidden()
                                         .child(
@@ -671,7 +745,7 @@ impl Render for BackgroundTasksPopoverView {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(6.0))
+                                .gap(px(SPACE_SM))
                                 .child(
                                     div()
                                         .min_w_0()
@@ -682,7 +756,11 @@ impl Render for BackgroundTasksPopoverView {
                                         .child(t.status_text),
                                 );
 
-                            let mut actions = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
+                            let mut actions = div()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_XS))
+                                .flex_shrink_0();
                             actions = actions.child(
                                 Button::new(SharedString::from(format!("bg-task-open-{ix}")))
                                     .ghost()
@@ -719,6 +797,103 @@ impl Render for BackgroundTasksPopoverView {
                 .into_any_element()
         };
 
+        let mcp_footer = trailing.map(|t| {
+            let url = t.trim_start_matches("MCP/CLI: ").to_string();
+            let url_copy = url.clone();
+            div()
+                .w_full()
+                .px(px(SPACE_LG))
+                .py(px(SPACE_MD))
+                .border_t_1()
+                .border_color(ThemeTokens::color(tokens.border))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(SPACE_SM))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_SM))
+                        .min_w_0()
+                        .child(status_dot(tokens.success))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(FONT_XS))
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(format!("MCP/CLI · {url}")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_2XS))
+                        .flex_shrink_0()
+                        .child(
+                            Button::new("bg-popover-copy-mcp")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Copy)
+                                .tooltip("复制服务地址")
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        url_copy.clone(),
+                                    ));
+                                }),
+                        )
+                        .child(
+                            Button::new("bg-popover-open-mcp")
+                                .ghost()
+                                .xsmall()
+                                .label("管理")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.app_state.update(cx, |s, cx| {
+                                        s.bg_tasks_open = false;
+                                        s.open_management(ManagementSection::Mcp, cx);
+                                    });
+                                })),
+                        ),
+                )
+        });
+
+        let error_strip = (error_count > 0).then(|| {
+            div()
+                .w_full()
+                .px(px(SPACE_LG))
+                .py(px(SPACE_SM))
+                .border_b_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .bg(ThemeTokens::color_alpha(tokens.danger, 0.06))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_SM))
+                        .text_size(px(FONT_SM))
+                        .text_color(ThemeTokens::color(tokens.danger))
+                        .child(Icon::new(IconName::CircleAlert).size(px(ICON_SM)))
+                        .child(format!("存在 {error_count} 条近期错误")),
+                )
+                .child(
+                    Button::new("bg-popover-open-errors")
+                        .ghost()
+                        .xsmall()
+                        .label("查看")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.app_state.update(cx, |s, cx| {
+                                s.bg_tasks_open = false;
+                                s.error_center_open = true;
+                                cx.notify();
+                            });
+                        })),
+                )
+        });
+
         div()
             .id("bg-tasks-popover-backdrop")
             .absolute()
@@ -738,24 +913,22 @@ impl Render for BackgroundTasksPopoverView {
                 div()
                     .id("bg-tasks-popover-card")
                     .absolute()
-                    .right(px(12.0))
-                    .bottom(px(STATUS_BAR_HEIGHT + 8.0))
+                    .right(px(SPACE_LG))
+                    .bottom(px(STATUS_BAR_HEIGHT + SPACE_MD))
                     .w(px(380.0))
-                    .max_h(px(360.0))
+                    .max_h(px(380.0))
                     .rounded(ThemeTokens::radius_lg())
                     .bg(ThemeTokens::color(tokens.surface_raised))
-                    .border_1()
-                    .border_color(ThemeTokens::color(tokens.border))
-                    .shadow_lg()
+                    .shadow(tokens.popover_shadow())
                     .overflow_hidden()
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .h(px(34.0))
+                            .h(px(36.0))
                             .flex_shrink_0()
-                            .px(px(12.0))
+                            .px(px(SPACE_LG))
                             .border_b_1()
                             .border_color(ThemeTokens::color(tokens.border))
                             .flex()
@@ -765,18 +938,18 @@ impl Render for BackgroundTasksPopoverView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(SPACE_SM))
                                     .child(
-                                        Icon::new(IconName::Activity)
-                                            .size(px(13.5))
-                                            .text_color(ThemeTokens::color(tokens.primary)),
+                                        Icon::new(IconName::Bell)
+                                            .size(px(ICON_SM))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary)),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(FONT_SM))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(ThemeTokens::color(tokens.text))
-                                            .child("活跃后台任务"),
+                                            .child("通知与后台任务"),
                                     ),
                             )
                             .child(
@@ -787,7 +960,9 @@ impl Render for BackgroundTasksPopoverView {
                                     .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                             ),
                     )
-                    .child(body),
+                    .children(error_strip)
+                    .child(body)
+                    .children(mcp_footer),
             )
             .into_any_element()
     }

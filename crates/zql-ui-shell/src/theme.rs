@@ -49,14 +49,15 @@ pub const MODAL_WIDE_WIDTH: f32 = 860.0;
 /// Winc floating-panel shell dimensions (px).
 /// `app_bg` base plate + `SHELL_INSET` gutters + two rounded panels (sidebar / main) + transparent status bar.
 pub const SHELL_INSET: f32 = 6.0;
-pub const SIDEBAR_HEAD_HEIGHT: f32 = 40.0;
+pub const SIDEBAR_HEAD_HEIGHT: f32 = 38.0;
 pub const SIDEBAR_CONN_ROW_HEIGHT: f32 = 32.0;
 /// Left safe area reserved for macOS traffic lights inside the first panel row.
 pub const TRAFFIC_LIGHT_SAFE_WIDTH: f32 = 72.0;
 /// macOS traffic-light origin (window coordinates), vertically centred in `SIDEBAR_HEAD_HEIGHT`.
 pub const TRAFFIC_LIGHT_X: f32 = SHELL_INSET + 12.0;
-pub const TRAFFIC_LIGHT_Y: f32 = SHELL_INSET + 13.0;
-pub const TAB_STRIP_HEIGHT: f32 = 34.0;
+pub const TRAFFIC_LIGHT_Y: f32 = SHELL_INSET + 12.0;
+/// Equal to `SIDEBAR_HEAD_HEIGHT` so the tab row aligns with the traffic lights when the sidebar is hidden.
+pub const TAB_STRIP_HEIGHT: f32 = SIDEBAR_HEAD_HEIGHT;
 pub const STATUS_BAR_HEIGHT: f32 = 26.0;
 pub const FOOTER_BAR_HEIGHT: f32 = 28.0;
 pub const BREADCRUMB_HEIGHT: f32 = 26.0;

@@ -1,9 +1,8 @@
 //! GPUI workbench shell: exact Light/Dark theme tokens, shared `AppState` & `WorkbenchEvent` bus,
-//! reusable primitives, `TypedConfirmationModal`, `ErrorCenterModal`, `AppHeaderView`,
+//! reusable primitives, `TypedConfirmationModal`, `ErrorCenterModal`, `HeaderDockView`,
 //! `DocumentTabStripView`, `ResourceExplorerView`, `WorkspaceStatusBarView`,
 //! `CommandPaletteModal`, `ObjectSearchModal`, and global keybindings.
 
-pub mod activity_rail;
 pub mod brand;
 pub mod explorer;
 pub mod header;
@@ -16,11 +15,10 @@ pub mod status_bar;
 pub mod tab_strip;
 pub mod theme;
 
-pub use activity_rail::ActivityRailView;
 pub use brand::{ZQL_BRAND_GLYPH_SVG, ZQL_BRAND_MARK_PNG, zql_brand_glyph, zql_brand_icon};
 pub use explorer::{ExplorerFilterTab, ExplorerObjectKind, ResourceExplorerView};
 pub use gpui_kit;
-pub use header::AppHeaderView;
+pub use header::{HeaderDockView, connection_switcher};
 pub use zql_core;
 pub use zql_store;
 pub use modals::{ErrorCenterModal, TypedConfirmationModal};

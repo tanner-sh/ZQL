@@ -11,7 +11,7 @@ use zql_ui_shell::{
     shortcuts::{
         ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
         ActivateTab7, ActivateTab8, ActivateTab9, CloseActiveTab, CloseModal, NewSqlTab,
-        OpenCommandPalette, OpenObjectSearch, ToggleExplorer, ToggleTheme,
+        OpenCommandPalette, OpenManagementCenter, OpenObjectSearch, ToggleExplorer, ToggleTheme,
     },
     sync_gpui_theme,
 };
@@ -128,6 +128,18 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
                         let _ = weak.update(cx, |root, cx| {
                             root.app_state
                                 .update(cx, |s, cx| s.toggle_object_search(cx));
+                        });
+                    }
+                });
+            }
+            {
+                let slot = root_slot.clone();
+                cx.on_action(move |_: &OpenManagementCenter, cx: &mut App| {
+                    if let Some(weak) = slot.borrow().as_ref() {
+                        let _ = weak.update(cx, |root, cx| {
+                            root.app_state.update(cx, |s, cx| {
+                                s.open_management(zql_core::ManagementSection::Connections, cx);
+                            });
                         });
                     }
                 });

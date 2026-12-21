@@ -28,6 +28,7 @@ gpui_kit::actions!(
         RefreshExplorer,
         ToggleTheme,
         CloseModal,
+        OpenManagementCenter,
     ]
 );
 
@@ -58,6 +59,7 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("alt-8", ActivateTab8, None),
         KeyBinding::new("alt-9", ActivateTab9, None),
         KeyBinding::new("escape", CloseModal, None),
+        KeyBinding::new("cmd-,", OpenManagementCenter, None),
     ];
 
     #[cfg(not(target_os = "macos"))]
@@ -86,6 +88,7 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("alt-8", ActivateTab8, None),
         KeyBinding::new("alt-9", ActivateTab9, None),
         KeyBinding::new("escape", CloseModal, None),
+        KeyBinding::new("ctrl-,", OpenManagementCenter, None),
     ];
 
     cx.bind_keys(bindings);
