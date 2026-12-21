@@ -10,7 +10,7 @@ use gpui_kit::{
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, Window,
     assets::IconName,
-    component::Icon,
+    component::{Icon, tooltip::Tooltip},
     div,
     prelude::FluentBuilder as _,
     px,
@@ -22,10 +22,10 @@ use zql_ui_shell::{
     ActiveOperations, AppState, BackgroundTaskSummary, BackgroundTasksPopoverView,
     CatalogObjectItem, CommandPaletteModal, ConfirmationPrompt, DocumentTab, DocumentTabId,
     DocumentTabStripView, ErrorCenterModal, ExplorerColumnItem, FONT_LG, FONT_MD, FONT_SM,
-    FONT_XS, HeaderDockState, HeaderDockView, ICON_MD, ObjectSearchModal, ROW_LIST,
-    ResourceExplorerView, SHELL_INSET, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SchemaCatalog,
-    TAB_STRIP_HEIGHT, ThemeTokens, TypedConfirmationModal, WorkbenchEvent, WorkspaceStatusBarView,
-    db_type_badge, env_badge, kbd_chip, readonly_badge, status_dot,
+    HeaderDockState, HeaderDockView, ICON_LG, ICON_MD, ObjectSearchModal, ROW_LIST,
+    ResourceExplorerView, SHELL_INSET, SPACE_2XL, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
+    SchemaCatalog, TAB_STRIP_HEIGHT, ThemeTokens, TypedConfirmationModal, WorkbenchEvent,
+    WorkspaceStatusBarView, db_type_badge, env_badge, kbd_chip, readonly_badge, status_dot,
     shortcuts::{
         ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
         ActivateTab7, ActivateTab8, ActivateTab9, CloseActiveTab, CloseModal, ExecuteScript,
@@ -189,18 +189,27 @@ impl WorkbenchRootView {
             });
         }
 
-        // Instantiate any restored or default session tabs
-        let restored_tabs = app_state.read(cx).tabs.clone();
-        for tab in &restored_tabs {
-            view.ensure_tab_view(tab, window, cx);
-        }
-
         // Apply optional ZQL_OPEN_MGMT=<section> override (for automated visual checks)
         if let Ok(raw) = std::env::var("ZQL_OPEN_MGMT")
             && let Some(section) = parse_management_section(&raw)
         {
             app_state.update(cx, |s, cx| s.open_management(section, cx));
         }
+
+        // Guarantee management-page temporary sidebar collapse is synchronized for any startup path
+        // (including `ZQL_OPEN_MGMT` or pre-populated management tabs) without persisting over user prefs.
+        app_state.update(cx, |s, _| {
+            s.sync_management_sidebar();
+        });
+
+        // Instantiate any restored, default, or startup-opened tabs
+        let startup_tabs = app_state.read(cx).tabs.clone();
+        for tab in &startup_tabs {
+            view.ensure_tab_view(tab, window, cx);
+        }
+        view.prev_explorer_collapsed = app_state.read(cx).explorer_collapsed;
+        view.prev_active_tab_id = app_state.read(cx).active_tab_id.clone();
+
         crate::visual_script::spawn_from_env(app_state.clone(), cx);
 
         // Initial metadata catalog load for active connection
@@ -1026,6 +1035,11 @@ impl WorkbenchRootView {
             }
             WorkbenchEvent::OpenTab(tab) => {
                 self.ensure_tab_view(tab, window, cx);
+                self.app_state.update(cx, |s, cx| {
+                    if s.sync_management_sidebar() {
+                        cx.notify();
+                    }
+                });
                 cx.notify();
             }
             WorkbenchEvent::ActivateTab(id) => {
@@ -1039,6 +1053,11 @@ impl WorkbenchRootView {
                 if let Some(tab) = tab_opt {
                     self.ensure_tab_view(&tab, window, cx);
                 }
+                self.app_state.update(cx, |s, cx| {
+                    if s.sync_management_sidebar() {
+                        cx.notify();
+                    }
+                });
                 cx.notify();
             }
             WorkbenchEvent::RequestCloseTab(id) => {
@@ -1046,11 +1065,14 @@ impl WorkbenchRootView {
             }
             WorkbenchEvent::CloseTab(id) => {
                 self.tab_views.remove(id);
-                if self.app_state.read(cx).active_tab_id.is_none() {
-                    self.app_state.update(cx, |s, _| {
+                self.app_state.update(cx, |s, cx| {
+                    if s.active_tab_id.is_none() {
                         s.header_dock = HeaderDockState::default();
-                    });
-                }
+                    }
+                    if s.sync_management_sidebar() {
+                        cx.notify();
+                    }
+                });
                 cx.notify();
             }
             WorkbenchEvent::LoadMoreExplorerObjects {
@@ -1350,9 +1372,10 @@ impl WorkbenchRootView {
     }
 
     fn render_welcome_empty(&self, tokens: &ThemeTokens, cx: &mut Context<Self>) -> impl IntoElement {
-        let (quick_conns, fav_ids) = {
+        let (has_any_conns, quick_conns, fav_ids) = {
             let s = self.app_state.read(cx);
             (
+                !s.connections.is_empty(),
                 s.sorted_connections()
                     .into_iter()
                     .take(3)
@@ -1369,14 +1392,18 @@ impl WorkbenchRootView {
                        icon: IconName,
                        label: &'static str,
                        keys: Option<&'static str>,
+                       emphasize: bool,
                        on_click: WelcomeAction,
                        cx: &mut Context<Self>| {
             div()
                 .id(id)
                 .w(px(360.0))
-                .h(px(ROW_LIST + 4.0))
+                .h(px(ROW_LIST))
                 .px(px(SPACE_LG))
                 .rounded(ThemeTokens::radius_md())
+                .when(emphasize, |d| {
+                    d.bg(ThemeTokens::color(tokens.surface_subtle))
+                })
                 .flex()
                 .items_center()
                 .justify_between()
@@ -1388,22 +1415,116 @@ impl WorkbenchRootView {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(SPACE_LG))
+                        .gap(px(SPACE_MD))
                         .child(
                             Icon::new(icon)
                                 .size(px(ICON_MD))
                                 .flex_shrink_0()
-                                .text_color(ThemeTokens::color(tokens.text_secondary)),
+                                .text_color(ThemeTokens::color(if emphasize {
+                                    tokens.primary
+                                } else {
+                                    tokens.text_secondary
+                                })),
                         )
                         .child(
                             div()
-                                .text_size(px(FONT_LG))
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .text_size(px(FONT_MD))
+                                .font_weight(if emphasize {
+                                    gpui_kit::FontWeight::MEDIUM
+                                } else {
+                                    gpui_kit::FontWeight::NORMAL
+                                })
+                                .text_color(ThemeTokens::color(if emphasize {
+                                    tokens.text
+                                } else {
+                                    tokens.text_secondary
+                                }))
                                 .child(label),
                         ),
                 )
                 .children(keys.map(|k| kbd_chip(k, tokens)))
         };
+
+        if !has_any_conns {
+            let empty_lead = div()
+                .w(px(360.0))
+                .pb(px(SPACE_LG))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(SPACE_SM))
+                .child(
+                    Icon::new(IconName::Database)
+                        .size(px(ICON_LG))
+                        .text_color(ThemeTokens::color(tokens.text_disabled)),
+                )
+                .child(
+                    div()
+                        .text_size(px(FONT_LG))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text))
+                        .child("尚未配置数据库连接"),
+                )
+                .child(
+                    div()
+                        .text_size(px(FONT_SM))
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .text_center()
+                        .child("新建或导入连接后，自动打开 SQL 工作台"),
+                );
+
+            let first_run_commands = div()
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_XS))
+                .child(cmd_row(
+                    "welcome-open-conn",
+                    IconName::Plus,
+                    "新建数据库连接",
+                    Some("⌘,"),
+                    true,
+                    Box::new(|this, _, cx| {
+                        this.app_state.update(cx, |s, cx| {
+                            s.open_management(ManagementSection::Connections, cx);
+                        });
+                    }),
+                    cx,
+                ))
+                .child(cmd_row(
+                    "welcome-cmd-palette",
+                    IconName::Search,
+                    "命令面板",
+                    Some("⌘K"),
+                    false,
+                    Box::new(|this, _, cx| {
+                        this.app_state
+                            .update(cx, |s, cx| s.open_command_palette(cx));
+                    }),
+                    cx,
+                ))
+                .child(cmd_row(
+                    "welcome-toggle-sidebar",
+                    IconName::PanelLeft,
+                    "显示或隐藏侧栏",
+                    Some("⌘B"),
+                    false,
+                    Box::new(|this, _, cx| {
+                        this.app_state.update(cx, |s, cx| s.toggle_explorer(cx));
+                    }),
+                    cx,
+                ));
+
+            return div()
+                .size_full()
+                .p(px(SPACE_2XL))
+                .bg(ThemeTokens::color(tokens.surface))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .child(empty_lead)
+                .child(first_run_commands);
+        }
 
         let recent_conns_block = (!quick_conns.is_empty()).then(|| {
             let mut block = div()
@@ -1419,13 +1540,15 @@ impl WorkbenchRootView {
                     div()
                         .px(px(SPACE_LG))
                         .pb(px(SPACE_XS))
-                        .text_size(px(FONT_XS))
+                        .text_size(px(FONT_SM))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(tokens.text_muted))
                         .child("最近连接"),
                 );
             for (ix, conn) in quick_conns.into_iter().enumerate() {
                 let cid = conn.id;
                 let is_fav = fav_ids.contains(&cid);
+                let conn_tip = conn.name.clone();
                 let dot_hex = match conn.environment {
                     Environment::Prod => tokens.danger,
                     Environment::Test => tokens.warning,
@@ -1455,6 +1578,7 @@ impl WorkbenchRootView {
                         .justify_between()
                         .gap(px(SPACE_MD))
                         .cursor_pointer()
+                        .tooltip(move |window, cx| Tooltip::new(conn_tip.clone()).build(window, cx))
                         .hover(move |s| s.bg(hover_bg))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.app_state
@@ -1471,7 +1595,7 @@ impl WorkbenchRootView {
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(px(FONT_SM))
+                                        .text_size(px(FONT_MD))
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(ThemeTokens::color(tokens.text))
                                         .child(if is_fav {
@@ -1492,22 +1616,11 @@ impl WorkbenchRootView {
             .flex_col()
             .gap(px(2.0))
             .child(cmd_row(
-                "welcome-open-conn",
-                IconName::FolderOpen,
-                "新建或打开连接",
-                None,
-                Box::new(|this, _, cx| {
-                    this.app_state.update(cx, |s, cx| {
-                        s.open_management(ManagementSection::Connections, cx);
-                    });
-                }),
-                cx,
-            ))
-            .child(cmd_row(
                 "welcome-new-sql",
                 IconName::FilePlus,
                 "新建 SQL 查询",
                 Some("⌥N"),
+                false,
                 Box::new(|this, _, cx| this.open_new_sql_tab_action(cx)),
                 cx,
             ))
@@ -1516,6 +1629,7 @@ impl WorkbenchRootView {
                 IconName::Layers,
                 "跳转到对象",
                 Some("⌘P"),
+                false,
                 Box::new(|this, _, cx| {
                     this.app_state.update(cx, |s, cx| s.open_object_search(cx));
                 }),
@@ -1526,6 +1640,7 @@ impl WorkbenchRootView {
                 IconName::Search,
                 "命令面板",
                 Some("⌘K"),
+                false,
                 Box::new(|this, _, cx| {
                     this.app_state
                         .update(cx, |s, cx| s.open_command_palette(cx));
@@ -1537,6 +1652,7 @@ impl WorkbenchRootView {
                 IconName::PanelLeft,
                 "显示或隐藏侧栏",
                 Some("⌘B"),
+                false,
                 Box::new(|this, _, cx| {
                     this.app_state.update(cx, |s, cx| s.toggle_explorer(cx));
                 }),
@@ -1545,8 +1661,9 @@ impl WorkbenchRootView {
             .child(cmd_row(
                 "welcome-open-settings",
                 IconName::Settings,
-                "设置 / 管理中心",
+                "连接与管理中心",
                 Some("⌘,"),
+                false,
                 Box::new(|this, _, cx| {
                     this.app_state.update(cx, |s, cx| {
                         s.open_management(ManagementSection::Connections, cx);
@@ -1731,7 +1848,7 @@ impl Render for WorkbenchRootView {
             .shadow(tokens.panel_shadow())
             .when(is_prod_active, |d| {
                 d.border_1()
-                    .border_color(ThemeTokens::color_alpha(tokens.danger, 0.40))
+                    .border_color(ThemeTokens::color_alpha(tokens.danger, 0.55))
             })
             .flex()
             .flex_col()

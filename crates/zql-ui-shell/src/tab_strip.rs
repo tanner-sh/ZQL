@@ -1,9 +1,9 @@
 use crate::{
     primitives::{icon_button, status_dot, window_drag_area},
-    state::{AppState, DocumentTabId, WorkbenchEvent},
+    state::{AppState, DocumentTabId, WorkbenchEvent, management_tab_title},
     theme::{
-        CONTROL_SM, FONT_MD, FONT_XS, ICON_SM, SPACE_2XS, SPACE_MD, SPACE_SM, SPACE_XS,
-        TAB_STRIP_HEIGHT, TRAFFIC_LIGHT_SAFE_WIDTH, ThemeTokens,
+        CONTROL_SM, FONT_MD, FONT_SM, ICON_SM, SPACE_2XS, SPACE_MD, SPACE_SM, SPACE_XS,
+        TAB_PILL_HEIGHT, TAB_STRIP_HEIGHT, TRAFFIC_LIGHT_SAFE_WIDTH, ThemeTokens,
     },
 };
 use std::{cell::Cell, rc::Rc};
@@ -96,6 +96,7 @@ impl Render for DocumentTabStripView {
             active_conn_id,
             conn_map,
             explorer_collapsed,
+            mgmt_section,
         ) = {
             let state = self.app_state.read(cx);
             let conn_map = state
@@ -113,6 +114,7 @@ impl Render for DocumentTabStripView {
                 state.active_connection_id,
                 conn_map,
                 state.explorer_collapsed,
+                state.management_section,
             )
         };
 
@@ -161,7 +163,23 @@ impl Render for DocumentTabStripView {
             let tid_middle = tab.id.clone();
             let tid_close = tab.id.clone();
             let tid_ctx = tab.id.clone();
-            let title_ctx = tab.title.clone();
+            let display_title = if matches!(tab.id, DocumentTabId::Management) {
+                management_tab_title(mgmt_section)
+            } else {
+                tab.title.clone()
+            };
+            let title_ctx = display_title.clone();
+            let tip_title = match conn_map.get(&tab.connection_id) {
+                Some((cname, env)) if tab.id.is_connection_scoped() => {
+                    let env_tag = match env {
+                        Environment::Prod => " [PROD]",
+                        Environment::Test => " [TEST]",
+                        Environment::Dev => "",
+                    };
+                    format!("{display_title} — {cname}{env_tag}")
+                }
+                _ => display_title.clone(),
+            };
             let can_close = !is_pinned && !(is_sql && sql_tab_count <= 1);
             let has_others = total_tabs > 1;
             let has_right = ix + 1 < total_tabs;
@@ -192,7 +210,7 @@ impl Render for DocumentTabStripView {
                 .id(("doc-tab", ix))
                 .group(group_name.clone())
                 .relative()
-                .h(px(26.0))
+                .h(px(TAB_PILL_HEIGHT))
                 .min_w(px(if is_pinned { 64.0 } else { 80.0 }))
                 .max_w(px(220.0))
                 .pl(px(SPACE_MD + 2.0))
@@ -204,6 +222,7 @@ impl Render for DocumentTabStripView {
                 .gap(px(SPACE_SM))
                 .flex_shrink_0()
                 .cursor_pointer()
+                .tooltip(move |window, cx| Tooltip::new(tip_title.clone()).build(window, cx))
                 .hover(move |s| s.bg(hover_bg))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -269,7 +288,7 @@ impl Render for DocumentTabStripView {
                         .overflow_hidden()
                         .truncate()
                         .flex_shrink_0()
-                        .text_size(px(FONT_XS))
+                        .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(badge_fg))
                         .child(format!("{cname}:")),
                 );
@@ -288,7 +307,7 @@ impl Render for DocumentTabStripView {
                     } else {
                         gpui_kit::FontWeight::NORMAL
                     })
-                    .child(tab.title.clone()),
+                    .child(display_title),
             );
 
             // Winc/Zed-style single trailing slot: dirty amber dot swaps to `×` on hover;
@@ -514,59 +533,60 @@ impl Render for DocumentTabStripView {
                     }
                 })),
         )
+        .children(has_menu_entries.then(|| {
+            Button::new("tab-list-menu")
+                .ghost()
+                .small()
+                .compact()
+                .h(px(CONTROL_SM))
+                .w(px(CONTROL_SM))
+                .icon(IconName::ChevronDown)
+                .tooltip("全部标签页 / 恢复已关闭标签")
+                .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
+                    menu = menu.min_w(px(240.0)).max_h(px(360.0)).scrollable(true);
+                    if tabs_for_menu.is_empty() {
+                        menu =
+                            menu.item(PopupMenuItem::new("暂无打开的标签页").disabled(true));
+                    } else {
+                        menu = menu.label("已打开标签页");
+                        for t in &tabs_for_menu {
+                            let tid = t.id.clone();
+                            let st = state_for_menu.clone();
+                            let menu_title = if matches!(t.id, DocumentTabId::Management) {
+                                management_tab_title(mgmt_section)
+                            } else {
+                                t.title.clone()
+                            };
+                            menu = menu.item(
+                                PopupMenuItem::new(menu_title)
+                                    .checked(active_id.as_ref() == Some(&t.id))
+                                    .on_click(move |_, _, cx| {
+                                        st.update(cx, |s, cx| s.activate_tab(&tid, cx));
+                                    }),
+                            );
+                        }
+                    }
+                    if !closed_for_menu.is_empty() {
+                        menu = menu.separator().label("最近关闭（点击恢复）");
+                        for (idx, ct) in closed_for_menu.iter().take(10).enumerate() {
+                            let st = state_for_menu.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(ct.title.clone())
+                                    .icon(IconName::Clock)
+                                    .on_click(move |_, _, cx| {
+                                        st.update(cx, |s, cx| s.reopen_closed_tab(idx, cx));
+                                    }),
+                            );
+                        }
+                    }
+                    menu
+                })
+        }))
         .child(
             window_drag_area("tab-strip-drag-filler", self.drag_armed.clone())
                 .flex_1()
                 .min_w(px(SPACE_MD * 3.0))
                 .h_full(),
         )
-        .children(has_menu_entries.then(|| {
-            div()
-                .flex()
-                .items_center()
-                .flex_shrink_0()
-                .pr(px(SPACE_XS))
-                .child(
-                    Button::new("tab-list-menu")
-                        .ghost()
-                        .small()
-                        .icon(IconName::ChevronDown)
-                        .tooltip("全部标签页 / 恢复已关闭标签")
-                        .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
-                            menu = menu.min_w(px(240.0)).max_h(px(360.0)).scrollable(true);
-                            if tabs_for_menu.is_empty() {
-                                menu =
-                                    menu.item(PopupMenuItem::new("暂无打开的标签页").disabled(true));
-                            } else {
-                                menu = menu.label("已打开标签页");
-                                for t in &tabs_for_menu {
-                                    let tid = t.id.clone();
-                                    let st = state_for_menu.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(t.title.clone())
-                                            .checked(active_id.as_ref() == Some(&t.id))
-                                            .on_click(move |_, _, cx| {
-                                                st.update(cx, |s, cx| s.activate_tab(&tid, cx));
-                                            }),
-                                    );
-                                }
-                            }
-                            if !closed_for_menu.is_empty() {
-                                menu = menu.separator().label("最近关闭（点击恢复）");
-                                for (idx, ct) in closed_for_menu.iter().take(10).enumerate() {
-                                    let st = state_for_menu.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(ct.title.clone())
-                                            .icon(IconName::Clock)
-                                            .on_click(move |_, _, cx| {
-                                                st.update(cx, |s, cx| s.reopen_closed_tab(idx, cx));
-                                            }),
-                                    );
-                                }
-                            }
-                            menu
-                        }),
-                )
-        }))
     }
 }

@@ -9,7 +9,7 @@ use crate::{
         TableColumnCacheKey, WorkbenchEvent,
     },
     theme::{
-        CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_SM, ICON_XS, ROW_LIST, ROW_MENU, ROW_TREE,
+        CONTROL_SM, FONT_MD, FONT_SM, ICON_SM, ICON_XS, ROW_LIST, ROW_MENU, ROW_TREE,
         SIDEBAR_CONN_ROW_HEIGHT, SIDEBAR_HEAD_HEIGHT, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
         SPACE_XL, SPACE_XS, TRAFFIC_LIGHT_SAFE_WIDTH, ThemeTokens,
     },
@@ -20,7 +20,7 @@ use gpui_kit::{
     Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        Icon, Sizable as _,
+        Icon, IconName as ComponentIconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
         menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -390,19 +390,7 @@ impl ResourceExplorerView {
             .px(px(SPACE_MD))
             .pt(px(SPACE_2XS))
             .pb(px(SPACE_SM))
-            .child(
-                Input::new(&self.conn_search_input)
-                    .small()
-                    .appearance(false)
-                    .bg(ThemeTokens::color(tokens.surface_inset))
-                    .rounded(ThemeTokens::radius_md())
-                    .prefix(
-                        Icon::new(IconName::Search)
-                            .size(px(ICON_XS))
-                            .text_color(ThemeTokens::color(tokens.text_muted)),
-                    )
-                    .cleanable(true),
-            );
+            .child(sidebar_filter_input(&self.conn_search_input, tokens));
 
         let total = filtered.len();
         let body = if filtered.is_empty() {
@@ -465,7 +453,7 @@ impl ResourceExplorerView {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .text_size(px(FONT_XS))
+                        .text_size(px(FONT_SM))
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(tokens.text_muted))
                         .child(heading)
@@ -487,15 +475,13 @@ impl ResourceExplorerView {
                     } else {
                         ThemeTokens::color(tokens.surface_hover)
                     };
-                    let subtitle = format!(
-                        "{} · {}",
-                        conn.db_type.label(),
-                        conn.jdbc_url
-                            .trim_start_matches("jdbc:")
-                            .chars()
-                            .take(36)
-                            .collect::<String>()
-                    );
+                    let endpoint = concise_connection_endpoint(&conn.jdbc_url);
+                    let subtitle = if endpoint.is_empty() {
+                        conn.db_type.label().to_string()
+                    } else {
+                        format!("{} · {endpoint}", conn.db_type.label())
+                    };
+                    let tip_text = format!("{} — {}", conn.name, subtitle);
                     let mut row = div()
                         .id(("dock-conn-row", ix))
                         .relative()
@@ -510,6 +496,7 @@ impl ResourceExplorerView {
                         })
                         .hover(move |s| s.bg(hover_bg))
                         .cursor_pointer()
+                        .tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -552,7 +539,7 @@ impl ResourceExplorerView {
                                     div()
                                         .pl(px(SPACE_LG + 2.0))
                                         .truncate()
-                                        .text_size(px(FONT_XS))
+                                        .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_muted))
                                         .child(subtitle),
                                 ),
@@ -722,10 +709,11 @@ impl ResourceExplorerView {
         match dock_mode {
             LeftDockMode::Explorer => {
                 let has_conn = active_conn_id.is_some();
-                let sc_new_table = explorer_schema.clone();
                 let sc_refresh = explorer_schema.clone();
                 let state_for_more = self.app_state.clone();
                 let sc_more = explorer_schema.clone();
+                let view_weak = cx.entity().downgrade();
+                let all_collapsed = self.expanded_kinds.is_empty();
                 actions = actions
                     .child(
                         icon_button("sidebar-new-sql", IconName::FilePlus, tokens)
@@ -738,22 +726,6 @@ impl ResourceExplorerView {
                                 } else {
                                     this.app_state.update(cx, |s, cx| {
                                         s.open_management(ManagementSection::Connections, cx);
-                                    });
-                                }
-                            })),
-                    )
-                    .child(
-                        icon_button("sidebar-new-table", IconName::FolderPlus, tokens)
-                            .tooltip(|window, cx| Tooltip::new("新建表").build(window, cx))
-                            .when(!has_conn, |b| b.opacity(0.4))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(cid) = active_conn_id {
-                                    let sc = sc_new_table.clone();
-                                    this.app_state.update(cx, |_, cx| {
-                                        cx.emit(WorkbenchEvent::OpenCreateTable {
-                                            connection_id: cid,
-                                            schema: sc,
-                                        });
                                     });
                                 }
                             })),
@@ -775,48 +747,68 @@ impl ResourceExplorerView {
                             })),
                     )
                     .child(
-                        icon_button(
-                            "sidebar-collapse-all",
-                            if self.expanded_kinds.is_empty() {
-                                IconName::ChevronsUpDown
-                            } else {
-                                IconName::ChevronsDownUp
-                            },
-                            tokens,
-                        )
-                        .tooltip({
-                            let tip = if self.expanded_kinds.is_empty() {
-                                "展开全部分组"
-                            } else {
-                                "折叠全部分组"
-                            };
-                            move |window, cx| Tooltip::new(tip).build(window, cx)
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.expanded_kinds.is_empty() {
-                                this.expand_all_groups(cx);
-                            } else {
-                                this.collapse_all_groups(cx);
-                            }
-                        })),
-                    )
-                    .child(
                         Button::new("sidebar-more-menu")
                             .ghost()
                             .small()
                             .compact()
+                            .h(px(CONTROL_SM))
+                            .w(px(CONTROL_SM))
                             .icon(IconName::Ellipsis)
                             .tooltip("更多资源操作")
                             .dropdown_menu(move |menu: PopupMenu, _, _| {
+                                let st_new_tbl = state_for_more.clone();
                                 let st1 = state_for_more.clone();
                                 let st2 = state_for_more.clone();
                                 let st3 = state_for_more.clone();
+                                let st_mgmt = state_for_more.clone();
+                                let sc_new_tbl = sc_more.clone();
                                 let sc1 = sc_more.clone();
                                 let sc3 = sc_more.clone();
-                                menu.min_w(px(200.0))
+                                let vw = view_weak.clone();
+                                menu.min_w(px(210.0))
                                     .item(
-                                        PopupMenuItem::new("跳转到对象…")
+                                        PopupMenuItem::new("新建表…")
+                                            .icon(IconName::FolderPlus)
+                                            .disabled(!has_conn)
+                                            .on_click(move |_, _, cx| {
+                                                if let Some(cid) = active_conn_id {
+                                                    let sc = sc_new_tbl.clone();
+                                                    st_new_tbl.update(cx, |_, cx| {
+                                                        cx.emit(WorkbenchEvent::OpenCreateTable {
+                                                            connection_id: cid,
+                                                            schema: sc,
+                                                        });
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new(if all_collapsed {
+                                            "展开全部分组"
+                                        } else {
+                                            "折叠全部分组"
+                                        })
+                                        .icon(if all_collapsed {
+                                            IconName::ChevronsUpDown
+                                        } else {
+                                            IconName::ChevronsDownUp
+                                        })
+                                        .disabled(!has_conn)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = vw.update(cx, |this, cx| {
+                                                if this.expanded_kinds.is_empty() {
+                                                    this.expand_all_groups(cx);
+                                                } else {
+                                                    this.collapse_all_groups(cx);
+                                                }
+                                            });
+                                        }),
+                                    )
+                                    .separator()
+                                    .item(
+                                        PopupMenuItem::new("跳转到对象… (⌘P)")
                                             .icon(IconName::Search)
+                                            .disabled(!has_conn)
                                             .on_click(move |_, _, cx| {
                                                 st2.update(cx, |s, cx| s.open_object_search(cx));
                                             }),
@@ -824,7 +816,7 @@ impl ResourceExplorerView {
                                     .item(
                                         PopupMenuItem::new("ER 关系图")
                                             .icon(IconName::Sparkles)
-                                            .disabled(active_conn_id.is_none())
+                                            .disabled(!has_conn)
                                             .on_click(move |_, _, cx| {
                                                 if let Some(cid) = active_conn_id {
                                                     let tab = DocumentTab {
@@ -850,7 +842,7 @@ impl ResourceExplorerView {
                                     .item(
                                         PopupMenuItem::new("全库数据检索")
                                             .icon(IconName::Search)
-                                            .disabled(active_conn_id.is_none())
+                                            .disabled(!has_conn)
                                             .on_click(move |_, _, cx| {
                                                 if let Some(cid) = active_conn_id {
                                                     let sc = sc3.clone();
@@ -862,6 +854,19 @@ impl ResourceExplorerView {
                                                         });
                                                     });
                                                 }
+                                            }),
+                                    )
+                                    .separator()
+                                    .item(
+                                        PopupMenuItem::new("管理数据库连接…")
+                                            .icon(IconName::Settings)
+                                            .on_click(move |_, _, cx| {
+                                                st_mgmt.update(cx, |s, cx| {
+                                                    s.open_management(
+                                                        ManagementSection::Connections,
+                                                        cx,
+                                                    );
+                                                });
                                             }),
                                     )
                             }),
@@ -961,19 +966,28 @@ impl ResourceExplorerView {
         let schema_label = explorer_schema
             .clone()
             .unwrap_or_else(|| "默认".to_string());
+        let schema_tip = format!(
+            "浏览 Schema：{schema_label}（切换侧栏对象树，不影响 SQL 执行 Schema）"
+        );
         let schema_is_system = explorer_schema.as_deref().is_some_and(is_system_schema);
+        let cur_explorer_schema = explorer_schema.clone();
         let state_for_schema = self.app_state.clone();
 
         let schema_chip = Button::new("explorer-schema-select")
             .ghost()
             .small()
+            .h(px(CONTROL_SM))
+            .bg(ThemeTokens::color(tokens.surface_inset))
+            .rounded(ThemeTokens::radius_md())
             .dropdown_caret(true)
-            .tooltip("切换 Schema")
+            .tooltip(schema_tip)
             .child(
                 div()
-                    .max_w(px(96.0))
+                    .max_w(px(76.0))
+                    .min_w_0()
+                    .overflow_hidden()
                     .truncate()
-                    .text_size(px(FONT_SM))
+                    .text_size(px(FONT_MD))
                     .text_color(ThemeTokens::color(if schema_is_system {
                         tokens.text_disabled
                     } else {
@@ -991,22 +1005,32 @@ impl ResourceExplorerView {
                 for sc in user {
                     let sc_val = sc.clone();
                     let st = state_for_schema.clone();
-                    menu = menu.item(PopupMenuItem::new(sc.clone()).on_click(move |_, _, cx| {
-                        st.update(cx, |s, cx| s.set_explorer_schema(Some(sc_val.clone()), cx));
-                    }));
+                    let checked = cur_explorer_schema.as_deref() == Some(sc.as_str());
+                    menu = menu.item(
+                        PopupMenuItem::new(sc.clone())
+                            .checked(checked)
+                            .on_click(move |_, _, cx| {
+                                st.update(cx, |s, cx| {
+                                    s.set_explorer_schema(Some(sc_val.clone()), cx)
+                                });
+                            }),
+                    );
                 }
                 if !system.is_empty() {
                     menu = menu.separator().label("系统 Schema");
                     for sc in system {
                         let sc_val = sc.clone();
                         let st = state_for_schema.clone();
-                        menu = menu.item(PopupMenuItem::new(sc.clone()).on_click(
-                            move |_, _, cx| {
-                                st.update(cx, |s, cx| {
-                                    s.set_explorer_schema(Some(sc_val.clone()), cx)
-                                });
-                            },
-                        ));
+                        let checked = cur_explorer_schema.as_deref() == Some(sc.as_str());
+                        menu = menu.item(
+                            PopupMenuItem::new(sc.clone())
+                                .checked(checked)
+                                .on_click(move |_, _, cx| {
+                                    st.update(cx, |s, cx| {
+                                        s.set_explorer_schema(Some(sc_val.clone()), cx)
+                                    });
+                                }),
+                        );
                     }
                 }
                 menu
@@ -1022,19 +1046,11 @@ impl ResourceExplorerView {
             .items_center()
             .gap(px(SPACE_XS))
             .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&self.search_input)
-                        .small()
-                        .appearance(false)
-                        .bg(ThemeTokens::color(tokens.surface_inset))
-                        .rounded(ThemeTokens::radius_md())
-                        .prefix(
-                            Icon::new(IconName::Search)
-                                .size(px(ICON_XS))
-                                .text_color(ThemeTokens::color(tokens.text_muted)),
-                        )
-                        .cleanable(true),
-                ),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(sidebar_filter_input(&self.search_input, tokens)),
             )
             .child(div().flex_shrink_0().child(schema_chip));
 
@@ -1160,7 +1176,18 @@ impl ResourceExplorerView {
 
         let open = self.structure_open;
         let hover_bg = ThemeTokens::color(tokens.surface_hover);
-        let header = div()
+        let trailing_meta: Option<String> = match (&target_label, &entry) {
+            (Some(_), Some(e)) if !e.loading && e.error.is_none() && !e.columns.is_empty() => {
+                Some(format!("{} 列", e.columns.len()))
+            }
+            (Some(_), _) => None,
+            (None, _) => Some(summary),
+        };
+        let header_tip = target_label
+            .as_ref()
+            .map(|t| format!("结构 · {t}"))
+            .unwrap_or_else(|| "展开或收起当前表结构".to_string());
+        let mut header = div()
             .id("sidebar-structure-toggle")
             .w_full()
             .h(px(ROW_MENU))
@@ -1171,6 +1198,7 @@ impl ResourceExplorerView {
             .justify_between()
             .gap(px(SPACE_SM))
             .cursor_pointer()
+            .tooltip(move |window, cx| Tooltip::new(header_tip.clone()).build(window, cx))
             .hover(move |s| s.bg(hover_bg))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.structure_open = !this.structure_open;
@@ -1182,6 +1210,8 @@ impl ResourceExplorerView {
                     .items_center()
                     .gap(px(SPACE_XS))
                     .min_w_0()
+                    .flex_1()
+                    .overflow_hidden()
                     .child(
                         Icon::new(if open {
                             IconName::ChevronDown
@@ -1189,10 +1219,12 @@ impl ResourceExplorerView {
                             IconName::ChevronRight
                         })
                         .size(px(ICON_XS))
+                        .flex_shrink_0()
                         .text_color(ThemeTokens::color(tokens.text_muted)),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(px(FONT_MD))
                             .text_color(ThemeTokens::color(tokens.text_secondary))
                             .child("结构"),
@@ -1200,19 +1232,23 @@ impl ResourceExplorerView {
                     .children(target_label.clone().map(|t| {
                         div()
                             .min_w_0()
+                            .overflow_hidden()
                             .truncate()
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .text_size(px(FONT_MD))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(ThemeTokens::color(tokens.text))
                             .child(format!("· {t}"))
                     })),
-            )
-            .child(
+            );
+        if let Some(meta) = trailing_meta {
+            header = header.child(
                 div()
                     .flex_shrink_0()
                     .text_size(px(FONT_SM))
                     .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child(summary),
+                    .child(meta),
             );
+        }
 
         let mut section = div()
             .w_full()
@@ -1295,7 +1331,7 @@ impl ResourceExplorerView {
                                 .flex_shrink_0()
                                 .max_w(px(96.0))
                                 .truncate()
-                                .text_size(px(FONT_XS))
+                                .text_size(px(FONT_SM))
                                 .text_color(ThemeTokens::color(tokens.text_muted))
                                 .child(col.type_name.clone()),
                         );
@@ -1393,19 +1429,7 @@ impl ResourceExplorerView {
                         cx,
                     )),
             )
-            .child(
-                Input::new(&self.history_input)
-                    .small()
-                    .appearance(false)
-                    .bg(ThemeTokens::color(tokens.surface_inset))
-                    .rounded(ThemeTokens::radius_md())
-                    .prefix(
-                        Icon::new(IconName::Search)
-                            .size(px(ICON_XS))
-                            .text_color(ThemeTokens::color(tokens.text_muted)),
-                    )
-                    .cleanable(true),
-            );
+            .child(sidebar_filter_input(&self.history_input, tokens));
 
         let to_items = |objs: &[ObjectRef]| -> Vec<CatalogObjectItem> {
             objs.iter()
@@ -1588,7 +1612,7 @@ impl ResourceExplorerView {
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(FONT_XS))
+                            .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.text_muted))
                             .child(meta),
                     ),
@@ -1635,6 +1659,15 @@ impl ResourceExplorerView {
         let mut tree = div().flex().flex_col().pb(px(SPACE_XS));
         let mut any_rendered = false;
         let mut row_seq = 0usize;
+        let load_more_host_kind = if !cat.tables.is_empty() {
+            ExplorerObjectKind::Tables
+        } else {
+            ExplorerObjectKind::ALL
+                .into_iter()
+                .max_by_key(|k| k.items(cat).len())
+                .filter(|k| !k.items(cat).is_empty())
+                .unwrap_or(ExplorerObjectKind::Tables)
+        };
 
         for kind in ExplorerObjectKind::ALL {
             let all_items = kind.items(cat);
@@ -1649,8 +1682,9 @@ impl ResourceExplorerView {
                 })
                 .collect();
 
-            // Always show TABLES group when not searching; hide empty non-table groups to keep tree ultra-clean
-            if matched.is_empty() && (searching || kind != ExplorerObjectKind::Tables) {
+            let hosts_load_more = cat.has_more && kind == load_more_host_kind;
+            // Always show TABLES group when not searching; hide empty non-table groups unless hosting load-more
+            if matched.is_empty() && !hosts_load_more && (searching || kind != ExplorerObjectKind::Tables) {
                 continue;
             }
             any_rendered = true;
@@ -1710,10 +1744,10 @@ impl ResourceExplorerView {
             tree = tree.child(group_header);
 
             if expanded {
-                if matched.is_empty() {
+                if matched.is_empty() && !hosts_load_more {
                     tree = tree.child(
                         div()
-                            .pl(px(SPACE_2XL + SPACE_MD))
+                            .pl(px(SPACE_LG + SPACE_XS + 16.0 + SPACE_SM))
                             .h(px(ROW_TREE))
                             .flex()
                             .items_center()
@@ -1734,79 +1768,114 @@ impl ResourceExplorerView {
                         ));
                         row_seq += 1;
                     }
+                    if hosts_load_more {
+                        let loaded = cat.loaded_count();
+                        let remaining = cat.total_count.saturating_sub(loaded);
+                        let next_page = cat.page + 1;
+                        let loaded_kw = cat.loaded_keyword.clone();
+                        let sc_more = explorer_schema.clone();
+                        let loading_more = cat.loading_more;
+                        let label = if loading_more {
+                            "正在加载更多对象…".to_string()
+                        } else if remaining > 0 {
+                            format!("加载更多（剩余 {remaining} 个）")
+                        } else {
+                            "加载更多".to_string()
+                        };
+                        let more_hover = ThemeTokens::color(tokens.surface_hover);
+                        let mut load_more_row = div()
+                            .id("explorer-load-more")
+                            .h(px(ROW_TREE))
+                            .mx(px(SPACE_SM))
+                            .pl(px(SPACE_LG + SPACE_XS + 16.0 + SPACE_SM))
+                            .pr(px(SPACE_SM))
+                            .rounded(ThemeTokens::radius_md())
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_SM))
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(if loading_more {
+                                tokens.text_muted
+                            } else {
+                                tokens.primary
+                            }))
+                            .child(
+                                (if loading_more {
+                                    Icon::new(ComponentIconName::LoaderCircle)
+                                } else {
+                                    Icon::new(IconName::ChevronDown)
+                                })
+                                .size(px(ICON_XS))
+                                .flex_shrink_0(),
+                            )
+                            .child(div().min_w_0().truncate().child(label));
+                        if !loading_more {
+                            load_more_row = load_more_row
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(more_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.app_state.update(cx, |s, cx| {
+                                            if let Some(c) = s.catalogs.get_mut(&connection_id) {
+                                                c.loading_more = true;
+                                            }
+                                            cx.emit(WorkbenchEvent::LoadMoreExplorerObjects {
+                                                connection_id,
+                                                schema: sc_more.clone(),
+                                                keyword: loaded_kw.clone(),
+                                                page: next_page,
+                                            });
+                                            cx.notify();
+                                        });
+                                    }),
+                                );
+                        }
+                        group_rows = group_rows.child(load_more_row);
+                    }
                     tree = tree.child(group_rows);
                 }
             }
         }
 
         if searching && (cat.has_more || !cat.loaded_keyword.eq_ignore_ascii_case(keyword)) {
-            let sc_search = explorer_schema.clone();
+            let sc_search = explorer_schema;
             let kw_search = keyword.to_string();
+            let search_hover = ThemeTokens::color(tokens.surface_hover);
             tree = tree.child(
                 div()
-                    .px(px(SPACE_MD))
-                    .py(px(SPACE_SM))
-                    .child(
-                        Button::new("explorer-server-search")
-                            .ghost()
-                            .small()
-                            .w_full()
-                            .icon(IconName::Search)
-                            .label(format!("在服务端检索「{keyword}」"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.app_state.update(cx, |_, cx| {
-                                    cx.emit(WorkbenchEvent::LoadMoreExplorerObjects {
-                                        connection_id,
-                                        schema: sc_search.clone(),
-                                        keyword: kw_search.clone(),
-                                        page: 0,
-                                    });
+                    .id("explorer-server-search")
+                    .h(px(ROW_TREE))
+                    .mx(px(SPACE_SM))
+                    .pl(px(SPACE_LG + SPACE_XS + 16.0 + SPACE_SM))
+                    .pr(px(SPACE_SM))
+                    .rounded(ThemeTokens::radius_md())
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_SM))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(search_hover))
+                    .text_size(px(FONT_SM))
+                    .text_color(ThemeTokens::color(tokens.primary))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.app_state.update(cx, |_, cx| {
+                                cx.emit(WorkbenchEvent::LoadMoreExplorerObjects {
+                                    connection_id,
+                                    schema: sc_search.clone(),
+                                    keyword: kw_search.clone(),
+                                    page: 0,
                                 });
-                            })),
-                    ),
-            );
-        }
-
-        if cat.has_more {
-            let loaded = cat.loaded_count();
-            let remaining = cat.total_count.saturating_sub(loaded);
-            let next_page = cat.page + 1;
-            let loaded_kw = cat.loaded_keyword.clone();
-            let sc_more = explorer_schema.clone();
-            let label = if cat.loading_more {
-                "正在加载更多对象...".to_string()
-            } else if remaining > 0 {
-                format!("加载更多（剩余 {remaining} 个）")
-            } else {
-                "加载更多".to_string()
-            };
-            tree = tree.child(
-                div()
-                    .px(px(SPACE_MD))
-                    .py(px(SPACE_SM))
+                            });
+                        }),
+                    )
                     .child(
-                        Button::new("explorer-load-more")
-                            .ghost()
-                            .small()
-                            .w_full()
-                            .icon(IconName::ChevronDown)
-                            .label(label)
-                            .loading(cat.loading_more)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.app_state.update(cx, |s, cx| {
-                                    if let Some(c) = s.catalogs.get_mut(&connection_id) {
-                                        c.loading_more = true;
-                                    }
-                                    cx.emit(WorkbenchEvent::LoadMoreExplorerObjects {
-                                        connection_id,
-                                        schema: sc_more.clone(),
-                                        keyword: loaded_kw.clone(),
-                                        page: next_page,
-                                    });
-                                    cx.notify();
-                                });
-                            })),
-                    ),
+                        Icon::new(IconName::Search)
+                            .size(px(ICON_XS))
+                            .flex_shrink_0(),
+                    )
+                    .child(div().min_w_0().truncate().child(format!("在服务端检索「{keyword}」"))),
             );
         }
 
@@ -1969,7 +2038,7 @@ impl ResourceExplorerView {
             ))
             .children(item.comment.as_ref().filter(|c| !c.is_empty()).map(|c| {
                 div()
-                    .text_size(px(FONT_XS))
+                    .text_size(px(FONT_SM))
                     .text_color(ThemeTokens::color(tokens.text_muted))
                     .truncate()
                     .child(c.clone())
@@ -2384,7 +2453,7 @@ impl ResourceExplorerView {
                         .max_w(px(88.0))
                         .truncate()
                         .flex_shrink_0()
-                        .text_size(px(FONT_XS))
+                        .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_muted))
                         .child(col.type_name),
                 );
@@ -2510,4 +2579,52 @@ fn kind_icon_color(kind: ExplorerObjectKind, tokens: &ThemeTokens) -> u32 {
         ExplorerObjectKind::Triggers => tokens.object_trigger,
         ExplorerObjectKind::Procedures | ExplorerObjectKind::Functions => tokens.object_routine,
     }
+}
+
+/// Compact `CONTROL_SM` (24px) recessed sidebar filter input matching adjacent `CONTROL_SM` chips.
+/// (`Input::h` in gpui-kit is multi-line only, so the 24px well is enforced on the outer wrapper.)
+fn sidebar_filter_input(input: &Entity<InputState>, tokens: &ThemeTokens) -> gpui_kit::Div {
+    div()
+        .w_full()
+        .h(px(CONTROL_SM))
+        .rounded(ThemeTokens::radius_md())
+        .bg(ThemeTokens::color(tokens.surface_inset))
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .child(
+            gpui_kit::Styled::h(Input::new(input).small(), px(CONTROL_SM))
+                .py_0()
+                .appearance(false)
+                .prefix(
+                    Icon::new(IconName::Search)
+                        .size(px(ICON_SM))
+                        .text_color(ThemeTokens::color(tokens.text_muted)),
+                )
+                .cleanable(true),
+        )
+}
+
+/// Extract a concise `host:port/db` or file basename from a JDBC URI for compact sidebar rows.
+fn concise_connection_endpoint(jdbc_url: &str) -> String {
+    let raw = jdbc_url.trim().trim_start_matches("jdbc:");
+    let without_query = raw.split('?').next().unwrap_or(raw);
+    if let Some(rest) = without_query.strip_prefix("sqlite:") {
+        let path = rest.trim_start_matches('/');
+        if path.is_empty() || path.starts_with(":memory:") {
+            return "memory".to_string();
+        }
+        return std::path::Path::new(rest)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| rest.to_string());
+    }
+    if let Some((_, after_scheme)) = without_query.split_once("://") {
+        let clean = after_scheme
+            .rsplit_once('@')
+            .map(|(_, host_part)| host_part)
+            .unwrap_or(after_scheme);
+        return clean.trim_end_matches('/').to_string();
+    }
+    without_query.chars().take(36).collect()
 }

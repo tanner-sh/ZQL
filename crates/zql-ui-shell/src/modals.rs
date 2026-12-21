@@ -3,8 +3,8 @@ use crate::{
     shortcuts::CloseModal,
     state::{AppState, ConfirmationPrompt, ConfirmationResult, PendingConfirmation, WorkbenchEvent},
     theme::{
-        FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_MD, ICON_SM, MODAL_FORM_WIDTH, SPACE_2XS,
-        SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
+        BADGE_HEIGHT, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_MD, ICON_SM, MODAL_FORM_WIDTH,
+        SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
     },
 };
 use gpui_kit::{
@@ -249,10 +249,11 @@ impl Render for TypedConfirmationModal {
                                             .gap(px(SPACE_MD))
                                             .child(
                                                 div()
-                                                    .w(px(20.0))
+                                                    .w(px(24.0))
                                                     .flex_shrink_0()
                                                     .text_right()
-                                                    .text_size(px(FONT_XS))
+                                                    .font_family("monospace")
+                                                    .text_size(px(FONT_SM))
                                                     .text_color(ThemeTokens::color(
                                                         tokens.text_disabled,
                                                     ))
@@ -262,6 +263,7 @@ impl Render for TypedConfirmationModal {
                                                 div()
                                                     .flex_1()
                                                     .min_w_0()
+                                                    .font_family("monospace")
                                                     .text_size(px(FONT_SM))
                                                     .text_color(ThemeTokens::color(tokens.danger))
                                                     .child(s),
@@ -320,15 +322,17 @@ impl Render for TypedConfirmationModal {
                             )
                             .child(
                                 div()
+                                    .h(px(BADGE_HEIGHT))
                                     .flex_shrink_0()
                                     .px(px(SPACE_SM))
-                                    .py(px(1.0))
                                     .rounded(ThemeTokens::radius_xs())
                                     .bg(if can_submit {
                                         ThemeTokens::color_alpha(tokens.success, 0.14)
                                     } else {
                                         ThemeTokens::color(tokens.surface_inset)
                                     })
+                                    .flex()
+                                    .items_center()
                                     .text_size(px(FONT_XS))
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .text_color(ThemeTokens::color(if can_submit {
@@ -590,14 +594,16 @@ impl Render for ErrorCenterModal {
                                                 )
                                                 .children(entry.code.map(|code| {
                                                     div()
+                                                        .h(px(BADGE_HEIGHT))
                                                         .flex_shrink_0()
-                                                        .px(px(SPACE_XS))
-                                                        .py(px(1.0))
+                                                        .px(px(SPACE_SM))
                                                         .rounded(ThemeTokens::radius_xs())
                                                         .bg(ThemeTokens::color_alpha(
                                                             tokens.danger,
                                                             0.10,
                                                         ))
+                                                        .flex()
+                                                        .items_center()
                                                         .text_size(px(FONT_XS))
                                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                         .text_color(ThemeTokens::color(
@@ -608,7 +614,7 @@ impl Render for ErrorCenterModal {
                                                 .child(
                                                     div()
                                                         .flex_shrink_0()
-                                                        .text_size(px(FONT_XS))
+                                                        .text_size(px(FONT_SM))
                                                         .text_color(ThemeTokens::color(
                                                             tokens.text_muted,
                                                         ))
@@ -710,10 +716,12 @@ impl Render for ErrorCenterModal {
                                     .when(total_logs > 0, |d| {
                                         d.child(
                                             div()
+                                                .h(px(BADGE_HEIGHT))
                                                 .px(px(SPACE_SM))
-                                                .py(px(1.0))
                                                 .rounded(ThemeTokens::radius_xs())
                                                 .bg(ThemeTokens::color(tokens.surface_inset))
+                                                .flex()
+                                                .items_center()
                                                 .text_size(px(FONT_XS))
                                                 .text_color(ThemeTokens::color(tokens.text_muted))
                                                 .child(format!("{total_logs} 条")),
@@ -731,6 +739,7 @@ impl Render for ErrorCenterModal {
                                             .small()
                                             .icon(IconName::Copy)
                                             .label("复制全部")
+                                            .disabled(total_logs == 0)
                                             .on_click(move |_, _, cx| {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     copy_text.clone(),
@@ -743,6 +752,7 @@ impl Render for ErrorCenterModal {
                                             .small()
                                             .icon(IconName::Trash)
                                             .label("清空")
+                                            .disabled(total_logs == 0)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.app_state
                                                     .update(cx, |s, cx| s.clear_errors(cx));

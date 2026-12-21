@@ -4,8 +4,8 @@ use crate::{
     shortcuts::CloseModal,
     state::{AppState, DocumentTabId, LeftDockMode, WorkbenchEvent},
     theme::{
-        CONTROL_SM, FONT_SM, FONT_XS, ICON_MD, ICON_SM, ICON_XS, SHELL_INSET, SPACE_2XS, SPACE_LG,
-        SPACE_MD, SPACE_SM, SPACE_XS, STATUS_BAR_HEIGHT, ThemeTokens,
+        BADGE_HEIGHT, CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_MD, ICON_SM, SHELL_INSET,
+        SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, STATUS_BAR_HEIGHT, ThemeTokens,
     },
 };
 use gpui_kit::{
@@ -26,7 +26,7 @@ use zql_core::{Environment, ManagementSection, StatusKind};
 
 /// Winc transparent bottom status bar (`STATUS_BAR_HEIGHT`, sits directly on `app_bg`, no top border):
 /// - Left: high-contrast `PROD`/`TEST` + `RO` anchor pills, cursor position, dialect, active tx pill, concise status
-/// - Right: `Schema ▾`, Notifications (tasks/errors/MCP), Object Search (`⌘P`), History, Command Window, Settings & Theme
+/// - Right: read-only `Schema` indicator, Notifications (tasks/errors/MCP), Object Search (`⌘P`), History, Command Window, Settings & Theme
 pub struct WorkspaceStatusBarView {
     app_state: Entity<AppState>,
     _subscriptions: Vec<Subscription>,
@@ -48,9 +48,8 @@ impl Render for WorkspaceStatusBarView {
             tokens,
             active_conn,
             status,
-            active_tab_id,
+            is_sql_tab,
             active_schema,
-            schemas,
             active_ops,
             error_count,
             bg_open,
@@ -63,17 +62,13 @@ impl Render for WorkspaceStatusBarView {
                 .active_tab()
                 .and_then(|t| t.execution_schema.clone())
                 .or_else(|| state.explorer_schema.clone());
-            let schemas = state
-                .active_catalog()
-                .map(|c| c.schemas.clone())
-                .unwrap_or_default();
+            let is_sql_tab = matches!(state.active_tab_id, Some(DocumentTabId::Sql(_)));
             (
                 state.tokens(),
                 state.active_connection().cloned(),
                 state.status.clone(),
-                state.active_tab_id.clone(),
+                is_sql_tab,
                 active_schema,
-                schemas,
                 state.active_operations.clone(),
                 state.error_logs.len(),
                 state.bg_tasks_open,
@@ -100,7 +95,7 @@ impl Render for WorkspaceStatusBarView {
                     left = left.child(
                         div()
                             .id("status-env-prod")
-                            .h(px(18.0))
+                            .h(px(BADGE_HEIGHT))
                             .px(px(SPACE_SM))
                             .rounded(ThemeTokens::radius_sm())
                             .bg(ThemeTokens::color(tokens.danger_button_bg()))
@@ -127,7 +122,7 @@ impl Render for WorkspaceStatusBarView {
                     left = left.child(
                         div()
                             .id("status-env-test")
-                            .h(px(18.0))
+                            .h(px(BADGE_HEIGHT))
                             .px(px(SPACE_SM))
                             .rounded(ThemeTokens::radius_sm())
                             .bg(ThemeTokens::color_alpha(tokens.warning, 0.16))
@@ -152,7 +147,7 @@ impl Render for WorkspaceStatusBarView {
             if conn.readonly {
                 left = left.child(
                     div()
-                        .h(px(18.0))
+                        .h(px(BADGE_HEIGHT))
                         .px(px(SPACE_SM))
                         .rounded(ThemeTokens::radius_sm())
                         .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
@@ -211,7 +206,7 @@ impl Render for WorkspaceStatusBarView {
                         Button::new("status-active-tx-menu")
                             .ghost()
                             .small()
-                            .h(px(18.0))
+                            .h(px(CONTROL_SM - 2.0))
                             .icon(IconName::Lock)
                             .label(tx_label)
                             .text_color(ThemeTokens::color(tokens.warning))
@@ -278,14 +273,14 @@ impl Render for WorkspaceStatusBarView {
                     }))
                     .child(
                         Icon::new(IconName::CircleAlert)
-                            .size(px(ICON_XS))
+                            .size(px(ICON_MD))
                             .flex_shrink_0()
                             .text_color(ThemeTokens::color(tokens.danger)),
                     );
             } else if status.kind == StatusKind::Loading {
                 msg_row = msg_row.child(
                     Icon::new(ComponentIconName::LoaderCircle)
-                        .size(px(ICON_XS))
+                        .size(px(ICON_MD))
                         .flex_shrink_0()
                         .text_color(ThemeTokens::color(tokens.primary)),
                 );
@@ -301,7 +296,7 @@ impl Render for WorkspaceStatusBarView {
                 msg_row = msg_row.child(
                     div()
                         .truncate()
-                        .text_size(px(FONT_XS))
+                        .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_muted))
                         .child(detail),
                 );
@@ -346,20 +341,20 @@ impl Render for WorkspaceStatusBarView {
                     }))
                     .child(
                         Icon::new(ComponentIconName::LoaderCircle)
-                            .size(px(ICON_XS))
+                            .size(px(ICON_SM))
                             .text_color(ThemeTokens::color(tokens.primary)),
                     )
                     .child(
                         div()
-                            .max_w(px(120.0))
+                            .max_w(px(140.0))
                             .truncate()
-                            .text_size(px(FONT_XS))
+                            .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.text))
                             .child(first_task.title.clone()),
                     )
                     .child(
                         div()
-                            .text_size(px(FONT_XS))
+                            .text_size(px(FONT_SM))
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                             .text_color(ThemeTokens::color(tokens.primary))
                             .child(pct_label),
@@ -368,82 +363,30 @@ impl Render for WorkspaceStatusBarView {
         }
 
         if let Some(schema) = active_schema {
-            if !schemas.is_empty() {
-                let st_sc = self.app_state.clone();
-                let tid_opt = active_tab_id.clone();
-                let schemas_list = schemas.clone();
-                let cur_sc = schema.clone();
-                right = right.child(
-                    Button::new("status-schema-switcher")
-                        .ghost()
-                        .small()
-                        .h(px(CONTROL_SM))
-                        .dropdown_caret(true)
-                        .tooltip("切换当前 Schema")
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(SPACE_XS))
-                                .child(
-                                    Icon::new(IconName::GitBranch)
-                                        .size(px(ICON_SM))
-                                        .text_color(ThemeTokens::color(tokens.text_secondary)),
-                                )
-                                .child(
-                                    div()
-                                        .max_w(px(120.0))
-                                        .truncate()
-                                        .text_size(px(FONT_SM))
-                                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child(schema),
-                                ),
-                        )
-                        .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                            menu = menu.min_w(px(190.0)).max_h(px(280.0)).scrollable(true);
-                            for sc in &schemas_list {
-                                let sc_val = sc.clone();
-                                let st = st_sc.clone();
-                                let tid = tid_opt.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(sc.clone())
-                                        .checked(sc == &cur_sc)
-                                        .on_click(move |_, _, cx| {
-                                            st.update(cx, |s, cx| {
-                                                if let Some(ref id) = tid
-                                                    && matches!(id, DocumentTabId::Sql(_))
-                                                {
-                                                    s.set_tab_execution_schema(
-                                                        id,
-                                                        Some(sc_val.clone()),
-                                                        cx,
-                                                    );
-                                                } else {
-                                                    s.set_explorer_schema(
-                                                        Some(sc_val.clone()),
-                                                        cx,
-                                                    );
-                                                }
-                                            });
-                                        }),
-                                );
-                            }
-                            menu
-                        }),
-                );
+            let schema_tip = if is_sql_tab {
+                format!("当前执行 Schema：{schema}（可在 SQL 编辑器顶部面包屑中切换）")
             } else {
-                right = right.child(
-                    div()
-                        .px(px(SPACE_XS))
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_XS))
-                        .text_size(px(FONT_SM))
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(Icon::new(IconName::GitBranch).size(px(ICON_SM)))
-                        .child(div().max_w(px(120.0)).truncate().child(schema)),
-                );
-            }
+                format!("当前 Schema：{schema}")
+            };
+            right = right.child(
+                div()
+                    .id("status-schema-indicator")
+                    .h(px(CONTROL_SM))
+                    .px(px(SPACE_SM))
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
+                    .text_size(px(FONT_SM))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .tooltip(move |window, cx| Tooltip::new(schema_tip.clone()).build(window, cx))
+                    .child(
+                        Icon::new(IconName::GitBranch)
+                            .size(px(ICON_MD))
+                            .flex_shrink_0()
+                            .text_color(ThemeTokens::color(tokens.text_secondary)),
+                    )
+                    .child(div().max_w(px(140.0)).truncate().child(schema)),
+            );
         }
 
         let has_notifications = error_count > 0 || !active_ops.is_empty();
@@ -707,10 +650,12 @@ impl Render for BackgroundTasksPopoverView {
                                                 )
                                                 .children(t.connection_name.map(|cn| {
                                                     div()
-                                                        .px(px(SPACE_XS))
-                                                        .py(px(1.0))
+                                                        .h(px(BADGE_HEIGHT))
+                                                        .px(px(SPACE_SM))
                                                         .rounded(ThemeTokens::radius_xs())
                                                         .bg(ThemeTokens::color(tokens.surface_inset))
+                                                        .flex()
+                                                        .items_center()
                                                         .text_size(px(FONT_XS))
                                                         .text_color(ThemeTokens::color(
                                                             tokens.text_secondary,
@@ -720,7 +665,7 @@ impl Render for BackgroundTasksPopoverView {
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(FONT_XS))
+                                                .text_size(px(FONT_SM))
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .text_color(ThemeTokens::color(tokens.primary))
                                                 .child(pct_str),
@@ -751,7 +696,7 @@ impl Render for BackgroundTasksPopoverView {
                                         .min_w_0()
                                         .flex_1()
                                         .truncate()
-                                        .text_size(px(FONT_XS))
+                                        .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
                                         .child(t.status_text),
                                 );
@@ -820,7 +765,7 @@ impl Render for BackgroundTasksPopoverView {
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(FONT_XS))
+                                .text_size(px(FONT_SM))
                                 .text_color(ThemeTokens::color(tokens.text_secondary))
                                 .child(format!("MCP/CLI · {url}")),
                         ),
@@ -915,7 +860,7 @@ impl Render for BackgroundTasksPopoverView {
                     .absolute()
                     .right(px(SPACE_LG))
                     .bottom(px(STATUS_BAR_HEIGHT + SPACE_MD))
-                    .w(px(380.0))
+                    .w(px(400.0))
                     .max_h(px(380.0))
                     .rounded(ThemeTokens::radius_lg())
                     .bg(ThemeTokens::color(tokens.surface_raised))
@@ -946,7 +891,7 @@ impl Render for BackgroundTasksPopoverView {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(FONT_SM))
+                                            .text_size(px(FONT_MD))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(ThemeTokens::color(tokens.text))
                                             .child("通知与后台任务"),

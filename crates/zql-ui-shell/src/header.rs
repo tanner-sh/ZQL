@@ -1,8 +1,9 @@
 use crate::{
-    primitives::{connection_avatar, hairline_v},
-    state::{AppState, WorkbenchEvent},
+    primitives::connection_avatar,
+    state::{AppState, HeaderDockAction, WorkbenchEvent},
     theme::{
-        FONT_MD, FONT_SM, FONT_XS, ICON_XS, SPACE_SM, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT,
+        BADGE_HEIGHT, CONTROL_SM, FONT_MD, FONT_XS, ICON_XS, SPACE_2XS, SPACE_MD, SPACE_SM,
+        SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT,
     },
 };
 use gpui_kit::{
@@ -89,6 +90,75 @@ fn icon_for_dock_action(id: &str) -> Option<IconName> {
     }
 }
 
+/// Logical grouping for `HeaderDockView` actions ("secondary tools -> mode/state -> destructive -> primary"):
+/// - Within the same group: tight `SPACE_2XS` rhythm, no vertical hairlines.
+/// - Across adjacent groups: clean `SPACE_MD` group gap.
+pub(crate) fn dock_action_group(action: &HeaderDockAction) -> u8 {
+    let id = action.id.as_str();
+    // SQL workspace: secondary tools -> transaction state -> run / cancel
+    if matches!(
+        id,
+        "sql.format" | "sql.history" | "sql.more" | "sql.snippets" | "sql.files" | "sql.explain"
+    ) {
+        return 1;
+    }
+    if id.starts_with("sql.tx.") {
+        return 2;
+    }
+    if matches!(id, "sql.cancel" | "sql.run") {
+        return 3;
+    }
+
+    // Table data workspace: query/browse -> edit/structure -> undo/redo -> rollback/commit
+    if matches!(id, "table.filter" | "table.export" | "table.refresh") {
+        return 1;
+    }
+    if matches!(id, "table.insert" | "table.import" | "table.structure") {
+        return 2;
+    }
+    if matches!(id, "table.undo" | "table.redo") {
+        return 3;
+    }
+    if matches!(id, "table.rollback" | "table.commit") {
+        return 4;
+    }
+
+    // Command console: secondary clear -> error mode -> stop/run
+    if id == "cmd.clear" {
+        return 1;
+    }
+    if id == "cmd.on_error" {
+        return 2;
+    }
+    if matches!(id, "cmd.cancel" | "cmd.run") {
+        return 3;
+    }
+
+    // ER diagram: navigation -> canvas tools
+    if id == "er.back_sql" {
+        return 1;
+    }
+    if id.starts_with("er.") {
+        return 2;
+    }
+
+    // Object detail, programmable objects & generic workspaces:
+    // secondary (1) -> state/mode (2) -> destructive danger (3) -> primary / cancel (4)
+    if action.primary || id.ends_with(".cancel") || id.ends_with(".stop") {
+        4
+    } else if action.danger {
+        3
+    } else if matches!(id, "so.enable" | "so.disable")
+        || id.ends_with(".on_error")
+        || id.ends_with(".undo")
+        || id.ends_with(".redo")
+    {
+        2
+    } else {
+        1
+    }
+}
+
 impl Render for HeaderDockView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport_w: f32 = window.viewport_size().width.into();
@@ -104,45 +174,56 @@ impl Render for HeaderDockView {
             .h_full()
             .flex()
             .items_center()
-            .gap(px(SPACE_XS))
+            .gap(px(SPACE_MD))
             .flex_shrink_0();
 
         if is_wide && (!header_dock.actions.is_empty() || header_dock.badge_text.is_some()) {
-            dock = dock.pr(px(SPACE_SM + 2.0)).child(hairline_v(14.0, &tokens));
+            dock = dock.pl(px(SPACE_SM)).pr(px(SPACE_MD));
             if let Some(badge) = header_dock.badge_text {
                 dock = dock.child(
                     div()
+                        .h(px(BADGE_HEIGHT))
                         .px(px(SPACE_SM))
-                        .py(px(2.0))
                         .rounded(ThemeTokens::radius_xs())
                         .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
+                        .flex()
+                        .items_center()
                         .text_size(px(FONT_XS))
+                        .line_height(px(BADGE_HEIGHT))
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(tokens.warning))
+                        .whitespace_nowrap()
                         .flex_shrink_0()
                         .child(badge),
                 );
             }
 
-            let mut prev_group: Option<u8> = None;
+            let mut current_group_id: Option<u8> = None;
+            let mut current_group_els: Vec<gpui_kit::AnyElement> = Vec::new();
+            let flush_group = |els: &mut Vec<gpui_kit::AnyElement>, dock: gpui_kit::Div| -> gpui_kit::Div {
+                if els.is_empty() {
+                    return dock;
+                }
+                let drained = std::mem::take(els);
+                dock.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_2XS))
+                        .flex_shrink_0()
+                        .children(drained),
+                )
+            };
+
             for action in header_dock.actions {
-                let action_id = action.id.clone();
-                let group_id: u8 = if action_id.starts_with("sql.tx") {
-                    1
-                } else if matches!(
-                    action_id.as_str(),
-                    "sql.history" | "sql.more" | "sql.snippets" | "sql.files"
-                ) {
-                    2
-                } else {
-                    0
-                };
-                if let Some(pg) = prev_group
+                let group_id = dock_action_group(&action);
+                if let Some(pg) = current_group_id
                     && pg != group_id
                 {
-                    dock = dock.child(hairline_v(14.0, &tokens));
+                    dock = flush_group(&mut current_group_els, dock);
                 }
-                prev_group = Some(group_id);
+                current_group_id = Some(group_id);
+                let action_id = action.id.clone();
 
                 if action_id == "sql.more" {
                     let st_more = self.app_state.clone();
@@ -154,6 +235,8 @@ impl Render for HeaderDockView {
                         .disabled(action.disabled);
                     if show_secondary_labels {
                         more_btn = more_btn.label(action.label);
+                    } else {
+                        more_btn = more_btn.tooltip(action.label);
                     }
                     let more_el = more_btn.dropdown_menu(move |menu: PopupMenu, _, _| {
                         let s1 = st_more.clone();
@@ -207,7 +290,7 @@ impl Render for HeaderDockView {
                                     }),
                             )
                     });
-                    dock = dock.child(more_el);
+                    current_group_els.push(more_el.into_any_element());
                     continue;
                 }
 
@@ -273,7 +356,7 @@ impl Render for HeaderDockView {
                             .gap(px(SPACE_SM))
                             .child(
                                 div()
-                                    .text_size(px(FONT_SM))
+                                    .text_size(px(FONT_MD))
                                     .text_color(label_fg)
                                     .child(action.label.clone()),
                             )
@@ -290,6 +373,9 @@ impl Render for HeaderDockView {
                     );
                 } else if show_label {
                     btn = btn.label(action.label.clone());
+                    if let Some(sc) = &action.shortcut {
+                        btn = btn.tooltip(format!("{} ({sc})", action.label));
+                    }
                 } else {
                     let tip = match &action.shortcut {
                         Some(sc) => format!("{} ({sc})", action.label),
@@ -381,8 +467,9 @@ impl Render for HeaderDockView {
                                     });
                                 }))
                         });
-                    dock = dock.child(
+                    current_group_els.push(
                         div()
+                            .h(px(CONTROL_SM))
                             .flex()
                             .items_center()
                             .rounded(ThemeTokens::radius_md())
@@ -397,12 +484,14 @@ impl Render for HeaderDockView {
                                     .bg(ThemeTokens::color_alpha(tokens.primary_foreground(), 0.25))
                                     .flex_shrink_0(),
                             )
-                            .child(split_menu),
+                            .child(split_menu)
+                            .into_any_element(),
                     );
                 } else {
-                    dock = dock.child(btn);
+                    current_group_els.push(btn.into_any_element());
                 }
             }
+            dock = flush_group(&mut current_group_els, dock);
         }
 
         dock
@@ -435,12 +524,32 @@ pub fn connection_switcher(
         .as_ref()
         .map(|c| c.name.clone())
         .unwrap_or_else(|| "选择连接".to_string());
+    let conn_tooltip = match active_conn.as_ref() {
+        Some(c) => {
+            let env_tag = match c.environment {
+                Environment::Prod => " · PROD",
+                Environment::Test => " · TEST",
+                Environment::Dev => "",
+            };
+            let ro_tag = if c.readonly { " · 只读" } else { "" };
+            format!(
+                "{}（{}{}{}）— 点击切换连接",
+                c.name,
+                c.db_type.label(),
+                env_tag,
+                ro_tag
+            )
+        }
+        None => "选择或管理数据库连接".to_string(),
+    };
 
     let mut trigger = div()
         .flex()
         .items_center()
         .gap(px(SPACE_SM))
         .min_w_0()
+        .max_w_full()
+        .overflow_hidden()
         .child(connection_avatar(
             active_conn.as_ref().map(|c| c.db_type),
             active_conn.as_ref().map(|c| c.environment),
@@ -450,6 +559,7 @@ pub fn connection_switcher(
         .child(
             div()
                 .min_w_0()
+                .overflow_hidden()
                 .truncate()
                 .text_size(px(FONT_MD))
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
@@ -473,7 +583,9 @@ pub fn connection_switcher(
         .ghost()
         .small()
         .compact()
+        .max_w_full()
         .dropdown_caret(true)
+        .tooltip(conn_tooltip)
         .child(trigger)
             .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
                 menu = menu.min_w(px(290.0)).max_h(px(380.0)).scrollable(true);

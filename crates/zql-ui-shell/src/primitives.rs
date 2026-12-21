@@ -1,6 +1,7 @@
 use crate::theme::{
-    CONTROL_MD, CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, FOOTER_BAR_HEIGHT, ICON_LG, ICON_MD, ICON_SM, SPACE_2XL,
-    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens,
+    BADGE_HEIGHT, CONTROL_MD, CONTROL_SM, FONT_LG, FONT_MD, FONT_SM, FONT_XS, FOOTER_BAR_HEIGHT, ICON_LG,
+    ICON_MD, ICON_SM, KBD_HEIGHT, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
+    ThemeTokens,
 };
 use std::{cell::Cell, rc::Rc};
 use gpui_kit::{
@@ -17,102 +18,95 @@ use gpui_kit::{
 };
 use zql_core::{DbType, Environment};
 
-/// Compact precision tag with crisp 2px corner radius.
-pub fn pill_badge(label: impl Into<SharedString>, fg: u32, bg: u32) -> Div {
+/// Shared badge frame: `BADGE_HEIGHT` tall, `FONT_XS` text vertically centred, 3px corners.
+fn badge_frame() -> Div {
     div()
+        .h(px(BADGE_HEIGHT))
         .px(px(SPACE_SM))
-        .py(px(1.0))
         .rounded(ThemeTokens::radius_xs())
+        .flex()
+        .items_center()
+        .text_size(px(FONT_XS))
+        .line_height(px(BADGE_HEIGHT))
+        .whitespace_nowrap()
+        .flex_shrink_0()
+}
+
+/// Compact inline mark frame (`PK`/`FK`/type/`NULL`) for dense tree and grid rows.
+fn mark_frame() -> Div {
+    div()
+        .h(px(BADGE_HEIGHT - SPACE_2XS))
+        .px(px(SPACE_XS))
+        .rounded(ThemeTokens::radius_xs())
+        .flex()
+        .items_center()
+        .text_size(px(FONT_XS))
+        .line_height(px(BADGE_HEIGHT - SPACE_2XS))
+        .whitespace_nowrap()
+        .flex_shrink_0()
+}
+
+/// Compact precision tag with crisp 3px corner radius.
+pub fn pill_badge(label: impl Into<SharedString>, fg: u32, bg: u32) -> Div {
+    badge_frame()
         .bg(ThemeTokens::color(bg))
         .text_color(ThemeTokens::color(fg))
-        .text_size(px(FONT_XS))
         .font_weight(gpui_kit::FontWeight::MEDIUM)
-        .line_height(px(14.0))
-        .flex_shrink_0()
         .child(label.into())
 }
 
 /// Environment tag (`PROD` high-contrast danger badge, `TEST` amber, `DEV` subtle neutral).
 pub fn env_badge(env: Environment, tokens: &ThemeTokens) -> Div {
     match env {
-        Environment::Prod => div()
-            .px(px(SPACE_SM))
-            .py(px(1.0))
-            .rounded(ThemeTokens::radius_xs())
+        Environment::Prod => badge_frame()
             .bg(ThemeTokens::color_alpha(tokens.danger, 0.16))
             .text_color(ThemeTokens::color(tokens.danger))
-            .text_size(px(FONT_XS))
             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-            .line_height(px(14.0))
-            .flex_shrink_0()
             .child("PROD"),
-        Environment::Test => div()
-            .px(px(SPACE_SM))
-            .py(px(1.0))
-            .rounded(ThemeTokens::radius_xs())
+        Environment::Test => badge_frame()
             .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
             .text_color(ThemeTokens::color(tokens.warning))
-            .text_size(px(FONT_XS))
             .font_weight(gpui_kit::FontWeight::MEDIUM)
-            .line_height(px(14.0))
-            .flex_shrink_0()
             .child("TEST"),
-        Environment::Dev => div()
-            .px(px(SPACE_SM))
-            .py(px(1.0))
-            .rounded(ThemeTokens::radius_xs())
+        Environment::Dev => badge_frame()
             .bg(ThemeTokens::color(tokens.surface_inset))
             .text_color(ThemeTokens::color(tokens.text_secondary))
-            .text_size(px(FONT_XS))
             .font_weight(gpui_kit::FontWeight::MEDIUM)
-            .line_height(px(14.0))
-            .flex_shrink_0()
             .child("DEV"),
     }
 }
 
 /// Amber `RO` / `只读` badge for read-only connections.
 pub fn readonly_badge(tokens: &ThemeTokens) -> Div {
-    div()
-        .px(px(SPACE_SM))
-        .py(px(1.0))
-        .rounded(ThemeTokens::radius_xs())
+    badge_frame()
         .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
         .text_color(ThemeTokens::color(tokens.warning))
-        .text_size(px(FONT_XS))
         .font_weight(gpui_kit::FontWeight::MEDIUM)
-        .line_height(px(14.0))
-        .flex_shrink_0()
         .child("只读")
 }
 
 /// Database type tag (`PostgreSQL`, `MySQL`, `SQLite`, etc.).
 pub fn db_type_badge(db_type: DbType, tokens: &ThemeTokens) -> Div {
-    div()
-        .px(px(SPACE_SM))
-        .py(px(1.0))
-        .rounded(ThemeTokens::radius_xs())
+    badge_frame()
         .bg(ThemeTokens::color(tokens.surface_inset))
         .text_color(ThemeTokens::color(tokens.text_secondary))
-        .text_size(px(FONT_XS))
-        .line_height(px(14.0))
-        .flex_shrink_0()
         .child(db_type.label())
 }
 
 /// Borderless Winc keycap (`⌘K`, `⌘↵`, `Esc`): flat `kbd_bg` fill, 4px corners.
 pub fn kbd_chip(label: impl Into<SharedString>, tokens: &ThemeTokens) -> Div {
     div()
-        .h(px(18.0))
-        .min_w(px(18.0))
-        .px(px(SPACE_XS + 1.0))
+        .h(px(KBD_HEIGHT))
+        .min_w(px(KBD_HEIGHT))
+        .px(px(SPACE_SM))
         .rounded(ThemeTokens::radius_sm())
         .bg(ThemeTokens::color(tokens.kbd_bg))
         .flex()
         .items_center()
         .justify_center()
+        .whitespace_nowrap()
         .text_size(px(FONT_XS))
-        .line_height(px(14.0))
+        .line_height(px(KBD_HEIGHT))
         .text_color(ThemeTokens::color(tokens.text_secondary))
         .flex_shrink_0()
         .child(label.into())
@@ -134,17 +128,7 @@ pub fn null_pill(edited: bool, tokens: &ThemeTokens) -> Div {
         )
     };
     let _ = border;
-    div()
-        .px(px(SPACE_XS))
-        .py(px(1.0))
-        .rounded(ThemeTokens::radius_xs())
-        .bg(bg)
-        .italic()
-        .text_size(px(FONT_XS))
-        .line_height(px(13.0))
-        .text_color(fg)
-        .flex_shrink_0()
-        .child("NULL")
+    mark_frame().bg(bg).italic().text_color(fg).child("NULL")
 }
 
 /// Compact column key badge (`PK`, `FK`, `NN`) for table headers and explorer column trees.
@@ -167,28 +151,18 @@ pub fn key_badge(kind: &str, tokens: &ThemeTokens) -> Div {
         ),
     };
     let _ = border;
-    div()
-        .px(px(SPACE_XS))
-        .rounded(ThemeTokens::radius_xs())
+    mark_frame()
         .bg(bg)
-        .text_size(px(FONT_XS))
-        .line_height(px(13.0))
         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
         .text_color(fg)
-        .flex_shrink_0()
         .child(SharedString::from(kind.to_string()))
 }
 
 /// Compact subtle data-type label (`int8`, `varchar`, etc.).
 pub fn type_chip(label: impl Into<SharedString>, tokens: &ThemeTokens) -> Div {
-    div()
-        .px(px(SPACE_XS))
-        .rounded(ThemeTokens::radius_xs())
+    mark_frame()
         .bg(ThemeTokens::color(tokens.surface_inset))
-        .text_size(px(FONT_XS))
-        .line_height(px(13.0))
         .text_color(ThemeTokens::color(tokens.text_muted))
-        .flex_shrink_0()
         .child(label.into())
 }
 
@@ -308,7 +282,7 @@ pub fn inline_feedback_banner(
         )
 }
 
-/// Unified `28px` data workspace footer bar shared by SQL Result Grid and Table Workspace.
+/// Unified `FOOTER_BAR_HEIGHT` (32px) data workspace footer bar shared by SQL Result Grid and Table Workspace.
 pub fn workspace_footer_bar(
     left: AnyElement,
     right: AnyElement,
@@ -376,14 +350,16 @@ impl PanelEmpty {
             )
             .child(
                 div()
-                    .text_size(px(FONT_MD))
+                    .text_size(px(FONT_LG))
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .text_color(ThemeTokens::color(tokens.text))
+                    .text_center()
                     .child(title.into()),
             );
         if let Some(sub) = subtitle {
             root = root.child(
                 div()
+                    .text_center()
                     .text_size(px(FONT_SM))
                     .text_color(ThemeTokens::color(tokens.text_muted))
                     .child(sub),
