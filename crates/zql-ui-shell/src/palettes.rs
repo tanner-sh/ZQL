@@ -3,8 +3,8 @@ use crate::{
     shortcuts::CloseModal,
     state::{AppState, CatalogObjectItem, DocumentTab, DocumentTabId, WorkbenchEvent},
     theme::{
-        FONT_MD, FONT_SM, FONT_XS, FOOTER_BAR_HEIGHT, ICON_MD, ICON_SM, ROW_LIST, ROW_MENU,
-        SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens,
+        BADGE_HEIGHT, CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, FOOTER_BAR_HEIGHT, ICON_MD, ICON_SM,
+        ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TOOLBAR_HEIGHT, ThemeTokens,
     },
 };
 use gpui_kit::{
@@ -42,7 +42,7 @@ fn palette_footer_hint(key: &'static str, label: &'static str, tokens: &ThemeTok
         .child(kbd_chip(key, tokens))
         .child(
             div()
-                .text_size(px(FONT_XS))
+                .text_size(px(FONT_SM))
                 .text_color(ThemeTokens::color(tokens.text_muted))
                 .child(label),
         )
@@ -667,7 +667,7 @@ impl CommandPaletteModal {
                         div()
                             .px(px(SPACE_SM))
                             .pb(px(SPACE_XS))
-                            .text_size(px(FONT_XS))
+                            .text_size(px(FONT_SM))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(ThemeTokens::color(tokens.text_muted))
                             .child(cat),
@@ -765,7 +765,7 @@ impl Render for CommandPaletteModal {
                             .px(px(SPACE_LG))
                             .pt(px(SPACE_MD))
                             .pb(px(SPACE_2XS))
-                            .text_size(px(FONT_XS))
+                            .text_size(px(FONT_SM))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(ThemeTokens::color(tokens.text_muted))
                             .child(grp.section),
@@ -843,10 +843,12 @@ impl Render for CommandPaletteModal {
                                     ))
                                     .children(is_recent.then(|| {
                                         div()
-                                            .px(px(SPACE_XS))
-                                            .py(px(1.0))
+                                            .h(px(BADGE_HEIGHT))
+                                            .px(px(SPACE_SM))
                                             .rounded(ThemeTokens::radius_xs())
                                             .bg(ThemeTokens::color(tokens.surface_inset))
+                                            .flex()
+                                            .items_center()
                                             .text_size(px(FONT_XS))
                                             .text_color(ThemeTokens::color(tokens.text_muted))
                                             .flex_shrink_0()
@@ -858,7 +860,7 @@ impl Render for CommandPaletteModal {
                             row = row.child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(px(FONT_XS))
+                                    .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.warning))
                                     .child(reason),
                             );
@@ -1304,14 +1306,16 @@ impl Render for ObjectSearchModal {
             let hover_bg = ThemeTokens::color(tokens.surface_hover);
             div()
                 .id(SharedString::from(id))
+                .h(px(CONTROL_SM))
                 .px(px(SPACE_MD))
-                .py(px(SPACE_2XS))
-                .rounded(ThemeTokens::radius_sm())
+                .rounded(ThemeTokens::radius_md())
                 .bg(if active {
                     ThemeTokens::color(tokens.surface_active)
                 } else {
                     ThemeTokens::transparent()
                 })
+                .flex()
+                .items_center()
                 .text_size(px(FONT_SM))
                 .font_weight(if active {
                     gpui_kit::FontWeight::MEDIUM
@@ -1337,7 +1341,7 @@ impl Render for ObjectSearchModal {
         };
 
         let filter_strip = div()
-            .h(px(ROW_MENU))
+            .h(px(TOOLBAR_HEIGHT))
             .flex_shrink_0()
             .px(px(SPACE_LG))
             .border_b_1()
@@ -1386,7 +1390,7 @@ impl Render for ObjectSearchModal {
             )
             .child(
                 div()
-                    .text_size(px(FONT_XS))
+                    .text_size(px(FONT_SM))
                     .text_color(ThemeTokens::color(tokens.text_muted))
                     .flex_shrink_0()
                     .child(format!("{} 项", items.len())),
