@@ -4,16 +4,17 @@ use gpui_kit::{
     Window,
     assets::IconName,
     component::{
-        Icon, IconName as ComponentIconName, Sizable as _,
+        ActiveTheme as _, Icon, IconName as ComponentIconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputState},
+        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
     },
     div, px,
 };
 use zql_core::CellValue;
 use zql_ui_shell::{
-    AppState, FONT_LG, FONT_SM, ICON_MD, MODAL_FORM_WIDTH, SPACE_LG, SPACE_MD, SPACE_XL,
+    AppState, FONT_LG, FONT_MD, FONT_SM, ICON_MD, MODAL_FORM_WIDTH, SPACE_LG, SPACE_MD, SPACE_XL,
     ThemeTokens, shortcuts::CloseModal,
 };
 use std::collections::HashMap;
@@ -172,19 +173,24 @@ impl Render for SqlParameterModal {
             return div().into_any_element();
         }
         let tokens = self.app_state.read(cx).tokens();
+        let mono_font = cx.theme().mono_font_family.clone();
+        let this_entity = cx.entity().clone();
 
         let rows = self.entries.iter().enumerate().map(|(ix, entry)| {
             let is_null = entry.is_null;
-            let type_label = entry.value_type.label();
+            let cur_type = entry.value_type.clone();
+            let type_label = cur_type.label();
+            let ent_for_menu = this_entity.clone();
             div()
                 .flex()
                 .items_center()
                 .gap(px(SPACE_MD))
                 .child(
                     div()
-                        .w(px(120.0))
+                        .w(px(136.0))
                         .flex_shrink_0()
-                        .text_size(px(FONT_SM))
+                        .font_family(mono_font.clone())
+                        .text_size(px(FONT_MD))
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(tokens.primary))
                         .truncate()
@@ -198,29 +204,53 @@ impl Render for SqlParameterModal {
                 )
                 .child(
                     Button::new(SharedString::from(format!("param-type-{ix}")))
-                        .ghost()
-                        .small()
+                        .secondary()
                         .label(type_label)
-                        .tooltip("切换参数类型")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(e) = this.entries.get_mut(ix) {
-                                e.value_type = e.value_type.clone().cycle();
-                                cx.notify();
+                        .dropdown_caret(true)
+                        .tooltip("选择参数类型")
+                        .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                            for candidate in [
+                                ParamValueType::String,
+                                ParamValueType::Int,
+                                ParamValueType::Float,
+                                ParamValueType::Bool,
+                            ] {
+                                let ent = ent_for_menu.clone();
+                                let checked = cur_type == candidate;
+                                let label = candidate.label();
+                                menu = menu.item(
+                                    PopupMenuItem::new(label)
+                                        .checked(checked)
+                                        .on_click(move |_, _, cx| {
+                                            let next_type = candidate.clone();
+                                            ent.update(cx, |this, cx| {
+                                                if let Some(e) = this.entries.get_mut(ix) {
+                                                    e.value_type = next_type;
+                                                    cx.notify();
+                                                }
+                                            });
+                                        }),
+                                );
                             }
-                        })),
+                            menu
+                        }),
                 )
-                .child(
-                    Button::new(SharedString::from(format!("param-null-{ix}")))
-                        .ghost()
-                        .small()
+                .child({
+                    let null_btn = Button::new(SharedString::from(format!("param-null-{ix}")))
                         .label(if is_null { "NULL ✓" } else { "NULL" })
+                        .tooltip("将该参数绑定为 SQL NULL")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(e) = this.entries.get_mut(ix) {
                                 e.is_null = !e.is_null;
                                 cx.notify();
                             }
-                        })),
-                )
+                        }));
+                    if is_null {
+                        null_btn.secondary()
+                    } else {
+                        null_btn.ghost()
+                    }
+                })
         });
 
         div()
@@ -246,7 +276,7 @@ impl Render for SqlParameterModal {
             .child(
                 div()
                     .id("sql-param-modal-card")
-                    .w(px(MODAL_FORM_WIDTH.min(540.0)))
+                    .w(px(MODAL_FORM_WIDTH))
                     .rounded(ThemeTokens::radius_lg())
                     .bg(ThemeTokens::color(tokens.surface_raised))
                     .border_1()
@@ -310,6 +340,9 @@ impl Render for SqlParameterModal {
                     )
                     .child(
                         div()
+                            .pt(px(SPACE_MD))
+                            .border_t_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
                             .flex()
                             .items_center()
                             .justify_end()

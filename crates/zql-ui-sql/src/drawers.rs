@@ -1,3 +1,4 @@
+use crate::style::{small_segmented_item, tool_button};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     KeyDownEvent, MouseButton, ParentElement as _, PathPromptOptions, Render, SharedString,
@@ -7,6 +8,7 @@ use gpui_kit::{
         ActiveTheme as _, Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
+        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
     },
     div, px,
@@ -19,9 +21,10 @@ use zql_store::{
     SqlSnippetRequest, crypto::CryptoService,
 };
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, FONT_LG, FONT_MD, FONT_SM, FONT_XL, FONT_XS,
+    AppState, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, FONT_LG, FONT_MD, FONT_SM, FONT_XL,
     ICON_MD, PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
-    inline_feedback_banner, shortcuts::CloseModal,
+    inline_feedback_banner, pill_badge, segmented_text_item, segmented_trough,
+    shortcuts::CloseModal,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -82,7 +85,7 @@ impl SqlHistoryDrawer {
     ) -> Self {
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("按 SQL 关键词搜索历史...")
+                .placeholder("按关键词搜索 SQL 历史…")
                 .clean_on_escape()
         });
         let input_sub = cx.subscribe_in(&search_input, window, |this, _, ev: &InputEvent, _, cx| {
@@ -194,16 +197,26 @@ impl Render for SqlHistoryDrawer {
                                                         .flex()
                                                         .items_center()
                                                         .gap(px(SPACE_SM))
-                                                        .text_size(px(FONT_XS))
-                                                        .text_color(ThemeTokens::color(if ok {
-                                                            tokens.success
-                                                        } else {
-                                                            tokens.danger
-                                                        }))
-                                                        .child(format!(
-                                                            "{} · {} ms · {}",
-                                                            rec.status, rec.elapsed_ms, rec.actor
-                                                        )),
+                                                        .child(pill_badge(
+                                                            rec.status.clone(),
+                                                            if ok {
+                                                                tokens.success
+                                                            } else {
+                                                                tokens.danger
+                                                            },
+                                                            tokens.surface_inset,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(FONT_SM))
+                                                                .text_color(ThemeTokens::color(
+                                                                    tokens.text_muted,
+                                                                ))
+                                                                .child(format!(
+                                                                    "{} ms · {}",
+                                                                    rec.elapsed_ms, rec.actor
+                                                                )),
+                                                        ),
                                                 )
                                                 .child(
                                                     Button::new(SharedString::from(format!(
@@ -300,7 +313,7 @@ impl Render for SqlHistoryDrawer {
                                             .child(
                                                 div()
                                                     .flex_shrink_0()
-                                                    .text_size(px(FONT_XS))
+                                                    .text_size(px(FONT_SM))
                                                     .text_color(ThemeTokens::color(tokens.warning))
                                                     .child(format!("{} ms", r.elapsed_ms)),
                                             )
@@ -342,7 +355,7 @@ impl Render for SqlHistoryDrawer {
                                             .child(
                                                 div()
                                                     .flex_shrink_0()
-                                                    .text_size(px(FONT_XS))
+                                                    .text_size(px(FONT_SM))
                                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                                     .child(format!("{} 次", f.fail_count)),
                                             )
@@ -374,7 +387,7 @@ impl Render for SqlHistoryDrawer {
                                             .child(a.actor.clone())
                                             .child(
                                                 div()
-                                                    .text_size(px(FONT_XS))
+                                                    .text_size(px(FONT_SM))
                                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                                     .child(format!("{} 次", a.count)),
                                             )
@@ -408,74 +421,80 @@ impl Render for SqlHistoryDrawer {
                         .justify_between()
                         .gap(px(SPACE_MD))
                         .child(
-                            div()
-                                .flex()
-                                .gap(px(SPACE_XS))
+                            segmented_trough(&tokens)
                                 .child(
-                                    Button::new("hist-tab-records")
-                                        .ghost()
-                                        .small()
-                                        .label("历史记录")
-                                        .bg(if self.tab == HistoryDrawerTab::Records {
-                                            ThemeTokens::color(tokens.surface_active)
-                                        } else {
-                                            ThemeTokens::transparent()
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                    small_segmented_item(
+                                        "hist-tab-records",
+                                        "历史记录",
+                                        self.tab == HistoryDrawerTab::Records,
+                                        &tokens,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
                                             this.tab = HistoryDrawerTab::Records;
                                             cx.notify();
-                                        })),
+                                        }),
+                                    ),
                                 )
                                 .child(
-                                    Button::new("hist-tab-stats")
-                                        .ghost()
-                                        .small()
-                                        .label("SQL 统计")
-                                        .bg(if self.tab == HistoryDrawerTab::Stats {
-                                            ThemeTokens::color(tokens.surface_active)
-                                        } else {
-                                            ThemeTokens::transparent()
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                    small_segmented_item(
+                                        "hist-tab-stats",
+                                        "SQL 统计",
+                                        self.tab == HistoryDrawerTab::Stats,
+                                        &tokens,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
                                             this.tab = HistoryDrawerTab::Stats;
                                             cx.notify();
-                                        })),
+                                        }),
+                                    ),
                                 ),
                         )
-                        .child(
+                        .children((self.tab == HistoryDrawerTab::Records).then(|| {
                             div()
                                 .flex()
+                                .flex_1()
+                                .min_w_0()
                                 .items_center()
-                                .gap(px(SPACE_XS))
-                                .children([
-                                    ("hist-filter-all", "全部", None),
-                                    ("hist-filter-ok", "成功", Some("SUCCESS")),
-                                    ("hist-filter-err", "失败", Some("FAILED")),
-                                ]
-                                .into_iter()
-                                .map(|(id, lbl, val)| {
-                                    let active = self.status_filter.as_deref() == val;
-                                    let next_val = val.map(ToString::to_string);
-                                    Button::new(id)
-                                        .ghost()
-                                        .small()
-                                        .label(lbl)
-                                        .bg(if active {
-                                            ThemeTokens::color(tokens.surface_active)
-                                        } else {
-                                            ThemeTokens::transparent()
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.status_filter = next_val.clone();
-                                            this.reload(cx);
-                                        }))
-                                })),
-                        )
-                        .child(
-                            div()
-                                .w(px(200.0))
-                                .child(Input::new(&self.search_input).cleanable(true)),
-                        ),
+                                .justify_end()
+                                .gap(px(SPACE_MD))
+                                .child(
+                                    segmented_trough(&tokens).children(
+                                        [
+                                            ("hist-filter-all", "全部", None),
+                                            ("hist-filter-ok", "成功", Some("SUCCESS")),
+                                            ("hist-filter-err", "失败", Some("FAILED")),
+                                        ]
+                                        .into_iter()
+                                        .map(|(id, lbl, val)| {
+                                            let active = self.status_filter.as_deref() == val;
+                                            let next_val = val.map(ToString::to_string);
+                                            small_segmented_item(id, lbl, active, &tokens)
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.status_filter = next_val.clone();
+                                                        this.reload(cx);
+                                                    }),
+                                                )
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(160.0))
+                                        .max_w(px(230.0))
+                                        .child(
+                                            Input::new(&self.search_input)
+                                                .small()
+                                                .cleanable(true),
+                                        ),
+                                )
+                        })),
                 )
                 .child(body),
         )
@@ -775,16 +794,21 @@ impl Render for SqlSnippetDrawer {
                                                 .child(
                                                     div()
                                                         .flex_shrink_0()
-                                                        .text_size(px(FONT_XS))
+                                                        .text_size(px(FONT_SM))
                                                         .text_color(ThemeTokens::color(
                                                             tokens.text_muted,
                                                         ))
                                                         .child(format!("使用 {} 次", s.use_count)),
                                                 ),
                                         )
-                                        .child(
+                                        .child({
+                                            let this_for_menu = cx.entity().clone();
+                                            let s_name_m = s_name.clone();
+                                            let s_tags_m = s_tags.clone();
+                                            let s_sql_m = s_sql.clone();
                                             div()
                                                 .flex()
+                                                .items_center()
                                                 .flex_shrink_0()
                                                 .gap(px(SPACE_XS))
                                                 .child(
@@ -808,44 +832,131 @@ impl Render for SqlSnippetDrawer {
                                                     )),
                                                 )
                                                 .child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "snip-edit-{sid}"
-                                                    )))
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(IconName::Pencil)
-                                                    .label("编辑")
+                                                    tool_button(
+                                                        SharedString::from(format!(
+                                                            "snip-edit-{sid}"
+                                                        )),
+                                                        IconName::Pencil,
+                                                        Some("编辑".into()),
+                                                    )
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
                                                             this.editing_id = Some(sid);
                                                             this.error_msg = None;
                                                             this.name_input.update(cx, |i, cx| {
-                                                                i.set_value(s_name.clone(), window, cx);
+                                                                i.set_value(
+                                                                    s_name.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
                                                             });
                                                             this.tags_input.update(cx, |i, cx| {
-                                                                i.set_value(s_tags.clone(), window, cx);
+                                                                i.set_value(
+                                                                    s_tags.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
                                                             });
                                                             this.sql_input.update(cx, |i, cx| {
-                                                                i.set_value(s_sql.clone(), window, cx);
+                                                                i.set_value(
+                                                                    s_sql.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
                                                             });
                                                             cx.notify();
                                                         },
                                                     )),
                                                 )
                                                 .child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "snip-del-{sid}"
-                                                    )))
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(IconName::Trash)
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let _ =
-                                                            this.engine.store.delete_sql_snippet(sid);
-                                                        this.reload(cx);
-                                                    })),
-                                                ),
-                                        ),
+                                                    tool_button(
+                                                        SharedString::from(format!(
+                                                            "snip-more-{sid}"
+                                                        )),
+                                                        IconName::Ellipsis,
+                                                        None,
+                                                    )
+                                                    .tooltip("更多操作")
+                                                    .dropdown_menu(move |menu: PopupMenu, _, _| {
+                                                        let ent_edit = this_for_menu.clone();
+                                                        let ent_del = this_for_menu.clone();
+                                                        let nm = s_name_m.clone();
+                                                        let tg = s_tags_m.clone();
+                                                        let sq = s_sql_m.clone();
+                                                        menu.min_w(px(140.0))
+                                                            .item(
+                                                                PopupMenuItem::new("载入编辑表单")
+                                                                    .icon(IconName::Pencil)
+                                                                    .on_click(
+                                                                        move |_, window, cx| {
+                                                                            ent_edit.update(
+                                                                                cx,
+                                                                                |this, cx| {
+                                                                                    this.editing_id =
+                                                                                        Some(sid);
+                                                                                    this.error_msg =
+                                                                                        None;
+                                                                                    this.name_input
+                                                                                        .update(
+                                                                                            cx,
+                                                                                            |i, cx| {
+                                                                                                i.set_value(
+                                                                                                    nm.clone(),
+                                                                                                    window,
+                                                                                                    cx,
+                                                                                                );
+                                                                                            },
+                                                                                        );
+                                                                                    this.tags_input
+                                                                                        .update(
+                                                                                            cx,
+                                                                                            |i, cx| {
+                                                                                                i.set_value(
+                                                                                                    tg.clone(),
+                                                                                                    window,
+                                                                                                    cx,
+                                                                                                );
+                                                                                            },
+                                                                                        );
+                                                                                    this.sql_input
+                                                                                        .update(
+                                                                                            cx,
+                                                                                            |i, cx| {
+                                                                                                i.set_value(
+                                                                                                    sq.clone(),
+                                                                                                    window,
+                                                                                                    cx,
+                                                                                                );
+                                                                                            },
+                                                                                        );
+                                                                                    cx.notify();
+                                                                                },
+                                                                            );
+                                                                        },
+                                                                    ),
+                                                            )
+                                                            .separator()
+                                                            .item(
+                                                                PopupMenuItem::new("删除片段")
+                                                                    .icon(IconName::Trash)
+                                                                    .on_click(move |_, _, cx| {
+                                                                        ent_del.update(
+                                                                            cx,
+                                                                            |this, cx| {
+                                                                                let _ = this
+                                                                                    .engine
+                                                                                    .store
+                                                                                    .delete_sql_snippet(
+                                                                                        sid,
+                                                                                    );
+                                                                                this.reload(cx);
+                                                                            },
+                                                                        );
+                                                                    }),
+                                                            )
+                                                    }),
+                                                )
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -1479,63 +1590,109 @@ impl Render for SqlFileExecutionDrawer {
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
                     .gap(px(SPACE_MD))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .gap(px(SPACE_SM))
+                            .flex_col()
+                            .gap(px(SPACE_XS))
                             .child(
-                                Button::new("sqlfile-tx-mode")
-                                    .ghost()
-                                    .small()
-                                    .label(match self.tx_mode {
-                                        ScriptTransactionMode::Autocommit => "事务模式: 自动 (AUTOCOMMIT)",
-                                        ScriptTransactionMode::Script => "事务模式: 单事务 (SCRIPT)",
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.tx_mode = match this.tx_mode {
-                                            ScriptTransactionMode::Autocommit => ScriptTransactionMode::Script,
-                                            ScriptTransactionMode::Script => ScriptTransactionMode::Autocommit,
-                                        };
-                                        cx.notify();
-                                    })),
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child("事务模式"),
                             )
                             .child(
-                                Button::new("sqlfile-eof-act")
-                                    .ghost()
-                                    .small()
-                                    .label(match self.eof_action {
-                                        ScriptEofAction::Commit => "文件结束: COMMIT",
-                                        ScriptEofAction::Rollback => "文件结束: ROLLBACK",
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.eof_action = match this.eof_action {
-                                            ScriptEofAction::Commit => ScriptEofAction::Rollback,
-                                            ScriptEofAction::Rollback => ScriptEofAction::Commit,
-                                        };
-                                        cx.notify();
-                                    })),
+                                segmented_trough(&tokens)
+                                    .w_full()
+                                    .child(
+                                        segmented_text_item(
+                                            "sqlfile-tx-auto",
+                                            "自动提交",
+                                            self.tx_mode == ScriptTransactionMode::Autocommit,
+                                            false,
+                                            &tokens,
+                                        )
+                                        .flex_1()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.tx_mode = ScriptTransactionMode::Autocommit;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        segmented_text_item(
+                                            "sqlfile-tx-script",
+                                            "单事务脚本",
+                                            self.tx_mode == ScriptTransactionMode::Script,
+                                            false,
+                                            &tokens,
+                                        )
+                                        .flex_1()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.tx_mode = ScriptTransactionMode::Script;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
                             ),
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .gap(px(SPACE_SM))
-                            .children(self.running.then(|| {
-                                Button::new("sqlfile-cancel")
-                                    .danger()
-                                    .label("取消")
-                                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
-                            }))
+                            .flex_col()
+                            .gap(px(SPACE_XS))
                             .child(
-                                Button::new("sqlfile-run")
-                                    .primary()
-                                    .icon(IconName::Play)
-                                    .label("执行 SQL 文件")
-                                    .disabled(self.running)
-                                    .on_click(cx.listener(|this, _, _, cx| this.execute_file(cx))),
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child("文件结束动作"),
+                            )
+                            .child(
+                                segmented_trough(&tokens)
+                                    .w_full()
+                                    .child(
+                                        segmented_text_item(
+                                            "sqlfile-eof-rollback",
+                                            "回滚 (ROLLBACK)",
+                                            self.eof_action == ScriptEofAction::Rollback,
+                                            false,
+                                            &tokens,
+                                        )
+                                        .flex_1()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.eof_action = ScriptEofAction::Rollback;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        segmented_text_item(
+                                            "sqlfile-eof-commit",
+                                            "提交 (COMMIT)",
+                                            self.eof_action == ScriptEofAction::Commit,
+                                            false,
+                                            &tokens,
+                                        )
+                                        .flex_1()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.eof_action = ScriptEofAction::Commit;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
                             ),
                     ),
             )
@@ -1544,7 +1701,28 @@ impl Render for SqlFileExecutionDrawer {
                     .text_size(px(FONT_SM))
                     .text_color(ThemeTokens::color(tokens.text_secondary))
                     .child(m)
-            }));
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(SPACE_SM))
+                    .children(self.running.then(|| {
+                        Button::new("sqlfile-cancel")
+                            .danger()
+                            .label("取消")
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
+                    }))
+                    .child(
+                        Button::new("sqlfile-run")
+                            .primary()
+                            .icon(IconName::Play)
+                            .label("执行 SQL 文件")
+                            .disabled(self.running)
+                            .on_click(cx.listener(|this, _, _, cx| this.execute_file(cx))),
+                    ),
+            );
 
         let jobs_list = if self.recent_jobs.is_empty() {
             PanelEmpty::render(IconName::FileCode, "暂无大文件执行记录", None, &tokens)
@@ -1590,17 +1768,30 @@ impl Render for SqlFileExecutionDrawer {
                                         )
                                         .child(
                                             div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(SPACE_SM))
                                                 .flex_shrink_0()
-                                                .text_size(px(FONT_XS))
-                                                .text_color(ThemeTokens::color(if ok {
-                                                    tokens.success
-                                                } else {
-                                                    tokens.danger
-                                                }))
-                                                .child(format!(
-                                                    "{} · {}/{} 语句",
-                                                    j.status, j.statement_done, j.statement_total
-                                                )),
+                                                .child(pill_badge(
+                                                    j.status.clone(),
+                                                    if ok {
+                                                        tokens.success
+                                                    } else {
+                                                        tokens.danger
+                                                    },
+                                                    tokens.surface_inset,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(FONT_SM))
+                                                        .text_color(ThemeTokens::color(
+                                                            tokens.text_secondary,
+                                                        ))
+                                                        .child(format!(
+                                                            "{}/{} 语句",
+                                                            j.statement_done, j.statement_total
+                                                        )),
+                                                ),
                                         ),
                                 )
                                 .children(j.message.clone().map(|m| {
@@ -1653,9 +1844,7 @@ fn stat_card(label: &str, value: i64, accent: u32, tokens: &ThemeTokens) -> impl
         .flex_1()
         .p(px(SPACE_LG))
         .rounded(ThemeTokens::radius_lg())
-        .bg(ThemeTokens::color(tokens.surface))
-        .border_1()
-        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .bg(ThemeTokens::color(tokens.surface_subtle))
         .flex()
         .flex_col()
         .gap(px(SPACE_2XS))

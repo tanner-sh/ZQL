@@ -1,6 +1,8 @@
+use crate::style::{guide_strip, small_segmented_item, tool_button};
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Render, SharedString, Styled as _,
+    Subscription, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, Sizable as _,
@@ -14,9 +16,11 @@ use zql_core::{CompilationError, ErrorCode, StatusKind, WorkspaceStatus};
 use zql_dialects::SqlSplitter;
 use zql_engine::{EngineHub, SqlExecuteRequest};
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, DocumentTabId, FONT_SM, FONT_XS, HeaderDockAction,
-    HeaderDockState, ICON_XS, PanelEmpty, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens,
-    WIDE_DOCK_BREAKPOINT, WorkbenchEvent, hairline_v,
+    AppState, BREADCRUMB_HEIGHT, ConfirmationPrompt, DocumentTabId, FONT_SM, FONT_XS,
+    HeaderDockAction, HeaderDockState, ICON_SM, ICON_XS, PaneResizer, SHELL_INSET,
+    SHELL_VERTICAL_CHROME, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TAB_STRIP_HEIGHT,
+    TOOLBAR_HEIGHT, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, hairline_v,
+    segmented_trough,
 };
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -54,6 +58,9 @@ pub struct CommandConsoleView {
     active_stmt_exec_id: Arc<Mutex<Option<String>>>,
     logs: Vec<ConsoleLogEntry>,
     located_line: Option<usize>,
+    editor_split_ratio: f32,
+    resizing_split: bool,
+    user_resized_empty: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -120,6 +127,9 @@ impl CommandConsoleView {
             active_stmt_exec_id: Arc::new(Mutex::new(None)),
             logs: Vec::new(),
             located_line: None,
+            editor_split_ratio: 0.45,
+            resizing_split: false,
+            user_resized_empty: false,
             _subscriptions: vec![app_sub, obs],
         };
         view.sync_header_dock(cx);
@@ -436,15 +446,35 @@ impl CommandConsoleView {
 
 impl Render for CommandConsoleView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = self.app_state.read(cx).tokens();
+        const EMPTY_LOG_STRIP_HEIGHT: f32 = 88.0;
+
+        let (tokens, conn_name, db_label) = {
+            let s = self.app_state.read(cx);
+            let conn = s.connection_by_id(self.connection_id);
+            (
+                s.tokens(),
+                conn.map(|c| c.name.clone())
+                    .unwrap_or_else(|| "命令窗口".to_string()),
+                conn.map(|c| c.db_type.label()).unwrap_or(""),
+            )
+        };
         let mono_font = cx.theme().mono_font_family.clone();
-        let is_wide = f32::from(window.viewport_size().width) >= WIDE_DOCK_BREAKPOINT;
+        let viewport = window.viewport_size();
+        let viewport_w: f32 = viewport.width.into();
+        let viewport_h: f32 = viewport.height.into();
+        let is_wide = viewport_w >= WIDE_DOCK_BREAKPOINT;
+        let inline_toolbar_h = if is_wide { 0.0 } else { TOOLBAR_HEIGHT };
+        let top_chrome_h =
+            SHELL_INSET + TAB_STRIP_HEIGHT + inline_toolbar_h + BREADCRUMB_HEIGHT;
+        let available_h =
+            (viewport_h - (SHELL_VERTICAL_CHROME + inline_toolbar_h + BREADCRUMB_HEIGHT)).max(220.0);
+        let has_log_output = !self.logs.is_empty() || self.running;
 
         let toolbar = div()
             .w_full()
-            .h(px(34.0))
+            .h(px(TOOLBAR_HEIGHT))
             .flex_shrink_0()
-            .px(px(SPACE_MD))
+            .px(px(SPACE_LG))
             .bg(ThemeTokens::color(tokens.surface))
             .border_b_1()
             .border_color(ThemeTokens::color(tokens.border))
@@ -457,17 +487,65 @@ impl Render for CommandConsoleView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(SPACE_XS))
+                    .gap(px(SPACE_SM))
                     .min_w_0()
                     .child(
-                        Button::new("cmd-console-run")
-                            .primary()
-                            .small()
-                            .icon(IconName::Play)
-                            .label("执行脚本")
-                            .disabled(self.running)
-                            .on_click(cx.listener(|this, _, _, cx| this.run_script(cx))),
+                        segmented_trough(&tokens)
+                            .child(
+                                small_segmented_item(
+                                    "cmd-err-stop",
+                                    "遇错停止",
+                                    self.on_error == CommandOnError::Stop,
+                                    &tokens,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        if this.on_error != CommandOnError::Stop {
+                                            this.on_error = CommandOnError::Stop;
+                                            this.sync_header_dock(cx);
+                                            cx.notify();
+                                        }
+                                    }),
+                                ),
+                            )
+                            .child(
+                                small_segmented_item(
+                                    "cmd-err-cont",
+                                    "继续执行",
+                                    self.on_error == CommandOnError::Continue,
+                                    &tokens,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        if this.on_error != CommandOnError::Continue {
+                                            this.on_error = CommandOnError::Continue;
+                                            this.sync_header_dock(cx);
+                                            cx.notify();
+                                        }
+                                    }),
+                                ),
+                            ),
                     )
+                    .child(hairline_v(14.0, &tokens))
+                    .child(
+                        tool_button("cmd-console-clear", IconName::Trash, Some("清空日志".into()))
+                            .disabled(self.logs.is_empty())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.logs.clear();
+                                this.located_line = None;
+                                this.sync_header_dock(cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_SM))
+                    .flex_shrink_0()
                     .children(self.running.then(|| {
                         Button::new("cmd-console-cancel")
                             .danger()
@@ -476,55 +554,95 @@ impl Render for CommandConsoleView {
                             .label("停止")
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_script(cx)))
                     }))
-                    .child(hairline_v(14.0, &tokens))
                     .child(
-                        Button::new("cmd-on-error-toggle")
-                            .ghost()
+                        Button::new("cmd-console-run")
+                            .primary()
                             .small()
-                            .label(match self.on_error {
-                                CommandOnError::Stop => "出错策略: 遇错停止 (STOP)",
-                                CommandOnError::Continue => "出错策略: 继续执行 (CONTINUE)",
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_on_error(cx);
-                            })),
+                            .icon(IconName::Play)
+                            .label("执行脚本")
+                            .disabled(self.running)
+                            .on_click(cx.listener(|this, _, _, cx| this.run_script(cx))),
                     ),
+            );
+
+        let schema_label = self
+            .schema_name
+            .clone()
+            .unwrap_or_else(|| "default".to_string());
+        let mut crumb_left = div()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_SM))
+            .min_w_0()
+            .overflow_hidden()
+            .text_size(px(FONT_SM))
+            .child(
+                div()
+                    .truncate()
+                    .max_w(px(180.0))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(conn_name),
+            )
+            .child(
+                div()
+                    .text_color(ThemeTokens::color(tokens.text_disabled))
+                    .child("›"),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(SPACE_MD))
-                    .flex_shrink_0()
-                    .children(self.located_line.map(|ln| {
-                        div()
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.primary))
-                            .child(format!("已定位到第 {ln} 行"))
-                    }))
+                    .gap(px(SPACE_XS))
+                    .text_color(ThemeTokens::color(tokens.text))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .child(
-                        Button::new("cmd-console-clear")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Trash)
-                            .label("清空日志")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.logs.clear();
-                                this.located_line = None;
-                                this.sync_header_dock(cx);
-                                cx.notify();
-                            })),
-                    ),
+                        Icon::new(IconName::Database)
+                            .size(px(ICON_XS))
+                            .text_color(ThemeTokens::color(tokens.text_muted)),
+                    )
+                    .child(schema_label),
             );
+        if !db_label.is_empty() {
+            crumb_left = crumb_left.child(
+                div()
+                    .px(px(SPACE_SM))
+                    .py(px(2.0))
+                    .rounded(ThemeTokens::radius_xs())
+                    .bg(ThemeTokens::color(tokens.surface_inset))
+                    .text_size(px(FONT_XS))
+                    .text_color(ThemeTokens::color(tokens.text_muted))
+                    .flex_shrink_0()
+                    .child(db_label),
+            );
+        }
+        let breadcrumb = div()
+            .w_full()
+            .h(px(BREADCRUMB_HEIGHT))
+            .flex_shrink_0()
+            .px(px(SPACE_LG))
+            .bg(ThemeTokens::color(tokens.surface))
+            .border_b_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(SPACE_MD))
+            .child(crumb_left)
+            .children(self.located_line.map(|ln| {
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(FONT_SM))
+                    .text_color(ThemeTokens::color(tokens.primary))
+                    .child(format!("已定位到第 {ln} 行"))
+            }));
 
         let log_panel = if self.logs.is_empty() {
-            PanelEmpty::render(
+            guide_strip(
                 IconName::Terminal,
                 "命令窗口日志为空",
-                Some("输入多条 SQL 语句并点击「执行脚本」实时查看逐条输出".into()),
+                "输入多条 SQL 语句并点击右上角「执行脚本」实时查看逐条输出",
                 &tokens,
             )
-            .into_any_element()
         } else {
             div()
                 .id("cmd-console-log-scroll")
@@ -542,6 +660,7 @@ impl Render for CommandConsoleView {
                             } else {
                                 ThemeTokens::color_alpha(tokens.danger, 0.06)
                             };
+                            let hover_fg = ThemeTokens::color(tokens.primary_button_hover());
                             div()
                                 .px(px(SPACE_LG))
                                 .py(px(SPACE_MD))
@@ -571,7 +690,7 @@ impl Render for CommandConsoleView {
                                                     } else {
                                                         IconName::CircleAlert
                                                     })
-                                                    .size(px(ICON_XS))
+                                                    .size(px(ICON_SM))
                                                     .flex_shrink_0()
                                                     .text_color(ThemeTokens::color(if entry.ok {
                                                         tokens.success
@@ -601,8 +720,9 @@ impl Render for CommandConsoleView {
                                                     entry.seq
                                                 )))
                                                 .flex_shrink_0()
-                                                .text_size(px(FONT_XS))
+                                                .text_size(px(FONT_SM))
                                                 .text_color(ThemeTokens::color(tokens.primary))
+                                                .hover(move |s| s.text_color(hover_fg))
                                                 .cursor_pointer()
                                                 .on_mouse_down(
                                                     MouseButton::Left,
@@ -649,37 +769,96 @@ impl Render for CommandConsoleView {
                 .into_any_element()
         };
 
+        let editor_el = Editor::new(&self.editor_state)
+            .h_full()
+            .bordered(false)
+            .gutter_style(
+                GutterStyle::default()
+                    .with_line_number_color(ThemeTokens::color(tokens.text_disabled))
+                    .with_active_line_number_color(ThemeTokens::color(tokens.text_secondary)),
+            );
+
+        let use_compact_empty = !has_log_output && !self.user_resized_empty;
+        let editor_px = (available_h * self.editor_split_ratio)
+            .clamp(120.0, (available_h - 100.0).max(120.0));
+
         let mut root = div()
+            .id("cmd-console-root")
             .size_full()
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
             .bg(ThemeTokens::color(tokens.surface))
             .flex()
-            .flex_col();
+            .flex_col()
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                if this.resizing_split {
+                    let y: f32 = ev.position.y.into();
+                    let rel = (y - top_chrome_h) / available_h;
+                    this.editor_split_ratio = rel.clamp(0.20, 0.85);
+                    this.user_resized_empty = true;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.resizing_split {
+                        this.resizing_split = false;
+                        cx.notify();
+                    }
+                }),
+            );
         if !is_wide {
             root = root.child(toolbar);
         }
-        root.child(
-            div()
-                .h(px(240.0))
-                .w_full()
-                .flex_shrink_0()
-                .border_b_1()
-                .border_color(ThemeTokens::color(tokens.border))
-                .child(
-                    Editor::new(&self.editor_state)
-                        .h_full()
-                        .bordered(false)
-                        .gutter_style(
-                            GutterStyle::default()
-                                .with_line_number_color(ThemeTokens::color(tokens.text_disabled))
-                                .with_active_line_number_color(ThemeTokens::color(
-                                    tokens.text_secondary,
-                                )),
-                        ),
-                ),
-        )
-        .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(log_panel))
+        root = root.child(breadcrumb);
+
+        if use_compact_empty {
+            root.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(editor_el),
+            )
+            .child(PaneResizer::horizontal_state(
+                "cmd-console-split-resizer",
+                &tokens,
+                self.resizing_split,
+                cx.listener(|this, _, _, cx| {
+                    this.resizing_split = true;
+                    cx.notify();
+                }),
+            ))
+            .child(
+                div()
+                    .h(px(EMPTY_LOG_STRIP_HEIGHT))
+                    .w_full()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .child(log_panel),
+            )
+        } else {
+            root.child(
+                div()
+                    .h(px(editor_px))
+                    .w_full()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .child(editor_el),
+            )
+            .child(PaneResizer::horizontal_state(
+                "cmd-console-split-resizer",
+                &tokens,
+                self.resizing_split,
+                cx.listener(|this, _, _, cx| {
+                    this.resizing_split = true;
+                    cx.notify();
+                }),
+            ))
+            .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(log_panel))
+        }
     }
 }
