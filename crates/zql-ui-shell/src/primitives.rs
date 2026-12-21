@@ -402,6 +402,15 @@ impl ErrorBanner {
         on_retry: Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
         tokens: &ThemeTokens,
     ) -> Div {
+        let raw_message: SharedString = message.into();
+        let disconnected = raw_message.contains("ORA-17008")
+            || raw_message.contains("已关闭连接")
+            || raw_message.contains("Connection is closed");
+        let headline = if disconnected {
+            "数据库连接已断开"
+        } else {
+            "元数据加载失败"
+        };
         let mut bar = div()
             .w_full()
             .min_w_0()
@@ -410,6 +419,8 @@ impl ErrorBanner {
             .py(px(SPACE_SM))
             .rounded(ThemeTokens::radius_md())
             .bg(ThemeTokens::color_alpha(tokens.danger, 0.08))
+            .border_l_2()
+            .border_color(ThemeTokens::color(tokens.danger))
             .flex()
             .items_center()
             .justify_between()
@@ -433,10 +444,21 @@ impl ErrorBanner {
                             .min_w_0()
                             .flex_1()
                             .overflow_hidden()
-                            .truncate()
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.danger))
-                            .child(message.into()),
+                            .flex_col()
+                            .gap(px(SPACE_2XS))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_MD))
+                                    .text_color(ThemeTokens::color(tokens.danger))
+                                    .child(headline),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(raw_message),
+                            ),
                     ),
             );
         if let Some(handler) = on_retry {

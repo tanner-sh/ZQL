@@ -765,7 +765,12 @@ impl AppState {
         self.active_connection_id = Some(connection_id);
         self.explorer_schema = self
             .connection_by_id(connection_id)
-            .and_then(|c| c.default_schema.clone());
+            .and_then(|c| c.default_schema.clone())
+            .or_else(|| {
+                self.catalogs
+                    .get(&connection_id)
+                    .and_then(|c| c.active_schema.clone())
+            });
         self.persist_preferences();
         cx.emit(WorkbenchEvent::SelectConnection(connection_id));
         if self.left_dock_mode == LeftDockMode::History && !self.explorer_collapsed {
@@ -801,14 +806,21 @@ impl AppState {
         catalog: SchemaCatalog,
     ) -> Vec<WorkbenchEvent> {
         if self.active_connection_id == Some(connection_id) && self.explorer_schema.is_none() {
-            self.explorer_schema = catalog.schemas.first().cloned();
+            self.explorer_schema = catalog
+                .active_schema
+                .clone()
+                .or_else(|| catalog.schemas.first().cloned());
         }
         let fallback_schema = if self.active_connection_id == Some(connection_id) {
             self.explorer_schema
                 .clone()
+                .or_else(|| catalog.active_schema.clone())
                 .or_else(|| catalog.schemas.first().cloned())
         } else {
-            catalog.schemas.first().cloned()
+            catalog
+                .active_schema
+                .clone()
+                .or_else(|| catalog.schemas.first().cloned())
         };
         let mut backfilled_tabs = Vec::new();
         if let Some(ref schema) = fallback_schema {

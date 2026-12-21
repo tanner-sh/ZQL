@@ -767,6 +767,9 @@ impl WorkbenchRootView {
         cx.spawn(async move |this, cx| {
             let _ = rt
                 .spawn(async move {
+                    // JDBC 驱动可能在池内保留已被数据库关闭的会话（例如 ORA-17008）。
+                    // 重试前淘汰整个连接池，确保下一次元数据请求建立新会话。
+                    services.engine.pools.evict(connection_id).await;
                     services
                         .engine
                         .metadata
