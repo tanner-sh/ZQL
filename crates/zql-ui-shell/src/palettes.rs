@@ -1,10 +1,10 @@
 use crate::{
-    primitives::{PanelEmpty, kbd_chip, matched_text, type_chip},
+    primitives::{PanelEmpty, kbd_chip, matched_text, object_type_badge, tinted_badge},
     shortcuts::CloseModal,
     state::{AppState, CatalogObjectItem, DocumentTab, DocumentTabId, WorkbenchEvent},
     theme::{
-        BADGE_HEIGHT, CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, FOOTER_BAR_HEIGHT, ICON_MD, ICON_SM,
-        ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TOOLBAR_HEIGHT, ThemeTokens,
+        CONTROL_SM, FONT_MD, FONT_SM, FOOTER_BAR_HEIGHT, ICON_MD, ICON_SM, ROW_LIST, SPACE_2XS,
+        SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TOOLBAR_HEIGHT, ThemeTokens,
     },
 };
 use gpui_kit::{
@@ -53,7 +53,7 @@ fn object_kind_icon_and_color(
     tokens: &ThemeTokens,
 ) -> (IconName, u32) {
     match kind {
-        None => (IconName::Table2, tokens.text_secondary),
+        None => (IconName::Table2, tokens.object_table),
         Some(SchemaObjectKind::View) => (IconName::Eye, tokens.object_view),
         Some(SchemaObjectKind::MaterializedView) => (IconName::Eye, tokens.object_matview),
         Some(SchemaObjectKind::Function | SchemaObjectKind::Procedure) => {
@@ -61,6 +61,28 @@ fn object_kind_icon_and_color(
         }
         Some(SchemaObjectKind::Trigger) => (IconName::Zap, tokens.object_trigger),
         Some(SchemaObjectKind::Sequence) => (IconName::Hash, tokens.object_sequence),
+    }
+}
+
+fn palette_command_accent(id: &str, tokens: &ThemeTokens) -> u32 {
+    if id.starts_with("conn.switch.") {
+        tokens.object_matview
+    } else if id.starts_with("sql.tx.") {
+        tokens.warning
+    } else if id == "sql.explain" {
+        tokens.object_trigger
+    } else if id == "sql.new_cmd_window" {
+        tokens.object_sequence
+    } else if id.starts_with("sql.") {
+        tokens.primary
+    } else if id == "view.error_center" {
+        tokens.danger
+    } else if id.starts_with("mgmt.mcp") || id.starts_with("mgmt.audit") {
+        tokens.object_routine
+    } else if id.starts_with("mgmt.") {
+        tokens.env_test
+    } else {
+        tokens.text_secondary
     }
 }
 
@@ -783,17 +805,39 @@ impl Render for CommandPaletteModal {
                         let cid = cmd.id.clone();
                         let hover_bg = ThemeTokens::color(tokens.surface_hover);
                         let cmd_icon = icon_for_palette_command(&cmd.id);
+                        let cmd_accent = palette_command_accent(&cmd.id, &tokens);
+                        let sel_bg = ThemeTokens::color_alpha(
+                            tokens.primary,
+                            if tokens.mode.is_dark() { 0.16 } else { 0.09 },
+                        );
+                        let sel_border = ThemeTokens::color_alpha(
+                            tokens.primary,
+                            if tokens.mode.is_dark() { 0.30 } else { 0.18 },
+                        );
 
                         let mut row = div()
                             .id(SharedString::from(format!("palette-cmd-{}", cmd.id)))
+                            .relative()
                             .h(px(ROW_LIST))
                             .mx(px(SPACE_SM))
                             .px(px(SPACE_MD))
                             .rounded(ThemeTokens::radius_md())
                             .bg(if is_sel && !disabled {
-                                ThemeTokens::color(tokens.surface_active)
+                                sel_bg
                             } else {
                                 ThemeTokens::transparent()
+                            })
+                            .when(is_sel && !disabled, |d| {
+                                d.border_1().border_color(sel_border).child(
+                                    div()
+                                        .absolute()
+                                        .left(px(1.0))
+                                        .top(px(SPACE_SM))
+                                        .bottom(px(SPACE_SM))
+                                        .w(px(2.0))
+                                        .rounded(px(1.0))
+                                        .bg(ThemeTokens::color(tokens.primary)),
+                                )
                             })
                             .flex()
                             .items_center()
@@ -821,13 +865,13 @@ impl Render for CommandPaletteModal {
                                         Icon::new(cmd_icon)
                                             .size(px(ICON_SM))
                                             .flex_shrink_0()
-                                            .text_color(ThemeTokens::color(if disabled {
-                                                tokens.text_disabled
+                                            .text_color(if disabled {
+                                                ThemeTokens::color(tokens.text_disabled)
                                             } else if is_sel {
-                                                tokens.text
+                                                ThemeTokens::color(cmd_accent)
                                             } else {
-                                                tokens.text_secondary
-                                            })),
+                                                ThemeTokens::color_alpha(cmd_accent, 0.84)
+                                            }),
                                     )
                                     .child(matched_text(
                                         &cmd.title,
@@ -841,19 +885,10 @@ impl Render for CommandPaletteModal {
                                         FONT_MD,
                                         is_sel && !disabled,
                                     ))
-                                    .children(is_recent.then(|| {
-                                        div()
-                                            .h(px(BADGE_HEIGHT))
-                                            .px(px(SPACE_SM))
-                                            .rounded(ThemeTokens::radius_xs())
-                                            .bg(ThemeTokens::color(tokens.surface_inset))
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(FONT_XS))
-                                            .text_color(ThemeTokens::color(tokens.text_muted))
-                                            .flex_shrink_0()
-                                            .child("最近")
-                                    })),
+                                    .children(
+                                        is_recent
+                                            .then(|| tinted_badge("最近", tokens.primary, &tokens)),
+                                    ),
                             );
 
                         if let Some(reason) = cmd.disabled_reason {
@@ -937,7 +972,7 @@ impl Render for CommandPaletteModal {
                                 Icon::new(IconName::Search)
                                     .size(px(ICON_MD))
                                     .flex_shrink_0()
-                                    .text_color(ThemeTokens::color(tokens.text_muted)),
+                                    .text_color(ThemeTokens::color(tokens.primary)),
                             )
                             .child(
                                 div().flex_1().min_w_0().overflow_hidden().child(
@@ -1220,17 +1255,38 @@ impl Render for ObjectSearchModal {
                     let it_struct = item.clone();
                     let hover_bg = ThemeTokens::color(tokens.surface_hover);
                     let (obj_icon, obj_color) = object_kind_icon_and_color(item.kind, &tokens);
+                    let sel_bg = ThemeTokens::color_alpha(
+                        tokens.primary,
+                        if tokens.mode.is_dark() { 0.16 } else { 0.09 },
+                    );
+                    let sel_border = ThemeTokens::color_alpha(
+                        tokens.primary,
+                        if tokens.mode.is_dark() { 0.30 } else { 0.18 },
+                    );
 
                     div()
                         .id(("obj-search-row", ix))
+                        .relative()
                         .h(px(ROW_LIST))
                         .mx(px(SPACE_SM))
                         .px(px(SPACE_MD))
                         .rounded(ThemeTokens::radius_md())
                         .bg(if is_sel {
-                            ThemeTokens::color(tokens.surface_active)
+                            sel_bg
                         } else {
                             ThemeTokens::transparent()
+                        })
+                        .when(is_sel, |d| {
+                            d.border_1().border_color(sel_border).child(
+                                div()
+                                    .absolute()
+                                    .left(px(1.0))
+                                    .top(px(SPACE_SM))
+                                    .bottom(px(SPACE_SM))
+                                    .w(px(2.0))
+                                    .rounded(px(1.0))
+                                    .bg(ThemeTokens::color(tokens.primary)),
+                            )
                         })
                         .flex()
                         .items_center()
@@ -1281,7 +1337,11 @@ impl Render for ObjectSearchModal {
                                 .items_center()
                                 .gap(px(SPACE_SM))
                                 .flex_shrink_0()
-                                .child(type_chip(item.object_type.clone(), &tokens))
+                                .child(object_type_badge(
+                                    item.kind,
+                                    item.object_type.clone(),
+                                    &tokens,
+                                ))
                                 .child(
                                     Button::new(("obj-search-struct", ix))
                                         .ghost()
@@ -1304,16 +1364,18 @@ impl Render for ObjectSearchModal {
                            tokens: &ThemeTokens,
                            cx: &mut Context<Self>| {
             let hover_bg = ThemeTokens::color(tokens.surface_hover);
+            let (_, active_bg, active_border) = tokens.badge_tint(tokens.primary);
             div()
                 .id(SharedString::from(id))
                 .h(px(CONTROL_SM))
                 .px(px(SPACE_MD))
                 .rounded(ThemeTokens::radius_md())
                 .bg(if active {
-                    ThemeTokens::color(tokens.surface_active)
+                    active_bg
                 } else {
                     ThemeTokens::transparent()
                 })
+                .when(active, |d| d.border_1().border_color(active_border))
                 .flex()
                 .items_center()
                 .text_size(px(FONT_SM))
@@ -1323,7 +1385,7 @@ impl Render for ObjectSearchModal {
                     gpui_kit::FontWeight::NORMAL
                 })
                 .text_color(ThemeTokens::color(if active {
-                    tokens.text
+                    tokens.primary
                 } else {
                     tokens.text_secondary
                 }))
@@ -1463,7 +1525,7 @@ impl Render for ObjectSearchModal {
                                 Icon::new(IconName::Search)
                                     .size(px(ICON_MD))
                                     .flex_shrink_0()
-                                    .text_color(ThemeTokens::color(tokens.text_muted)),
+                                    .text_color(ThemeTokens::color(tokens.primary)),
                             )
                             .child(
                                 div().flex_1().min_w_0().overflow_hidden().child(

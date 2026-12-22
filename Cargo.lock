@@ -12105,6 +12105,7 @@ dependencies = [
  "chrono",
  "gpui-kit",
  "serde",
+ "serde_json",
  "tokio",
  "uuid",
  "zql-core",

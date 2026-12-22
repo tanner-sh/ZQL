@@ -16,9 +16,10 @@ use zql_core::{
 };
 use zql_engine::{EngineHub, QueryExportRequest};
 use zql_ui_shell::{
-    AppState, CONTROL_MD, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, ICON_MD, MODAL_FORM_WIDTH,
-    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, segmented_text_item,
-    segmented_trough, shortcuts::CloseModal,
+    AppState, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_MD, ICON_SM, ICON_XS,
+    MODAL_FORM_WIDTH, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
+    inline_feedback_banner, segmented_text_item, segmented_trough, shortcuts::CloseModal,
+    status_beacon,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -364,59 +365,164 @@ impl Render for SqlExportModal {
             return div().into_any_element();
         }
         let tokens = self.app_state.read(cx).tokens();
-        let formats = [
-            (ExportFormat::Csv, "CSV"),
-            (ExportFormat::Json, "JSON"),
-            (ExportFormat::Sql, "SQL INSERT"),
-            (ExportFormat::Xml, "XML"),
-            (ExportFormat::Markdown, "Markdown"),
-            (ExportFormat::Xlsx, "Excel (.xlsx)"),
+        let format_rows = [
+            [
+                (
+                    ExportFormat::Csv,
+                    "CSV",
+                    ".csv",
+                    IconName::FileText,
+                    tokens.success,
+                ),
+                (
+                    ExportFormat::Json,
+                    "JSON",
+                    ".json",
+                    IconName::Braces,
+                    tokens.data_json,
+                ),
+                (
+                    ExportFormat::Sql,
+                    "SQL INSERT",
+                    ".sql",
+                    IconName::FileCode,
+                    tokens.primary,
+                ),
+            ],
+            [
+                (
+                    ExportFormat::Xml,
+                    "XML",
+                    ".xml",
+                    IconName::Code,
+                    tokens.warning,
+                ),
+                (
+                    ExportFormat::Markdown,
+                    "Markdown",
+                    ".md",
+                    IconName::BookOpen,
+                    tokens.object_view,
+                ),
+                (
+                    ExportFormat::Xlsx,
+                    "Excel",
+                    ".xlsx",
+                    IconName::Table2,
+                    tokens.object_sequence,
+                ),
+            ],
         ];
 
-        let format_pills = formats.into_iter().map(|(fmt, label)| {
-            let active = self.format == fmt;
-            let hover_bg = ThemeTokens::color(tokens.surface_hover);
-            div()
-                .id(SharedString::from(format!("exp-fmt-{label}")))
-                .h(px(CONTROL_MD))
-                .px(px(SPACE_LG))
-                .rounded(ThemeTokens::radius_md())
-                .border_1()
-                .border_color(ThemeTokens::color(if active {
-                    tokens.border_strong
-                } else {
-                    tokens.border
-                }))
-                .bg(ThemeTokens::color(if active {
-                    tokens.surface_active
-                } else {
-                    tokens.surface_subtle
-                }))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(FONT_MD))
-                .font_weight(if active {
-                    gpui_kit::FontWeight::MEDIUM
-                } else {
-                    gpui_kit::FontWeight::NORMAL
-                })
-                .text_color(ThemeTokens::color(if active {
-                    tokens.text
-                } else {
-                    tokens.text_secondary
-                }))
-                .hover(move |s| s.bg(hover_bg))
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.format = fmt;
-                        cx.notify();
-                    }),
-                )
-                .child(label)
-        });
+        let format_grid = div()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_SM))
+            .children(format_rows.into_iter().map(|row_items| {
+                div()
+                    .flex()
+                    .gap(px(SPACE_SM))
+                    .children(row_items.into_iter().map(|(fmt, label, ext, icon, accent)| {
+                        let active = self.format == fmt;
+                        let (ic_fg, ic_bg, _) = tokens.badge_tint(accent);
+                        let hover_bg = if active {
+                            ThemeTokens::color(tokens.primary_soft)
+                        } else {
+                            ThemeTokens::color(tokens.surface_hover)
+                        };
+                        div()
+                            .id(SharedString::from(format!("exp-fmt-{label}")))
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(40.0))
+                            .px(px(SPACE_MD))
+                            .rounded(ThemeTokens::radius_md())
+                            .border_1()
+                            .border_color(ThemeTokens::color(if active {
+                                tokens.primary
+                            } else {
+                                tokens.border
+                            }))
+                            .bg(ThemeTokens::color(if active {
+                                tokens.primary_soft
+                            } else {
+                                tokens.surface_subtle
+                            }))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SPACE_XS))
+                            .hover(move |s| s.bg(hover_bg))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.format = fmt;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_SM))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .size(px(22.0))
+                                            .rounded(ThemeTokens::radius_sm())
+                                            .bg(ic_bg)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .flex_shrink_0()
+                                            .child(
+                                                Icon::new(icon)
+                                                    .size(px(ICON_SM))
+                                                    .text_color(ic_fg),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(SPACE_2XS))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(FONT_MD))
+                                                    .font_weight(if active {
+                                                        gpui_kit::FontWeight::SEMIBOLD
+                                                    } else {
+                                                        gpui_kit::FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(ThemeTokens::color(if active {
+                                                        tokens.primary
+                                                    } else {
+                                                        tokens.text
+                                                    }))
+                                                    .child(label),
+                                            ),
+                                    ),
+                            )
+                            .child(if active {
+                                Icon::new(IconName::Check)
+                                    .size(px(ICON_XS))
+                                    .flex_shrink_0()
+                                    .text_color(ThemeTokens::color(tokens.primary))
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family("monospace")
+                                    .text_size(px(FONT_XS))
+                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                    .child(ext)
+                                    .into_any_element()
+                            })
+                    }))
+            }));
 
         let selected_count = self.selected_rows.len();
         let mut scope_control = segmented_trough(&tokens).w_full();
@@ -551,13 +657,7 @@ impl Render for SqlExportModal {
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .child("导出格式"),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap(px(SPACE_SM))
-                                    .children(format_pills),
-                            ),
+                            .child(format_grid),
                     )
                     .child(
                         div()
@@ -636,13 +736,28 @@ impl Render for SqlExportModal {
                             .child(Input::new(&self.table_input))
                     }))
                     .children(self.last_message.clone().map(|msg| {
-                        div()
-                            .p(px(SPACE_MD))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.text))
-                            .child(msg)
+                        if self.exporting || msg.starts_with("正在") || msg.starts_with("等待") {
+                            let (fg, bg, border) = tokens.badge_tint(tokens.primary);
+                            div()
+                                .px(px(SPACE_LG))
+                                .py(px(SPACE_SM))
+                                .rounded(ThemeTokens::radius_md())
+                                .bg(bg)
+                                .border_1()
+                                .border_color(border)
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_SM))
+                                .child(status_beacon(tokens.primary, 12.0, &tokens))
+                                .child(div().text_size(px(FONT_SM)).text_color(fg).child(msg))
+                                .into_any_element()
+                        } else {
+                            let is_err = msg.contains("失败")
+                                || msg.contains("异常")
+                                || msg.contains("二进制格式")
+                                || msg.starts_with('[');
+                            inline_feedback_banner(!is_err, msg, &tokens).into_any_element()
+                        }
                     }))
                     .child(
                         div()

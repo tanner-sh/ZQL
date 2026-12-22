@@ -11,7 +11,7 @@ use gpui_kit::{
     div, px,
 };
 use zql_ui_shell::{
-    AppState, CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_MD, SPACE_MD, SPACE_SM, SPACE_XS,
+    AppState, CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_MD, ICON_SM, SPACE_MD, SPACE_XS,
     ThemeTokens, WorkbenchEvent,
 };
 
@@ -56,6 +56,8 @@ pub fn keycap(label: impl Into<SharedString>, on_primary: bool, tokens: &ThemeTo
         .px(px(SPACE_XS))
         .rounded(ThemeTokens::radius_sm())
         .bg(bg)
+        .font_family("monospace")
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
         .text_size(px(FONT_XS))
         .text_color(fg)
         .flex_shrink_0()
@@ -63,13 +65,44 @@ pub fn keycap(label: impl Into<SharedString>, on_primary: bool, tokens: &ThemeTo
         .into_any_element()
 }
 
-/// 一行紧凑引导：`ICON_MD` 图标 + `FONT_MD` 主文案 + `FONT_SM` 次文案（用于结果区 / 日志区空态引导条）。
+/// 一行紧凑引导：`ICON_SM` 微底图标 + `FONT_MD` 主文案 + `FONT_SM` 次文案（自动将 `⌘↵` 渲染为无边框键帽）。
 pub fn guide_strip(
     icon: IconName,
     title: impl Into<SharedString>,
     hint: impl Into<SharedString>,
     tokens: &ThemeTokens,
 ) -> AnyElement {
+    let hint_str: SharedString = hint.into();
+    let hint_el = if let Some((before, after)) = hint_str.as_ref().split_once("⌘↵") {
+        let mut row = div()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_XS))
+            .text_size(px(FONT_SM))
+            .text_color(ThemeTokens::color(tokens.text_muted));
+        let b = before.trim();
+        if !b.is_empty() {
+            row = row.child(div().flex_shrink_0().child(b.to_string()));
+        }
+        row = row.child(keycap("⌘↵", false, tokens));
+        let a = after.trim();
+        if !a.is_empty() {
+            row = row.child(div().min_w_0().truncate().child(a.to_string()));
+        }
+        row.into_any_element()
+    } else {
+        div()
+            .min_w_0()
+            .truncate()
+            .text_size(px(FONT_SM))
+            .text_color(ThemeTokens::color(tokens.text_muted))
+            .child(hint_str)
+            .into_any_element()
+    };
+
+    let (_, icon_bg, icon_border) = tokens.badge_tint(tokens.primary);
     div()
         .size_full()
         .min_w_0()
@@ -77,29 +110,33 @@ pub fn guide_strip(
         .flex()
         .items_center()
         .justify_center()
-        .gap(px(SPACE_SM))
+        .gap(px(SPACE_MD))
         .child(
-            Icon::new(icon)
-                .size(px(ICON_MD))
+            div()
+                .size(px(CONTROL_SM))
+                .rounded(ThemeTokens::radius_md())
+                .bg(icon_bg)
+                .border_1()
+                .border_color(icon_border)
+                .flex()
+                .items_center()
+                .justify_center()
                 .flex_shrink_0()
-                .text_color(ThemeTokens::color(tokens.text_disabled)),
+                .child(
+                    Icon::new(icon)
+                        .size(px(ICON_SM))
+                        .text_color(ThemeTokens::color(tokens.primary)),
+                ),
         )
         .child(
             div()
                 .flex_shrink_0()
                 .text_size(px(FONT_MD))
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .text_color(ThemeTokens::color(tokens.text))
                 .child(title.into()),
         )
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_size(px(FONT_SM))
-                .text_color(ThemeTokens::color(tokens.text_muted))
-                .child(hint.into()),
-        )
+        .child(hint_el)
         .into_any_element()
 }
 

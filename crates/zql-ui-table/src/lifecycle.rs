@@ -1,8 +1,9 @@
 use crate::{
     runtime::{ensure_production_confirmation, request_confirmation, run_on_tokio, update_weak},
     style::{
-        action_bar, callout_box, form_row, group_header, labeled_field, modal_header,
-        readonly_field_box, segmented_sm_item, table_head_strip,
+        DiffLineKind, action_bar, callout_box, constraint_toggle_pill, diff_line_row, form_row,
+        group_header, labeled_field, modal_header, readonly_field_box, segmented_sm_tinted_item,
+        table_head_strip,
     },
     table_designer::{TableDesignDraft, supports_column_comments},
 };
@@ -12,7 +13,7 @@ use gpui_kit::{
     Window,
     assets::IconName,
     component::{
-        Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
+        Icon, IconName as ComponentIconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, Input, InputState},
         scroll::ScrollableElement as _,
@@ -552,8 +553,8 @@ impl Render for TableLifecyclePanel {
                     .gap(px(SPACE_SM))
                     .child(div().w(px(136.0)).flex_shrink_0().child("列名"))
                     .child(div().w(px(124.0)).flex_shrink_0().child("数据类型"))
-                    .child(div().w(px(48.0)).flex_shrink_0().child("主键"))
-                    .child(div().w(px(52.0)).flex_shrink_0().child("可空"))
+                    .child(div().w(px(54.0)).flex_shrink_0().child("主键"))
+                    .child(div().w(px(64.0)).flex_shrink_0().child("非空"))
                     .child(div().w(px(96.0)).flex_shrink_0().child("默认值"))
                     .when(show_comments, |d| {
                         d.child(div().flex_1().min_w_0().child("注释"))
@@ -593,14 +594,19 @@ impl Render for TableLifecyclePanel {
                                     .child(Input::new(&inp.type_name).small()),
                             )
                             .child(
-                                div().w(px(48.0)).flex_shrink_0().child(
-                                    Button::new(("lc-pk", id))
-                                        .small()
-                                        .w_full()
-                                        .label("PK")
-                                        .when(is_pk, |b| b.warning())
-                                        .when(!is_pk, |b| b.ghost())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                div().w(px(54.0)).flex_shrink_0().child(
+                                    constraint_toggle_pill(
+                                        ("lc-pk", id),
+                                        Some(IconName::Key),
+                                        "PK",
+                                        is_pk,
+                                        false,
+                                        tokens.warning,
+                                        &tokens,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
                                             this.sync_create_inputs(cx);
                                             if let Some(c) =
                                                 this.draft.columns.iter_mut().find(|c| c.id == id)
@@ -611,19 +617,27 @@ impl Render for TableLifecyclePanel {
                                                 }
                                             }
                                             cx.notify();
-                                        })),
+                                        }),
+                                    ),
                                 ),
                             )
                             .child(
-                                div().w(px(52.0)).flex_shrink_0().child(
-                                    Button::new(("lc-null", id))
-                                        .small()
-                                        .w_full()
-                                        .label(if is_null { "可空" } else { "非空" })
-                                        .disabled(is_pk)
-                                        .when(!is_null, |b| b.secondary())
-                                        .when(is_null, |b| b.ghost())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                div().w(px(64.0)).flex_shrink_0().child(
+                                    constraint_toggle_pill(
+                                        ("lc-null", id),
+                                        None,
+                                        if is_null && !is_pk { "可空" } else { "NN 非空" },
+                                        !is_null || is_pk,
+                                        is_pk,
+                                        tokens.danger,
+                                        &tokens,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if is_pk {
+                                                return;
+                                            }
                                             this.sync_create_inputs(cx);
                                             if let Some(c) =
                                                 this.draft.columns.iter_mut().find(|c| c.id == id)
@@ -631,7 +645,8 @@ impl Render for TableLifecyclePanel {
                                                 c.nullable = !c.nullable;
                                             }
                                             cx.notify();
-                                        })),
+                                        }),
+                                    ),
                                 ),
                             )
                             .child(
@@ -693,11 +708,11 @@ impl Render for TableLifecyclePanel {
                             .child(
                                 segmented_trough(&tokens)
                                     .child(
-                                        segmented_sm_item(
+                                        segmented_sm_tinted_item(
                                             ("lc-idx-norm", id),
                                             "普通",
                                             !is_u,
-                                            false,
+                                            None,
                                             &tokens,
                                         )
                                         .on_mouse_down(
@@ -717,11 +732,11 @@ impl Render for TableLifecyclePanel {
                                         ),
                                     )
                                     .child(
-                                        segmented_sm_item(
+                                        segmented_sm_tinted_item(
                                             ("lc-idx-uniq", id),
-                                            "唯一",
+                                            "UQ 唯一",
                                             is_u,
-                                            false,
+                                            Some(tokens.object_routine),
                                             &tokens,
                                         )
                                         .on_mouse_down(
@@ -995,6 +1010,11 @@ impl Render for TableLifecyclePanel {
                                         d.child(inline_feedback_banner(false, err, &tokens))
                                     })
                                     .when_some(self.preview_editor.clone(), |d, ed| {
+                                        let diff_kind = if self.mode == TableLifecycleMode::Drop {
+                                            DiffLineKind::Remove
+                                        } else {
+                                            DiffLineKind::Add
+                                        };
                                         d.child(
                                             div()
                                                 .flex()
@@ -1012,9 +1032,33 @@ impl Render for TableLifecyclePanel {
                                                             self.preview_statements.len()
                                                         )),
                                                 )
+                                                .when(!self.preview_statements.is_empty(), |d2| {
+                                                    d2.child(
+                                                        div()
+                                                            .rounded(ThemeTokens::radius_md())
+                                                            .border_1()
+                                                            .border_color(ThemeTokens::color(
+                                                                tokens.border_subtle,
+                                                            ))
+                                                            .overflow_hidden()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .children(
+                                                                self.preview_statements.iter().map(
+                                                                    |s| {
+                                                                        diff_line_row(
+                                                                            diff_kind,
+                                                                            format!("{s};"),
+                                                                            &tokens,
+                                                                        )
+                                                                    },
+                                                                ),
+                                                            ),
+                                                    )
+                                                })
                                                 .child(
                                                     div()
-                                                        .h(px(180.0))
+                                                        .h(px(160.0))
                                                         .rounded(ThemeTokens::radius_md())
                                                         .bg(ThemeTokens::color(tokens.surface))
                                                         .border_1()

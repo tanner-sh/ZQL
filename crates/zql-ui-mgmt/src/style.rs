@@ -109,10 +109,10 @@ pub fn settings_card(tokens: &ThemeTokens) -> Div {
 }
 
 /// Control well fill matching `Input`/`Select` inside `settings_card` / `form_section`
-/// (`surface_raised` pure white in Light mode, `surface` recessed dark well in Dark mode).
+/// (`surface_raised` pure white in Light mode, `surface_inset` recessed dark slate well in Dark mode).
 pub fn control_well_bg(tokens: &ThemeTokens) -> gpui_kit::Hsla {
     ThemeTokens::color(if tokens.mode.is_dark() {
-        tokens.surface
+        tokens.surface_inset
     } else {
         tokens.surface_raised
     })
@@ -200,39 +200,216 @@ pub fn field_label(label: impl Into<SharedString>, tokens: &ThemeTokens) -> Div 
         .child(label.into())
 }
 
-/// Borderless soft-tinted semantic status pill (`radius_xs`, `FONT_XS`, aligned to 14px body text).
+/// Calibrated semantic status pill with `1px` hairline tint border (`radius_xs`, `FONT_XS`, WCAG AA).
 pub fn soft_pill(label: impl Into<SharedString>, fg: u32, tokens: &ThemeTokens) -> Div {
-    let _ = tokens;
+    let (text_c, bg_c, border_c) = tokens.badge_tint(fg);
     div()
         .px(px(SPACE_SM))
         .py(px(SPACE_2XS))
         .rounded(ThemeTokens::radius_xs())
-        .bg(ThemeTokens::color_alpha(fg, 0.12))
-        .text_color(ThemeTokens::color(fg))
+        .bg(bg_c)
+        .border_1()
+        .border_color(border_c)
+        .text_color(text_c)
         .text_size(px(FONT_XS))
         .font_weight(gpui_kit::FontWeight::MEDIUM)
         .line_height(px(14.0))
+        .whitespace_nowrap()
         .flex()
         .items_center()
+        .gap(px(SPACE_XS))
         .flex_shrink_0()
         .child(label.into())
 }
 
-/// Neutral inset pill for non-semantic metadata tags (`radius_xs`, `FONT_XS`, aligned to 14px body text).
+/// Neutral inset pill for non-semantic metadata tags (`radius_xs`, `FONT_XS`, 1px hairline border).
 pub fn neutral_pill(label: impl Into<SharedString>, tokens: &ThemeTokens) -> Div {
     div()
         .px(px(SPACE_SM))
         .py(px(SPACE_2XS))
         .rounded(ThemeTokens::radius_xs())
         .bg(ThemeTokens::color(tokens.surface_inset))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
         .text_color(ThemeTokens::color(tokens.text_secondary))
         .text_size(px(FONT_XS))
         .font_weight(gpui_kit::FontWeight::MEDIUM)
         .line_height(px(14.0))
+        .whitespace_nowrap()
         .flex()
         .items_center()
         .flex_shrink_0()
         .child(label.into())
+}
+
+/// Recessed monospace code micro-pill for Cron expressions, SHA-256 digests, and token prefixes.
+pub fn mono_code_pill(label: impl Into<SharedString>, tokens: &ThemeTokens) -> Div {
+    div()
+        .px(px(SPACE_SM))
+        .py(px(SPACE_2XS))
+        .rounded(ThemeTokens::radius_xs())
+        .bg(control_well_bg(tokens))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border))
+        .font_family("monospace")
+        .text_color(ThemeTokens::color(tokens.text_secondary))
+        .text_size(px(FONT_XS))
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .line_height(px(14.0))
+        .whitespace_nowrap()
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .child(label.into())
+}
+
+/// Semantic segmented-control item with optional accent tone (`Some(accent_hex)`) when selected,
+/// used for environment (`DEV` / `TEST` / `PROD`) and risk-graded choices (`FONT_MD = 14px`).
+pub fn segmented_tone_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    accent: Option<u32>,
+    tokens: &ThemeTokens,
+) -> Stateful<Div> {
+    let hover_fg = ThemeTokens::color(tokens.text);
+    let mut item = div()
+        .id(id)
+        .h(px(CONTROL_MD - SPACE_XS))
+        .px(px(SPACE_LG))
+        .rounded(ThemeTokens::radius_sm())
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(SPACE_XS))
+        .flex_shrink_0()
+        .cursor_pointer()
+        .whitespace_nowrap()
+        .text_size(px(FONT_MD))
+        .text_color(ThemeTokens::color(if selected {
+            tokens.text
+        } else {
+            tokens.text_secondary
+        }))
+        .hover(move |s| s.text_color(hover_fg));
+
+    if selected {
+        if let Some(hex) = accent {
+            let (fg, bg, border) = tokens.badge_tint(hex);
+            item = item
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .bg(if tokens.mode.is_dark() {
+                    bg
+                } else {
+                    ThemeTokens::color(tokens.surface_raised)
+                })
+                .border_1()
+                .border_color(border)
+                .text_color(fg)
+                .shadow(tokens.thumb_shadow())
+                .child(
+                    div()
+                        .size(px(5.5))
+                        .rounded(px(99.0))
+                        .bg(fg)
+                        .flex_shrink_0(),
+                );
+        } else {
+            item = item
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .bg(ThemeTokens::color(tokens.surface_raised))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border))
+                .shadow(tokens.thumb_shadow());
+        }
+    }
+    item.child(label.into())
+}
+
+/// Single-layer linear progress bar on a recessed `surface_inset` track (`pct` in `0.0..=100.0`).
+pub fn progress_meter(pct: f32, accent_hex: u32, height_px: f32, tokens: &ThemeTokens) -> Div {
+    let clamped = pct.clamp(0.0, 100.0);
+    div()
+        .w_full()
+        .h(px(height_px))
+        .rounded(px(height_px / 2.0))
+        .bg(ThemeTokens::color(tokens.surface_inset))
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .h_full()
+                .w(gpui_kit::relative(clamped / 100.0))
+                .bg(ThemeTokens::color(accent_hex)),
+        )
+}
+
+/// Multi-segment capacity / completion meter (each tuple is `(fraction_0_to_1, color_hex)`).
+pub fn segmented_meter(
+    segments: &[(f32, u32)],
+    height_px: f32,
+    tokens: &ThemeTokens,
+) -> Div {
+    let mut used = 0.0_f32;
+    let mut bar = div()
+        .w_full()
+        .h(px(height_px))
+        .rounded(px(height_px / 2.0))
+        .bg(ThemeTokens::color(tokens.surface_inset))
+        .overflow_hidden()
+        .flex()
+        .flex_row()
+        .items_center();
+
+    for &(frac, hex) in segments {
+        if frac <= 0.0 || used >= 1.0 {
+            continue;
+        }
+        let take = frac.min(1.0 - used);
+        used += take;
+        bar = bar.child(
+            div()
+                .h_full()
+                .w(gpui_kit::relative(take))
+                .bg(ThemeTokens::color(hex)),
+        );
+    }
+    bar
+}
+
+/// Format raw byte counts concisely (`B` / `KB` / `MB` / `GB`) for backups, exports, and `.zqlpkg`.
+pub fn format_byte_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Semantic category badge for `BackgroundCoordinator` operation kinds.
+pub fn task_kind_badge(kind: &str, tokens: &ThemeTokens) -> Div {
+    let up = kind.trim().to_ascii_uppercase();
+    let (lbl, hex) = if up.contains("BACKUP") || up.contains("SNAPSHOT") {
+        ("备份快照", tokens.success)
+    } else if up.contains("RESTORE") || up.contains("MIGRAT") {
+        ("恢复迁移", tokens.warning)
+    } else if up.contains("DRIVER") {
+        ("驱动组件", tokens.object_routine)
+    } else if up.contains("TRANSFER") || up.contains("SQL") || up.contains("EXPORT") {
+        ("数据传输", tokens.primary)
+    } else {
+        ("后台任务", tokens.env_test)
+    };
+    soft_pill(lbl, hex, tokens)
 }
 
 /// Soft-tinted semantic callout box (for warnings, security notices, one-time key reveals).
@@ -424,4 +601,32 @@ pub fn action_bar(tokens: &ThemeTokens) -> Div {
         .items_center()
         .justify_between()
         .gap(px(SPACE_MD))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_well_preserves_three_tier_surface_depth_in_both_modes() {
+        let light = ThemeTokens::light();
+        let dark = ThemeTokens::dark();
+        assert_ne!(
+            control_well_bg(&light),
+            ThemeTokens::color(light.surface_subtle)
+        );
+        assert_ne!(
+            control_well_bg(&dark),
+            ThemeTokens::color(dark.surface_subtle)
+        );
+    }
+
+    #[test]
+    fn formats_byte_sizes_across_b_kb_mb_gb_boundaries() {
+        assert_eq!(format_byte_size(0), "0 B");
+        assert_eq!(format_byte_size(512), "512 B");
+        assert_eq!(format_byte_size(2048), "2.0 KB");
+        assert_eq!(format_byte_size(5 * 1024 * 1024), "5.0 MB");
+        assert_eq!(format_byte_size(2 * 1024 * 1024 * 1024), "2.00 GB");
+    }
 }

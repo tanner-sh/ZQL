@@ -22,11 +22,12 @@ use zql_ui_shell::{
     ActiveOperations, AppState, BackgroundTaskSummary, BackgroundTasksPopoverView,
     CatalogObjectItem, CommandPaletteModal, ConfirmationPrompt, DocumentTab, DocumentTabId,
     DocumentTabStripView, ErrorCenterModal, ExplorerColumnItem, FONT_LG, FONT_MD, FONT_SM,
-    HeaderDockState, HeaderDockView, ICON_LG, ICON_MD, ObjectSearchModal, ROW_LIST,
+    HeaderDockState, HeaderDockView, ICON_MD, ObjectSearchModal, ROW_LIST,
     ResourceExplorerView, SHELL_INSET, SPACE_2XL, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
     SchemaCatalog, TAB_STRIP_HEIGHT, ThemeTokens, TypedConfirmationModal, WorkbenchEvent,
-    WorkspaceStatusBarView, db_type_badge, env_badge, is_system_schema, kbd_chip, readonly_badge,
-    resolve_effective_default_schema, status_dot,
+    WorkspaceStatusBarView, connection_avatar, connection_env_badge, db_type_badge,
+    is_staging_tags, is_system_schema, kbd_chip, readonly_badge,
+    resolve_effective_default_schema, zql_brand_icon,
     shortcuts::{
         ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
         ActivateTab7, ActivateTab8, ActivateTab9, CloseActiveTab, CloseModal, ExecuteScript,
@@ -1486,6 +1487,14 @@ impl WorkbenchRootView {
         type WelcomeAction =
             Box<dyn Fn(&mut WorkbenchRootView, &mut Window, &mut Context<WorkbenchRootView>) + 'static>;
         let hover_bg = ThemeTokens::color(tokens.surface_hover);
+        let emph_hover_bg = ThemeTokens::color_alpha(
+            tokens.primary,
+            if tokens.mode.is_dark() { 0.24 } else { 0.14 },
+        );
+        let emph_border = ThemeTokens::color_alpha(
+            tokens.primary,
+            if tokens.mode.is_dark() { 0.36 } else { 0.24 },
+        );
         let cmd_row = |id: &'static str,
                        icon: IconName,
                        label: &'static str,
@@ -1500,14 +1509,22 @@ impl WorkbenchRootView {
                 .px(px(SPACE_LG))
                 .rounded(ThemeTokens::radius_md())
                 .when(emphasize, |d| {
-                    d.bg(ThemeTokens::color(tokens.surface_subtle))
+                    d.bg(ThemeTokens::color(tokens.primary_soft))
+                        .border_1()
+                        .border_color(emph_border)
                 })
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(SPACE_LG))
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
+                .hover(move |s| {
+                    if emphasize {
+                        s.bg(emph_hover_bg)
+                    } else {
+                        s.bg(hover_bg)
+                    }
+                })
                 .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
                 .child(
                     div()
@@ -1533,7 +1550,7 @@ impl WorkbenchRootView {
                                     gpui_kit::FontWeight::NORMAL
                                 })
                                 .text_color(ThemeTokens::color(if emphasize {
-                                    tokens.text
+                                    tokens.primary
                                 } else {
                                     tokens.text_secondary
                                 }))
@@ -1552,14 +1569,22 @@ impl WorkbenchRootView {
                 .items_center()
                 .gap(px(SPACE_SM))
                 .child(
-                    Icon::new(IconName::Database)
-                        .size(px(ICON_LG))
-                        .text_color(ThemeTokens::color(tokens.text_disabled)),
+                    div()
+                        .size(px(64.0))
+                        .mb(px(SPACE_XS))
+                        .rounded(px(14.0))
+                        .bg(ThemeTokens::color(tokens.surface_subtle))
+                        .border_1()
+                        .border_color(ThemeTokens::color(tokens.border))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(zql_brand_icon(48.0)),
                 )
                 .child(
                     div()
                         .text_size(px(FONT_LG))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(ThemeTokens::color(tokens.text))
                         .child("尚未配置数据库连接"),
                 )
@@ -1647,19 +1672,18 @@ impl WorkbenchRootView {
                 let cid = conn.id;
                 let is_fav = fav_ids.contains(&cid);
                 let conn_tip = conn.name.clone();
-                let dot_hex = match conn.environment {
-                    Environment::Prod => tokens.danger,
-                    Environment::Test => tokens.warning,
-                    Environment::Dev => tokens.success,
-                };
                 let mut badges = div()
                     .flex()
                     .items_center()
                     .gap(px(SPACE_XS))
                     .flex_shrink_0()
                     .child(db_type_badge(conn.db_type, tokens));
-                if conn.environment != Environment::Dev {
-                    badges = badges.child(env_badge(conn.environment, tokens));
+                if conn.environment != Environment::Dev || is_staging_tags(&conn.tags) {
+                    badges = badges.child(connection_env_badge(
+                        conn.environment,
+                        &conn.tags,
+                        tokens,
+                    ));
                 }
                 if conn.readonly {
                     badges = badges.child(readonly_badge(tokens));
@@ -1689,7 +1713,12 @@ impl WorkbenchRootView {
                                 .gap(px(SPACE_MD))
                                 .min_w_0()
                                 .flex_1()
-                                .child(status_dot(dot_hex))
+                                .child(connection_avatar(
+                                    Some(conn.db_type),
+                                    Some(conn.environment),
+                                    20.0,
+                                    tokens,
+                                ))
                                 .child(
                                     div()
                                         .truncate()
@@ -1709,6 +1738,34 @@ impl WorkbenchRootView {
             block
         });
 
+        let brand_anchor = div()
+            .w(px(360.0))
+            .px(px(SPACE_LG))
+            .pb(px(SPACE_MD))
+            .flex()
+            .items_center()
+            .gap(px(SPACE_MD))
+            .child(zql_brand_icon(28.0))
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(SPACE_SM))
+                    .child(
+                        div()
+                            .text_size(px(FONT_LG))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(ThemeTokens::color(tokens.text))
+                            .child("ZQL"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child("数据库工作台"),
+                    ),
+            );
+
         let commands = div()
             .flex()
             .flex_col()
@@ -1718,7 +1775,7 @@ impl WorkbenchRootView {
                 IconName::FilePlus,
                 "新建 SQL 查询",
                 Some("⌥N"),
-                false,
+                true,
                 Box::new(|this, _, cx| this.open_new_sql_tab_action(cx)),
                 cx,
             ))
@@ -1777,6 +1834,7 @@ impl WorkbenchRootView {
             .flex_col()
             .items_center()
             .justify_center()
+            .child(brand_anchor)
             .children(recent_conns_block)
             .child(commands)
     }
@@ -1806,6 +1864,8 @@ impl Render for WorkbenchRootView {
             active_tab_id,
             active_tab_opt,
             is_prod_active,
+            is_staging_active,
+            is_test_active,
             any_overlay_open,
         ) = {
             let s = self.app_state.read(cx);
@@ -1815,6 +1875,10 @@ impl Render for WorkbenchRootView {
                 || s.bg_tasks_open
                 || s.pending_confirmation.is_some()
                 || self.lifecycle_panel.is_some();
+            let exec_conn = s.execution_connection();
+            let prod = exec_conn.is_some_and(|c| c.environment == Environment::Prod);
+            let staging = !prod && exec_conn.is_some_and(|c| is_staging_tags(&c.tags));
+            let test = !prod && !staging && exec_conn.is_some_and(|c| c.environment == Environment::Test);
             (
                 s.tokens(),
                 s.explorer_collapsed,
@@ -1822,8 +1886,9 @@ impl Render for WorkbenchRootView {
                 !s.tabs.is_empty(),
                 s.active_tab_id.clone(),
                 s.active_tab().cloned(),
-                s.execution_connection()
-                    .is_some_and(|c| c.environment == Environment::Prod),
+                prod,
+                staging,
+                test,
                 overlay,
             )
         };
@@ -1887,9 +1952,15 @@ impl Render for WorkbenchRootView {
                 .overflow_hidden()
                 .child(self.explorer.clone());
 
+            let gutter_grip = if resizing {
+                primary
+            } else {
+                ThemeTokens::color_alpha(tokens.border_strong, 0.72)
+            };
             let gutter_resizer = div()
                 .id("workbench-explorer-resizer")
                 .group("shell-gutter-resizer")
+                .relative()
                 .w(px(SHELL_INSET))
                 .h_full()
                 .flex_shrink_0()
@@ -1911,6 +1982,15 @@ impl Render for WorkbenchRootView {
                         .my(px(10.0))
                         .rounded(px(1.0))
                         .bg(resizer_line)
+                        .group_hover("shell-gutter-resizer", move |s| s.bg(primary)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .w(px(2.0))
+                        .h(px(24.0))
+                        .rounded(px(1.0))
+                        .bg(gutter_grip)
                         .group_hover("shell-gutter-resizer", move |s| s.bg(primary)),
                 );
 
@@ -1970,6 +2050,26 @@ impl Render for WorkbenchRootView {
                     .right_0()
                     .h(px(2.0))
                     .bg(ThemeTokens::color(tokens.danger)),
+            );
+        } else if is_staging_active {
+            main_pane = main_pane.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(1.5))
+                    .bg(ThemeTokens::color_alpha(tokens.warning, 0.62)),
+            );
+        } else if is_test_active {
+            main_pane = main_pane.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(1.5))
+                    .bg(ThemeTokens::color_alpha(tokens.env_test, 0.56)),
             );
         }
 

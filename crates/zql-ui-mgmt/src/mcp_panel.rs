@@ -1,7 +1,7 @@
 use crate::style::{
-    MGMT_CONTENT_MAX_W, callout_box, centered_content, flat_row, form_cell, form_row,
-    form_section, group_header, labeled_field, list_row, neutral_pill, panel_toolbar,
-    section_card, settings_card, soft_pill,
+    MGMT_CONTENT_MAX_W, callout_box, centered_content, control_well_bg, flat_row, form_cell,
+    form_row, form_section, group_header, labeled_field, list_row, mono_code_pill, neutral_pill,
+    panel_toolbar, section_card, settings_card, soft_pill,
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
@@ -24,9 +24,9 @@ use zql_core::McpAccessLevel;
 use zql_ops::AppServices;
 use zql_store::{McpAgentRecord, McpSettings};
 use zql_ui_shell::{
-    AppState, CONTROL_MD, FONT_LG, FONT_MD, FONT_MONO, FONT_SM, ICON_LG, ICON_SM, ROW_MENU,
-    SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens,
-    inline_feedback_banner, segmented_text_item, segmented_trough, status_dot,
+    AppState, CONTROL_MD, CONTROL_SM, FONT_LG, FONT_MD, FONT_MONO, FONT_SM, ICON_LG, ICON_SM,
+    ROW_MENU, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens,
+    inline_feedback_banner, segmented_text_item, segmented_trough, status_beacon,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -434,6 +434,41 @@ impl McpPanelView {
         let enabled = self.settings.enabled;
         let endpoint_url = self.live_mcp_endpoint_url(cx);
         let endpoint_copy = endpoint_url.clone();
+        let mono_font = cx.theme().mono_font_family.clone();
+
+        let endpoint_slot = div()
+            .h(px(CONTROL_SM + 2.0))
+            .pl(px(SPACE_SM))
+            .pr(px(SPACE_2XS))
+            .rounded(ThemeTokens::radius_sm())
+            .bg(control_well_bg(tokens))
+            .border_1()
+            .border_color(ThemeTokens::color(tokens.border))
+            .flex()
+            .items_center()
+            .gap(px(SPACE_XS))
+            .child(
+                div()
+                    .font_family(mono_font)
+                    .text_size(px(FONT_SM))
+                    .text_color(ThemeTokens::color(if enabled {
+                        tokens.code_keyword
+                    } else {
+                        tokens.text_muted
+                    }))
+                    .child(endpoint_url),
+            )
+            .child(
+                Button::new("mcp-copy-endpoint")
+                    .ghost()
+                    .small()
+                    .compact()
+                    .icon(IconName::Copy)
+                    .tooltip("复制 MCP Streamable HTTP 端点地址")
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(endpoint_copy.clone()));
+                    }),
+            );
 
         div()
             .id("mcp-set-scroll")
@@ -444,64 +479,78 @@ impl McpPanelView {
             .child(
                 centered_content()
                     .child(
-                        settings_card(tokens).child(
-                            panel_toolbar()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_MD))
-                                        .min_w_0()
-                                        .flex_wrap()
-                                        .child(status_dot(if enabled {
-                                            tokens.success
-                                        } else {
-                                            tokens.text_disabled
-                                        }))
-                                        .child(
-                                            Switch::new("mcp-enabled-toggle")
-                                                .checked(enabled)
-                                                .label("启用嵌入式 MCP Server")
-                                                .on_click(cx.listener(
-                                                    |this, checked: &bool, _, cx| {
-                                                        this.settings.enabled = *checked;
-                                                        cx.notify();
-                                                    },
-                                                )),
-                                        )
-                                        .child(if enabled {
-                                            soft_pill("运行中", tokens.success, tokens)
-                                        } else {
-                                            neutral_pill("已停用", tokens)
-                                        })
-                                        .child(neutral_pill(endpoint_url, tokens))
-                                        .child(
-                                            Button::new("mcp-copy-endpoint")
-                                                .ghost()
-                                                .small()
-                                                .icon(IconName::Copy)
-                                                .label("复制地址")
-                                                .on_click(move |_, _, cx| {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(
-                                                            endpoint_copy.clone(),
-                                                        ),
-                                                    );
-                                                }),
-                                        )
-                                        .child(neutral_pill("20 个标准工具", tokens)),
-                                )
-                                .child(
-                                    Button::new("mcp-save-settings")
-                                        .primary()
-                                        .small()
-                                        .icon(IconName::Save)
-                                        .label("保存配置")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.save_settings(cx);
-                                        })),
-                                ),
-                        ),
+                        settings_card(tokens)
+                            .gap(px(SPACE_SM))
+                            .child(
+                                panel_toolbar()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_MD))
+                                            .min_w_0()
+                                            .flex_wrap()
+                                            .child(status_beacon(
+                                                if enabled {
+                                                    tokens.success
+                                                } else {
+                                                    tokens.text_disabled
+                                                },
+                                                12.0,
+                                                tokens,
+                                            ))
+                                            .child(
+                                                Switch::new("mcp-enabled-toggle")
+                                                    .checked(enabled)
+                                                    .label("启用嵌入式 MCP Server")
+                                                    .on_click(cx.listener(
+                                                        |this, checked: &bool, _, cx| {
+                                                            this.settings.enabled = *checked;
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                            .child(if enabled {
+                                                soft_pill("Loopback 运行中", tokens.success, tokens)
+                                            } else {
+                                                neutral_pill("已停用", tokens)
+                                            })
+                                            .child(endpoint_slot),
+                                    )
+                                    .child(
+                                        Button::new("mcp-save-settings")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::Save)
+                                            .label("保存配置")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.save_settings(cx);
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .pt(px(SPACE_XS))
+                                    .border_t_1()
+                                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_SM))
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child("20 个标准工具权限分级："),
+                                    )
+                                    .child(soft_pill("只读查询与元数据", tokens.success, tokens))
+                                    .child(soft_pill("数据写入 (DML)", tokens.warning, tokens))
+                                    .child(soft_pill(
+                                        "DDL 与连接管理（受限）",
+                                        tokens.danger,
+                                        tokens,
+                                    )),
+                            ),
                     )
                     .child(
                         form_section(
@@ -824,8 +873,20 @@ impl McpPanelView {
                                         let ag_for_grants = ag.clone();
                                         let ent_menu = entity.clone();
 
+                                        let prefix_len: usize = ag
+                                            .agent_id
+                                            .chars()
+                                            .take(4)
+                                            .map(char::len_utf8)
+                                            .sum();
+                                        let key_mask = format!(
+                                            "zql_mcp_{}••••",
+                                            &ag.agent_id[..prefix_len]
+                                        );
+
                                         list_row(("mcp-ag-row", ag_id_row), false, tokens)
                                             .items_start()
+                                            .when(!en, |r| r.opacity(0.62))
                                             .child(
                                                 div()
                                                     .min_w_0()
@@ -843,7 +904,11 @@ impl McpPanelView {
                                                                 Icon::new(IconName::Key)
                                                                     .size(px(ICON_SM))
                                                                     .text_color(ThemeTokens::color(
-                                                                        tokens.primary,
+                                                                        if en {
+                                                                            tokens.primary
+                                                                        } else {
+                                                                            tokens.text_muted
+                                                                        },
                                                                     )),
                                                             )
                                                             .child(
@@ -857,6 +922,7 @@ impl McpPanelView {
                                                                     ))
                                                                     .child(ag.agent_id.clone()),
                                                             )
+                                                            .child(mono_code_pill(key_mask, tokens))
                                                             .child(if en {
                                                                 soft_pill("已启用", tokens.success, tokens)
                                                             } else {
@@ -864,14 +930,14 @@ impl McpPanelView {
                                                             })
                                                             .when(allow_p, |d| {
                                                                 d.child(soft_pill(
-                                                                    "生产访问",
+                                                                    "允许生产连接",
                                                                     tokens.danger,
                                                                     tokens,
                                                                 ))
                                                             })
                                                             .when(allow_c, |d| {
                                                                 d.child(soft_pill(
-                                                                    "连接管理",
+                                                                    "允许连接管理",
                                                                     tokens.warning,
                                                                     tokens,
                                                                 ))
@@ -898,42 +964,86 @@ impl McpPanelView {
                                                                     .iter()
                                                                     .find(|g| g.connection_id == cid)
                                                                     .map(|g| g.access_level);
-                                                                let lvl_str = match lvl {
-                                                                    None => "未授权",
+                                                                let (lvl_str, accent_opt) = match lvl {
+                                                                    None => ("未授权", None),
                                                                     Some(McpAccessLevel::ReadOnly) => {
-                                                                        "只读"
+                                                                        ("只读", Some(tokens.primary))
                                                                     }
                                                                     Some(McpAccessLevel::DataWrite) => {
-                                                                        "读写"
+                                                                        ("读写", Some(tokens.warning))
                                                                     }
-                                                                    Some(McpAccessLevel::Full) => "完全",
+                                                                    Some(McpAccessLevel::Full) => {
+                                                                        ("完全", Some(tokens.danger))
+                                                                    }
                                                                 };
+                                                                let (fg_c, bg_c, bdr_c, dot_c) =
+                                                                    match accent_opt {
+                                                                        Some(hex) => {
+                                                                            let (fg, bg, bdr) =
+                                                                                tokens.badge_tint(hex);
+                                                                            (fg, bg, bdr, fg)
+                                                                        }
+                                                                        None => (
+                                                                            ThemeTokens::color(
+                                                                                tokens.text_secondary,
+                                                                            ),
+                                                                            control_well_bg(tokens),
+                                                                            ThemeTokens::color(
+                                                                                tokens.border,
+                                                                            ),
+                                                                            ThemeTokens::color(
+                                                                                tokens.text_disabled,
+                                                                            ),
+                                                                        ),
+                                                                    };
+                                                                let hover_bdr = ThemeTokens::color(
+                                                                    accent_opt
+                                                                        .unwrap_or(tokens.primary),
+                                                                );
                                                                 let ag_c = ag_for_grants.clone();
-                                                                Button::new(SharedString::from(format!(
-                                                                    "mcp-gr-{ag_id_row}-{cid}"
-                                                                )))
-                                                                .small()
-                                                                .label(format!("{}: {lvl_str}", c.name))
-                                                                .when(
-                                                                    lvl == Some(McpAccessLevel::Full),
-                                                                    |b| b.danger(),
-                                                                )
-                                                                .when(
-                                                                    lvl == Some(McpAccessLevel::DataWrite),
-                                                                    |b| b.warning(),
-                                                                )
-                                                                .when(
-                                                                    lvl == Some(McpAccessLevel::ReadOnly),
-                                                                    |b| b.secondary(),
-                                                                )
-                                                                .when(lvl.is_none(), |b| b.outline())
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        this.cycle_agent_connection_grant(
-                                                                            &ag_c, cid, cx,
-                                                                        );
-                                                                    },
-                                                                ))
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "mcp-gr-{ag_id_row}-{cid}"
+                                                                    )))
+                                                                    .h(px(CONTROL_SM))
+                                                                    .px(px(SPACE_SM))
+                                                                    .rounded(ThemeTokens::radius_sm())
+                                                                    .bg(bg_c)
+                                                                    .border_1()
+                                                                    .border_color(bdr_c)
+                                                                    .cursor_pointer()
+                                                                    .hover(move |s| {
+                                                                        s.border_color(hover_bdr)
+                                                                    })
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                this.cycle_agent_connection_grant(
+                                                                                    &ag_c, cid, cx,
+                                                                                );
+                                                                            },
+                                                                        ),
+                                                                    )
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(SPACE_XS))
+                                                                    .text_size(px(FONT_SM))
+                                                                    .font_weight(
+                                                                        gpui_kit::FontWeight::MEDIUM,
+                                                                    )
+                                                                    .text_color(fg_c)
+                                                                    .child(
+                                                                        div()
+                                                                            .size(px(5.5))
+                                                                            .rounded(px(99.0))
+                                                                            .bg(dot_c)
+                                                                            .flex_shrink_0(),
+                                                                    )
+                                                                    .child(format!(
+                                                                        "{}: {lvl_str}",
+                                                                        c.name
+                                                                    ))
                                                             })),
                                                     ),
                                             )
@@ -1065,6 +1175,7 @@ impl McpPanelView {
                                                                                 "删除 Agent",
                                                                             )
                                                                             .icon(IconName::Trash)
+                                                                            .danger()
                                                                             .on_click(move |_, _, cx| {
                                                                                 e4.update(cx, |this, cx| {
                                                                                     let _ = this
@@ -1267,6 +1378,7 @@ trait McpWhenExt: Sized {
 }
 
 impl McpWhenExt for gpui_kit::Div {}
+impl McpWhenExt for gpui_kit::Stateful<gpui_kit::Div> {}
 impl McpWhenExt for Button {}
 
 #[cfg(test)]

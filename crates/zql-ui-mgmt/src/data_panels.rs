@@ -4,9 +4,10 @@ use crate::runtime::{
     list_snapshot_targets, request_confirmation, run_on_tokio, update_weak,
 };
 use crate::style::{
-    callout_box, callout_row, centered_content, flat_row, form_cell, form_row, form_section,
-    full_width_content, group_header, inline_field, labeled_field, list_row, neutral_pill,
-    panel_toolbar, section_card, settings_card, soft_pill,
+    callout_box, callout_row, centered_content, control_well_bg, flat_row, form_cell, form_row,
+    form_section, format_byte_size, full_width_content, group_header, inline_field, labeled_field,
+    list_row, mono_code_pill, neutral_pill, panel_toolbar, progress_meter, section_card,
+    settings_card, soft_pill, task_kind_badge,
 };
 use gpui_kit::{
     AnyElement, AppContext as _, ClipboardItem, Context, ElementId, Entity,
@@ -45,9 +46,93 @@ use zql_store::{
 use zql_ui_shell::{
     AppState, CONTROL_SM, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, ICON_LG, ICON_SM,
     ROW_LIST, ROW_LIST_TWO_LINE, ROW_MENU, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
-    SPACE_XS, ThemeTokens, WorkbenchEvent, connection_avatar, env_badge, inline_feedback_banner,
-    readonly_badge, segmented_text_item, segmented_trough,
+    SPACE_XS, ThemeTokens, WorkbenchEvent, connection_avatar, connection_env_badge,
+    inline_feedback_banner, null_pill, readonly_badge, segmented_text_item, segmented_trough,
+    type_chip,
 };
+
+fn export_format_accent(raw: &str, tokens: &ThemeTokens) -> u32 {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "SQL" => tokens.code_keyword,
+        "CSV" | "XLSX" => tokens.success,
+        "JSON" => tokens.data_json,
+        "XML" => tokens.object_trigger,
+        "MARKDOWN" | "MD" => tokens.object_matview,
+        _ => tokens.primary,
+    }
+}
+
+fn export_run_status_pill(status: Option<&str>, tokens: &ThemeTokens) -> gpui_kit::Div {
+    let raw = status.map(str::trim).filter(|s| !s.is_empty());
+    let Some(s) = raw else {
+        return neutral_pill("未运行", tokens);
+    };
+    match s.to_ascii_uppercase().as_str() {
+        "SUCCESS" | "COMPLETED" | "OK" => soft_pill("成功", tokens.success, tokens),
+        "FAILED" | "ERROR" => soft_pill("失败", tokens.danger, tokens),
+        "RUNNING" => soft_pill("执行中", tokens.primary, tokens),
+        _ => neutral_pill(s.to_string(), tokens),
+    }
+}
+
+fn render_relation_expr(
+    lt: &str,
+    lc: &str,
+    rt: &str,
+    rc: &str,
+    tokens: &ThemeTokens,
+) -> gpui_kit::Div {
+    div()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .gap(px(SPACE_2XS))
+        .font_family("monospace")
+        .text_size(px(FONT_MD))
+        .child(
+            div()
+                .truncate()
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(ThemeTokens::color(tokens.object_table))
+                .child(lt.to_string()),
+        )
+        .child(
+            div()
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child("."),
+        )
+        .child(
+            div()
+                .truncate()
+                .text_color(ThemeTokens::color(tokens.code_keyword))
+                .child(lc.to_string()),
+        )
+        .child(
+            div()
+                .px(px(SPACE_XS))
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child("="),
+        )
+        .child(
+            div()
+                .truncate()
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(ThemeTokens::color(tokens.object_table))
+                .child(rt.to_string()),
+        )
+        .child(
+            div()
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child("."),
+        )
+        .child(
+            div()
+                .truncate()
+                .text_color(ThemeTokens::color(tokens.code_keyword))
+                .child(rc.to_string()),
+        )
+}
 
 fn send_sql_to_workbench(
     app_state: &Entity<AppState>,
@@ -181,7 +266,7 @@ fn conn_select_control<V: 'static>(
                 ),
         )
         .when_some(selected, |d, c| {
-            d.child(env_badge(c.environment, tokens))
+            d.child(connection_env_badge(c.environment, &c.tags, tokens))
                 .when(c.readonly, |d2| d2.child(readonly_badge(tokens)))
         });
 
@@ -199,8 +284,16 @@ fn conn_select_control<V: 'static>(
                 for c in &list {
                     let cid = c.id;
                     let checked = selected_id == Some(cid);
+                    let is_staging = c.environment == Environment::Test
+                        && c.tags.iter().any(|t| {
+                            matches!(
+                                t.trim().to_ascii_lowercase().as_str(),
+                                "staging" | "stage" | "pre" | "preprod" | "pre-prod" | "uat"
+                            )
+                        });
                     let env_tag = match c.environment {
                         Environment::Prod => " [PROD]",
+                        Environment::Test if is_staging => " [STAGING]",
                         Environment::Test => " [TEST]",
                         Environment::Dev => "",
                     };
@@ -616,11 +709,11 @@ impl Render for SchemaDiffPanelView {
                                             .py(px(SPACE_MD))
                                             .rounded(ThemeTokens::radius_md())
                                             .bg(ThemeTokens::color(row_bg))
-                                            .border_1()
-                                            .border_color(ThemeTokens::color_alpha(
-                                                rail_color, 0.26,
-                                            ))
                                             .border_l_2()
+                                            .border_b_1()
+                                            .border_color(ThemeTokens::color_alpha(
+                                                rail_color, 0.28,
+                                            ))
                                             .flex()
                                             .flex_col()
                                             .justify_center()
@@ -1215,17 +1308,25 @@ impl Render for SchemaSnapshotsPanelView {
                                                             .min_w_0()
                                                             .truncate()
                                                             .text_size(px(FONT_MD))
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::MEDIUM,
+                                                            )
                                                             .text_color(ThemeTokens::color(
                                                                 tokens.text,
                                                             ))
-                                                            .child(format!(
-                                                                "{} · {} ({}) · 最多保留 {} 份",
-                                                                t.schema_name,
-                                                                t.cron,
-                                                                t.schedule_zone,
-                                                                t.keep_snapshots
-                                                            )),
-                                                    ),
+                                                            .child(t.schema_name.clone()),
+                                                    )
+                                                    .child(mono_code_pill(
+                                                        format!(
+                                                            "{} ({})",
+                                                            t.cron, t.schedule_zone
+                                                        ),
+                                                        &tokens,
+                                                    ))
+                                                    .child(neutral_pill(
+                                                        format!("最多保留 {} 份", t.keep_snapshots),
+                                                        &tokens,
+                                                    )),
                                             )
                                             .child(
                                                 div()
@@ -1999,18 +2100,16 @@ impl Render for DataDiffPanelView {
                             })
                             .child(
                                 div()
-                                    .rounded(ThemeTokens::radius_lg())
-                                    .border_1()
-                                    .border_color(ThemeTokens::color(tokens.border_subtle))
-                                    .bg(ThemeTokens::color(tokens.surface))
+                                    .w_full()
+                                    .min_w_0()
                                     .overflow_hidden()
                                     .flex()
                                     .flex_col()
                                     .child(
                                         div()
                                             .h(px(ROW_MENU))
-                                            .px(px(SPACE_LG))
-                                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                                            .px(px(SPACE_MD))
+                                            .border_t_1()
                                             .border_b_1()
                                             .border_color(ThemeTokens::color(tokens.border))
                                             .flex()
@@ -2170,66 +2269,106 @@ impl Render for DataDiffPanelView {
                                                                                     .map(
                                                                                         ToString::to_string,
                                                                                     );
-                                                                                let val_summary =
-                                                                                    match (src_v, dst_v)
-                                                                                    {
-                                                                                        (
-                                                                                            Some(s),
-                                                                                            Some(t),
-                                                                                        ) if is_changed => {
-                                                                                            format!("{col}: {s} → {t}")
-                                                                                        }
-                                                                                        (
-                                                                                            Some(s),
-                                                                                            Some(_),
-                                                                                        ) => format!(
-                                                                                            "{col}: {s}"
-                                                                                        ),
-                                                                                        (
-                                                                                            Some(s),
-                                                                                            None,
-                                                                                        ) => format!(
-                                                                                            "{col}: {s} (仅源)"
-                                                                                        ),
-                                                                                        (
-                                                                                            None,
-                                                                                            Some(t),
-                                                                                        ) => format!(
-                                                                                            "{col}: {t} (仅目标)"
-                                                                                        ),
-                                                                                        (
-                                                                                            None,
-                                                                                            None,
-                                                                                        ) => format!(
-                                                                                            "{col}: NULL"
-                                                                                        ),
-                                                                                    };
-                                                                                div()
+                                                                                let chip_base = div()
                                                                                     .px(px(SPACE_SM))
                                                                                     .py(px(SPACE_2XS))
                                                                                     .rounded(ThemeTokens::radius_xs())
-                                                                                    .bg(if is_changed {
-                                                                                        ThemeTokens::color_alpha(
-                                                                                            tokens.warning,
-                                                                                            0.16,
-                                                                                        )
-                                                                                    } else {
-                                                                                        ThemeTokens::color_alpha(
-                                                                                            tokens.surface_raised,
-                                                                                            0.75,
-                                                                                        )
-                                                                                    })
-                                                                                    .text_size(px(
-                                                                                        FONT_SM,
-                                                                                    ))
-                                                                                    .text_color(ThemeTokens::color(
+                                                                                    .bg(control_well_bg(&tokens))
+                                                                                    .border_1()
+                                                                                    .border_color(ThemeTokens::color(
                                                                                         if is_changed {
-                                                                                            tokens.warning
+                                                                                            tokens.border
                                                                                         } else {
-                                                                                            tokens.text_secondary
+                                                                                            tokens.border_subtle
                                                                                         },
                                                                                     ))
-                                                                                    .child(val_summary)
+                                                                                    .flex()
+                                                                                    .items_center()
+                                                                                    .gap(px(SPACE_XS))
+                                                                                    .text_size(px(FONT_SM));
+
+                                                                                match (src_v, dst_v) {
+                                                                                    (Some(s), Some(t)) if is_changed => {
+                                                                                        chip_base
+                                                                                            .child(
+                                                                                                div()
+                                                                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                                                                    .child(format!("{col}:")),
+                                                                                            )
+                                                                                            .child(
+                                                                                                div()
+                                                                                                    .px(px(SPACE_XS))
+                                                                                                    .rounded(ThemeTokens::radius_xs())
+                                                                                                    .bg(ThemeTokens::color(tokens.diff_del_bg))
+                                                                                                    .font_family("monospace")
+                                                                                                    .text_color(ThemeTokens::color(tokens.danger))
+                                                                                                    .child(s),
+                                                                                            )
+                                                                                            .child(
+                                                                                                div()
+                                                                                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                                                                                    .child("→"),
+                                                                                            )
+                                                                                            .child(
+                                                                                                div()
+                                                                                                    .px(px(SPACE_XS))
+                                                                                                    .rounded(ThemeTokens::radius_xs())
+                                                                                                    .bg(ThemeTokens::color(tokens.diff_add_bg))
+                                                                                                    .font_family("monospace")
+                                                                                                    .text_color(ThemeTokens::color(tokens.success))
+                                                                                                    .child(t),
+                                                                                            )
+                                                                                    }
+                                                                                    (Some(s), None) => {
+                                                                                        chip_base
+                                                                                            .child(
+                                                                                                div()
+                                                                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                                                                    .child(format!("{col}:")),
+                                                                                            )
+                                                                                            .child(
+                                                                                                div()
+                                                                                                    .px(px(SPACE_XS))
+                                                                                                    .rounded(ThemeTokens::radius_xs())
+                                                                                                    .bg(ThemeTokens::color(tokens.diff_add_bg))
+                                                                                                    .font_family("monospace")
+                                                                                                    .text_color(ThemeTokens::color(tokens.success))
+                                                                                                    .child(s),
+                                                                                            )
+                                                                                    }
+                                                                                    (None, Some(t)) => {
+                                                                                        chip_base
+                                                                                            .child(
+                                                                                                div()
+                                                                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                                                                    .child(format!("{col}:")),
+                                                                                            )
+                                                                                            .child(
+                                                                                                div()
+                                                                                                    .px(px(SPACE_XS))
+                                                                                                    .rounded(ThemeTokens::radius_xs())
+                                                                                                    .bg(ThemeTokens::color(tokens.diff_del_bg))
+                                                                                                    .font_family("monospace")
+                                                                                                    .text_color(ThemeTokens::color(tokens.danger))
+                                                                                                    .child(t),
+                                                                                            )
+                                                                                    }
+                                                                                    (None, None) => {
+                                                                                        chip_base
+                                                                                            .child(
+                                                                                                div()
+                                                                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                                                                    .child(format!("{col}:")),
+                                                                                            )
+                                                                                            .child(null_pill(false, &tokens))
+                                                                                    }
+                                                                                    (Some(s), Some(_)) => {
+                                                                                        chip_base
+                                                                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                                                            .child(format!("{col}: {s}"))
+                                                                                    }
+                                                                                }
                                                                             }),
                                                                     ),
                                                             )
@@ -2826,7 +2965,7 @@ impl Render for SchemaExportPanelView {
                                                                 .child(name),
                                                         ),
                                                 )
-                                                .child(neutral_pill(ty, &tokens))
+                                                .child(type_chip(ty, &tokens))
                                         }),
                                     )),
                             )
@@ -3445,25 +3584,41 @@ impl Render for ScheduledExportsPanelView {
                                                             })
                                                             .child(soft_pill(
                                                                 t.export_format.to_uppercase(),
-                                                                tokens.primary,
+                                                                export_format_accent(
+                                                                    &t.export_format,
+                                                                    &tokens,
+                                                                ),
+                                                                &tokens,
+                                                            ))
+                                                            .child(export_run_status_pill(
+                                                                t.last_status.as_deref(),
                                                                 &tokens,
                                                             )),
                                                     )
                                                     .child(
                                                         div()
-                                                            .truncate()
-                                                            .text_size(px(FONT_SM))
-                                                            .text_color(ThemeTokens::color(
-                                                                tokens.text_secondary,
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(SPACE_SM))
+                                                            .min_w_0()
+                                                            .child(mono_code_pill(
+                                                                format!(
+                                                                    "{} ({})",
+                                                                    t.cron, t.schedule_zone
+                                                                ),
+                                                                &tokens,
                                                             ))
-                                                            .child(format!(
-                                                                "Cron：{} ({}) · 上次状态：{}",
-                                                                t.cron,
-                                                                t.schedule_zone,
-                                                                t.last_status
-                                                                    .as_deref()
-                                                                    .unwrap_or("未运行")
-                                                            )),
+                                                            .child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .font_family("monospace")
+                                                                    .text_size(px(FONT_SM))
+                                                                    .text_color(ThemeTokens::color(
+                                                                        tokens.text_secondary,
+                                                                    ))
+                                                                    .child(t.sql_text.clone()),
+                                                            ),
                                                     ),
                                             )
                                             .child(
@@ -3581,18 +3736,41 @@ impl Render for ScheduledExportsPanelView {
                                     flat_row(&tokens)
                                         .child(
                                             div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(SPACE_SM))
                                                 .min_w_0()
                                                 .flex_1()
-                                                .truncate()
-                                                .text_size(px(FONT_SM))
-                                                .text_color(ThemeTokens::color(tokens.text))
-                                                .child(format!(
-                                                    "{} · {} · {} B · {}",
-                                                    r.task_name,
-                                                    r.status,
-                                                    r.file_size.unwrap_or(0),
-                                                    fp
-                                                )),
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(px(FONT_MD))
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .text_color(ThemeTokens::color(tokens.text))
+                                                        .child(r.task_name.clone()),
+                                                )
+                                                .child(export_run_status_pill(
+                                                    Some(&r.status),
+                                                    &tokens,
+                                                ))
+                                                .child(neutral_pill(
+                                                    format_byte_size(
+                                                        r.file_size.unwrap_or(0).max(0) as u64,
+                                                    ),
+                                                    &tokens,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .truncate()
+                                                        .font_family("monospace")
+                                                        .text_size(px(FONT_SM))
+                                                        .text_color(ThemeTokens::color(
+                                                            tokens.text_secondary,
+                                                        ))
+                                                        .child(fp),
+                                                ),
                                         )
                                         .child(
                                             div()
@@ -4660,9 +4838,11 @@ impl Render for DataTransferPanelView {
                                                         )
                                                         .text_color(ThemeTokens::color(tokens.text))
                                                         .child(format!(
-                                                            "阶段 1 脚本已落盘（{} 行 · {} B · {} ms）",
+                                                            "阶段 1 脚本已落盘（{} 行 · {} · {} ms）",
                                                             prep.rows_staged,
-                                                            prep.file_size,
+                                                            format_byte_size(
+                                                                prep.file_size.max(0) as u64,
+                                                            ),
                                                             prep.elapsed_ms
                                                         )),
                                                 ),
@@ -4709,25 +4889,49 @@ impl Render for DataTransferPanelView {
                                 )
                                 .child(
                                     div()
+                                        .font_family("monospace")
                                         .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
                                         .truncate()
                                         .child(format!("脚本文件：{}", prep.file_path)),
                                 )
-                                .child(
+                                .child({
+                                    let extra_matched = prep.matched_columns.len().saturating_sub(14);
                                     div()
-                                        .text_size(px(FONT_SM))
-                                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child(format!(
-                                            "匹配列：{} · 跳过列：{}",
-                                            prep.matched_columns.join(", "),
-                                            if prep.skipped_source_columns.is_empty() {
-                                                "无".into()
-                                            } else {
-                                                prep.skipped_source_columns.join(", ")
-                                            }
-                                        )),
-                                ),
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(SPACE_XS))
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_SM))
+                                                .text_color(ThemeTokens::color(
+                                                    tokens.text_secondary,
+                                                ))
+                                                .child("列映射："),
+                                        )
+                                        .children(
+                                            prep.matched_columns
+                                                .iter()
+                                                .take(14)
+                                                .map(|c| soft_pill(c.clone(), tokens.success, &tokens)),
+                                        )
+                                        .when(extra_matched > 0, |d2| {
+                                            d2.child(neutral_pill(
+                                                format!("+{extra_matched} 匹配列"),
+                                                &tokens,
+                                            ))
+                                        })
+                                        .children(prep.skipped_source_columns.iter().take(8).map(
+                                            |c| {
+                                                soft_pill(
+                                                    format!("跳过 {c}"),
+                                                    tokens.warning,
+                                                    &tokens,
+                                                )
+                                            },
+                                        ))
+                                }),
                         )
                     })
                     .when_some(self.execution_result.clone(), |d, rec| {
@@ -4764,13 +4968,23 @@ impl Render for DataTransferPanelView {
                                         .justify_between()
                                         .child(
                                             div()
-                                                .text_size(px(FONT_SM))
-                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                .text_color(ThemeTokens::color(tokens.text))
-                                                .child(format!(
-                                                    "{} — {} ({pct_lbl})",
-                                                    op.title, op.status_text
-                                                )),
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(SPACE_SM))
+                                                .min_w_0()
+                                                .child(task_kind_badge(&op.kind, &tokens))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(FONT_SM))
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .text_color(ThemeTokens::color(tokens.text))
+                                                        .child(format!(
+                                                            "{} — {} ({pct_lbl})",
+                                                            op.title, op.status_text
+                                                        )),
+                                                ),
                                         )
                                         .child(
                                             Button::new("dt-cancel-active")
@@ -4789,22 +5003,12 @@ impl Render for DataTransferPanelView {
                                                 })),
                                         ),
                                 )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(px(6.0))
-                                        .rounded(ThemeTokens::radius_xs())
-                                        .bg(ThemeTokens::color(tokens.border))
-                                        .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .w(gpui_kit::relative(
-                                                    pct.clamp(5.0, 100.0) / 100.0,
-                                                ))
-                                                .bg(ThemeTokens::color(tokens.primary)),
-                                        ),
-                                ),
+                                .child(progress_meter(
+                                    pct.clamp(5.0, 100.0),
+                                    tokens.primary,
+                                    6.0,
+                                    &tokens,
+                                )),
                         )
                     })
                     .when_some(self.error.clone(), |d, e| {
@@ -5103,22 +5307,13 @@ impl Render for TableRelationsPanelView {
                                                     } else {
                                                         neutral_pill("已忽略", &tokens)
                                                     })
-                                                    .child(
-                                                        div()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .text_size(px(FONT_MD))
-                                                            .text_color(ThemeTokens::color(
-                                                                tokens.text,
-                                                            ))
-                                                            .child(format!(
-                                                                "{}.{}  =  {}.{}",
-                                                                r.left_table,
-                                                                r.left_column,
-                                                                r.right_table,
-                                                                r.right_column
-                                                            )),
-                                                    ),
+                                                    .child(render_relation_expr(
+                                                        &r.left_table,
+                                                        &r.left_column,
+                                                        &r.right_table,
+                                                        &r.right_column,
+                                                        &tokens,
+                                                    )),
                                             )
                                             .child(
                                                 Button::new(("tr-rm", rid as usize))
@@ -5184,18 +5379,9 @@ impl Render for TableRelationsPanelView {
                                                         tokens.primary,
                                                         &tokens,
                                                     ))
-                                                    .child(
-                                                        div()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .text_size(px(FONT_MD))
-                                                            .text_color(ThemeTokens::color(
-                                                                tokens.text,
-                                                            ))
-                                                            .child(format!(
-                                                                "{lt}.{lc}  =  {rt}.{rc}"
-                                                            )),
-                                                    ),
+                                                    .child(render_relation_expr(
+                                                        &lt, &lc, &rt, &rc, &tokens,
+                                                    )),
                                             )
                                             .child(
                                                 div()
@@ -5562,18 +5748,41 @@ impl Render for DataSearchPanelView {
                                                                 &tokens,
                                                             )),
                                                     )
-                                                    .child(
+                                                    .child({
+                                                        let extra_cols =
+                                                            hit.matched_columns.len().saturating_sub(10);
                                                         div()
-                                                            .truncate()
-                                                            .text_size(px(FONT_SM))
-                                                            .text_color(ThemeTokens::color(
-                                                                tokens.text_secondary,
-                                                            ))
-                                                            .child(format!(
-                                                                "命中列：{}",
-                                                                hit.matched_columns.join(", ")
-                                                            )),
-                                                    ),
+                                                            .flex()
+                                                            .flex_wrap()
+                                                            .items_center()
+                                                            .gap(px(SPACE_XS))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(FONT_SM))
+                                                                    .text_color(ThemeTokens::color(
+                                                                        tokens.text_secondary,
+                                                                    ))
+                                                                    .child("命中列："),
+                                                            )
+                                                            .children(
+                                                                hit.matched_columns
+                                                                    .iter()
+                                                                    .take(10)
+                                                                    .map(|c| {
+                                                                        soft_pill(
+                                                                            c.clone(),
+                                                                            tokens.primary,
+                                                                            &tokens,
+                                                                        )
+                                                                    }),
+                                                            )
+                                                            .when(extra_cols > 0, |d2| {
+                                                                d2.child(neutral_pill(
+                                                                    format!("+{extra_cols}"),
+                                                                    &tokens,
+                                                                ))
+                                                            })
+                                                    }),
                                             )
                                             .child(
                                                 Button::new(("ds-open-sql", i))

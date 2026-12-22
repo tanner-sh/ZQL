@@ -27,11 +27,11 @@ use zql_engine::{
 };
 use zql_ui_shell::{
     ActiveTxStatus, AppState, ConfirmationPrompt, DocumentTab, DocumentTabId, FONT_MD, FONT_SM,
-    FONT_XS, FOOTER_BAR_HEIGHT, HeaderDockAction, HeaderDockState, ICON_SM, PaneResizer,
-    SHELL_INSET, SHELL_VERTICAL_CHROME, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
-    TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent,
-    hairline_v,
+    FOOTER_BAR_HEIGHT, HeaderDockAction, HeaderDockState, ICON_SM, PaneResizer, SHELL_INSET,
+    SHELL_VERTICAL_CHROME, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TAB_STRIP_HEIGHT,
+    TOOLBAR_HEIGHT, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, hairline_v,
     shortcuts::{ExecuteScript, ExecuteSql, FormatSql},
+    status_beacon, status_dot, tinted_badge,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -43,6 +43,15 @@ pub enum ResultsPaneMode {
     Normal,
     Collapsed,
     Maximized,
+}
+
+fn delimiter_code(delim: Option<&str>) -> &'static str {
+    match delim {
+        Some(";") => "semicolon",
+        Some("GO") => "go",
+        Some("/") => "slash",
+        _ => "auto",
+    }
 }
 
 fn script_status(
@@ -335,18 +344,22 @@ impl SqlWorkspaceView {
                         "sql.tx.rollback" => this.finish_tx(false, cx),
                         "sql.delim.auto" => {
                             this.editor.update(cx, |ed, cx| ed.set_delimiter(None, cx));
+                            this.sync_header_dock(cx);
                         }
                         "sql.delim.semicolon" => {
                             this.editor
                                 .update(cx, |ed, cx| ed.set_delimiter(Some(";".into()), cx));
+                            this.sync_header_dock(cx);
                         }
                         "sql.delim.go" => {
                             this.editor
                                 .update(cx, |ed, cx| ed.set_delimiter(Some("GO".into()), cx));
+                            this.sync_header_dock(cx);
                         }
                         "sql.delim.slash" => {
                             this.editor
                                 .update(cx, |ed, cx| ed.set_delimiter(Some("/".into()), cx));
+                            this.sync_header_dock(cx);
                         }
                         _ => {}
                     }
@@ -436,10 +449,19 @@ impl SqlWorkspaceView {
             .unwrap_or(DbType::Sqlite)
     }
 
+    fn sync_editor_runtime_state(&self, cx: &mut Context<Self>) {
+        let running_at = self.running.then_some(self.started_at).flatten();
+        let tx_locked = self.active_tx.is_some();
+        self.editor
+            .update(cx, |ed, cx| ed.set_runtime_state(running_at, tx_locked, cx));
+    }
+
     fn sync_header_dock(&self, cx: &mut Context<Self>) {
+        self.sync_editor_runtime_state(cx);
         if self.app_state.read(cx).active_tab_id.as_ref() != Some(&self.tab_id) {
             return;
         }
+        let delim_code = delimiter_code(self.editor.read(cx).delimiter.as_deref());
         // Exact ZQL docked SQL action order:
         // `格式化 ⌘⇧F` | `历史` | `更多 ▾` | `手动事务` (or `回滚` / `提交`) | `[取消]` | `[▶ 执行 ⌘↵ | ▾]`
         let mut actions = vec![
@@ -517,12 +539,20 @@ impl SqlWorkspaceView {
             disabled: self.running,
         });
 
-        let badge_text = self
-            .active_tx
-            .as_ref()
-            .map(|tx| format!("事务中 ({} 条)", tx.statement_count));
+        let running_label = self
+            .running
+            .then_some(self.started_at)
+            .flatten()
+            .map(|t| format!("运行中 {:.1}s", t.elapsed().as_secs_f32()));
+        let badge_text = match (self.active_tx.as_ref(), running_label) {
+            (Some(tx), Some(run)) => Some(format!("事务中 ({} 条) · {run}", tx.statement_count)),
+            (Some(tx), None) => Some(format!("事务中 ({} 条)", tx.statement_count)),
+            (None, Some(run)) => Some(run),
+            (None, None) => None,
+        };
 
         self.app_state.update(cx, |s, cx| {
+            s.set_active_sql_delimiter(delim_code, cx);
             s.set_header_dock(
                 HeaderDockState {
                     actions,
@@ -1104,6 +1134,7 @@ impl SqlWorkspaceView {
             self.set_results_mode(ResultsPaneMode::Normal, cx);
         }
         let request_id = self.execution.start();
+        let tick_id = request_id.clone();
         self.running = true;
         self.started_at = Some(Instant::now());
         self.results.update(cx, |r, cx| {
@@ -1111,6 +1142,28 @@ impl SqlWorkspaceView {
             cx.notify();
         });
         self.sync_header_dock(cx);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(200))
+                    .await;
+                let keep_ticking = this
+                    .update(cx, |this, cx| {
+                        if this.running && this.execution.id.as_deref() == Some(tick_id.as_str()) {
+                            this.sync_header_dock(cx);
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_ticking {
+                    break;
+                }
+            }
+        })
+        .detach();
         cx.notify();
         Some(request_id)
     }
@@ -1420,20 +1473,14 @@ impl Render for SqlWorkspaceView {
 
             if let Some(ref tx) = self.active_tx {
                 left = left
-                    .child(
-                        div()
-                            .px(px(SPACE_SM))
-                            .py(px(SPACE_2XS))
-                            .rounded(ThemeTokens::radius_xs())
-                            .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
-                            .text_size(px(FONT_XS))
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(ThemeTokens::color(tokens.warning))
-                            .flex_shrink_0()
-                            .child(format!("事务中 ({} 条)", tx.statement_count)),
-                    )
+                    .child(tinted_badge(
+                        format!("事务中 ({} 条)", tx.statement_count),
+                        tokens.warning,
+                        &tokens,
+                    ))
                     .child(
                         tool_button("sql-tx-commit", IconName::Save, Some("提交".into()))
+                            .text_color(ThemeTokens::color(tokens.success))
                             .disabled(self.running)
                             .on_click(cx.listener(|this, _, _, cx| this.finish_tx(true, cx))),
                     )
@@ -1537,6 +1584,20 @@ impl Render for SqlWorkspaceView {
                 .items_center()
                 .gap(px(SPACE_SM))
                 .flex_shrink_0();
+            if let Some(started) = self.running.then_some(self.started_at).flatten() {
+                right = right.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_XS))
+                        .child(status_beacon(tokens.primary, 12.0, &tokens))
+                        .child(tinted_badge(
+                            format!("{:.1}s", started.elapsed().as_secs_f32()),
+                            tokens.primary,
+                            &tokens,
+                        )),
+                );
+            }
             if self.execution.id.is_some() {
                 right = right.child(
                     Button::new("sql-tb-cancel")
@@ -1586,12 +1647,25 @@ impl Render for SqlWorkspaceView {
 
         let split_body = match self.results_mode {
             ResultsPaneMode::Collapsed => {
-                let res_summary = self
-                    .results
-                    .read(cx)
-                    .active_result()
-                    .map(|r| format!("{} 行 · {} ms", r.rows.len(), r.elapsed_ms))
-                    .unwrap_or_else(|| "结果区已折叠".to_string());
+                let (dot_hex, res_summary, elapsed_badge) = {
+                    let rg = self.results.read(cx);
+                    if rg.stale_error.is_some() {
+                        (tokens.danger, "上次执行失败（点击展开查看）".to_string(), None)
+                    } else if let Some(r) = rg.active_result() {
+                        let speed_accent = if r.elapsed_ms >= 1000 {
+                            tokens.warning
+                        } else {
+                            tokens.success
+                        };
+                        (
+                            tokens.success,
+                            format!("{} 行", r.rows.len()),
+                            Some((format!("{} ms", r.elapsed_ms), speed_accent)),
+                        )
+                    } else {
+                        (tokens.text_disabled, "结果区已折叠".to_string(), None)
+                    }
+                };
                 div()
                     .flex_1()
                     .min_h_0()
@@ -1613,7 +1687,7 @@ impl Render for SqlWorkspaceView {
                             .h(px(FOOTER_BAR_HEIGHT))
                             .flex_shrink_0()
                             .px(px(SPACE_LG))
-                            .bg(ThemeTokens::color(tokens.surface))
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
                             .border_t_1()
                             .border_color(ThemeTokens::color(tokens.border))
                             .flex()
@@ -1623,7 +1697,8 @@ impl Render for SqlWorkspaceView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(SPACE_MD))
+                                    .gap(px(SPACE_SM))
+                                    .child(status_dot(dot_hex))
                                     .child(
                                         div()
                                             .text_size(px(FONT_SM))
@@ -1634,9 +1709,12 @@ impl Render for SqlWorkspaceView {
                                     .child(
                                         div()
                                             .text_size(px(FONT_SM))
-                                            .text_color(ThemeTokens::color(tokens.text_muted))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
                                             .child(res_summary),
-                                    ),
+                                    )
+                                    .children(elapsed_badge.map(|(ms, acc)| {
+                                        tinted_badge(ms, acc, &tokens)
+                                    })),
                             )
                             .child(
                                 div()
@@ -1756,18 +1834,30 @@ impl Render for SqlWorkspaceView {
                 .as_deref()
                 .map(|s| format!(" · 锁定 Schema: {s}"))
                 .unwrap_or_default();
+            let (warn_fg, warn_bg, warn_border) = tokens.badge_tint(tokens.warning);
             div()
+                .relative()
                 .w_full()
                 .h(px(FOOTER_BAR_HEIGHT))
                 .flex_shrink_0()
-                .px(px(SPACE_LG))
-                .bg(ThemeTokens::color_alpha(tokens.warning, 0.08))
+                .pl(px(SPACE_LG + 3.0))
+                .pr(px(SPACE_LG))
+                .bg(warn_bg)
                 .border_b_1()
-                .border_color(ThemeTokens::color_alpha(tokens.warning, 0.25))
+                .border_color(warn_border)
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(SPACE_MD))
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(3.0))
+                        .bg(ThemeTokens::color(tokens.warning)),
+                )
                 .child(
                     div()
                         .flex()
@@ -1779,14 +1869,14 @@ impl Render for SqlWorkspaceView {
                             Icon::new(IconName::Lock)
                                 .size(px(ICON_SM))
                                 .flex_shrink_0()
-                                .text_color(ThemeTokens::color(tokens.warning)),
+                                .text_color(warn_fg),
                         )
                         .child(
                             div()
                                 .truncate()
                                 .text_size(px(FONT_SM))
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(ThemeTokens::color(tokens.warning))
+                                .text_color(warn_fg)
                                 .child(format!(
                                     "手动事务进行中（已执行 {} 条语句{schema_note}）— 关闭前请提交或回滚",
                                     tx.statement_count
@@ -1803,7 +1893,9 @@ impl Render for SqlWorkspaceView {
                             Button::new("sql-tx-banner-commit")
                                 .ghost()
                                 .small()
+                                .icon(IconName::Save)
                                 .label("提交 COMMIT")
+                                .text_color(ThemeTokens::color(tokens.success))
                                 .disabled(self.running)
                                 .on_click(cx.listener(|this, _, _, cx| this.finish_tx(true, cx))),
                         )
@@ -1811,7 +1903,9 @@ impl Render for SqlWorkspaceView {
                             Button::new("sql-tx-banner-rollback")
                                 .ghost()
                                 .small()
+                                .icon(IconName::Undo2)
                                 .label("回滚 ROLLBACK")
+                                .text_color(ThemeTokens::color(tokens.danger))
                                 .disabled(self.running)
                                 .on_click(cx.listener(|this, _, _, cx| this.finish_tx(false, cx))),
                         ),

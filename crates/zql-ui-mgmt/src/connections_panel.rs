@@ -2,8 +2,8 @@ use crate::drawer::MGMT_NAV_WIDTH;
 use crate::runtime::{request_confirmation, run_on_tokio, update_weak};
 use crate::style::{
     MGMT_CONTENT_MAX_W, action_bar, centered_content, control_well_bg, field_label, flat_row,
-    form_cell, form_row, form_section, labeled_field, labeled_field_with_action, neutral_pill,
-    panel_toolbar, settings_card, soft_pill,
+    form_cell, form_row, form_section, labeled_field, labeled_field_with_action, mono_code_pill,
+    neutral_pill, panel_toolbar, segmented_tone_item, settings_card, soft_pill,
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
@@ -42,9 +42,10 @@ use zql_store::{ConfigArchiveImportSummary, EncryptedConfigArchive};
 use zql_ui_shell::{
     AppState, CONTROL_MD, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_LG,
     ICON_SM, PanelEmpty, PanelLoading, ROW_LIST_TWO_LINE, SHELL_INSET, SPACE_2XS,
-    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, connection_avatar,
-    db_type_badge, db_type_monogram, env_badge, inline_feedback_banner, matched_text,
-    readonly_badge, segmented_text_item, segmented_trough,
+    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeMode, ThemeTokens,
+    connection_avatar_with_dot, connection_env_badge, db_type_badge, db_type_monogram,
+    inline_feedback_banner, matched_text, readonly_badge, segmented_text_item, segmented_trough,
+    tinted_badge,
 };
 
 const MASTER_LIST_PANE_WIDTH: f32 = 312.0;
@@ -314,6 +315,36 @@ pub fn summarize_connection_endpoint(db_type: DbType, jdbc_url: &str) -> String 
     }
 }
 
+/// Detect whether a JDBC connection URL enables TLS / SSL transport encryption.
+pub fn jdbc_url_has_tls(jdbc_url: &str) -> bool {
+    let lower = jdbc_url.trim().to_ascii_lowercase();
+    lower.contains("sslmode=require")
+        || lower.contains("sslmode=verify-ca")
+        || lower.contains("sslmode=verify-full")
+        || lower.contains("sslmode=prefer")
+        || lower.contains("usessl=true")
+        || lower.contains("ssl=true")
+        || lower.contains("encrypt=true")
+        || lower.contains("ssl_mode=required")
+        || lower.starts_with("jdbc:h2:ssl:")
+        || lower.contains("tcps:")
+}
+
+/// Classify whether a failed connection test message represents an HTTP `501` capability boundary
+/// or missing on-demand external JDBC driver / runtime component.
+pub fn is_driver_or_501_diagnostic(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("501")
+        || lower.contains("jdbc")
+        || lower.contains("jar")
+        || lower.contains("java")
+        || lower.contains("agent")
+        || message.contains("驱动")
+        || message.contains("未安装")
+        || message.contains("未就绪")
+        || message.contains("外置")
+}
+
 /// Filter connections by search keyword, optional environment, and optional group/tag filter.
 pub fn filter_connections<'a>(
     connections: &'a [ConnectionProfile],
@@ -374,22 +405,33 @@ impl SearchableListItem for DbTypeSelectItem {
     }
 
     fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let is_dark = cx.theme().mode.is_dark();
+        let tokens = ThemeTokens::for_mode(if is_dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        });
+        let (fg, bg, border) = tokens.badge_tint(tokens.dialect_accent(self.db_type));
         div()
             .flex()
             .items_center()
             .gap(px(SPACE_SM))
             .child(
                 div()
-                    .w(px(24.0))
+                    .min_w(px(32.0))
                     .h(px(18.0))
+                    .px(px(SPACE_XS))
                     .rounded(ThemeTokens::radius_xs())
-                    .bg(cx.theme().muted)
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
                     .flex()
                     .items_center()
                     .justify_center()
+                    .font_family("monospace")
                     .text_size(px(FONT_XS))
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(fg)
                     .flex_shrink_0()
                     .child(db_type_monogram(self.db_type)),
             )
@@ -486,9 +528,11 @@ pub struct ConnectionsPanelView {
     archive_include_mcp: bool,
     archive_conflict_strategy: ConfigArchiveConflictStrategy,
 
-    // Feedback
+    // Live pool online indicator + Feedback
+    pooled_conn_ids: HashSet<i64>,
     busy: bool,
     status_msg: Option<(bool, String)>,
+    last_test_elapsed_ms: Option<u64>,
     _subs: Vec<Subscription>,
 }
 
@@ -651,7 +695,7 @@ impl ConnectionsPanelView {
             })
             .unwrap_or_else(|| PathBuf::from("/tmp/zql-connections.zql.json"));
 
-        Self {
+        let view = Self {
             services,
             app_state,
             sub_tab: ConnPanelTab::List,
@@ -723,8 +767,10 @@ impl ConnectionsPanelView {
             }),
             archive_include_mcp: false,
             archive_conflict_strategy: ConfigArchiveConflictStrategy::Skip,
+            pooled_conn_ids: HashSet::new(),
             busy: false,
             status_msg: None,
+            last_test_elapsed_ms: None,
             _subs: vec![
                 sub1,
                 sub2,
@@ -735,7 +781,9 @@ impl ConnectionsPanelView {
                 sub_url,
                 sub_app_state,
             ],
-        }
+        };
+        view.refresh_pool_status(window, cx);
+        view
     }
 
     fn set_structured_fields_programmatically(
@@ -827,6 +875,20 @@ impl ConnectionsPanelView {
         if let Ok(list) = self.services.engine.list_connections() {
             self.app_state.update(cx, |s, cx| s.set_connections(list, cx));
         }
+    }
+
+    fn refresh_pool_status(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let engine = self.services.engine.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let ov = run_on_tokio(async move { engine.pool_overview().await }).await;
+            let ids: HashSet<i64> = ov.pools.into_iter().map(|p| p.connection_id).collect();
+            update_weak(&weak, cx, |this, _, cx| {
+                this.pooled_conn_ids = ids;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn open_drivers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1237,6 +1299,7 @@ impl ConnectionsPanelView {
     }
 
     fn save_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.last_test_elapsed_ms = None;
         let req = match self.build_connection_request(cx) {
             Ok(r) => r,
             Err(e) => {
@@ -1336,12 +1399,11 @@ impl ConnectionsPanelView {
                     .await
             })
             .await;
-            update_weak(&weak, cx, |this, _, cx| {
+            update_weak(&weak, cx, |this, window, cx| {
                 this.busy = false;
-                this.status_msg = Some((
-                    resp.ok,
-                    format!("{} ({} ms)", resp.message, resp.elapsed_ms),
-                ));
+                this.last_test_elapsed_ms = Some(resp.elapsed_ms);
+                this.status_msg = Some((resp.ok, resp.message));
+                this.refresh_pool_status(window, cx);
                 cx.notify();
             });
         })
@@ -1351,25 +1413,26 @@ impl ConnectionsPanelView {
     fn test_saved(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.busy = true;
         self.status_msg = None;
+        self.last_test_elapsed_ms = None;
         cx.notify();
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
             let res =
                 run_on_tokio(async move { services.engine.test_saved_connection(id).await }).await;
-            update_weak(&weak, cx, |this, _, cx| {
+            update_weak(&weak, cx, |this, window, cx| {
                 this.busy = false;
                 match res {
                     Ok(resp) => {
-                        this.status_msg = Some((
-                            resp.ok,
-                            format!("{} ({} ms)", resp.message, resp.elapsed_ms),
-                        ));
+                        this.last_test_elapsed_ms = Some(resp.elapsed_ms);
+                        this.status_msg = Some((resp.ok, resp.message));
                     }
                     Err(err) => {
+                        this.last_test_elapsed_ms = None;
                         this.status_msg = Some((false, err.message));
                     }
                 }
+                this.refresh_pool_status(window, cx);
                 cx.notify();
             });
         })
@@ -1575,12 +1638,6 @@ impl ConnectionsPanelView {
         let busy = self.busy;
         let entity = cx.entity().clone();
 
-        let hover_bg = if is_selected {
-            ThemeTokens::color(tokens.surface_active)
-        } else {
-            ThemeTokens::color(tokens.surface_hover)
-        };
-
         let endpoint_summary = summarize_connection_endpoint(conn.db_type, &conn.jdbc_url);
         let second_line = if !compact_pane && !conn.username.trim().is_empty() {
             format!(
@@ -1665,6 +1722,23 @@ impl ConnectionsPanelView {
                     )
             });
 
+        let is_online = is_active || self.pooled_conn_ids.contains(&cid);
+        let online_dot = if is_online {
+            Some(tokens.success)
+        } else {
+            None
+        };
+        let has_tls = jdbc_url_has_tls(&conn.jdbc_url);
+        let selected_bg = ThemeTokens::color_alpha(
+            tokens.primary,
+            if tokens.mode.is_dark() { 0.14 } else { 0.08 },
+        );
+        let hover_bg = if is_selected {
+            selected_bg
+        } else {
+            ThemeTokens::color(tokens.surface_hover)
+        };
+
         div()
             .id(("conn-item-row", cid as usize))
             .relative()
@@ -1675,7 +1749,7 @@ impl ConnectionsPanelView {
             .py(px(SPACE_SM))
             .rounded(ThemeTokens::radius_md())
             .bg(if is_selected {
-                ThemeTokens::color(tokens.surface_active)
+                selected_bg
             } else {
                 ThemeTokens::transparent()
             })
@@ -1692,10 +1766,10 @@ impl ConnectionsPanelView {
                 d.child(
                     div()
                         .absolute()
-                        .left(px(2.0))
-                        .top(px(8.0))
-                        .bottom(px(8.0))
-                        .w(px(2.5))
+                        .left(px(1.5))
+                        .top(px(7.0))
+                        .bottom(px(7.0))
+                        .w(px(3.0))
                         .rounded(px(2.0))
                         .bg(ThemeTokens::color(tokens.primary)),
                 )
@@ -1716,9 +1790,10 @@ impl ConnectionsPanelView {
                             .min_w_0()
                             .flex_1()
                             .overflow_hidden()
-                            .child(connection_avatar(
+                            .child(connection_avatar_with_dot(
                                 Some(conn.db_type),
                                 Some(conn.environment),
+                                online_dot,
                                 ICON_LG,
                                 tokens,
                             ))
@@ -1737,13 +1812,25 @@ impl ConnectionsPanelView {
                             .items_center()
                             .gap(px(SPACE_XS))
                             .flex_shrink_0()
+                            .when(is_online && !is_active, |d| {
+                                d.child(
+                                    div()
+                                        .size(px(6.0))
+                                        .rounded(px(99.0))
+                                        .bg(ThemeTokens::color(tokens.success))
+                                        .flex_shrink_0(),
+                                )
+                            })
                             .when(is_active, |d| {
                                 d.child(soft_pill("当前", tokens.primary, tokens))
                             })
-                            .child(env_badge(conn.environment, tokens))
+                            .child(connection_env_badge(conn.environment, &conn.tags, tokens))
                             .when(conn.readonly, |d| d.child(readonly_badge(tokens)))
-                            .when(!compact_pane && conn.ssh.enabled, |d| {
-                                d.child(neutral_pill("SSH", tokens))
+                            .when(conn.ssh.enabled, |d| {
+                                d.child(soft_pill("SSH", tokens.primary, tokens))
+                            })
+                            .when(has_tls, |d| {
+                                d.child(soft_pill("TLS", tokens.success, tokens))
                             })
                             .when(!compact_pane, |d| {
                                 d.when_some(conn.group_name.clone(), |d2, g| {
@@ -1989,7 +2076,7 @@ impl ConnectionsPanelView {
                     ),
             )
             .when_some(self.status_msg.clone(), |d, (ok, msg)| {
-                d.child(inline_feedback_banner(ok, msg, tokens))
+                d.child(self.render_connection_feedback(ok, msg, tokens, cx))
             })
             .child(if total == 0 {
                 PanelEmpty::render(
@@ -2218,21 +2305,21 @@ impl ConnectionsPanelView {
                 )),
         );
 
-        // 4. 安全 section (`M8`): 运行环境 segmented control + 只读连接 explicit Switch
+        // 4. 安全 section (`M8`): 运行环境 semantic 3-tone segmented control + 只读连接 explicit Switch
         let env_trough = segmented_trough(tokens).w_full().children(
             [
-                (Environment::Dev, "开发", false),
-                (Environment::Test, "测试", false),
-                (Environment::Prod, "生产", true),
+                (Environment::Dev, "开发 (DEV)", Some(tokens.success)),
+                (Environment::Test, "测试 (TEST)", Some(tokens.env_test)),
+                (Environment::Prod, "生产 (PROD)", Some(tokens.danger)),
             ]
             .into_iter()
             .enumerate()
-            .map(|(i, (env, lbl, is_danger))| {
-                segmented_text_item(
+            .map(|(i, (env, lbl, tone))| {
+                segmented_tone_item(
                     ("cf-env-seg", i),
                     lbl,
                     self.environment == env,
-                    is_danger,
+                    tone,
                     tokens,
                 )
                 .flex_1()
@@ -2243,29 +2330,38 @@ impl ConnectionsPanelView {
             }),
         );
 
-        let env_hint_color = if self.environment == Environment::Prod {
-            tokens.danger
-        } else {
-            tokens.text_muted
+        let env_hint_color = match self.environment {
+            Environment::Prod => tokens.danger,
+            Environment::Test => tokens.env_test,
+            Environment::Dev => tokens.text_muted,
         };
 
         let readonly_control = div()
             .h(px(CONTROL_MD))
             .px(px(SPACE_MD))
             .rounded(ThemeTokens::radius_md())
-            .bg(control_well_bg(tokens))
+            .bg(if self.readonly {
+                ThemeTokens::color_alpha(
+                    tokens.readonly_accent,
+                    if tokens.mode.is_dark() { 0.14 } else { 0.08 },
+                )
+            } else {
+                control_well_bg(tokens)
+            })
             .border_1()
             .border_color(ThemeTokens::color(if self.readonly {
-                tokens.warning
+                tokens.readonly_accent
             } else {
                 tokens.border_strong
             }))
             .flex()
             .items_center()
+            .justify_between()
+            .gap(px(SPACE_SM))
             .child(
                 Switch::new("cf-ro-switch")
                     .checked(self.readonly)
-                    .color(ThemeTokens::color(tokens.warning))
+                    .color(ThemeTokens::color(tokens.readonly_accent))
                     .label(if self.readonly {
                         "已启用只读保护"
                     } else {
@@ -2275,7 +2371,8 @@ impl ConnectionsPanelView {
                         this.readonly = *checked;
                         cx.notify();
                     })),
-            );
+            )
+            .when(self.readonly, |d| d.child(readonly_badge(tokens)));
 
         let security_section = form_section("安全", None, tokens).child(
             form_row()
@@ -2369,7 +2466,13 @@ impl ConnectionsPanelView {
                 .border_color(ThemeTokens::color(tokens.border));
         }
 
-        let ssh_section = settings_card(tokens)
+        let mut ssh_card = settings_card(tokens);
+        if self.ssh_enabled {
+            ssh_card = ssh_card
+                .border_l_2()
+                .border_color(ThemeTokens::color_alpha(tokens.primary, 0.55));
+        }
+        let ssh_section = ssh_card
             .child(
                 ssh_header
                     .child(
@@ -2390,7 +2493,11 @@ impl ConnectionsPanelView {
                                     IconName::ChevronRight
                                 })
                                 .size(px(ICON_SM))
-                                .text_color(ThemeTokens::color(tokens.text_secondary)),
+                                .text_color(ThemeTokens::color(if self.ssh_enabled {
+                                    tokens.primary
+                                } else {
+                                    tokens.text_secondary
+                                })),
                             )
                             .child(
                                 div()
@@ -2400,7 +2507,7 @@ impl ConnectionsPanelView {
                                     .child("SSH 隧道"),
                             )
                             .when(self.ssh_enabled, |d| {
-                                d.child(soft_pill("已启用", tokens.primary, tokens))
+                                d.child(soft_pill("安全通道已启用", tokens.primary, tokens))
                             }),
                     )
                     .child(
@@ -2531,9 +2638,28 @@ impl ConnectionsPanelView {
                                     this.ssh_skip_host_key = *checked;
                                     cx.notify();
                                 })),
-                        ),
+                        )
+                        .when(self.ssh_enabled && self.ssh_skip_host_key, |d2| {
+                            d2.child(
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.warning))
+                                    .child("⚠ 已关闭 SSH 主机指纹核验：存在中间人攻击风险，生产跳板机建议填写 SHA256 指纹。"),
+                            )
+                        }),
                 )
             });
+
+        let draft_url_str = self.jdbc_url_input.read(cx).value().to_string();
+        let draft_has_tls = jdbc_url_has_tls(&draft_url_str);
+        let draft_tags: Vec<String> = self
+            .tags_input
+            .read(cx)
+            .value()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
 
         let form_mode_header = use_master_detail.then(|| {
             let title = match self.editing_id {
@@ -2573,8 +2699,14 @@ impl ConnectionsPanelView {
                                 .child(title),
                         )
                         .child(db_type_badge(self.db_type, tokens))
-                        .child(env_badge(self.environment, tokens))
-                        .when(self.readonly, |d| d.child(readonly_badge(tokens))),
+                        .child(connection_env_badge(self.environment, &draft_tags, tokens))
+                        .when(self.readonly, |d| d.child(readonly_badge(tokens)))
+                        .when(self.ssh_enabled, |d| {
+                            d.child(soft_pill("SSH", tokens.primary, tokens))
+                        })
+                        .when(draft_has_tls, |d| {
+                            d.child(soft_pill("TLS", tokens.success, tokens))
+                        }),
                 )
                 .when_some(
                     self.editing_id.filter(|eid| active_conn_id != Some(*eid)),
@@ -2648,7 +2780,7 @@ impl ConnectionsPanelView {
                         .border_t_1()
                         .border_color(ThemeTokens::color(tokens.border_subtle))
                         .bg(ThemeTokens::color(tokens.surface))
-                        .child(inline_feedback_banner(ok, msg, tokens)),
+                        .child(self.render_connection_feedback(ok, msg, tokens, cx)),
                 )
             })
             .child(
@@ -2874,7 +3006,7 @@ impl ConnectionsPanelView {
                         .border_t_1()
                         .border_color(ThemeTokens::color(tokens.border_subtle))
                         .bg(ThemeTokens::color(tokens.surface))
-                        .child(inline_feedback_banner(ok, msg, tokens)),
+                        .child(self.render_connection_feedback(ok, msg, tokens, cx)),
                 )
             })
             .child(
@@ -2998,7 +3130,11 @@ impl ConnectionsPanelView {
                             .flex()
                             .items_center()
                             .gap(px(SPACE_SM))
-                            .child(neutral_pill(db_type_monogram(db), tokens))
+                            .child(tinted_badge(
+                                db_type_monogram(db),
+                                tokens.dialect_accent(db),
+                                tokens,
+                            ))
                             .child(
                                 div()
                                     .text_size(px(FONT_MD))
@@ -3078,7 +3214,13 @@ impl ConnectionsPanelView {
             .entries
             .iter()
             .filter(|entry| entry.native_builtin)
-            .map(|entry| soft_pill(format!("{} · 纯 Rust 内置", entry.label), tokens.success, tokens));
+            .map(|entry| {
+                tinted_badge(
+                    format!("{} · {} 纯 Rust 内置", db_type_monogram(entry.db_type), entry.label),
+                    tokens.dialect_accent(entry.db_type),
+                    tokens,
+                )
+            });
 
         let mut env_section = form_section("运行环境与组件目录", None, tokens)
             .child(
@@ -3248,12 +3390,12 @@ impl ConnectionsPanelView {
             ));
         }
 
-        // Borderless master pane + 1px hairline right divider (`M3`)
+        // Cool-slate master pane + 1px hairline right divider (`M3`)
         let left_pane = div()
             .w(px(MASTER_LIST_PANE_WIDTH))
             .h_full()
             .flex_shrink_0()
-            .bg(ThemeTokens::color(tokens.surface))
+            .bg(ThemeTokens::color(tokens.surface_subtle))
             .border_r_1()
             .border_color(ThemeTokens::color(tokens.border))
             .overflow_hidden()
@@ -3319,9 +3461,10 @@ impl ConnectionsPanelView {
                                     .ghost()
                                     .small()
                                     .icon(IconName::RefreshCw)
-                                    .tooltip("刷新连接列表")
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .tooltip("刷新连接列表与连接池状态")
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.refresh_connections_in_state(cx);
+                                        this.refresh_pool_status(window, cx);
                                         cx.notify();
                                     })),
                             ),
@@ -3362,6 +3505,109 @@ impl ConnectionsPanelView {
             .overflow_hidden()
             .child(left_pane)
             .child(right_pane)
+    }
+
+    /// 3-tier connection test & feedback banner:
+    /// 1) Success (`ok == true`): emerald left rail + message + monospace latency pill;
+    /// 2) `501` / External JDBC driver diagnostic: amber diagnostic banner + 1-click jump to Drivers;
+    /// 3) Failure (`ok == false`): crimson danger rail + message + copy button.
+    fn render_connection_feedback(
+        &self,
+        ok: bool,
+        message: String,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let is_diag = !ok && is_driver_or_501_diagnostic(&message);
+        let accent = if ok {
+            tokens.success
+        } else if is_diag {
+            tokens.warning
+        } else {
+            tokens.danger
+        };
+        let (fg, bg, border) = tokens.badge_tint(accent);
+        let icon = if ok {
+            IconName::CircleCheck
+        } else if is_diag {
+            IconName::Layers
+        } else {
+            IconName::CircleAlert
+        };
+        let msg_copy = message.clone();
+        let elapsed = self.last_test_elapsed_ms;
+
+        let mut row = div()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .flex_shrink_0()
+            .px(px(SPACE_LG))
+            .py(px(SPACE_SM))
+            .rounded(ThemeTokens::radius_md())
+            .bg(bg)
+            .border_1()
+            .border_l_2()
+            .border_color(border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(SPACE_MD))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_MD))
+                    .child(
+                        Icon::new(icon)
+                            .size(px(ICON_SM))
+                            .flex_shrink_0()
+                            .text_color(fg),
+                    )
+                    .when(is_diag, |d| d.child(soft_pill("501 / 驱动诊断", tokens.warning, tokens)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_size(px(FONT_SM))
+                            .text_color(fg)
+                            .when(!is_diag, |d| d.truncate())
+                            .child(message),
+                    ),
+            );
+
+        let mut right = div().flex().items_center().gap(px(SPACE_XS)).flex_shrink_0();
+        if let Some(ms) = elapsed {
+            right = right.child(mono_code_pill(format!("{ms} ms"), tokens));
+        }
+        if is_diag {
+            right = right.child(
+                Button::new("cf-diag-open-drivers")
+                    .secondary()
+                    .small()
+                    .icon(IconName::Layers)
+                    .label("前往驱动管理")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_drivers(window, cx);
+                    })),
+            );
+        } else if !ok {
+            right = right.child(
+                Button::new("cf-feedback-copy")
+                    .ghost()
+                    .small()
+                    .compact()
+                    .icon(IconName::Copy)
+                    .tooltip("复制错误详情")
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(msg_copy.clone()));
+                    }),
+            );
+        }
+        row = row.child(right);
+        row
     }
 }
 
@@ -3861,5 +4107,20 @@ mod tests {
         assert!(mcp_msg.contains("允许来源 2"));
         assert!(mcp_msg.contains("Agent 新增 3/更新 1/跳过 0"));
         assert!(mcp_msg.contains("连接授权重映射 5"));
+    }
+
+    #[test]
+    fn detects_tls_urls_and_501_driver_diagnostics() {
+        assert!(jdbc_url_has_tls(
+            "jdbc:postgresql://db.local:5432/app?sslmode=require"
+        ));
+        assert!(jdbc_url_has_tls(
+            "jdbc:sqlserver://ms.local:1433;databaseName=erp;encrypt=true"
+        ));
+        assert!(!jdbc_url_has_tls("jdbc:postgresql://localhost:5432/demo"));
+
+        assert!(is_driver_or_501_diagnostic("HTTP 501: 外置 JDBC 驱动未安装"));
+        assert!(is_driver_or_501_diagnostic("缺少 Oracle JDBC 驱动 JAR"));
+        assert!(!is_driver_or_501_diagnostic("密码认证失败 (28P01)"));
     }
 }

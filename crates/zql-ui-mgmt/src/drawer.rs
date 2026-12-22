@@ -24,12 +24,12 @@ use gpui_kit::{
     },
     div, px,
 };
-use zql_core::ManagementSection;
+use zql_core::{Environment, ManagementSection};
 use zql_ops::AppServices;
 use zql_ui_shell::{
-    AppState, CONTROL_SM, FONT_MD, FONT_SM, FONT_XL, FONT_XS, ICON_LG, ICON_SM, ICON_XS,
+    AppState, FONT_MD, FONT_SM, FONT_XL, FONT_XS, ICON_LG, ICON_SM, ICON_XS,
     PAGE_HEADER_HEIGHT, PanelEmpty, ROW_MENU, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
-    SPACE_XS, ThemeMode, ThemeTokens, connection_avatar, env_badge, readonly_badge,
+    SPACE_XS, ThemeMode, ThemeTokens, connection_avatar, connection_env_badge, readonly_badge,
     segmented_trough,
 };
 
@@ -214,6 +214,184 @@ fn section_manages_own_padding(section: ManagementSection) -> bool {
         section,
         ManagementSection::Connections | ManagementSection::Backups
     )
+}
+
+fn nav_group_accent(group_id: &str, tokens: &ThemeTokens) -> u32 {
+    match group_id {
+        "ops" => tokens.primary,
+        "data" => tokens.object_matview,
+        "integrations" => tokens.object_routine,
+        "governance" => tokens.warning,
+        _ => tokens.primary,
+    }
+}
+
+/// Top-level miniature UI preview card for Light / Dark theme switching (no outer `settings_card`
+/// wrapper, strictly single-layer per `docs/agents/gpui.md` §1.1.3).
+fn render_theme_preview_card(
+    id: (&'static str, usize),
+    target_mode: ThemeMode,
+    label: &'static str,
+    selected: bool,
+    current_tokens: &ThemeTokens,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let preview = ThemeTokens::for_mode(target_mode);
+    let ring_color = if selected {
+        ThemeTokens::color(current_tokens.primary)
+    } else {
+        ThemeTokens::color(current_tokens.border)
+    };
+    let card_bg = if selected {
+        ThemeTokens::color_alpha(
+            current_tokens.primary,
+            if current_tokens.mode.is_dark() {
+                0.15
+            } else {
+                0.08
+            },
+        )
+    } else {
+        ThemeTokens::color(current_tokens.surface_raised)
+    };
+    let hover_border = ThemeTokens::color(current_tokens.primary);
+
+    // Miniature 34px Winc dual-floating-panel window illustration using exact target ThemeTokens
+    let mini_screen = div()
+        .w_full()
+        .h(px(34.0))
+        .p(px(3.0))
+        .rounded(ThemeTokens::radius_xs())
+        .bg(ThemeTokens::color(preview.app_bg))
+        .flex()
+        .flex_row()
+        .gap(px(2.5))
+        .overflow_hidden()
+        .child(
+            // Mini sidebar panel
+            div()
+                .w(px(17.0))
+                .h_full()
+                .p(px(2.5))
+                .rounded(px(2.0))
+                .bg(ThemeTokens::color(preview.panel))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .w(px(10.0))
+                        .h(px(2.5))
+                        .rounded(px(1.0))
+                        .bg(ThemeTokens::color(preview.primary)),
+                )
+                .child(
+                    div()
+                        .w(px(11.0))
+                        .h(px(2.0))
+                        .rounded(px(1.0))
+                        .bg(ThemeTokens::color(preview.object_matview)),
+                )
+                .child(
+                    div()
+                        .w(px(8.0))
+                        .h(px(2.0))
+                        .rounded(px(1.0))
+                        .bg(ThemeTokens::color(preview.text_disabled)),
+                ),
+        )
+        .child(
+            // Mini main editor + result surface
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .p(px(2.5))
+                .rounded(px(2.0))
+                .bg(ThemeTokens::color(preview.surface))
+                .flex()
+                .flex_col()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .w(px(12.0))
+                                .h(px(2.5))
+                                .rounded(px(1.0))
+                                .bg(ThemeTokens::color(preview.code_keyword)),
+                        )
+                        .child(
+                            div()
+                                .w(px(10.0))
+                                .h(px(2.5))
+                                .rounded(px(1.0))
+                                .bg(ThemeTokens::color(preview.code_string)),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(18.0))
+                        .h(px(2.0))
+                        .rounded(px(1.0))
+                        .bg(ThemeTokens::color(preview.code_number)),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(5.0))
+                        .rounded(px(1.5))
+                        .bg(ThemeTokens::color(preview.surface_subtle)),
+                ),
+        );
+
+    div()
+        .id(id)
+        .flex_1()
+        .min_w_0()
+        .p(px(SPACE_XS))
+        .rounded(ThemeTokens::radius_md())
+        .bg(card_bg)
+        .border_1()
+        .border_color(ring_color)
+        .cursor_pointer()
+        .hover(move |s| s.border_color(hover_border))
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_XS))
+        .child(mini_screen)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(SPACE_2XS))
+                .child(
+                    div()
+                        .text_size(px(FONT_SM))
+                        .font_weight(if selected {
+                            gpui_kit::FontWeight::SEMIBOLD
+                        } else {
+                            gpui_kit::FontWeight::NORMAL
+                        })
+                        .text_color(ThemeTokens::color(if selected {
+                            current_tokens.primary
+                        } else {
+                            current_tokens.text_secondary
+                        }))
+                        .child(label),
+                )
+                .when_some(selected.then_some(()), |d, _| {
+                    d.child(
+                        Icon::new(IconName::Check)
+                            .size(px(ICON_XS))
+                            .text_color(ThemeTokens::color(current_tokens.primary)),
+                    )
+                }),
+        )
 }
 
 /// Look up the parent navigation entry (and its merged sub-tabs) for any `ManagementSection`.
@@ -466,13 +644,15 @@ impl Render for ManagementDrawerView {
         let has_active_conn = active_conn.is_some();
         let is_dark = theme_mode == ThemeMode::Dark;
 
-        // Winc 184px left navigation rail (`surface_subtle` rail tone, elevated active pill with
-        // primary accent indicator, and pinned bottom Appearance theme switcher)
-        let active_pill_bg = ThemeTokens::color(if is_dark {
-            tokens.surface_active
+        // Winc 184px left navigation rail (`surface_subtle` rail tone, domain-colored group dots,
+        // crisp cobalt-tinted active capsule with 1px ring + left rail, and top-level dual theme preview cards)
+        let active_pill_bg = if is_dark {
+            ThemeTokens::color_alpha(tokens.primary, 0.14)
         } else {
-            tokens.surface_raised
-        });
+            ThemeTokens::color(tokens.surface_raised)
+        };
+        let active_pill_border =
+            ThemeTokens::color_alpha(tokens.primary, if is_dark { 0.32 } else { 0.24 });
         let nav_scroll = div()
             .id("mgmt-nav-scroll")
             .flex_1()
@@ -486,6 +666,7 @@ impl Render for ManagementDrawerView {
                     .flex_col()
                     .gap(px(SPACE_MD))
                     .children(MANAGEMENT_NAV_GROUPS.iter().enumerate().map(|(g_ix, group)| {
+                        let group_accent = nav_group_accent(group.id, &tokens);
                         let mut grp = div().flex().flex_col().gap(px(SPACE_2XS));
                         if g_ix > 0 {
                             grp = grp
@@ -497,10 +678,23 @@ impl Render for ManagementDrawerView {
                             div()
                                 .px(px(SPACE_MD))
                                 .py(px(SPACE_XS))
-                                .text_size(px(FONT_XS))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child(group.label),
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_SM))
+                                .child(
+                                    div()
+                                        .size(px(5.0))
+                                        .rounded(px(99.0))
+                                        .bg(ThemeTokens::color(group_accent))
+                                        .flex_shrink_0(),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_XS))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(ThemeTokens::color(tokens.text_muted))
+                                        .child(group.label),
+                                ),
                         )
                         .children(group.entries.iter().map(|entry| {
                             let is_active = entry.sections.contains(&section);
@@ -534,16 +728,20 @@ impl Render for ManagementDrawerView {
                                 .items_center()
                                 .gap(px(SPACE_MD));
                             if is_active {
-                                row = row.shadow(tokens.thumb_shadow()).child(
-                                    div()
-                                        .absolute()
-                                        .left(px(2.0))
-                                        .top(px(7.0))
-                                        .bottom(px(7.0))
-                                        .w(px(2.5))
-                                        .rounded(px(2.0))
-                                        .bg(ThemeTokens::color(tokens.primary)),
-                                );
+                                row = row
+                                    .border_1()
+                                    .border_color(active_pill_border)
+                                    .shadow(tokens.thumb_shadow())
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left(px(1.5))
+                                            .top(px(6.0))
+                                            .bottom(px(6.0))
+                                            .w(px(3.0))
+                                            .rounded(px(2.0))
+                                            .bg(ThemeTokens::color(tokens.primary)),
+                                    );
                             }
                             if disabled {
                                 row = row
@@ -588,7 +786,7 @@ impl Render for ManagementDrawerView {
                                     .truncate()
                                     .text_size(px(FONT_MD))
                                     .font_weight(if is_active {
-                                        gpui_kit::FontWeight::MEDIUM
+                                        gpui_kit::FontWeight::SEMIBOLD
                                     } else {
                                         gpui_kit::FontWeight::NORMAL
                                     })
@@ -622,59 +820,34 @@ impl Render for ManagementDrawerView {
                     .child("外观主题"),
             )
             .child(
-                segmented_trough(&tokens)
+                div()
                     .w_full()
-                    .h(px(CONTROL_SM + 4.0))
+                    .flex()
+                    .flex_row()
+                    .gap(px(SPACE_XS))
                     .children(
                         [
-                            (ThemeMode::Light, IconName::Sun, "浅色"),
-                            (ThemeMode::Dark, IconName::Moon, "深色"),
+                            (ThemeMode::Light, "浅色"),
+                            (ThemeMode::Dark, "深色"),
                         ]
                         .into_iter()
                         .enumerate()
-                        .map(|(ix, (mode, icon, lbl))| {
-                            let selected = theme_mode == mode;
-                            let mut pill = div()
-                                .id(("mgmt-theme-seg", ix))
-                                .flex_1()
-                                .h(px(CONTROL_SM))
-                                .rounded(ThemeTokens::radius_sm())
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(SPACE_XS))
-                                .cursor_pointer()
-                                .text_size(px(FONT_SM))
-                                .text_color(ThemeTokens::color(if selected {
-                                    tokens.text
-                                } else {
-                                    tokens.text_secondary
-                                }))
-                                .child(
-                                    Icon::new(icon)
-                                        .size(px(ICON_XS))
-                                        .text_color(ThemeTokens::color(if selected {
-                                            tokens.primary
-                                        } else {
-                                            tokens.text_muted
-                                        })),
-                                )
-                                .child(lbl)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        if this.app_state.read(cx).theme_mode != mode {
-                                            this.app_state.update(cx, |s, cx| s.toggle_theme(cx));
-                                        }
-                                    }),
-                                );
-                            if selected {
-                                pill = pill
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .bg(ThemeTokens::color(tokens.surface_raised))
-                                    .shadow(tokens.thumb_shadow());
-                            }
-                            pill
+                        .map(|(ix, (mode, lbl))| {
+                            render_theme_preview_card(
+                                ("mgmt-theme-card", ix),
+                                mode,
+                                lbl,
+                                theme_mode == mode,
+                                &tokens,
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    if this.app_state.read(cx).theme_mode != mode {
+                                        this.app_state.update(cx, |s, cx| s.toggle_theme(cx));
+                                    }
+                                }),
+                            )
                         }),
                     ),
             );
@@ -830,33 +1003,47 @@ impl Render for ManagementDrawerView {
                     ),
             )
             .when_some(active_conn.filter(|_| show_conn_badge), |d, conn| {
-                d.child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_SM))
-                        .child(connection_avatar(
-                            Some(conn.db_type),
-                            Some(conn.environment),
-                            ICON_LG,
-                            &tokens,
-                        ))
-                        .child(
-                            div()
-                                .max_w(px(MGMT_HEADER_CONN_MAX_W))
-                                .overflow_hidden()
-                                .truncate()
-                                .text_size(px(FONT_SM))
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(ThemeTokens::color(tokens.text))
-                                .child(conn.name),
-                        )
-                        .child(env_badge(conn.environment, &tokens))
-                        .when_some(conn.readonly.then_some(()), |d2, _| {
-                            d2.child(readonly_badge(&tokens))
-                        }),
-                )
+                let is_prod = conn.environment == Environment::Prod;
+                let mut pill = div()
+                    .flex_shrink_0()
+                    .px(px(SPACE_SM))
+                    .py(px(SPACE_XS))
+                    .rounded(ThemeTokens::radius_md())
+                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                    .border_1()
+                    .border_color(if is_prod {
+                        ThemeTokens::color_alpha(tokens.danger, 0.38)
+                    } else {
+                        ThemeTokens::color(tokens.border_subtle)
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_SM))
+                    .child(connection_avatar(
+                        Some(conn.db_type),
+                        Some(conn.environment),
+                        ICON_LG,
+                        &tokens,
+                    ))
+                    .child(
+                        div()
+                            .max_w(px(MGMT_HEADER_CONN_MAX_W))
+                            .overflow_hidden()
+                            .truncate()
+                            .text_size(px(FONT_SM))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(ThemeTokens::color(tokens.text))
+                            .child(conn.name),
+                    )
+                    .child(connection_env_badge(
+                        conn.environment,
+                        &conn.tags,
+                        &tokens,
+                    ));
+                if conn.readonly {
+                    pill = pill.child(readonly_badge(&tokens));
+                }
+                d.child(pill)
             });
         let panel_renders_sub_tabs = section == ManagementSection::Backups && !needs_conn;
         if !has_sub_tabs && !panel_renders_sub_tabs {

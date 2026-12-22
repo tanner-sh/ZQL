@@ -29,10 +29,11 @@ use zql_engine::{
 };
 use zql_ui_shell::{
     AppState, BREADCRUMB_HEIGHT, CONTROL_SM, ConfirmationPrompt, ErrorBanner, FONT_GRID, FONT_LG,
-    FONT_MD, FONT_SM, ICON_MD, ICON_SM, ICON_XS, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, PaneResizer,
-    PanelEmpty, PanelLoading, ROW_GRID, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
-    SPACE_XS, STATUS_BAR_HEIGHT, TOOLBAR_HEIGHT, ThemeTokens, hairline_v, null_pill, pill_badge,
-    shortcuts::CloseModal, type_chip, workspace_footer_bar,
+    FONT_MD, FONT_SM, FONT_XS, ICON_LG, ICON_MD, ICON_SM, ICON_XS, MODAL_FORM_WIDTH,
+    MODAL_WIDE_WIDTH, PaneResizer, PanelEmpty, PanelLoading, ROW_GRID, SPACE_2XL, SPACE_2XS,
+    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, STATUS_BAR_HEIGHT, TOOLBAR_HEIGHT,
+    ThemeTokens, hairline_v, null_pill, shortcuts::CloseModal, status_dot, tinted_badge,
+    type_chip, workspace_footer_bar,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -73,6 +74,160 @@ pub fn filter_operator_label(op: FilterOperator) -> &'static str {
 
 pub fn filter_operator_takes_value(op: FilterOperator) -> bool {
     !matches!(op, FilterOperator::IsNull | FilterOperator::IsNotNull)
+}
+
+/// Abbreviate verbose SQL type names (`CHARACTER VARYING(255)` -> `varchar`,
+/// `TIMESTAMP WITH TIME ZONE` -> `timestamptz`) so result headers stay compact at `ROW_GRID = 28px`.
+fn compact_column_type_tag(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let up = trimmed.to_ascii_uppercase();
+    if up.starts_with("CHARACTER VARYING") || up.starts_with("NVARCHAR") || up.starts_with("VARCHAR")
+    {
+        return "varchar".to_string();
+    }
+    if up.starts_with("TIMESTAMP WITH TIME ZONE") || up == "TIMESTAMPTZ" {
+        return "timestamptz".to_string();
+    }
+    if up.starts_with("TIMESTAMP") || up.starts_with("DATETIME") {
+        return "timestamp".to_string();
+    }
+    if up == "DOUBLE PRECISION" {
+        return "float8".to_string();
+    }
+    if up == "BIGINT" || up == "INT8" {
+        return "int8".to_string();
+    }
+    if up == "INTEGER" || up == "INT" || up == "INT4" {
+        return "int4".to_string();
+    }
+    if up == "SMALLINT" || up == "INT2" {
+        return "int2".to_string();
+    }
+    if up == "BOOLEAN" || up == "BOOL" {
+        return "bool".to_string();
+    }
+    let base = trimmed
+        .split(['(', ' '])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    if base.chars().count() > 10 {
+        base.chars().take(10).collect()
+    } else {
+        base
+    }
+}
+
+fn looks_like_uuid_str(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, &ch) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if ch != b'-' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn looks_like_temporal_str(s: &str) -> bool {
+    let b = s.as_bytes();
+    // Match `YYYY-MM-DD...` or `HH:MM:SS...`
+    if b.len() >= 10
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[2].is_ascii_digit()
+        && b[3].is_ascii_digit()
+        && (b[4] == b'-' || b[4] == b'/')
+        && b[5].is_ascii_digit()
+        && b[6].is_ascii_digit()
+        && (b[7] == b'-' || b[7] == b'/')
+        && b[8].is_ascii_digit()
+        && b[9].is_ascii_digit()
+    {
+        return true;
+    }
+    b.len() >= 8
+        && b.len() <= 18
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[2] == b':'
+        && b[3].is_ascii_digit()
+        && b[4].is_ascii_digit()
+        && b[5] == b':'
+        && b[6].is_ascii_digit()
+        && b[7].is_ascii_digit()
+}
+
+fn looks_like_json_str(s: &str) -> bool {
+    let t = s.trim();
+    t.len() >= 2
+        && ((t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']')))
+}
+
+/// Determine the semantic foreground color for a string cell value using column metadata and value shape.
+pub(crate) fn classify_string_cell_accent(
+    s: &str,
+    col_type: Option<&str>,
+    tokens: &ThemeTokens,
+) -> u32 {
+    if let Some(raw_t) = col_type {
+        let up = raw_t.to_ascii_uppercase();
+        if up.contains("JSON") || up.contains("XML") || up.ends_with("[]") {
+            return tokens.data_json;
+        }
+        if up.contains("UUID") || up.contains("BYTEA") || up.contains("BLOB") || up == "RAW" {
+            return tokens.data_uuid;
+        }
+        if up.contains("TIME") || up.contains("DATE") || up.contains("INTERVAL") {
+            return tokens.data_temporal;
+        }
+    }
+    let trimmed = s.trim();
+    if looks_like_json_str(trimmed) {
+        tokens.data_json
+    } else if looks_like_uuid_str(trimmed) || (trimmed.starts_with("0x") && trimmed.len() >= 10) {
+        tokens.data_uuid
+    } else if looks_like_temporal_str(trimmed) {
+        tokens.data_temporal
+    } else {
+        tokens.text
+    }
+}
+
+fn render_bool_pill(val: bool, edited: bool, mono_font: SharedString, tokens: &ThemeTokens) -> gpui_kit::Div {
+    let (fg, bg, border) = if edited {
+        tokens.badge_tint(tokens.warning)
+    } else if val {
+        tokens.badge_tint(tokens.success)
+    } else {
+        (
+            ThemeTokens::color(tokens.text_secondary),
+            ThemeTokens::color(tokens.surface_inset),
+            ThemeTokens::color(tokens.border_subtle),
+        )
+    };
+    div()
+        .px(px(SPACE_XS + 1.0))
+        .py(px(0.5))
+        .rounded(ThemeTokens::radius_xs())
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .flex_shrink_0()
+        .font_family(mono_font)
+        .text_size(px(FONT_XS))
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .text_color(fg)
+        .child(if val { "true" } else { "false" })
 }
 
 /// Evaluate a single per-column `TableFilterRule` locally against a `CellValue`.
@@ -686,27 +841,63 @@ impl TableDelegate for SqlResultTableDelegate {
                 )
                 .into_any_element();
         }
-        let label = self
-            .columns
-            .get(col_ix - 1)
-            .map(|c| c.label.clone())
-            .unwrap_or_default();
-        div()
+        let col_meta = self.columns.get(col_ix - 1);
+        let label = col_meta.map(|c| c.label.clone()).unwrap_or_default();
+        let type_badge = col_meta
+            .and_then(|c| c.type_name.as_deref())
+            .map(|raw| {
+                let short = compact_column_type_tag(raw);
+                let accent = self.tokens.sql_type_accent(raw);
+                (short, accent)
+            })
+            .filter(|(short, _)| !short.is_empty());
+        let is_readonly_col = self.editable && col_meta.is_some_and(|c| !c.editable);
+
+        let mut th = div()
             .w_full()
             .h_full()
             .min_w_0()
             .flex()
             .items_center()
+            .justify_between()
+            .gap(px(SPACE_XS))
             .child(
                 div()
                     .min_w_0()
+                    .flex_1()
                     .truncate()
                     .text_size(px(FONT_SM))
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(ThemeTokens::color(self.tokens.text_secondary))
+                    .text_color(ThemeTokens::color(self.tokens.text))
                     .child(label),
-            )
-            .into_any_element()
+            );
+        if is_readonly_col || type_badge.is_some() {
+            let mut trail = div().flex().items_center().gap(px(SPACE_2XS)).flex_shrink_0();
+            if is_readonly_col {
+                trail = trail.child(
+                    Icon::new(IconName::Lock)
+                        .size(px(10.0))
+                        .text_color(ThemeTokens::color(self.tokens.readonly_accent)),
+                );
+            }
+            if let Some((short, accent)) = type_badge {
+                trail = trail.child(
+                    div()
+                        .px(px(SPACE_XS))
+                        .rounded(ThemeTokens::radius_xs())
+                        .bg(ThemeTokens::color_alpha(
+                            accent,
+                            if self.tokens.mode.is_dark() { 0.14 } else { 0.09 },
+                        ))
+                        .font_family("monospace")
+                        .text_size(px(FONT_XS))
+                        .text_color(ThemeTokens::color(accent))
+                        .child(short),
+                );
+            }
+            th = th.child(trail);
+        }
+        th.into_any_element()
     }
 
     fn render_td(
@@ -748,7 +939,7 @@ impl TableDelegate for SqlResultTableDelegate {
                         .left_0()
                         .top_0()
                         .bottom_0()
-                        .w(px(2.0))
+                        .w(px(3.0))
                         .bg(ThemeTokens::color(tokens.primary)),
                 );
             }
@@ -796,6 +987,10 @@ impl TableDelegate for SqlResultTableDelegate {
         let data_col = col_ix - 1;
         let is_edited = self.pending_edits.contains_key(&(raw_row, data_col));
         let val = self.effective_cell(raw_row, data_col);
+        let col_type = self
+            .columns
+            .get(data_col)
+            .and_then(|c| c.type_name.as_deref());
 
         let mut cell_wrap = div()
             .relative()
@@ -807,15 +1002,15 @@ impl TableDelegate for SqlResultTableDelegate {
         if is_edited {
             cell_wrap = cell_wrap
                 .bg(ThemeTokens::color(self.tokens.row_update_bg))
-                .pl(px(SPACE_SM))
+                .px(px(SPACE_XS))
                 .child(
                     div()
                         .absolute()
-                        .left_0()
-                        .top_0()
-                        .bottom_0()
-                        .w(px(2.0))
-                        .bg(ThemeTokens::color(self.tokens.warning)),
+                        .right(px(1.0))
+                        .top(px(1.0))
+                        .size(px(5.0))
+                        .rounded(px(1.5))
+                        .bg(ThemeTokens::color(self.tokens.cell_dirty_corner)),
                 );
         }
 
@@ -823,20 +1018,34 @@ impl TableDelegate for SqlResultTableDelegate {
             cell_wrap
                 .child(null_pill(is_edited, &self.tokens))
                 .into_any_element()
+        } else if let CellValue::Bool(b) = val {
+            cell_wrap
+                .child(render_bool_pill(b, is_edited, mono_font, &self.tokens))
+                .into_any_element()
         } else {
             let is_numeric = matches!(val, CellValue::Int(_) | CellValue::Float(_));
-            let is_bool = matches!(val, CellValue::Bool(_));
             let text = val.as_display_string();
+            if !is_numeric && text.is_empty() {
+                return cell_wrap
+                    .child(
+                        div()
+                            .font_family(mono_font)
+                            .text_size(px(FONT_XS))
+                            .text_color(ThemeTokens::color(if is_edited {
+                                self.tokens.warning
+                            } else {
+                                self.tokens.text_disabled
+                            }))
+                            .child("\"\""),
+                    )
+                    .into_any_element();
+            }
             let text_color = if is_edited {
                 self.tokens.warning
-            } else if let CellValue::Bool(b) = val {
-                if b {
-                    self.tokens.success
-                } else {
-                    self.tokens.text_secondary
-                }
+            } else if is_numeric {
+                self.tokens.code_number
             } else {
-                self.tokens.text
+                classify_string_cell_accent(&text, col_type, &self.tokens)
             };
             let mut el = div()
                 .w_full()
@@ -845,9 +1054,7 @@ impl TableDelegate for SqlResultTableDelegate {
                 .text_size(px(FONT_GRID))
                 .text_color(ThemeTokens::color(text_color));
             if is_numeric {
-                el = el.text_right();
-            } else if is_bool {
-                el = el.font_weight(gpui_kit::FontWeight::MEDIUM);
+                el = el.text_right().font_weight(gpui_kit::FontWeight::MEDIUM);
             }
             cell_wrap.child(el.child(text)).into_any_element()
         }
@@ -2244,7 +2451,7 @@ impl Render for ResultGridView {
             .h(px(TOOLBAR_HEIGHT))
             .flex_shrink_0()
             .px(px(SPACE_LG))
-            .bg(ThemeTokens::color(tokens.surface))
+            .bg(ThemeTokens::color(tokens.surface_subtle))
             .border_b_1()
             .border_color(ThemeTokens::color(tokens.border))
             .flex()
@@ -2264,25 +2471,36 @@ impl Render for ResultGridView {
         type SubTabClickFn =
             Box<dyn Fn(&mut ResultGridView, &mut Window, &mut Context<ResultGridView>)>;
         let make_sub_tab = |id: SharedString,
+                            icon: IconName,
+                            icon_accent: u32,
                             label: String,
+                            alert_dot: Option<u32>,
                             active: bool,
                             tokens: &ThemeTokens,
                             on_click: SubTabClickFn,
                             cx: &mut Context<ResultGridView>| {
             let hover_bg = ThemeTokens::color(tokens.surface_hover);
             let hover_fg = ThemeTokens::color(tokens.text);
-            div()
+            let mut pill = div()
                 .id(id)
+                .relative()
                 .h(px(CONTROL_SM))
                 .px(px(SPACE_MD))
                 .rounded(ThemeTokens::radius_md())
                 .bg(if active {
-                    ThemeTokens::color(tokens.surface_active)
+                    ThemeTokens::color(tokens.surface_raised)
+                } else {
+                    ThemeTokens::transparent()
+                })
+                .border_1()
+                .border_color(if active {
+                    ThemeTokens::color(tokens.border)
                 } else {
                     ThemeTokens::transparent()
                 })
                 .flex()
                 .items_center()
+                .gap(px(SPACE_XS))
                 .flex_shrink_0()
                 .cursor_pointer()
                 .text_size(px(FONT_MD))
@@ -2307,22 +2525,43 @@ impl Render for ResultGridView {
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| on_click(this, window, cx)),
                 )
-                .child(label)
+                .child(
+                    Icon::new(icon)
+                        .size(px(ICON_SM))
+                        .flex_shrink_0()
+                        .text_color(ThemeTokens::color(if active {
+                            icon_accent
+                        } else {
+                            tokens.text_muted
+                        })),
+                )
+                .child(label);
+            if let Some(dot_hex) = alert_dot {
+                pill = pill.child(status_dot(dot_hex));
+            }
+            pill
         };
 
         if is_empty_idle {
             left_tabs = left_tabs.child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
                     .text_size(px(FONT_SM))
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .text_color(ThemeTokens::color(tokens.text_muted))
+                    .child(status_dot(tokens.text_disabled))
                     .child("执行结果"),
             );
         } else {
             if self.results.is_empty() {
                 left_tabs = left_tabs.child(make_sub_tab(
                     SharedString::from("res-tab-empty"),
+                    IconName::Table2,
+                    tokens.object_table,
                     "结果".to_string(),
+                    None,
                     self.sub_tab == ResultSubTab::Grid,
                     &tokens,
                     Box::new(|this, _, cx| {
@@ -2346,7 +2585,10 @@ impl Render for ResultGridView {
                     };
                     left_tabs = left_tabs.child(make_sub_tab(
                         SharedString::from(format!("res-tab-{idx}")),
+                        IconName::Table2,
+                        tokens.object_table,
                         lbl,
+                        None,
                         active,
                         &tokens,
                         Box::new(move |this, _, cx| {
@@ -2367,11 +2609,15 @@ impl Render for ResultGridView {
             }
 
             let has_explain = self.has_explain(cx);
+            let has_script_failure = self.script_log.iter().any(|s| s.error.is_some());
             left_tabs = left_tabs
                 .children(has_explain.then(|| {
                     make_sub_tab(
                         SharedString::from("res-sub-explain"),
+                        IconName::Zap,
+                        tokens.warning,
                         "执行计划".to_string(),
+                        None,
                         self.sub_tab == ResultSubTab::Explain,
                         &tokens,
                         Box::new(|this, _, cx| {
@@ -2384,7 +2630,14 @@ impl Render for ResultGridView {
                 .children((!self.script_log.is_empty()).then(|| {
                     make_sub_tab(
                         SharedString::from("res-sub-log"),
+                        IconName::FileText,
+                        if has_script_failure {
+                            tokens.danger
+                        } else {
+                            tokens.primary
+                        },
                         format!("日志 ({})", self.script_log.len()),
+                        has_script_failure.then_some(tokens.danger),
                         self.sub_tab == ResultSubTab::ScriptLog,
                         &tokens,
                         Box::new(|this, _, cx| {
@@ -2398,10 +2651,15 @@ impl Render for ResultGridView {
             if let Some(ref res) = active_res
                 && self.sub_tab == ResultSubTab::Grid
             {
+                let speed_hex = if res.elapsed_ms >= 1000 {
+                    tokens.warning
+                } else {
+                    tokens.success
+                };
                 let summary = if res.columns.is_empty() {
                     format!("影响 {} 行 · {} ms", res.affected_rows, res.elapsed_ms)
                 } else {
-                    format!("耗时 {} ms", res.elapsed_ms)
+                    format!("{} ms", res.elapsed_ms)
                 };
                 left_tabs = left_tabs
                     .child(hairline_v(14.0, &tokens))
@@ -2409,9 +2667,21 @@ impl Render for ResultGridView {
                         div()
                             .flex_shrink_0()
                             .pl(px(SPACE_XS))
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child(summary),
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_XS))
+                            .child(status_dot(speed_hex))
+                            .child(
+                                div()
+                                    .font_family("monospace")
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(if res.elapsed_ms >= 1000 {
+                                        tokens.warning
+                                    } else {
+                                        tokens.text_secondary
+                                    }))
+                                    .child(summary),
+                            ),
                     );
             }
         }
@@ -2611,39 +2881,53 @@ impl Render for ResultGridView {
             let page_num = res.offset / page_size + 1;
             let disable_prev = res.offset == 0;
             let disable_next = !res.has_more;
+            let speed_dot = if res.elapsed_ms >= 1000 {
+                tokens.warning
+            } else {
+                tokens.success
+            };
             let range_text = if res.rows.is_empty() {
-                format!("0 行 · 耗时 {} ms", res.elapsed_ms)
+                "0 行".to_string()
             } else {
                 format!(
-                    "第 {}–{} 行（本页 {} 行）· 耗时 {} ms",
+                    "第 {}–{} 行（本页 {} 行）",
                     res.offset + 1,
                     res.offset + res.rows.len(),
-                    res.rows.len(),
-                    res.elapsed_ms
+                    res.rows.len()
                 )
             };
 
             let mut left_meta = div()
                 .flex()
                 .items_center()
-                .gap(px(SPACE_MD))
+                .gap(px(SPACE_SM))
                 .min_w_0()
                 .overflow_hidden()
                 .text_size(px(FONT_SM))
                 .text_color(ThemeTokens::color(tokens.text_secondary))
-                .child(range_text);
+                .child(status_dot(speed_dot))
+                .child(range_text)
+                .child(tinted_badge(
+                    format!("{} ms", res.elapsed_ms),
+                    if res.elapsed_ms >= 1000 {
+                        tokens.warning
+                    } else {
+                        tokens.code_type
+                    },
+                    &tokens,
+                ));
             if is_local_fallback {
-                left_meta = left_meta.child(pill_badge(
+                left_meta = left_meta.child(tinted_badge(
                     "本地筛选/排序",
                     tokens.warning,
-                    tokens.surface_inset,
+                    &tokens,
                 ));
             }
             if selected_row_count > 0 {
-                left_meta = left_meta.child(pill_badge(
+                left_meta = left_meta.child(tinted_badge(
                     format!("已选 {selected_row_count} 行"),
                     tokens.primary,
-                    tokens.primary_soft,
+                    &tokens,
                 ));
             }
             // Live selected cell / column quick numeric stats in footer
@@ -2667,28 +2951,35 @@ impl Render for ResultGridView {
                         }
                     }
                 }
-                let stat_text = if num_count > 0 {
-                    let avg = num_sum / (num_count as f64);
-                    format!(
-                        "R{} · {} · 合计 {:.2} / 均值 {:.2}",
-                        raw_row + 1,
-                        col_info.label,
-                        num_sum,
-                        avg
-                    )
-                } else {
-                    format!("R{} · {}", raw_row + 1, col_info.label)
-                };
-                left_meta = left_meta.child(
+                let mut stat_pill = div()
+                    .px(px(SPACE_SM))
+                    .py(px(1.0))
+                    .rounded(ThemeTokens::radius_xs())
+                    .bg(ThemeTokens::color(tokens.surface_inset))
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .font_family(mono_font.clone())
+                    .text_size(px(FONT_XS));
+                stat_pill = stat_pill.child(
                     div()
-                        .px(px(SPACE_SM))
-                        .py(px(1.0))
-                        .rounded(ThemeTokens::radius_xs())
-                        .bg(ThemeTokens::color(tokens.surface_inset))
                         .truncate()
-                        .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child(stat_text),
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(format!("R{} · {}", raw_row + 1, col_info.label)),
                 );
+                if num_count > 0 {
+                    let avg = num_sum / (num_count as f64);
+                    stat_pill = stat_pill.child(
+                        div()
+                            .flex_shrink_0()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(ThemeTokens::color(tokens.code_number))
+                            .child(format!("Σ {num_sum:.2} · μ {avg:.2}")),
+                    );
+                }
+                left_meta = left_meta.child(stat_pill);
             }
 
             let right_pager = div()
@@ -2820,8 +3111,9 @@ impl Render for ResultGridView {
         // Error overlay banner above stale results
         let error_strip = self.stale_error.clone().map(|err_msg| {
             let retry_cb = self.on_retry.clone();
-            div().p(px(SPACE_SM)).child(ErrorBanner::render(
+            div().p(px(SPACE_SM)).child(ErrorBanner::render_with_title(
                 "res-stale-retry",
+                "SQL 执行失败",
                 err_msg,
                 retry_cb.map(|cb| {
                     move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
@@ -2850,13 +3142,19 @@ impl Render for ResultGridView {
                             .flex_col()
                             .children(self.script_log.iter().map(|s| {
                                 let ok = s.error.is_none();
+                                let rail = if ok { tokens.success } else { tokens.danger };
                                 div()
-                                    .px(px(SPACE_LG))
+                                    .relative()
+                                    .pl(px(SPACE_LG + 2.5))
+                                    .pr(px(SPACE_LG))
                                     .py(px(SPACE_MD))
                                     .bg(if ok {
                                         ThemeTokens::transparent()
                                     } else {
-                                        ThemeTokens::color_alpha(tokens.danger, 0.06)
+                                        ThemeTokens::color_alpha(
+                                            tokens.danger,
+                                            if tokens.mode.is_dark() { 0.09 } else { 0.05 },
+                                        )
                                     })
                                     .border_b_1()
                                     .border_color(ThemeTokens::color(tokens.border_subtle))
@@ -2865,28 +3163,65 @@ impl Render for ResultGridView {
                                     .gap(px(SPACE_XS))
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .text_size(px(FONT_SM))
-                                            .text_color(ThemeTokens::color(if ok {
-                                                tokens.success
-                                            } else {
-                                                tokens.danger
-                                            }))
-                                            .child(format!(
-                                                "#{} [行 {}-{}] {}",
-                                                s.index + 1, s.start_line, s.end_line, s.status
-                                            ))
-                                            .child(
-                                                s.result
-                                                    .as_ref()
-                                                    .map(|r| format!("{} ms", r.elapsed_ms))
-                                                    .unwrap_or_default(),
-                                            ),
+                                            .absolute()
+                                            .left_0()
+                                            .top_0()
+                                            .bottom_0()
+                                            .w(px(2.5))
+                                            .bg(ThemeTokens::color(rail)),
                                     )
                                     .child(
                                         div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(SPACE_MD))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(SPACE_SM))
+                                                    .child(tinted_badge(
+                                                        format!("#{}", s.index + 1),
+                                                        rail,
+                                                        &tokens,
+                                                    ))
+                                                    .child(tinted_badge(
+                                                        s.status.clone(),
+                                                        rail,
+                                                        &tokens,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .font_family(mono_font.clone())
+                                                            .text_size(px(FONT_SM))
+                                                            .text_color(ThemeTokens::color(
+                                                                tokens.text_muted,
+                                                            ))
+                                                            .child(format!(
+                                                                "L{}–{}",
+                                                                s.start_line, s.end_line
+                                                            )),
+                                                    ),
+                                            )
+                                            .children(s.result.as_ref().map(|r| {
+                                                tinted_badge(
+                                                    format!("{} ms", r.elapsed_ms),
+                                                    if r.elapsed_ms >= 1000 {
+                                                        tokens.warning
+                                                    } else {
+                                                        tokens.code_type
+                                                    },
+                                                    &tokens,
+                                                )
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(SPACE_SM))
+                                            .py(px(SPACE_XS))
+                                            .rounded(ThemeTokens::radius_sm())
+                                            .bg(ThemeTokens::color(tokens.surface_subtle))
                                             .font_family(mono_font.clone())
                                             .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(tokens.text))
@@ -2904,16 +3239,62 @@ impl Render for ResultGridView {
                 ResultSubTab::Grid | ResultSubTab::Explain => {
                     if let Some(ref res) = active_res {
                         if res.columns.is_empty() {
-                            PanelEmpty::render(
-                                IconName::CircleCheck,
-                                format!(
-                                    "执行成功，影响 {} 行 ({} ms)",
-                                    res.affected_rows, res.elapsed_ms
-                                ),
-                                (!res.warnings.is_empty()).then(|| res.warnings.join(" · ").into()),
-                                &tokens,
-                            )
-                            .into_any_element()
+                            let (ok_fg, ok_bg, ok_border) = tokens.badge_tint(tokens.success);
+                            div()
+                                .size_full()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(SPACE_MD))
+                                .p(px(SPACE_2XL))
+                                .child(
+                                    div()
+                                        .size(px(40.0))
+                                        .rounded(ThemeTokens::radius_lg())
+                                        .bg(ok_bg)
+                                        .border_1()
+                                        .border_color(ok_border)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            Icon::new(IconName::CircleCheck)
+                                                .size(px(ICON_LG))
+                                                .text_color(ok_fg),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_LG))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(ThemeTokens::color(tokens.text))
+                                        .child("语句执行完成"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(SPACE_SM))
+                                        .child(tinted_badge(
+                                            format!("影响 {} 行", res.affected_rows),
+                                            tokens.success,
+                                            &tokens,
+                                        ))
+                                        .child(tinted_badge(
+                                            format!("耗时 {} ms", res.elapsed_ms),
+                                            tokens.code_type,
+                                            &tokens,
+                                        )),
+                                )
+                                .children((!res.warnings.is_empty()).then(|| {
+                                    div()
+                                        .text_center()
+                                        .text_size(px(FONT_SM))
+                                        .text_color(ThemeTokens::color(tokens.warning))
+                                        .child(res.warnings.join(" · "))
+                                }))
+                                .into_any_element()
                         } else {
                             let grid_pane = div()
                                 .flex_1()
@@ -3032,13 +3413,49 @@ impl Render for ResultGridView {
                                                         .flex()
                                                         .items_center()
                                                         .child(null_pill(false, &tokens))
-                                                } else {
+                                                } else if let CellValue::Bool(b) = cv {
                                                     div()
-                                                        .font_family(mono_font.clone())
-                                                        .text_size(px(FONT_SM))
-                                                        .text_color(ThemeTokens::color(tokens.text))
-                                                        .truncate()
-                                                        .child(cv.as_display_string())
+                                                        .flex()
+                                                        .items_center()
+                                                        .child(render_bool_pill(
+                                                            b,
+                                                            false,
+                                                            mono_font.clone(),
+                                                            &tokens,
+                                                        ))
+                                                } else {
+                                                    let disp = cv.as_display_string();
+                                                    let is_num = matches!(
+                                                        cv,
+                                                        CellValue::Int(_) | CellValue::Float(_)
+                                                    );
+                                                    if !is_num && disp.is_empty() {
+                                                        div()
+                                                            .font_family(mono_font.clone())
+                                                            .text_size(px(FONT_XS))
+                                                            .text_color(ThemeTokens::color(
+                                                                tokens.text_disabled,
+                                                            ))
+                                                            .child("\"\"")
+                                                    } else {
+                                                        let val_color = if is_num {
+                                                            tokens.code_number
+                                                        } else {
+                                                            classify_string_cell_accent(
+                                                                &disp,
+                                                                col.type_name.as_deref(),
+                                                                &tokens,
+                                                            )
+                                                        };
+                                                        div()
+                                                            .font_family(mono_font.clone())
+                                                            .text_size(px(FONT_SM))
+                                                            .text_color(ThemeTokens::color(
+                                                                val_color,
+                                                            ))
+                                                            .truncate()
+                                                            .child(disp)
+                                                    }
                                                 }),
                                         );
                                     }
@@ -3091,10 +3508,10 @@ impl Render for ResultGridView {
                                                                         ),
                                                                 )
                                                                 .children(is_json.then(|| {
-                                                                    pill_badge(
+                                                                    tinted_badge(
                                                                         "JSON",
-                                                                        tokens.primary,
-                                                                        tokens.primary_soft,
+                                                                        tokens.data_json,
+                                                                        &tokens,
                                                                     )
                                                                 })),
                                                         )
@@ -3151,6 +3568,10 @@ impl Render for ResultGridView {
                                                         .bg(ThemeTokens::color(
                                                             tokens.surface_inset,
                                                         ))
+                                                        .border_1()
+                                                        .border_color(ThemeTokens::color(
+                                                            tokens.border_subtle,
+                                                        ))
                                                         .overflow_y_scrollbar()
                                                         .child(
                                                             div()
@@ -3159,8 +3580,23 @@ impl Render for ResultGridView {
                                                                 .text_color(ThemeTokens::color(
                                                                     if sel_val.is_null() {
                                                                         tokens.text_muted
+                                                                    } else if is_json {
+                                                                        tokens.data_json
+                                                                    } else if matches!(
+                                                                        sel_val,
+                                                                        CellValue::Int(_)
+                                                                            | CellValue::Float(_)
+                                                                    ) {
+                                                                        tokens.code_number
                                                                     } else {
-                                                                        tokens.text
+                                                                        classify_string_cell_accent(
+                                                                            &raw_str,
+                                                                            sel_col.and_then(|c| {
+                                                                                c.type_name
+                                                                                    .as_deref()
+                                                                            }),
+                                                                            &tokens,
+                                                                        )
                                                                     },
                                                                 ))
                                                                 .child(formatted_preview),
@@ -3295,34 +3731,41 @@ impl Render for ResultGridView {
                 .columns
                 .iter()
                 .map(|col| {
-                    let orig = conflict_clone
-                        .original
-                        .get(col)
+                    let orig_val = conflict_clone.original.get(col);
+                    let mine_val = conflict_clone.mine.get(col);
+                    let live_val = conflict_clone.latest.as_ref().and_then(|m| m.get(col));
+                    let orig = orig_val
                         .map(ToString::to_string)
                         .unwrap_or_else(|| "NULL".into());
-                    let mine = conflict_clone
-                        .mine
-                        .get(col)
+                    let mine = mine_val
                         .map(ToString::to_string)
                         .unwrap_or_else(|| "NULL".into());
-                    let live = conflict_clone
-                        .latest
-                        .as_ref()
-                        .and_then(|m| m.get(col))
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| {
-                            if conflict_clone.latest.is_none() {
-                                "(行已删除)".into()
-                            } else {
-                                "NULL".into()
-                            }
-                        });
+                    let live = live_val.map(ToString::to_string).unwrap_or_else(|| {
+                        if conflict_clone.latest.is_none() {
+                            "(行已删除)".into()
+                        } else {
+                            "NULL".into()
+                        }
+                    });
                     let mine_changed = mine != orig;
                     let live_changed = live != orig;
+                    let true_conflict = mine_changed && live_changed && mine != live;
+                    let orig_is_null = orig_val.is_none_or(CellValue::is_null);
+                    let mine_is_null = mine_val.is_none_or(CellValue::is_null);
+                    let live_is_null =
+                        conflict_clone.latest.is_some() && live_val.is_none_or(CellValue::is_null);
                     div()
                         .w_full()
                         .px(px(SPACE_LG))
                         .py(px(SPACE_SM))
+                        .bg(if true_conflict {
+                            ThemeTokens::color_alpha(
+                                tokens.danger,
+                                if tokens.mode.is_dark() { 0.06 } else { 0.035 },
+                            )
+                        } else {
+                            ThemeTokens::transparent()
+                        })
                         .border_b_1()
                         .border_color(ThemeTokens::color(tokens.border_subtle))
                         .flex()
@@ -3343,10 +3786,16 @@ impl Render for ResultGridView {
                                 .flex_1()
                                 .min_w_0()
                                 .overflow_hidden()
-                                .font_family(mono_font.clone())
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .truncate()
-                                .child(orig),
+                                .child(if orig_is_null {
+                                    null_pill(false, &tokens).into_any_element()
+                                } else {
+                                    div()
+                                        .font_family(mono_font.clone())
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .truncate()
+                                        .child(orig)
+                                        .into_any_element()
+                                }),
                         )
                         .child(
                             div()
@@ -3354,16 +3803,27 @@ impl Render for ResultGridView {
                                 .min_w_0()
                                 .overflow_hidden()
                                 .px(px(SPACE_XS))
+                                .py(px(1.0))
                                 .rounded(ThemeTokens::radius_xs())
                                 .bg(if mine_changed {
-                                    ThemeTokens::color_alpha(tokens.warning, 0.14)
+                                    ThemeTokens::color(tokens.row_update_bg)
                                 } else {
                                     ThemeTokens::transparent()
                                 })
-                                .font_family(mono_font.clone())
-                                .text_color(ThemeTokens::color(tokens.text))
-                                .truncate()
-                                .child(mine),
+                                .child(if mine_is_null {
+                                    null_pill(mine_changed, &tokens).into_any_element()
+                                } else {
+                                    div()
+                                        .font_family(mono_font.clone())
+                                        .text_color(ThemeTokens::color(if mine_changed {
+                                            tokens.warning
+                                        } else {
+                                            tokens.text
+                                        }))
+                                        .truncate()
+                                        .child(mine)
+                                        .into_any_element()
+                                }),
                         )
                         .child(
                             div()
@@ -3371,20 +3831,27 @@ impl Render for ResultGridView {
                                 .min_w_0()
                                 .overflow_hidden()
                                 .px(px(SPACE_XS))
+                                .py(px(1.0))
                                 .rounded(ThemeTokens::radius_xs())
                                 .bg(if live_changed {
-                                    ThemeTokens::color_alpha(tokens.danger, 0.14)
+                                    ThemeTokens::color(tokens.diff_del_bg)
                                 } else {
                                     ThemeTokens::transparent()
                                 })
-                                .font_family(mono_font.clone())
-                                .text_color(ThemeTokens::color(if live_changed {
-                                    tokens.danger
+                                .child(if live_is_null {
+                                    null_pill(false, &tokens).into_any_element()
                                 } else {
-                                    tokens.text
-                                }))
-                                .truncate()
-                                .child(live),
+                                    div()
+                                        .font_family(mono_font.clone())
+                                        .text_color(ThemeTokens::color(if live_changed {
+                                            tokens.danger
+                                        } else {
+                                            tokens.text
+                                        }))
+                                        .truncate()
+                                        .child(live)
+                                        .into_any_element()
+                                }),
                         )
                 })
                 .collect();
@@ -3522,6 +3989,7 @@ impl Render for ResultGridView {
                                                     .flex_1()
                                                     .min_w_0()
                                                     .overflow_hidden()
+                                                    .text_color(ThemeTokens::color(tokens.warning))
                                                     .child("我的修改"),
                                             )
                                             .child(
@@ -3529,6 +3997,7 @@ impl Render for ResultGridView {
                                                     .flex_1()
                                                     .min_w_0()
                                                     .overflow_hidden()
+                                                    .text_color(ThemeTokens::color(tokens.danger))
                                                     .child("线上最新"),
                                             ),
                                     )
@@ -4220,5 +4689,33 @@ mod multi_result_tests {
         assert_eq!(del.ordered_selected_raw_rows(), vec![0, 1]);
         del.toggle_select_all_visible();
         assert!(del.ordered_selected_raw_rows().is_empty());
+    }
+
+    #[test]
+    fn cell_semantic_classifier_distinguishes_json_temporal_uuid_and_type_headers() {
+        let tokens = ThemeTokens::light();
+        assert_eq!(compact_column_type_tag("CHARACTER VARYING(255)"), "varchar");
+        assert_eq!(
+            compact_column_type_tag("TIMESTAMP WITH TIME ZONE"),
+            "timestamptz"
+        );
+        assert_eq!(compact_column_type_tag("BIGINT"), "int8");
+
+        assert_eq!(
+            classify_string_cell_accent("{\"id\":1}", None, &tokens),
+            tokens.data_json
+        );
+        assert_eq!(
+            classify_string_cell_accent("2026-04-12 09:30:00+08", None, &tokens),
+            tokens.data_temporal
+        );
+        assert_eq!(
+            classify_string_cell_accent("550e8400-e29b-41d4-a716-446655440000", None, &tokens),
+            tokens.data_uuid
+        );
+        assert_eq!(
+            classify_string_cell_accent("plain business label", Some("VARCHAR"), &tokens),
+            tokens.text
+        );
     }
 }

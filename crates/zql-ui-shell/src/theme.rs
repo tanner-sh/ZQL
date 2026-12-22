@@ -4,6 +4,7 @@ use gpui_kit::{
     point, px, rgb,
 };
 use serde::{Deserialize, Serialize};
+use zql_core::{DbType, SchemaObjectKind};
 
 /// Typography scale (never < 11px for CJK legibility; interactive labels never < `FONT_SM`).
 /// `FONT_XS` is reserved for badges and keycaps only; body text uses `FONT_MD`.
@@ -126,7 +127,8 @@ impl ThemeMode {
     }
 }
 
-/// Winc minimalist Light & Dark design tokens (floating-panel shell, neutral grayscale, restrained accent).
+/// Precision Chromatic-Slate Light & Dark design tokens (Hue 220°–224° cool slate base,
+/// electric cobalt brand accent, 11-dialect brand tints, 6-object semantic spectrum).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThemeTokens {
     pub mode: ThemeMode,
@@ -134,34 +136,38 @@ pub struct ThemeTokens {
     pub app_bg: u32,
     /// Main panel canvas (SQL editor, data grid, workspaces).
     pub surface: u32,
-    /// Sidebar panel canvas (same tone as `surface`; hierarchy comes from the gutter, not tone).
+    /// Sidebar panel canvas (strictly equal to `surface`; hierarchy comes from `SHELL_INSET` gutter).
     pub panel: u32,
     /// Elevated popovers, command palette, modals, dropdown menus, segmented-control thumb.
     pub surface_raised: u32,
-    /// Secondary strips inside panels (table header, sub-toolbars).
+    /// Secondary strips inside panels (breadcrumb, table header, sub-toolbars, `settings_card`).
     pub surface_subtle: u32,
-    /// Recessed wells (segmented-control trough, inputs).
+    /// Recessed wells (segmented-control trough, filter inputs, dark `control_well_bg`).
     pub surface_inset: u32,
-    /// Neutral hover state (no blue wash).
+    /// Cool-slate hover state.
     pub surface_hover: u32,
-    /// Neutral selected/active state.
+    /// Cool-slate selected/active state.
     pub surface_active: u32,
     /// Subtle alternating zebra row tint for high-density data grids.
     pub table_stripe: u32,
     /// Borderless keycap fill.
     pub kbd_bg: u32,
+    /// Engineering dot-grid canvas fill & dot tint (ER diagram).
+    pub canvas_bg: u32,
+    pub canvas_dot: u32,
     /// Primary 1px hairline separator inside panels.
     pub border: u32,
     /// Emphasized hairline for interactive control frames & focused containers.
     pub border_strong: u32,
     /// Inner hairline (grid lines, list separators, subtle frames).
     pub border_subtle: u32,
-    /// Semantic staging & diff row tints (insert / update / delete / diff add / diff del).
+    /// Semantic staging, dirty corner & diff row tints.
     pub row_insert_bg: u32,
     pub row_update_bg: u32,
     pub row_delete_bg: u32,
     pub diff_add_bg: u32,
     pub diff_del_bg: u32,
+    pub cell_dirty_corner: u32,
     /// Primary text and identifiers.
     pub text: u32,
     /// Secondary labels, command names, default icons.
@@ -170,19 +176,25 @@ pub struct ThemeTokens {
     pub text_muted: u32,
     /// Disabled items, system schemas, line numbers.
     pub text_disabled: u32,
-    /// Single restrained brand/focus accent.
+    /// Electric cobalt brand & focus accent (aligned with `brand.rs`).
     pub primary: u32,
-    /// Soft tint reserved for small badges/focus highlights only.
+    /// Soft tint reserved for small badges, primary action rows & focus highlights.
     pub primary_soft: u32,
     pub success: u32,
     pub warning: u32,
     pub danger: u32,
-    /// Object-type icon accents (used sparingly as small icon tints only).
+    /// Dedicated cyan-blue `TEST` environment accent (decoupled from amber `warning` / `STAGING`).
+    pub env_test: u32,
+    /// Dedicated indigo-violet `RO` read-only lock accent (decoupled from `warning`).
+    pub readonly_accent: u32,
+    /// 6-object semantic icon & badge spectrum.
+    pub object_table: u32,
     pub object_view: u32,
     pub object_matview: u32,
     pub object_routine: u32,
     pub object_trigger: u32,
     pub object_sequence: u32,
+    /// SQL syntax & data-type semantic palette.
     pub code_keyword: u32,
     pub code_string: u32,
     pub code_number: u32,
@@ -190,96 +202,124 @@ pub struct ThemeTokens {
     pub code_operator: u32,
     pub code_function: u32,
     pub code_type: u32,
+    pub code_variable: u32,
+    pub data_temporal: u32,
+    pub data_json: u32,
+    pub data_uuid: u32,
+    /// Low-cost cool cyan bar for EXPLAIN plan heat meters.
+    pub plan_heat_low: u32,
 }
 
 impl ThemeTokens {
     pub const fn light() -> Self {
         Self {
             mode: ThemeMode::Light,
-            app_bg: 0xe9eaed,
-            surface: 0xfafafc,
-            panel: 0xfafafc,
+            app_bg: 0xdfe4ee,
+            surface: 0xfbfcfe,
+            panel: 0xfbfcfe,
             surface_raised: 0xffffff,
-            surface_subtle: 0xf4f4f7,
-            surface_inset: 0xefeff1,
-            surface_hover: 0xf0f0f3,
-            surface_active: 0xe8e8ec,
-            table_stripe: 0xf5f5f8,
-            kbd_bg: 0xe8e8ea,
-            border: 0xe4e4e7,
-            border_strong: 0xd4d4d8,
-            border_subtle: 0xececef,
-            row_insert_bg: 0xecfdf3,
-            row_update_bg: 0xfffbeb,
-            row_delete_bg: 0xfef2f2,
-            diff_add_bg: 0xeafbf0,
-            diff_del_bg: 0xfdeeee,
-            text: 0x1b1c1f,
-            text_secondary: 0x4a4b53,
-            text_muted: 0x8b8d90,
-            text_disabled: 0xa8aab0,
-            primary: 0x2563eb,
-            primary_soft: 0xe9effc,
-            success: 0x15803d,
-            warning: 0xb45309,
-            danger: 0xdc2626,
-            object_view: 0x2f6fde,
-            object_matview: 0x0e8a9c,
-            object_routine: 0x7c4fd6,
-            object_trigger: 0xd9731a,
-            object_sequence: 0x2f9461,
+            surface_subtle: 0xf2f5fa,
+            surface_inset: 0xe7ecf5,
+            surface_hover: 0xecf0f8,
+            surface_active: 0xe2e8f4,
+            table_stripe: 0xf4f7fc,
+            kbd_bg: 0xe4eaf4,
+            canvas_bg: 0xf1f4fa,
+            canvas_dot: 0xc8d1df,
+            border: 0xdce2ee,
+            border_strong: 0xc5cfdf,
+            border_subtle: 0xe8edf6,
+            row_insert_bg: 0xe6f9ef,
+            row_update_bg: 0xfef3c7,
+            row_delete_bg: 0xfeecef,
+            diff_add_bg: 0xe3f9ed,
+            diff_del_bg: 0xfde8ea,
+            cell_dirty_corner: 0xd97706,
+            text: 0x141821,
+            text_secondary: 0x434c5e,
+            text_muted: 0x5e697d,
+            text_disabled: 0x9aa3b5,
+            primary: 0x1f5eff,
+            primary_soft: 0xe6eeff,
+            success: 0x0d743e,
+            warning: 0xa34806,
+            danger: 0xc81e2f,
+            env_test: 0x03669c,
+            readonly_accent: 0x5b3ce6,
+            object_table: 0x1e5bb8,
+            object_view: 0x0277bd,
+            object_matview: 0x0d7a8a,
+            object_routine: 0x6d28d9,
+            object_trigger: 0xc2570a,
+            object_sequence: 0x127848,
             code_keyword: 0x1d4ed8,
-            code_string: 0x15803d,
-            code_number: 0xc2410c,
-            code_comment: 0x6b7280,
-            code_operator: 0x475569,
-            code_function: 0x7c3aed,
-            code_type: 0xa16207,
+            code_string: 0x116e35,
+            code_number: 0xad3f09,
+            code_comment: 0x5e697d,
+            code_operator: 0x334155,
+            code_function: 0x6d28d9,
+            code_type: 0x0c6983,
+            code_variable: 0x036094,
+            data_temporal: 0x0c6983,
+            data_json: 0x6d28d9,
+            data_uuid: 0x475569,
+            plan_heat_low: 0x0284c7,
         }
     }
 
     pub const fn dark() -> Self {
         Self {
             mode: ThemeMode::Dark,
-            app_bg: 0x111113,
-            surface: 0x1a1a1d,
-            panel: 0x1a1a1d,
-            surface_raised: 0x232327,
-            surface_subtle: 0x1f1f23,
-            surface_inset: 0x141416,
-            surface_hover: 0x26262b,
-            surface_active: 0x2e2e34,
-            table_stripe: 0x1d1d21,
-            kbd_bg: 0x2a2a2f,
-            border: 0x2a2a2f,
-            border_strong: 0x3a3a41,
-            border_subtle: 0x222226,
-            row_insert_bg: 0x13241c,
-            row_update_bg: 0x261e12,
-            row_delete_bg: 0x281518,
-            diff_add_bg: 0x12261e,
-            diff_del_bg: 0x2b1519,
-            text: 0xe6e6e9,
-            text_secondary: 0xb4b5bb,
-            text_muted: 0x7c7d84,
-            text_disabled: 0x56575d,
-            primary: 0x5b9bf8,
-            primary_soft: 0x1c2636,
-            success: 0x3fb97c,
-            warning: 0xe3a042,
-            danger: 0xe85d68,
-            object_view: 0x6aa1f5,
-            object_matview: 0x3fb8c8,
+            app_bg: 0x0c0e13,
+            surface: 0x151821,
+            panel: 0x151821,
+            surface_raised: 0x1d2230,
+            surface_subtle: 0x1a1e29,
+            surface_inset: 0x10131a,
+            surface_hover: 0x222736,
+            surface_active: 0x293042,
+            table_stripe: 0x181c26,
+            kbd_bg: 0x242b3b,
+            canvas_bg: 0x11141c,
+            canvas_dot: 0x2c3344,
+            border: 0x262c3a,
+            border_strong: 0x384156,
+            border_subtle: 0x1e2330,
+            row_insert_bg: 0x11281e,
+            row_update_bg: 0x2e2210,
+            row_delete_bg: 0x2d151a,
+            diff_add_bg: 0x112a1f,
+            diff_del_bg: 0x2f151b,
+            cell_dirty_corner: 0xfbbf24,
+            text: 0xe8edf5,
+            text_secondary: 0xa9b3c6,
+            text_muted: 0x7e8a9f,
+            text_disabled: 0x4e576a,
+            primary: 0x5c9dff,
+            primary_soft: 0x192842,
+            success: 0x3dd68c,
+            warning: 0xf5a623,
+            danger: 0xf87171,
+            env_test: 0x38bdf8,
+            readonly_accent: 0xa78bfa,
+            object_table: 0x63a4ff,
+            object_view: 0x38bdf8,
+            object_matview: 0x2dd4bf,
             object_routine: 0xa78bfa,
-            object_trigger: 0xf0a050,
-            object_sequence: 0x5cc08a,
+            object_trigger: 0xfb923c,
+            object_sequence: 0x4ade80,
             code_keyword: 0x7aa2f7,
             code_string: 0x9ece6a,
             code_number: 0xff9e64,
-            code_comment: 0x6b7089,
+            code_comment: 0x6e7894,
             code_operator: 0x89ddff,
             code_function: 0xbb9af7,
-            code_type: 0xe0af68,
+            code_type: 0x2dd4bf,
+            code_variable: 0xe0af68,
+            data_temporal: 0x2dd4bf,
+            data_json: 0xc4b5fd,
+            data_uuid: 0x94a3b8,
+            plan_heat_low: 0x38bdf8,
         }
     }
 
@@ -293,22 +333,22 @@ impl ThemeTokens {
     /// Primary button fill color (WCAG AA >= 4.5:1 against `primary_foreground`).
     pub const fn primary_button_bg(&self) -> u32 {
         match self.mode {
-            ThemeMode::Light => 0x2563eb,
-            ThemeMode::Dark => 0x5b9bf8,
+            ThemeMode::Light => 0x1f5eff,
+            ThemeMode::Dark => 0x5c9dff,
         }
     }
 
     pub const fn primary_button_hover(&self) -> u32 {
         match self.mode {
-            ThemeMode::Light => 0x1d4ed8,
-            ThemeMode::Dark => 0x74abfa,
+            ThemeMode::Light => 0x184bd6,
+            ThemeMode::Dark => 0x75adff,
         }
     }
 
     pub const fn primary_button_active(&self) -> u32 {
         match self.mode {
-            ThemeMode::Light => 0x1e40af,
-            ThemeMode::Dark => 0x4889eb,
+            ThemeMode::Light => 0x153eb5,
+            ThemeMode::Dark => 0x478beb,
         }
     }
 
@@ -316,37 +356,163 @@ impl ThemeTokens {
     pub const fn primary_foreground(&self) -> u32 {
         match self.mode {
             ThemeMode::Light => 0xffffff,
-            ThemeMode::Dark => 0x0a0e17,
+            ThemeMode::Dark => 0x080d1a,
         }
     }
 
     /// Danger button fill / hover / active / foreground colors (WCAG AA >= 4.5:1).
     pub const fn danger_button_bg(&self) -> u32 {
         match self.mode {
-            ThemeMode::Light => 0xdc2626,
-            ThemeMode::Dark => 0xe85d68,
+            ThemeMode::Light => 0xd92638,
+            ThemeMode::Dark => 0xf05b69,
         }
     }
 
     pub const fn danger_button_hover(&self) -> u32 {
         match self.mode {
-            ThemeMode::Light => 0xb91c1c,
-            ThemeMode::Dark => 0xf0757f,
+            ThemeMode::Light => 0xb91c2c,
+            ThemeMode::Dark => 0xf67480,
         }
     }
 
     pub const fn danger_button_active(&self) -> u32 {
         match self.mode {
-            ThemeMode::Light => 0x991b1b,
-            ThemeMode::Dark => 0xd94854,
+            ThemeMode::Light => 0x991724,
+            ThemeMode::Dark => 0xd94654,
         }
     }
 
     pub const fn danger_foreground(&self) -> u32 {
         match self.mode {
             ThemeMode::Light => 0xffffff,
-            ThemeMode::Dark => 0x140709,
+            ThemeMode::Dark => 0x140608,
         }
+    }
+
+    /// Distinct 11-dialect brand accent (WCAG AA >= 4.5:1 against `surface` in both themes).
+    pub const fn dialect_accent(&self, db_type: DbType) -> u32 {
+        match (self.mode, db_type) {
+            (ThemeMode::Light, DbType::PostgreSql) => 0x1e56c8,
+            (ThemeMode::Dark, DbType::PostgreSql) => 0x68a5ff,
+            (ThemeMode::Light, DbType::MySql) => 0x03669c,
+            (ThemeMode::Dark, DbType::MySql) => 0x38bdf8,
+            (ThemeMode::Light, DbType::MariaDb) => 0x9a4a12,
+            (ThemeMode::Dark, DbType::MariaDb) => 0xfbbf24,
+            (ThemeMode::Light, DbType::Sqlite) => 0x0d6b63,
+            (ThemeMode::Dark, DbType::Sqlite) => 0x2dd4bf,
+            (ThemeMode::Light, DbType::ClickHouse) => 0x8a5800,
+            (ThemeMode::Dark, DbType::ClickHouse) => 0xfacc15,
+            (ThemeMode::Light, DbType::SqlServer) => 0xb5163a,
+            (ThemeMode::Dark, DbType::SqlServer) => 0xfb7185,
+            (ThemeMode::Light, DbType::Oracle) => 0xb82818,
+            (ThemeMode::Dark, DbType::Oracle) => 0xfb923c,
+            (ThemeMode::Light, DbType::Dameng) => 0x6d28d9,
+            (ThemeMode::Dark, DbType::Dameng) => 0xa78bfa,
+            (ThemeMode::Light, DbType::OceanBaseMySql) => 0x0a6c85,
+            (ThemeMode::Dark, DbType::OceanBaseMySql) => 0x22d3ee,
+            (ThemeMode::Light, DbType::OceanBaseOracle) => 0x4338ca,
+            (ThemeMode::Dark, DbType::OceanBaseOracle) => 0x818cf8,
+            (ThemeMode::Light, DbType::H2) => 0x126e39,
+            (ThemeMode::Dark, DbType::H2) => 0x4ade80,
+        }
+    }
+
+    /// Compact dialect monogram distinguishing all 11 `DbType` variants (including `OB·M` vs `OB·O`).
+    pub const fn dialect_monogram(db_type: DbType) -> &'static str {
+        match db_type {
+            DbType::H2 => "H2",
+            DbType::MySql => "MY",
+            DbType::MariaDb => "MA",
+            DbType::PostgreSql => "PG",
+            DbType::Oracle => "OR",
+            DbType::Dameng => "DM",
+            DbType::OceanBaseMySql => "OB·M",
+            DbType::OceanBaseOracle => "OB·O",
+            DbType::SqlServer => "MS",
+            DbType::Sqlite => "SL",
+            DbType::ClickHouse => "CH",
+        }
+    }
+
+    /// 6-object semantic accent color (`None` = Table).
+    pub const fn object_accent(&self, kind: Option<SchemaObjectKind>) -> u32 {
+        match kind {
+            None => self.object_table,
+            Some(SchemaObjectKind::View) => self.object_view,
+            Some(SchemaObjectKind::MaterializedView) => self.object_matview,
+            Some(SchemaObjectKind::Function | SchemaObjectKind::Procedure) => self.object_routine,
+            Some(SchemaObjectKind::Trigger) => self.object_trigger,
+            Some(SchemaObjectKind::Sequence) => self.object_sequence,
+        }
+    }
+
+    /// Semantic accent for SQL data types and object type labels (`INT`, `VARCHAR`, `TIMESTAMPTZ`,
+    /// `JSONB`, `UUID`, `BOOL`, or `TABLE`/`VIEW`/`FUNCTION`/etc.).
+    pub fn sql_type_accent(&self, raw_type: &str) -> u32 {
+        let up = raw_type.trim().to_ascii_uppercase();
+        if up.is_empty() {
+            return self.text_muted;
+        }
+        match up.as_str() {
+            "TABLE" | "BASE TABLE" => return self.object_table,
+            "VIEW" => return self.object_view,
+            "MATERIALIZED VIEW" | "MATERIALIZED_VIEW" | "MATVIEW" => return self.object_matview,
+            "FUNCTION" | "PROCEDURE" | "ROUTINE" | "PACKAGE" => return self.object_routine,
+            "TRIGGER" => return self.object_trigger,
+            "SEQUENCE" => return self.object_sequence,
+            _ => {}
+        }
+        if up.contains("JSON") || up.contains("XML") || up.ends_with("[]") || up.starts_with("ARRAY") {
+            self.data_json
+        } else if up.contains("UUID")
+            || up.contains("BYTEA")
+            || up.contains("BLOB")
+            || up.contains("BINARY")
+            || up == "RAW"
+        {
+            self.data_uuid
+        } else if up.contains("TIME")
+            || up.contains("DATE")
+            || up.contains("INTERVAL")
+            || up == "YEAR"
+        {
+            self.data_temporal
+        } else if up.contains("BOOL") || up == "BIT" {
+            self.primary
+        } else if up.contains("INT")
+            || up.contains("SERIAL")
+            || up.contains("DEC")
+            || up.contains("NUM")
+            || up.contains("FLOAT")
+            || up.contains("DOUBLE")
+            || up.contains("REAL")
+            || up.contains("MONEY")
+        {
+            self.code_number
+        } else if up.contains("CHAR")
+            || up.contains("TEXT")
+            || up.contains("CLOB")
+            || up.contains("STRING")
+            || up.contains("ENUM")
+        {
+            self.code_string
+        } else {
+            self.code_type
+        }
+    }
+
+    /// Unified semantic pill colors: returns `(fg, bg, border)` with theme-calibrated translucency.
+    pub fn badge_tint(&self, accent_hex: u32) -> (Hsla, Hsla, Hsla) {
+        let (bg_a, border_a) = if self.mode.is_dark() {
+            (0.16, 0.34)
+        } else {
+            (0.11, 0.26)
+        };
+        (
+            Self::color(accent_hex),
+            Self::color_alpha(accent_hex, bg_a),
+            Self::color_alpha(accent_hex, border_a),
+        )
     }
 
     pub fn color(hex: u32) -> Hsla {
@@ -383,7 +549,7 @@ impl ThemeTokens {
 
     /// Modal / palette backdrop scrim.
     pub fn overlay_scrim(&self) -> Hsla {
-        Self::color_alpha(0x000000, if self.mode.is_dark() { 0.45 } else { 0.18 })
+        Self::color_alpha(0x050811, if self.mode.is_dark() { 0.52 } else { 0.22 })
     }
 
     /// Fully transparent color (used for hover/scrim fade states).
@@ -391,21 +557,24 @@ impl ThemeTokens {
         Self::color_alpha(0x000000, 0.0)
     }
 
-    /// Floating shell panel elevation: hairline ring + 1px soft drop.
+    /// Floating shell panel elevation: cool specular hairline ring + 1px soft drop.
     pub fn panel_shadow(&self) -> Vec<BoxShadow> {
         let dark = self.mode.is_dark();
         vec![
             BoxShadow {
-                color: Self::color_alpha(if dark { 0xffffff } else { 0x000000 }, if dark { 0.05 } else { 0.045 }),
+                color: Self::color_alpha(
+                    if dark { 0xdbeafe } else { 0x0f172a },
+                    if dark { 0.075 } else { 0.055 },
+                ),
                 offset: point(px(0.0), px(0.0)),
                 blur_radius: px(0.0),
                 spread_radius: px(1.0),
                 inset: false,
             },
             BoxShadow {
-                color: Self::color_alpha(0x000000, if dark { 0.30 } else { 0.04 }),
+                color: Self::color_alpha(0x050811, if dark { 0.36 } else { 0.05 }),
                 offset: point(px(0.0), px(1.0)),
-                blur_radius: px(2.0),
+                blur_radius: px(3.0),
                 spread_radius: px(0.0),
                 inset: false,
             },
@@ -417,14 +586,17 @@ impl ThemeTokens {
         let dark = self.mode.is_dark();
         vec![
             BoxShadow {
-                color: Self::color_alpha(if dark { 0xffffff } else { 0x000000 }, if dark { 0.07 } else { 0.06 }),
+                color: Self::color_alpha(
+                    if dark { 0xdbeafe } else { 0x0f172a },
+                    if dark { 0.09 } else { 0.07 },
+                ),
                 offset: point(px(0.0), px(0.0)),
                 blur_radius: px(0.0),
                 spread_radius: px(1.0),
                 inset: false,
             },
             BoxShadow {
-                color: Self::color_alpha(0x000000, if dark { 0.45 } else { 0.10 }),
+                color: Self::color_alpha(0x050811, if dark { 0.50 } else { 0.12 }),
                 offset: point(px(0.0), px(8.0)),
                 blur_radius: px(24.0),
                 spread_radius: px(-4.0),
@@ -433,11 +605,11 @@ impl ThemeTokens {
         ]
     }
 
-    /// Segmented-control thumb elevation.
+    /// Segmented-control & active tab thumb elevation.
     pub fn thumb_shadow(&self) -> Vec<BoxShadow> {
         let dark = self.mode.is_dark();
         vec![BoxShadow {
-            color: Self::color_alpha(0x000000, if dark { 0.35 } else { 0.08 }),
+            color: Self::color_alpha(0x050811, if dark { 0.38 } else { 0.08 }),
             offset: point(px(0.0), px(1.0)),
             blur_radius: px(2.0),
             spread_radius: px(0.0),
@@ -445,14 +617,114 @@ impl ThemeTokens {
         }]
     }
 
-    /// Translucent active cell/row tint used by `DataTable` (`alpha <= 0.20` so the selection
-    /// overlay painted above `render_td` never hides cell text).
+    /// Translucent active cell/row tint used by `DataTable` (`alpha = 0.09 / 0.15 <= 0.20` so the
+    /// selection overlay painted above `render_td` never obscures colored cell text).
     pub fn table_active_tint(&self) -> Hsla {
-        Self::color_alpha(self.primary, if self.mode.is_dark() { 0.16 } else { 0.10 })
+        Self::color_alpha(self.primary, if self.mode.is_dark() { 0.15 } else { 0.09 })
     }
 }
 
-/// Synchronize `gpui-kit`'s global `Theme` with ZQL's Precision Monochrome Light/Dark palette.
+fn hex_str(hex: u32) -> String {
+    format!("#{:06x}", hex & 0xffffff)
+}
+
+/// Apply ZQL's Tree-sitter SQL/JSON syntax & diagnostic status colors onto a `gpui-kit`
+/// `HighlightThemeStyle` (whose nested `SyntaxColors`/`StatusColors` deserialize from Zed theme JSON).
+pub fn apply_highlight_theme_tokens(
+    style: &mut gpui_kit::component::highlighter::HighlightThemeStyle,
+    tokens: &ThemeTokens,
+) {
+    let surface = ThemeTokens::color(tokens.surface);
+    let text = ThemeTokens::color(tokens.text);
+    style.editor_background = Some(surface);
+    style.editor_gutter_background = Some(surface);
+    style.editor_foreground = Some(text);
+    style.editor_active_line = Some(ThemeTokens::color_alpha(
+        tokens.primary,
+        if tokens.mode.is_dark() { 0.09 } else { 0.055 },
+    ));
+    style.editor_line_number = Some(ThemeTokens::color(tokens.text_disabled));
+    style.editor_active_line_number = Some(ThemeTokens::color(tokens.primary));
+    style.editor_invisible = Some(ThemeTokens::color_alpha(tokens.text_disabled, 0.42));
+
+    let kw = hex_str(tokens.code_keyword);
+    let fn_c = hex_str(tokens.code_function);
+    let str_c = hex_str(tokens.code_string);
+    let num_c = hex_str(tokens.code_number);
+    let typ_c = hex_str(tokens.code_type);
+    let var_c = hex_str(tokens.code_variable);
+    let op_c = hex_str(tokens.code_operator);
+    let cmt_c = hex_str(tokens.code_comment);
+    let pri_c = hex_str(tokens.primary);
+    let txt_c = hex_str(tokens.text);
+    let mut_c = hex_str(tokens.text_muted);
+
+    let syntax_json = serde_json::json!({
+        "keyword": { "color": kw, "font_weight": 600 },
+        "function": { "color": fn_c },
+        "constructor": { "color": fn_c },
+        "string": { "color": str_c },
+        "string.escape": { "color": var_c, "font_weight": 600 },
+        "string.regex": { "color": str_c },
+        "string.special": { "color": str_c },
+        "string.special.symbol": { "color": var_c },
+        "text.literal": { "color": str_c },
+        "text.code.span": { "color": var_c },
+        "number": { "color": num_c },
+        "constant": { "color": num_c, "font_weight": 500 },
+        "boolean": { "color": pri_c, "font_weight": 600 },
+        "type": { "color": typ_c },
+        "enum": { "color": typ_c },
+        "variant": { "color": typ_c },
+        "attribute": { "color": var_c },
+        "variable": { "color": var_c },
+        "variable.special": { "color": var_c, "font_weight": 600 },
+        "label": { "color": var_c },
+        "preproc": { "color": kw },
+        "property": { "color": txt_c },
+        "primary": { "color": txt_c },
+        "title": { "color": kw, "font_weight": 600 },
+        "tag": { "color": kw },
+        "operator": { "color": op_c },
+        "punctuation": { "color": op_c },
+        "punctuation.bracket": { "color": op_c },
+        "punctuation.delimiter": { "color": op_c },
+        "punctuation.special": { "color": var_c },
+        "comment": { "color": cmt_c, "font_style": "italic" },
+        "comment.doc": { "color": cmt_c, "font_style": "italic" },
+        "hint": { "color": mut_c, "font_style": "italic" },
+        "predictive": { "color": mut_c, "font_style": "italic" },
+        "emphasis": { "font_style": "italic" },
+        "emphasis.strong": { "font_weight": 700 }
+    });
+    if let Ok(parsed_syntax) = serde_json::from_value(syntax_json) {
+        style.syntax = parsed_syntax;
+    }
+
+    let err_c = hex_str(tokens.danger);
+    let warn_c = hex_str(tokens.warning);
+    let ok_c = hex_str(tokens.success);
+    let status_json = serde_json::json!({
+        "error": err_c,
+        "error.border": err_c,
+        "deleted": err_c,
+        "warning": warn_c,
+        "warning.border": warn_c,
+        "modified": warn_c,
+        "success": ok_c,
+        "success.border": ok_c,
+        "created": ok_c,
+        "info": pri_c,
+        "info.border": pri_c,
+        "hint": typ_c,
+        "hint.border": typ_c
+    });
+    if let Ok(parsed_status) = serde_json::from_value(status_json) {
+        style.status = parsed_status;
+    }
+}
+
+/// Synchronize `gpui-kit`'s global `Theme` with ZQL's Chromatic-Slate Light/Dark palette.
 pub fn sync_gpui_theme(mode: ThemeMode, cx: &mut App) {
     let (gpui_mode, window_appearance) = match mode {
         ThemeMode::Light => (GpuiThemeMode::Light, WindowAppearance::Light),
@@ -481,7 +753,6 @@ pub fn sync_gpui_theme(mode: ThemeMode, cx: &mut App) {
     let border_subtle = ThemeTokens::color(tokens.border_subtle);
     let text = ThemeTokens::color(tokens.text);
     let text_secondary = ThemeTokens::color(tokens.text_secondary);
-    let text_muted = ThemeTokens::color(tokens.text_muted);
 
     Theme::update(cx, |theme| {
         // `font_size` doubles as the window rem base (see `REM_BASE`); body text size is set
@@ -492,7 +763,7 @@ pub fn sync_gpui_theme(mode: ThemeMode, cx: &mut App) {
         theme.radius_lg = ThemeTokens::radius_lg();
 
         // Core surfaces & borders (`Input`/`Select` use `background`, so pure `surface_raised`
-        // in Light mode gives crisp contrast inside `surface_subtle` grouped settings cards).
+        // in Light mode and recessed `surface_inset` / `surface` in Dark mode give crisp contrast).
         theme.colors.background = if mode.is_dark() {
             surface
         } else {
@@ -509,7 +780,7 @@ pub fn sync_gpui_theme(mode: ThemeMode, cx: &mut App) {
         theme.colors.secondary_foreground = text;
         theme.colors.accent = surface_hover;
         theme.colors.accent_foreground = text;
-        theme.colors.selection = ThemeTokens::color_alpha(tokens.primary, 0.24);
+        theme.colors.selection = ThemeTokens::color_alpha(tokens.primary, 0.22);
         theme.colors.caret = ThemeTokens::color(tokens.primary);
         theme.colors.ring = ThemeTokens::color(tokens.primary);
         theme.colors.overlay = tokens.overlay_scrim();
@@ -574,10 +845,9 @@ pub fn sync_gpui_theme(mode: ThemeMode, cx: &mut App) {
         theme.colors.popover = surface_raised;
         theme.colors.popover_foreground = text;
 
-        // Lists & DataTables (precision neutral rows, hairline borders).
+        // Lists & DataTables (precision rows, hairline borders).
         // `DataTable` paints `table_active` as an overlay above `render_td` on selected cells,
-        // so `table_active` and `list_active` must stay translucent (alpha <= 0.20) to keep
-        // cell text legible while highlighting selected cells and rows.
+        // so `table_active` and `list_active` stay translucent (alpha <= 0.20).
         let active_selection_tint = tokens.table_active_tint();
         theme.colors.list = surface_raised;
         theme.colors.list_hover = surface_hover;
@@ -599,8 +869,8 @@ pub fn sync_gpui_theme(mode: ThemeMode, cx: &mut App) {
 
         // Scrollbars (subtle, non-intrusive)
         theme.colors.scrollbar = ThemeTokens::color_alpha(tokens.surface, 0.0);
-        theme.colors.scrollbar_thumb = ThemeTokens::color_alpha(tokens.text_muted, 0.35);
-        theme.colors.scrollbar_thumb_hover = ThemeTokens::color_alpha(tokens.text_secondary, 0.58);
+        theme.colors.scrollbar_thumb = ThemeTokens::color_alpha(tokens.text_muted, 0.36);
+        theme.colors.scrollbar_thumb_hover = ThemeTokens::color_alpha(tokens.text_secondary, 0.60);
         theme.colors.group_box = surface_subtle;
         theme.colors.group_box_foreground = text;
         theme.colors.skeleton = surface_hover;
@@ -608,15 +878,9 @@ pub fn sync_gpui_theme(mode: ThemeMode, cx: &mut App) {
         theme.colors.link_hover = primary_hover;
         theme.colors.link_active = primary_active;
 
-        // Align the SQL code editor's highlight surface with the floating panel surface
+        // Bind SQL/JSON Tree-sitter syntax palette, active line tint, and diagnostic wave colors.
         let mut ht = (*theme.highlight_theme).clone();
-        ht.style.editor_background = Some(surface);
-        ht.style.editor_gutter_background = Some(surface);
-        ht.style.editor_foreground = Some(text);
-        ht.style.editor_active_line = Some(ThemeTokens::color_alpha(tokens.surface_hover, 0.55));
-        ht.style.editor_line_number = Some(ThemeTokens::color(tokens.text_disabled));
-        ht.style.editor_active_line_number = Some(text_secondary);
+        apply_highlight_theme_tokens(&mut ht.style, &tokens);
         theme.highlight_theme = std::sync::Arc::new(ht);
-        let _ = text_muted;
     });
 }

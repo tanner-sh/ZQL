@@ -25,6 +25,7 @@ use gpui_kit::{
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 use zql_core::{
     DbType, Environment, SchemaObjectKind,
     join_inference::{
@@ -40,11 +41,12 @@ use zql_core::{
 use zql_dialects::{SqlFormatter, SqlSplitter};
 use zql_engine::{EngineHub, TableRelationsView};
 use zql_ui_shell::{
-    AppState, BREADCRUMB_HEIGHT, CONTROL_SM, CatalogObjectItem, DocumentTab, DocumentTabId,
-    EditorCursorStatus, FONT_SM, FONT_XS, ICON_SM, ICON_XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
-    SchemaCatalog, ThemeTokens, WorkbenchEvent, ConnectionSelectCallback, connection_avatar,
-    populate_connection_menu,
+    AppState, BREADCRUMB_HEIGHT, CONTROL_SM, CatalogObjectItem, ConnectionSelectCallback,
+    DocumentTab, DocumentTabId, EditorCursorStatus, FONT_SM, ICON_SM, ICON_XS, SPACE_LG,
+    SPACE_MD, SPACE_SM, SPACE_XS, SchemaCatalog, ThemeTokens, WorkbenchEvent, connection_avatar,
+    connection_env_badge, db_type_badge, populate_connection_menu, readonly_badge,
     shortcuts::{ExecuteScript, ExecuteSql, GoToDefinition, TriggerCompletion},
+    status_beacon, tinted_badge,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -391,10 +393,19 @@ fn suggest_objects(
         }
     }
     for item in groups.into_iter().flatten().take(COMPLETION_LIMIT) {
+        let kind = match item.kind {
+            None => "TABLE",
+            Some(SchemaObjectKind::View) => "VIEW",
+            Some(SchemaObjectKind::MaterializedView) => "MATVIEW",
+            Some(SchemaObjectKind::Function) => "FUNC",
+            Some(SchemaObjectKind::Procedure) => "PROC",
+            Some(SchemaObjectKind::Trigger) => "TRIG",
+            Some(SchemaObjectKind::Sequence) => "SEQ",
+        };
         push(CompletionItem {
             label: item.name.clone(),
             insert_text: item.name.clone(),
-            kind: if item.kind.is_some() { "OBJ" } else { "TABLE" },
+            kind,
             detail: item
                 .comment
                 .clone()
@@ -1088,9 +1099,12 @@ pub struct SqlEditorView {
     pub delimiter: Option<String>,
     pub show_completions: bool,
     pub selected_completion_idx: usize,
+    completion_prefix: String,
     completion_scroll_handle: ScrollHandle,
     completion_anchor: Option<usize>,
     accepting_completion: bool,
+    running_started_at: Option<Instant>,
+    tx_locked: bool,
     deferred_diagnostic: Option<UnknownObjectMark>,
     pub diagnostics: Vec<UnknownObjectMark>,
     diagnostic_cycle_idx: usize,
@@ -1233,9 +1247,12 @@ impl SqlEditorView {
             delimiter: None,
             show_completions: false,
             selected_completion_idx: 0,
+            completion_prefix: String::new(),
             completion_scroll_handle: ScrollHandle::new(),
             completion_anchor: None,
             accepting_completion: false,
+            running_started_at: None,
+            tx_locked: false,
             deferred_diagnostic: None,
             diagnostics: Vec::new(),
             diagnostic_cycle_idx: 0,
@@ -1280,6 +1297,17 @@ impl SqlEditorView {
 
     pub fn set_delimiter(&mut self, delimiter: Option<String>, cx: &mut Context<Self>) {
         self.delimiter = delimiter;
+        cx.notify();
+    }
+
+    pub fn set_runtime_state(
+        &mut self,
+        running_started_at: Option<Instant>,
+        tx_locked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.running_started_at = running_started_at;
+        self.tx_locked = tx_locked;
         cx.notify();
     }
 
@@ -1391,6 +1419,7 @@ impl SqlEditorView {
         if self.completion_anchor.take().is_some() || self.show_completions {
             self.show_completions = false;
             self.completions.clear();
+            self.completion_prefix.clear();
             self.selected_completion_idx = 0;
             if let Some(mark) = self.deferred_diagnostic.take() {
                 self.diagnostics.push(mark);
@@ -1539,6 +1568,7 @@ impl SqlEditorView {
         let (statement, offset) = context.unwrap_or_default();
         let prefix_src = &statement[..offset];
         let prefix = trailing_identifier(prefix_src);
+        self.completion_prefix = prefix.clone();
         let mut referenced = extract_referenced_tables(&statement);
         let qualifier = qualifier_before_cursor_dot(prefix_src, &prefix);
         if let Some(qual) = &qualifier
@@ -1681,10 +1711,12 @@ impl SqlEditorView {
 
         // 光标下的表名尚在补全时暂缓告警，其他错误仍然可见。
         self.deferred_diagnostic = if self.show_completions
-            && self
-                .completions
-                .iter()
-                .any(|item| matches!(item.kind, "TABLE" | "OBJ"))
+            && self.completions.iter().any(|item| {
+                matches!(
+                    item.kind,
+                    "TABLE" | "OBJ" | "VIEW" | "MATVIEW" | "FUNC" | "PROC" | "TRIG" | "SEQ"
+                )
+            })
         {
             self.diagnostics
                 .iter()
@@ -2109,10 +2141,9 @@ impl Render for SqlEditorView {
             .as_ref()
             .map(|c| c.name.clone())
             .unwrap_or_else(|| "SQL".to_string());
-        let db_label = conn_opt
+        let is_prod_conn = conn_opt
             .as_ref()
-            .map(|c| c.db_type.label())
-            .unwrap_or("");
+            .is_some_and(|c| c.environment == Environment::Prod);
         let schema_crumb = self
             .execution_schema
             .clone()
@@ -2143,7 +2174,7 @@ impl Render for SqlEditorView {
                 }
                 None => "切换当前标签页数据库连接".to_string(),
             };
-            let mut trigger = div()
+            let trigger = div()
                 .flex()
                 .items_center()
                 .gap(px(SPACE_XS))
@@ -2151,7 +2182,7 @@ impl Render for SqlEditorView {
                 .child(connection_avatar(
                     conn_opt.as_ref().map(|c| c.db_type),
                     conn_opt.as_ref().map(|c| c.environment),
-                    16.0,
+                    18.0,
                     &tokens,
                 ))
                 .child(
@@ -2163,22 +2194,18 @@ impl Render for SqlEditorView {
                         .text_color(ThemeTokens::color(tokens.text))
                         .child(conn_name.clone()),
                 );
-            if conn_opt.as_ref().is_some_and(|c| c.readonly) {
-                trigger = trigger.child(
-                    Icon::new(IconName::Lock)
-                        .size(px(ICON_XS))
-                        .flex_shrink_0()
-                        .text_color(ThemeTokens::color(tokens.warning)),
-                );
-            }
             Button::new("sql-ed-crumb-conn")
                 .ghost()
                 .small()
                 .h(px(CONTROL_SM))
                 .px(px(SPACE_SM))
-                .bg(ThemeTokens::color(tokens.surface_subtle))
+                .bg(ThemeTokens::color(tokens.surface_raised))
                 .border_1()
-                .border_color(ThemeTokens::color(tokens.border))
+                .border_color(if is_prod_conn {
+                    ThemeTokens::color_alpha(tokens.danger, 0.45)
+                } else {
+                    ThemeTokens::color(tokens.border)
+                })
                 .dropdown_caret(true)
                 .tooltip(conn_tip)
                 .child(trigger)
@@ -2210,7 +2237,23 @@ impl Render for SqlEditorView {
                 .into_any_element()
         };
 
-        // Crisp Winc-style interactive breadcrumb & context bar: sole editable Execution Schema entry
+        // Crisp interactive breadcrumb & context bar: sole editable Execution Schema entry
+        let tx_locked = self.tx_locked;
+        let schema_icon = if tx_locked {
+            IconName::Lock
+        } else {
+            IconName::Database
+        };
+        let schema_icon_color = if tx_locked {
+            tokens.warning
+        } else {
+            tokens.primary
+        };
+        let schema_tip = if tx_locked {
+            "手动事务进行中，当前执行 Schema 已锁定"
+        } else {
+            "切换当前标签页执行 Schema"
+        };
         let schema_crumb_el: gpui_kit::AnyElement = if !schemas.is_empty()
             && let Some(tid) = active_tab_id
         {
@@ -2221,21 +2264,25 @@ impl Render for SqlEditorView {
                 .small()
                 .h(px(CONTROL_SM))
                 .px(px(SPACE_SM))
-                .bg(ThemeTokens::color(tokens.surface_subtle))
+                .bg(ThemeTokens::color(tokens.surface_raised))
                 .border_1()
-                .border_color(ThemeTokens::color(tokens.border))
+                .border_color(if tx_locked {
+                    ThemeTokens::color_alpha(tokens.warning, 0.42)
+                } else {
+                    ThemeTokens::color(tokens.border)
+                })
                 .dropdown_caret(true)
-                .tooltip("切换当前标签页执行 Schema")
+                .tooltip(schema_tip)
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(SPACE_XS))
                         .child(
-                            Icon::new(IconName::Database)
+                            Icon::new(schema_icon)
                                 .size(px(ICON_XS))
                                 .flex_shrink_0()
-                                .text_color(ThemeTokens::color(tokens.primary)),
+                                .text_color(ThemeTokens::color(schema_icon_color)),
                         )
                         .child(
                             div()
@@ -2271,15 +2318,17 @@ impl Render for SqlEditorView {
                 .h(px(CONTROL_SM))
                 .px(px(SPACE_SM))
                 .rounded(ThemeTokens::radius_md())
-                .bg(ThemeTokens::color(tokens.surface_subtle))
+                .bg(ThemeTokens::color(tokens.surface_raised))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
                 .flex()
                 .items_center()
                 .gap(px(SPACE_XS))
                 .child(
-                    Icon::new(IconName::Database)
+                    Icon::new(schema_icon)
                         .size(px(ICON_XS))
                         .flex_shrink_0()
-                        .text_color(ThemeTokens::color(tokens.text_muted)),
+                        .text_color(ThemeTokens::color(schema_icon_color)),
                 )
                 .child(
                     div()
@@ -2307,18 +2356,11 @@ impl Render for SqlEditorView {
                     .child("›"),
             )
             .child(schema_crumb_el);
-        if !db_label.is_empty() {
-            crumb_left = crumb_left.child(
-                div()
-                    .px(px(SPACE_SM))
-                    .py(px(2.0))
-                    .rounded(ThemeTokens::radius_xs())
-                    .bg(ThemeTokens::color(tokens.surface_inset))
-                    .text_size(px(FONT_XS))
-                    .text_color(ThemeTokens::color(tokens.text_muted))
-                    .flex_shrink_0()
-                    .child(db_label),
-            );
+        if let Some(ref conn) = conn_opt {
+            crumb_left = crumb_left
+                .child(connection_env_badge(conn.environment, &conn.tags, &tokens))
+                .children(conn.readonly.then(|| readonly_badge(&tokens)))
+                .child(db_type_badge(conn.db_type, &tokens));
         }
 
         let mut crumb_right = div()
@@ -2326,21 +2368,51 @@ impl Render for SqlEditorView {
             .items_center()
             .gap(px(SPACE_SM))
             .flex_shrink_0();
+        if let Some(started) = self.running_started_at {
+            let secs = started.elapsed().as_secs_f32();
+            let (run_fg, run_bg, run_border) = tokens.badge_tint(tokens.primary);
+            crumb_right = crumb_right.child(
+                div()
+                    .id("sql-ed-running-pulse")
+                    .h(px(CONTROL_SM))
+                    .px(px(SPACE_SM))
+                    .rounded(ThemeTokens::radius_md())
+                    .bg(run_bg)
+                    .border_1()
+                    .border_color(run_border)
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
+                    .flex_shrink_0()
+                    .child(status_beacon(tokens.primary, 12.0, &tokens))
+                    .child(
+                        div()
+                            .font_family("monospace")
+                            .text_size(px(FONT_SM))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(run_fg)
+                            .child(format!("运行中 · {secs:.1}s")),
+                    ),
+            );
+        }
         if let Some(first) = self.diagnostics.first() {
             let line_num = byte_offset_to_lsp_position(&sql_snapshot, first.start).line + 1;
-            let hover_bg = ThemeTokens::color_alpha(tokens.warning, 0.18);
+            let (diag_fg, diag_bg, diag_border) = tokens.badge_tint(tokens.warning);
+            let hover_bg = ThemeTokens::color_alpha(tokens.warning, 0.22);
             crumb_right = crumb_right.child(
                 div()
                     .id("sql-ed-diag-jump")
                     .h(px(CONTROL_SM))
                     .px(px(SPACE_MD))
                     .rounded(ThemeTokens::radius_md())
-                    .bg(ThemeTokens::color_alpha(tokens.warning, 0.12))
+                    .bg(diag_bg)
+                    .border_1()
+                    .border_color(diag_border)
                     .flex()
                     .items_center()
                     .gap(px(SPACE_XS))
                     .text_size(px(FONT_SM))
-                    .text_color(ThemeTokens::color(tokens.warning))
+                    .text_color(diag_fg)
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
                     .on_mouse_down(
@@ -2353,10 +2425,10 @@ impl Render for SqlEditorView {
                         Icon::new(IconName::TriangleAlert)
                             .size(px(ICON_SM))
                             .flex_shrink_0()
-                            .text_color(ThemeTokens::color(tokens.warning)),
+                            .text_color(diag_fg),
                     )
-                    .child(div().max_w(px(320.0)).truncate().child(format!(
-                        "未知对象: {} (L{} · 共 {} 处，点击定位)",
+                    .child(div().max_w(px(300.0)).truncate().child(format!(
+                        "未知对象: {} (L{} · 共 {} 处)",
                         first.name,
                         line_num,
                         self.diagnostics.len()
@@ -2364,16 +2436,11 @@ impl Render for SqlEditorView {
             );
         }
         if let Some(ref delim) = self.delimiter {
-            crumb_right = crumb_right.child(
-                div()
-                    .px(px(SPACE_SM))
-                    .py(px(2.0))
-                    .rounded(ThemeTokens::radius_xs())
-                    .bg(ThemeTokens::color(tokens.surface_inset))
-                    .text_size(px(FONT_XS))
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(format!("分隔符 {delim}")),
-            );
+            crumb_right = crumb_right.child(tinted_badge(
+                format!("分隔符 {delim}"),
+                tokens.code_keyword,
+                &tokens,
+            ));
         }
 
         let breadcrumb_bar = div()
@@ -2381,9 +2448,9 @@ impl Render for SqlEditorView {
             .h(px(BREADCRUMB_HEIGHT))
             .flex_shrink_0()
             .px(px(SPACE_LG))
-            .bg(ThemeTokens::color(tokens.surface))
+            .bg(ThemeTokens::color(tokens.surface_subtle))
             .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .border_color(ThemeTokens::color(tokens.border))
             .flex()
             .items_center()
             .justify_between()
@@ -2397,6 +2464,7 @@ impl Render for SqlEditorView {
         let completion_popover = if self.completion_open(window, cx) {
             let editor = self.editor_state.downgrade();
             let completions = self.completions.clone();
+            let prefix_shared = gpui_kit::SharedString::from(self.completion_prefix.clone());
             let scroll = self.completion_scroll_handle.clone();
             let tokens_for_popup = tokens.clone();
             let on_accept =
@@ -2407,6 +2475,7 @@ impl Render for SqlEditorView {
                 editor,
                 completions,
                 selected_ix,
+                prefix_shared,
                 scroll,
                 tokens_for_popup,
                 on_accept,
@@ -2533,7 +2602,7 @@ impl Render for SqlEditorView {
                                         tokens.text_disabled,
                                     ))
                                     .with_active_line_number_color(ThemeTokens::color(
-                                        tokens.text_secondary,
+                                        tokens.primary,
                                     )),
                             ),
                     )

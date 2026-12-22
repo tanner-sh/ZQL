@@ -1,10 +1,10 @@
 use crate::style::{
-    action_bar, form_cell, form_row, group_header, modal_header, segmented_sm_item,
+    action_bar, clause_section_header, form_cell, form_row, modal_header, segmented_sm_tinted_item,
 };
 use gpui_kit::{
-    AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement as _, Render, SharedString, Styled as _, Subscription,
-    Window,
+    AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, SharedString, Styled as _,
+    Subscription, Window,
     assets::IconName,
     component::{
         Disableable as _, IconName as ComponentIconName, Sizable as _,
@@ -20,10 +20,127 @@ use zql_core::{
     TableSortRule,
 };
 use zql_ui_shell::{
-    AppState, DRAWER_FORM_WIDTH, FONT_SM, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
-    segmented_trough, shortcuts::CloseModal,
+    AppState, DRAWER_FORM_WIDTH, FONT_SM, FONT_XS, SPACE_MD, SPACE_SM, SPACE_XL,
+    SPACE_XS, ThemeTokens, segmented_trough, shortcuts::CloseModal, tinted_badge,
 };
 use std::sync::Arc;
+
+/// Canonical 5-clause semantic accent categories for visual query builders
+/// (`SELECT` cobalt, `JOIN` cyan-teal, `WHERE` amber-orange, `GROUP BY` violet, `ORDER BY` emerald).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueryClauseKind {
+    Select,
+    Join,
+    Where,
+    GroupBy,
+    OrderBy,
+}
+
+impl QueryClauseKind {
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::Select => "SELECT",
+            Self::Join => "JOIN",
+            Self::Where => "WHERE",
+            Self::GroupBy => "GROUP BY",
+            Self::OrderBy => "ORDER BY",
+        }
+    }
+
+    pub const fn accent(self, tokens: &ThemeTokens) -> u32 {
+        match self {
+            Self::Select => tokens.code_keyword,
+            Self::Join => tokens.object_matview,
+            Self::Where => tokens.object_trigger,
+            Self::GroupBy => tokens.object_routine,
+            Self::OrderBy => tokens.object_sequence,
+        }
+    }
+}
+
+fn quote_sql_preview_literal(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && (trimmed.parse::<i64>().is_ok() || trimmed.parse::<f64>().is_ok()) {
+        trimmed.to_string()
+    } else {
+        format!("'{}'", raw.replace('\'', "''"))
+    }
+}
+
+/// Format a single `TableFilterRule` into a readable SQL predicate preview fragment.
+pub fn format_filter_rule_sql(rule: &TableFilterRule) -> String {
+    let col = rule.column.trim();
+    if col.is_empty() {
+        return String::new();
+    }
+    let val = rule.value.as_deref().unwrap_or("");
+    match rule.operator {
+        FilterOperator::Eq => format!("{col} = {}", quote_sql_preview_literal(val)),
+        FilterOperator::Ne => format!("{col} != {}", quote_sql_preview_literal(val)),
+        FilterOperator::Contains => format!("{col} LIKE '%{}%'", val.replace('\'', "''")),
+        FilterOperator::NotContains => format!("{col} NOT LIKE '%{}%'", val.replace('\'', "''")),
+        FilterOperator::StartsWith => format!("{col} LIKE '{}%'", val.replace('\'', "''")),
+        FilterOperator::EndsWith => format!("{col} LIKE '%{}'", val.replace('\'', "''")),
+        FilterOperator::Gt => format!("{col} > {}", quote_sql_preview_literal(val)),
+        FilterOperator::Gte => format!("{col} >= {}", quote_sql_preview_literal(val)),
+        FilterOperator::Lt => format!("{col} < {}", quote_sql_preview_literal(val)),
+        FilterOperator::Lte => format!("{col} <= {}", quote_sql_preview_literal(val)),
+        FilterOperator::Between => {
+            let second = rule.second_value.as_deref().unwrap_or("");
+            format!(
+                "{col} BETWEEN {} AND {}",
+                quote_sql_preview_literal(val),
+                quote_sql_preview_literal(second)
+            )
+        }
+        FilterOperator::In => {
+            let items = rule
+                .values
+                .iter()
+                .map(|v| quote_sql_preview_literal(v))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{col} IN ({items})")
+        }
+        FilterOperator::IsNull => format!("{col} IS NULL"),
+        FilterOperator::IsNotNull => format!("{col} IS NOT NULL"),
+    }
+}
+
+/// Build a live SQL `WHERE ... ORDER BY ...` clause preview string from `TableQuery`.
+pub fn format_query_sql_preview(query: &TableQuery) -> String {
+    let predicates: Vec<String> = query
+        .filters
+        .iter()
+        .map(format_filter_rule_sql)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let joiner = match query.filter_logic {
+        FilterLogic::And => " AND ",
+        FilterLogic::Or => " OR ",
+    };
+
+    let mut lines = Vec::new();
+    if !predicates.is_empty() {
+        lines.push(format!("WHERE {}", predicates.join(joiner)));
+    }
+    let sorts: Vec<String> = query
+        .sorts
+        .iter()
+        .filter(|s| !s.column.trim().is_empty())
+        .map(|s| {
+            let dir = match s.direction {
+                SortDirection::Asc => "ASC",
+                SortDirection::Desc => "DESC",
+            };
+            format!("{} {dir}", s.column.trim())
+        })
+        .collect();
+    if !sorts.is_empty() {
+        lines.push(format!("ORDER BY {}", sorts.join(", ")));
+    }
+    lines.join("\n")
+}
 
 /// All 14 `FilterOperator` variants in ZQL UI display order.
 pub const ALL_FILTER_OPERATORS: &[FilterOperator] = &[
@@ -370,8 +487,13 @@ impl Render for TableQueryBuilderDrawer {
         let columns = self.columns.clone();
         let entity = cx.entity().clone();
 
-        // Filter logic toggle (AND / OR) — 2-option segmented control
+        // Filter logic toggle (AND / OR) — 2-option semantic segmented control
         let is_and = self.filter_logic == FilterLogic::And;
+        let logic_accent = if is_and {
+            tokens.code_keyword
+        } else {
+            tokens.warning
+        };
         let logic_toggle = div()
             .flex()
             .items_center()
@@ -379,35 +501,56 @@ impl Render for TableQueryBuilderDrawer {
             .gap(px(SPACE_SM))
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
                     .text_size(px(FONT_SM))
                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child("条件组合逻辑"),
+                    .child("条件组合逻辑")
+                    .child(tinted_badge(
+                        if is_and { "AND 交集" } else { "OR 并集" },
+                        logic_accent,
+                        &tokens,
+                    )),
             )
             .child(
                 segmented_trough(&tokens)
                     .child(
-                        segmented_sm_item("qb-logic-and", "满足全部 (AND)", is_and, false, &tokens)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.filter_logic = FilterLogic::And;
-                                    cx.notify();
-                                }),
-                            ),
+                        segmented_sm_tinted_item(
+                            "qb-logic-and",
+                            "满足全部 (AND)",
+                            is_and,
+                            Some(tokens.code_keyword),
+                            &tokens,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.filter_logic = FilterLogic::And;
+                                cx.notify();
+                            }),
+                        ),
                     )
                     .child(
-                        segmented_sm_item("qb-logic-or", "满足任一 (OR)", !is_and, false, &tokens)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.filter_logic = FilterLogic::Or;
-                                    cx.notify();
-                                }),
-                            ),
+                        segmented_sm_tinted_item(
+                            "qb-logic-or",
+                            "满足任一 (OR)",
+                            !is_and,
+                            Some(tokens.warning),
+                            &tokens,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.filter_logic = FilterLogic::Or;
+                                cx.notify();
+                            }),
+                        ),
                     ),
             );
 
         // Filter rows (2-column CONTROL_MD selectors + CONTROL_MD value inputs, hairline-separated)
+        let filter_len = self.filters.len();
         let filter_cards = self.filters.iter().enumerate().map(|(idx, row)| {
             let row_id = row.id;
             let col_label: SharedString = if row.column.is_empty() {
@@ -428,8 +571,23 @@ impl Render for TableQueryBuilderDrawer {
                 .border_color(ThemeTokens::color(tokens.border_subtle))
                 .flex()
                 .flex_col()
-                .gap(px(SPACE_SM))
-                .child(
+                .gap(px(SPACE_SM));
+
+            if idx > 0 {
+                card = card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_XS))
+                        .child(tinted_badge(
+                            if is_and { "AND" } else { "OR" },
+                            logic_accent,
+                            &tokens,
+                        )),
+                );
+            }
+
+            card = card.child(
                     form_row()
                         .items_center()
                         .child(
@@ -586,12 +744,11 @@ impl Render for TableQueryBuilderDrawer {
                         .items_center()
                         .gap(px(SPACE_SM))
                         .child(
-                            div()
-                                .w(px(22.0))
-                                .flex_shrink_0()
-                                .text_size(px(FONT_SM))
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child(format!("#{}", idx + 1)),
+                            tinted_badge(
+                                format!("#{}", idx + 1),
+                                QueryClauseKind::OrderBy.accent(&tokens),
+                                &tokens,
+                            ),
                         )
                         .child(
                             div().flex_1().min_w_0().child(
@@ -638,11 +795,11 @@ impl Render for TableQueryBuilderDrawer {
                         .child(
                             segmented_trough(&tokens)
                                 .child(
-                                    segmented_sm_item(
+                                    segmented_sm_tinted_item(
                                         ("qb-sdir-asc", row_id),
-                                        "ASC",
+                                        "↑ ASC",
                                         is_asc,
-                                        false,
+                                        Some(tokens.primary),
                                         &tokens,
                                     )
                                     .on_mouse_down(
@@ -658,11 +815,11 @@ impl Render for TableQueryBuilderDrawer {
                                     ),
                                 )
                                 .child(
-                                    segmented_sm_item(
+                                    segmented_sm_tinted_item(
                                         ("qb-sdir-desc", row_id),
-                                        "DESC",
+                                        "↓ DESC",
                                         !is_asc,
-                                        false,
+                                        Some(tokens.object_routine),
                                         &tokens,
                                     )
                                     .on_mouse_down(
@@ -725,6 +882,97 @@ impl Render for TableQueryBuilderDrawer {
                 .child("尚未配置排序规则，默认按数据库返回顺序展示。")
         });
 
+        let draft_query = self.build_query(cx);
+        let sql_preview = format_query_sql_preview(&draft_query);
+        let has_sql_preview = !sql_preview.is_empty();
+        let sql_for_copy = sql_preview.clone();
+        let filter_list_el = if filter_len >= 2 {
+            div()
+                .pl(px(SPACE_MD))
+                .border_l_2()
+                .border_color(ThemeTokens::color_alpha(logic_accent, 0.55))
+                .flex()
+                .flex_col()
+                .children(filter_cards)
+        } else {
+            div().flex().flex_col().children(filter_cards)
+        };
+
+        let sql_preview_well = div()
+            .flex_shrink_0()
+            .mx(px(SPACE_XL))
+            .mb(px(SPACE_MD))
+            .rounded(ThemeTokens::radius_md())
+            .bg(ThemeTokens::color(tokens.surface_inset))
+            .border_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .border_l_2()
+            .border_color(ThemeTokens::color(if has_sql_preview {
+                tokens.code_keyword
+            } else {
+                tokens.border_strong
+            }))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px(px(SPACE_MD))
+                    .py(px(SPACE_XS))
+                    .border_b_1()
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(SPACE_SM))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_XS))
+                            .child(tinted_badge("SQL 预览", tokens.code_keyword, &tokens))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_XS))
+                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                    .child("实时子句生成"),
+                            ),
+                    )
+                    .child(
+                        Button::new("qb-copy-sql-preview")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Copy)
+                            .label("复制")
+                            .disabled(!has_sql_preview)
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    sql_for_copy.clone(),
+                                ));
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("qb-sql-preview-scroll")
+                    .max_h(px(88.0))
+                    .px(px(SPACE_MD))
+                    .py(px(SPACE_SM))
+                    .overflow_y_scrollbar()
+                    .font_family("monospace")
+                    .text_size(px(FONT_SM))
+                    .text_color(ThemeTokens::color(if has_sql_preview {
+                        tokens.code_keyword
+                    } else {
+                        tokens.text_muted
+                    }))
+                    .child(if has_sql_preview {
+                        sql_preview
+                    } else {
+                        "-- 未设置过滤或排序条件（返回默认表序）".to_string()
+                    }),
+            );
+
         div()
             .id("table-query-builder-backdrop")
             .absolute()
@@ -783,15 +1031,16 @@ impl Render for TableQueryBuilderDrawer {
                                     .flex()
                                     .flex_col()
                                     .gap(px(SPACE_XL))
-                                    // Filter Section
+                                    // Filter Section (WHERE clause semantic orange-amber accent)
                                     .child(
                                         div()
                                             .flex()
                                             .flex_col()
                                             .gap(px(SPACE_MD))
-                                            .child(group_header(
+                                            .child(clause_section_header(
+                                                QueryClauseKind::Where.keyword(),
                                                 format!("筛选条件 ({})", self.filters.len()),
-                                                None,
+                                                QueryClauseKind::Where.accent(&tokens),
                                                 Some(
                                                     Button::new("qb-add-filter")
                                                         .ghost()
@@ -810,17 +1059,18 @@ impl Render for TableQueryBuilderDrawer {
                                             ))
                                             .child(logic_toggle)
                                             .children(filter_empty_hint)
-                                            .child(div().flex().flex_col().children(filter_cards)),
+                                            .child(filter_list_el),
                                     )
-                                    // Sort Section
+                                    // Sort Section (ORDER BY clause semantic emerald accent)
                                     .child(
                                         div()
                                             .flex()
                                             .flex_col()
                                             .gap(px(SPACE_MD))
-                                            .child(group_header(
+                                            .child(clause_section_header(
+                                                QueryClauseKind::OrderBy.keyword(),
                                                 format!("多列排序 ({})", self.sorts.len()),
-                                                None,
+                                                QueryClauseKind::OrderBy.accent(&tokens),
                                                 Some(
                                                     Button::new("qb-add-sort")
                                                         .ghost()
@@ -840,6 +1090,7 @@ impl Render for TableQueryBuilderDrawer {
                                     ),
                             ),
                     )
+                    .child(sql_preview_well)
                     // Sticky Footer Action Bar
                     .child(
                         action_bar(&tokens)
@@ -901,5 +1152,51 @@ mod tests {
     fn parse_in_values_splits_english_chinese_commas_and_newlines() {
         let vals = parse_in_values("1, 2，3\n 4 , ");
         assert_eq!(vals, vec!["1", "2", "3", "4"]);
+    }
+
+    #[test]
+    fn formats_live_query_sql_preview_and_five_clause_accents() {
+        let tokens = ThemeTokens::light();
+        assert_ne!(
+            QueryClauseKind::Where.accent(&tokens),
+            QueryClauseKind::OrderBy.accent(&tokens)
+        );
+        assert_ne!(
+            QueryClauseKind::Select.accent(&tokens),
+            QueryClauseKind::Join.accent(&tokens)
+        );
+        assert_ne!(
+            QueryClauseKind::GroupBy.accent(&tokens),
+            QueryClauseKind::Where.accent(&tokens)
+        );
+
+        let q = TableQuery {
+            filter_logic: FilterLogic::Or,
+            filters: vec![
+                TableFilterRule {
+                    column: "status".into(),
+                    operator: FilterOperator::Eq,
+                    value: Some("active".into()),
+                    second_value: None,
+                    values: vec![],
+                },
+                TableFilterRule {
+                    column: "amount".into(),
+                    operator: FilterOperator::Gte,
+                    value: Some("100".into()),
+                    second_value: None,
+                    values: vec![],
+                },
+            ],
+            sorts: vec![TableSortRule {
+                column: "created_at".into(),
+                direction: SortDirection::Desc,
+            }],
+        };
+        let sql = format_query_sql_preview(&q);
+        assert_eq!(
+            sql,
+            "WHERE status = 'active' OR amount >= 100\nORDER BY created_at DESC"
+        );
     }
 }

@@ -1,8 +1,9 @@
 use crate::runtime::{ensure_production_confirmation, run_on_tokio, update_weak};
 use crate::style::{
-    MGMT_CONTENT_MAX_W, action_bar, callout_box, centered_content, flat_row, form_cell, form_row,
-    form_section, group_header, labeled_field, list_row, neutral_pill, panel_toolbar,
-    section_card, soft_pill,
+    MGMT_CONTENT_MAX_W, action_bar, callout_box, callout_row, centered_content, control_well_bg,
+    flat_row, form_cell, form_row, form_section, format_byte_size, group_header, labeled_field,
+    list_row, mono_code_pill, neutral_pill, panel_toolbar, progress_meter, section_card,
+    segmented_meter, soft_pill,
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
@@ -30,9 +31,10 @@ use zql_ops::{
 };
 use zql_store::{MigrationArtifactRecord, MigrationItemRecord, MigrationJobRecord};
 use zql_ui_shell::{
-    AppState, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_LG, ICON_XS, ROW_MENU, SPACE_2XL,
-    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens, connection_avatar, env_badge,
-    inline_feedback_banner, readonly_badge, segmented_text_item, segmented_trough,
+    AppState, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_LG, ICON_SM, ICON_XS, ROW_MENU, SPACE_2XL,
+    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens, connection_avatar,
+    connection_env_badge, db_type_badge, inline_feedback_banner, readonly_badge,
+    segmented_text_item, segmented_trough,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,7 +145,7 @@ fn mig_conn_dropdown(
                 ),
         )
         .when_some(selected, |d, c| {
-            d.child(env_badge(c.environment, tokens))
+            d.child(connection_env_badge(c.environment, &c.tags, tokens))
                 .when(c.readonly, |d2| d2.child(readonly_badge(tokens)))
         });
 
@@ -669,21 +671,21 @@ impl MigrationPanelView {
                     .children(steps.into_iter().enumerate().map(|(i, title)| {
                         let is_cur = self.wizard_step == i;
                         let is_done = i < self.wizard_step;
+                        let (cur_fg, cur_bg, cur_bdr) = tokens.badge_tint(tokens.primary);
                         let badge_bg = if is_cur {
                             ThemeTokens::color(tokens.primary_button_bg())
                         } else if is_done {
-                            ThemeTokens::color_alpha(tokens.success, 0.16)
+                            ThemeTokens::color(tokens.success)
                         } else {
                             ThemeTokens::color(tokens.surface_inset)
                         };
-                        let badge_fg = if is_cur {
+                        let badge_fg = if is_cur || is_done {
                             ThemeTokens::color(tokens.primary_foreground())
-                        } else if is_done {
-                            ThemeTokens::color(tokens.success)
                         } else {
                             ThemeTokens::color(tokens.text_secondary)
                         };
                         let hover_bg = ThemeTokens::color(tokens.surface_hover);
+                        let connector_done = i <= self.wizard_step;
 
                         div()
                             .flex()
@@ -692,22 +694,28 @@ impl MigrationPanelView {
                             .when(i > 0, |d| {
                                 d.child(
                                     div()
-                                        .w(px(20.0))
-                                        .h(px(1.0))
-                                        .bg(ThemeTokens::color(tokens.border)),
+                                        .w(px(24.0))
+                                        .h(px(if connector_done { 2.0 } else { 1.0 }))
+                                        .rounded(px(1.0))
+                                        .bg(if connector_done {
+                                            ThemeTokens::color_alpha(tokens.success, 0.72)
+                                        } else {
+                                            ThemeTokens::color(tokens.border)
+                                        }),
                                 )
                             })
                             .child(
                                 div()
-                                    .id(("mig-wiz-step", i))
                                     .px(px(SPACE_MD))
                                     .py(px(SPACE_XS))
                                     .rounded(ThemeTokens::radius_md())
                                     .bg(if is_cur {
-                                        ThemeTokens::color(tokens.surface_active)
+                                        cur_bg
                                     } else {
                                         ThemeTokens::transparent()
                                     })
+                                    .when(is_cur, |d| d.border_1().border_color(cur_bdr))
+                                    .id(("mig-wiz-step", i))
                                     .cursor_pointer()
                                     .hover(move |s| {
                                         if is_cur { s } else { s.bg(hover_bg) }
@@ -744,14 +752,18 @@ impl MigrationPanelView {
                                             .text_size(px(FONT_MD))
                                             .font_weight(if is_cur {
                                                 gpui_kit::FontWeight::SEMIBOLD
+                                            } else if is_done {
+                                                gpui_kit::FontWeight::MEDIUM
                                             } else {
                                                 gpui_kit::FontWeight::NORMAL
                                             })
-                                            .text_color(ThemeTokens::color(if is_cur {
-                                                tokens.text
+                                            .text_color(if is_cur {
+                                                cur_fg
+                                            } else if is_done {
+                                                ThemeTokens::color(tokens.text)
                                             } else {
-                                                tokens.text_secondary
-                                            }))
+                                                ThemeTokens::color(tokens.text_secondary)
+                                            })
                                             .child(title),
                                     ),
                             )
@@ -886,6 +898,51 @@ impl MigrationPanelView {
                 ))
         };
 
+        let target_conn = (self.mode != MigrationWizardMode::ExportArtifact)
+            .then_some(self.target_conn_id)
+            .flatten()
+            .and_then(|cid| connections.iter().find(|c| c.id == cid));
+        let target_is_prod = target_conn.is_some_and(|c| c.environment == Environment::Prod);
+        let target_is_ro = target_conn.is_some_and(|c| c.readonly);
+        let flow_accent = if target_is_prod {
+            tokens.danger
+        } else {
+            tokens.primary
+        };
+        let (flow_fg, flow_bg, flow_bdr) = tokens.badge_tint(flow_accent);
+        let direction_connector = div()
+            .pt(px(22.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .size(px(28.0))
+                    .rounded(px(99.0))
+                    .bg(flow_bg)
+                    .border_1()
+                    .border_color(flow_bdr)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new(IconName::ArrowRight)
+                            .size(px(ICON_SM))
+                            .text_color(flow_fg),
+                    ),
+            );
+
+        let mut endpoints_section = form_section(
+            "源端与目标端",
+            Some("左右两列分别配置数据来源与写入目标，目标为生产环境时将触发连接名确认".into()),
+            tokens,
+        );
+        if target_is_prod {
+            endpoints_section = endpoints_section
+                .border_color(ThemeTokens::color_alpha(tokens.danger, 0.45));
+        }
+
         div()
             .flex()
             .flex_col()
@@ -918,12 +975,27 @@ impl MigrationPanelView {
                 ),
             )
             .child(
-                form_section(
-                    "源端与目标端",
-                    Some("左右两列分别配置数据来源与写入目标，目标为生产环境时将触发连接名确认".into()),
-                    tokens,
-                )
-                .child(form_row().child(source_cell).child(target_cell)),
+                endpoints_section
+                    .child(
+                        form_row()
+                            .child(source_cell)
+                            .child(direction_connector)
+                            .child(target_cell),
+                    )
+                    .when(target_is_prod, |d| {
+                        d.child(callout_row(
+                            IconName::TriangleAlert,
+                            tokens.danger,
+                            "目标数据库为 PROD 生产环境：启动迁移将在目标库建表并写入数据，执行前须输入完整连接名二次确认。",
+                        ))
+                    })
+                    .when(target_is_ro, |d| {
+                        d.child(callout_row(
+                            IconName::Lock,
+                            tokens.readonly_accent,
+                            "目标数据库连接已开启「只读保护」：ExecutionGuard 将硬拦截写入与建表，请更换目标或解除只读。",
+                        ))
+                    }),
             )
     }
 
@@ -1116,6 +1188,67 @@ impl MigrationPanelView {
             MigrationConflictMode::Recreate => "删表重建",
         };
 
+        let src_conn_opt = (self.mode != MigrationWizardMode::ImportArtifact)
+            .then_some(self.source_conn_id)
+            .flatten()
+            .and_then(|cid| connections.iter().find(|c| c.id == cid));
+        let dst_conn_opt = (self.mode != MigrationWizardMode::ExportArtifact)
+            .then_some(self.target_conn_id)
+            .flatten()
+            .and_then(|cid| connections.iter().find(|c| c.id == cid));
+        let dst_is_prod = dst_conn_opt.is_some_and(|c| c.environment == Environment::Prod);
+
+        let flow_summary_row = div()
+            .px(px(SPACE_MD))
+            .py(px(SPACE_SM))
+            .rounded(ThemeTokens::radius_md())
+            .bg(control_well_bg(tokens))
+            .border_1()
+            .border_color(if dst_is_prod {
+                ThemeTokens::color_alpha(tokens.danger, 0.42)
+            } else {
+                ThemeTokens::color(tokens.border)
+            })
+            .flex()
+            .items_center()
+            .gap(px(SPACE_SM))
+            .flex_wrap()
+            .when_some(src_conn_opt, |d, c| {
+                d.child(db_type_badge(c.db_type, tokens))
+                    .child(connection_env_badge(c.environment, &c.tags, tokens))
+            })
+            .child(
+                div()
+                    .text_size(px(FONT_MD))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.text))
+                    .child(src_summary),
+            )
+            .child(
+                Icon::new(IconName::ArrowRight)
+                    .size(px(ICON_SM))
+                    .text_color(ThemeTokens::color(if dst_is_prod {
+                        tokens.danger
+                    } else {
+                        tokens.primary
+                    })),
+            )
+            .when_some(dst_conn_opt, |d, c| {
+                d.child(db_type_badge(c.db_type, tokens))
+                    .child(connection_env_badge(c.environment, &c.tags, tokens))
+            })
+            .child(
+                div()
+                    .text_size(px(FONT_MD))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(if dst_is_prod {
+                        tokens.danger
+                    } else {
+                        tokens.text
+                    }))
+                    .child(dst_summary),
+            );
+
         div()
             .flex()
             .flex_col()
@@ -1126,6 +1259,7 @@ impl MigrationPanelView {
                     Some("确认源端与目标端摘要；可先运行拓扑序与列类型映射评估，再启动后台迁移".into()),
                     tokens,
                 )
+                .child(flow_summary_row)
                 .child(
                     form_row()
                         .child(
@@ -1134,20 +1268,13 @@ impl MigrationPanelView {
                                     div()
                                         .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child("迁移路径与模式"),
+                                        .child("执行模式"),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(FONT_MD))
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(ThemeTokens::color(tokens.text))
-                                        .truncate()
-                                        .child(format!("{src_summary}  →  {dst_summary}")),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(FONT_SM))
-                                        .text_color(ThemeTokens::color(tokens.text_muted))
                                         .child(mode_label),
                                 ),
                         )
@@ -1423,12 +1550,32 @@ impl MigrationPanelView {
                                 let jid = j.id;
                                 let is_sel = self.selected_job_id == Some(jid);
                                 let has_failed = j.failed_items > 0;
+                                let total_f = (j.total_items.max(1)) as f32;
+                                let ok_frac = (j.completed_items.max(0) as f32 / total_f).clamp(0.0, 1.0);
+                                let err_frac = (j.failed_items.max(0) as f32 / total_f).clamp(0.0, 1.0);
+                                let verify_pill = match j
+                                    .verify_status
+                                    .as_deref()
+                                    .map(|s| s.trim().to_ascii_uppercase())
+                                    .as_deref()
+                                {
+                                    Some("PASSED" | "SUCCESS" | "VALID") => {
+                                        soft_pill("校验通过", tokens.success, tokens)
+                                    }
+                                    Some("FAILED" | "MISMATCH" | "INVALID") => {
+                                        soft_pill("校验差异", tokens.danger, tokens)
+                                    }
+                                    Some(other) if !other.is_empty() => {
+                                        soft_pill(other.to_string(), tokens.warning, tokens)
+                                    }
+                                    _ => neutral_pill("未校验", tokens),
+                                };
                                 list_row(("mig-job-row", jid as usize), is_sel, tokens)
                                     .child(
                                         div()
                                             .flex()
                                             .flex_col()
-                                            .gap(px(SPACE_2XS))
+                                            .gap(px(SPACE_XS))
                                             .min_w_0()
                                             .flex_1()
                                             .child(
@@ -1436,6 +1583,7 @@ impl MigrationPanelView {
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(SPACE_SM))
+                                                    .flex_wrap()
                                                     .child(soft_pill(
                                                         format!("#{jid} {}", j.mode),
                                                         tokens.primary,
@@ -1446,15 +1594,16 @@ impl MigrationPanelView {
                                                         if matches!(
                                                             j.status.as_str(),
                                                             "COMPLETED" | "SUCCESS"
-                                                        ) {
+                                                        ) && !has_failed {
                                                             tokens.success
-                                                        } else if has_failed {
+                                                        } else if has_failed || j.status == "FAILED" {
                                                             tokens.danger
                                                         } else {
                                                             tokens.warning
                                                         },
                                                         tokens,
                                                     ))
+                                                    .child(verify_pill)
                                                     .child(
                                                         div()
                                                             .text_size(px(FONT_MD))
@@ -1473,21 +1622,38 @@ impl MigrationPanelView {
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(FONT_SM))
-                                                    .text_color(ThemeTokens::color(
-                                                        tokens.text_secondary,
-                                                    ))
-                                                    .truncate()
-                                                    .child(format!(
-                                                        "完成 {}/{} 表 · 失败 {} · 迁移 {} 行 · 校验: {}",
-                                                        j.completed_items,
-                                                        j.total_items,
-                                                        j.failed_items,
-                                                        j.migrated_rows,
-                                                        j.verify_status
-                                                            .as_deref()
-                                                            .unwrap_or("未校验")
-                                                    )),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(SPACE_MD))
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .w(px(136.0))
+                                                            .flex_shrink_0()
+                                                            .child(segmented_meter(
+                                                                &[
+                                                                    (ok_frac, tokens.success),
+                                                                    (err_frac, tokens.danger),
+                                                                ],
+                                                                5.5,
+                                                                tokens,
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(FONT_SM))
+                                                            .text_color(ThemeTokens::color(
+                                                                tokens.text_secondary,
+                                                            ))
+                                                            .truncate()
+                                                            .child(format!(
+                                                                "完成 {}/{} 表 · 失败 {} · 迁移 {} 行",
+                                                                j.completed_items,
+                                                                j.total_items,
+                                                                j.failed_items,
+                                                                j.migrated_rows,
+                                                            )),
+                                                    ),
                                             ),
                                     )
                                     .child(
@@ -1556,25 +1722,133 @@ impl MigrationPanelView {
                                     tokens,
                                 ))
                                 .children(items.into_iter().map(|it| {
+                                    let st_up = it.status.trim().to_ascii_uppercase();
+                                    let item_color = match st_up.as_str() {
+                                        "COMPLETED" | "SUCCESS" => tokens.success,
+                                        "FAILED" | "ERROR" => tokens.danger,
+                                        "RUNNING" => tokens.primary,
+                                        _ => tokens.warning,
+                                    };
+                                    let row_pct = if it.source_rows > 0 {
+                                        (it.migrated_rows as f32 / it.source_rows as f32) * 100.0
+                                    } else if matches!(st_up.as_str(), "COMPLETED" | "SUCCESS") {
+                                        100.0
+                                    } else {
+                                        0.0
+                                    };
                                     flat_row(tokens)
                                         .child(
                                             div()
                                                 .min_w_0()
                                                 .flex_1()
-                                                .truncate()
-                                                .text_size(px(FONT_SM))
-                                                .text_color(ThemeTokens::color(tokens.text))
-                                                .child(format!(
-                                                    "{} → {} · {}/{} 行 {}",
-                                                    it.source_name,
-                                                    it.target_name,
-                                                    it.migrated_rows,
-                                                    it.source_rows,
-                                                    it.error_message.as_deref().unwrap_or("")
-                                                )),
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(SPACE_2XS))
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(px(FONT_SM))
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .text_color(ThemeTokens::color(tokens.text))
+                                                        .child(format!(
+                                                            "{} → {} · {}/{} 行",
+                                                            it.source_name,
+                                                            it.target_name,
+                                                            it.migrated_rows,
+                                                            it.source_rows
+                                                        )),
+                                                )
+                                                .when_some(
+                                                    it.error_message
+                                                        .filter(|e| !e.trim().is_empty()),
+                                                    |d2, err| {
+                                                        d2.child(
+                                                            div()
+                                                                .truncate()
+                                                                .text_size(px(FONT_SM))
+                                                                .text_color(ThemeTokens::color(
+                                                                    tokens.danger,
+                                                                ))
+                                                                .child(err),
+                                                        )
+                                                    },
+                                                ),
                                         )
-                                        .child(soft_pill(it.status, tokens.primary, tokens))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(SPACE_SM))
+                                                .flex_shrink_0()
+                                                .child(
+                                                    div()
+                                                        .w(px(72.0))
+                                                        .child(progress_meter(
+                                                            row_pct,
+                                                            item_color,
+                                                            5.0,
+                                                            tokens,
+                                                        )),
+                                                )
+                                                .child(soft_pill(it.status, item_color, tokens)),
+                                        )
                                 })),
+                        )
+                    })
+                    .when_some(self.last_verification.clone(), |d, rep| {
+                        let passed_cnt = rep.tables.iter().filter(|t| t.passed).count();
+                        let diff_cnt = rep.tables.len().saturating_sub(passed_cnt);
+                        let banner_hex = if rep.passed {
+                            tokens.success
+                        } else {
+                            tokens.danger
+                        };
+                        d.child(
+                            callout_box(banner_hex).child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(SPACE_MD))
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_SM))
+                                            .child(soft_pill(
+                                                if rep.passed {
+                                                    "一致性校验通过"
+                                                } else {
+                                                    "检测到数据差异"
+                                                },
+                                                banner_hex,
+                                                tokens,
+                                            ))
+                                            .child(mono_code_pill(
+                                                rep.level.as_str().to_string(),
+                                                tokens,
+                                            ))
+                                            .child(soft_pill(
+                                                format!("一致 {passed_cnt} 表"),
+                                                tokens.success,
+                                                tokens,
+                                            ))
+                                            .when(diff_cnt > 0, |d2| {
+                                                d2.child(soft_pill(
+                                                    format!("差异 {diff_cnt} 表"),
+                                                    tokens.danger,
+                                                    tokens,
+                                                ))
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child(format!("校验时间：{}", rep.verified_at)),
+                                    ),
+                            ),
                         )
                     })
                     .when_some(self.report_editor.clone(), |d, ed| {
@@ -1747,19 +2021,31 @@ impl MigrationPanelView {
                                             )
                                             .child(
                                                 div()
-                                                    .truncate()
-                                                    .text_size(px(FONT_SM))
-                                                    .text_color(ThemeTokens::color(
-                                                        tokens.text_secondary,
-                                                    ))
-                                                    .child(format!(
-                                                        "来源 {} · {} 表 · {} 行 · {} B · {}",
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(SPACE_SM))
+                                                    .min_w_0()
+                                                    .child(mono_code_pill(
                                                         a.source_db_type,
-                                                        a.table_count,
-                                                        a.total_rows,
-                                                        a.file_size,
-                                                        a.file_path
-                                                    )),
+                                                        tokens,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_size(px(FONT_SM))
+                                                            .text_color(ThemeTokens::color(
+                                                                tokens.text_secondary,
+                                                            ))
+                                                            .child(format!(
+                                                                "{} 表 · {} 行 · {} · {}",
+                                                                a.table_count,
+                                                                a.total_rows,
+                                                                format_byte_size(
+                                                                    a.file_size.max(0) as u64
+                                                                ),
+                                                                a.file_path
+                                                            )),
+                                                    ),
                                             ),
                                     )
                                     .child(

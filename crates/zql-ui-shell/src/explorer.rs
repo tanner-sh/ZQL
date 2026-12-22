@@ -9,9 +9,9 @@ use crate::{
         TableColumnCacheKey, WorkbenchEvent, is_system_schema,
     },
     theme::{
-        CONTROL_SM, FONT_MD, FONT_SM, ICON_SM, ICON_XS, ROW_LIST, ROW_MENU, ROW_TREE,
-        SIDEBAR_CONN_ROW_HEIGHT, SIDEBAR_HEAD_HEIGHT, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD,
-        SPACE_SM, SPACE_XL, SPACE_XS, TRAFFIC_LIGHT_SAFE_WIDTH, ThemeTokens,
+        BADGE_HEIGHT, CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_SM, ICON_XS, ROW_LIST, ROW_MENU,
+        ROW_TREE, SIDEBAR_CONN_ROW_HEIGHT, SIDEBAR_HEAD_HEIGHT, SPACE_2XL, SPACE_2XS, SPACE_LG,
+        SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TRAFFIC_LIGHT_SAFE_WIDTH, ThemeTokens,
     },
 };
 use gpui_kit::{
@@ -652,25 +652,44 @@ impl ResourceExplorerView {
             .small()
             .h(px(CONTROL_SM))
             .bg(ThemeTokens::color(tokens.surface_inset))
+            .border_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
             .rounded(ThemeTokens::radius_md())
             .dropdown_caret(true)
             .tooltip(schema_tip)
             .child(
                 div()
-                    .max_w(px(76.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
                     .min_w_0()
-                    .overflow_hidden()
-                    .truncate()
-                    .text_size(px(FONT_MD))
-                    .text_color(ThemeTokens::color(if schema_is_system {
-                        tokens.text_disabled
-                    } else {
-                        tokens.text_secondary
-                    }))
-                    .child(schema_label),
+                    .child(
+                        Icon::new(IconName::Layers)
+                            .size(px(ICON_XS))
+                            .flex_shrink_0()
+                            .text_color(ThemeTokens::color(if schema_is_system {
+                                tokens.text_disabled
+                            } else {
+                                tokens.primary
+                            })),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(74.0))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .truncate()
+                            .text_size(px(FONT_MD))
+                            .text_color(ThemeTokens::color(if schema_is_system {
+                                tokens.text_disabled
+                            } else {
+                                tokens.text_secondary
+                            }))
+                            .child(schema_label),
+                    ),
             )
             .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
-                menu = menu.min_w(px(200.0)).max_h(px(320.0)).scrollable(true);
+                menu = menu.min_w(px(210.0)).max_h(px(320.0)).scrollable(true);
                 if schemas.is_empty() {
                     return menu.item(PopupMenuItem::new("暂无可用 Schema").disabled(true));
                 }
@@ -691,13 +710,13 @@ impl ResourceExplorerView {
                     );
                 }
                 if !system.is_empty() {
-                    menu = menu.separator().label("系统 Schema");
+                    menu = menu.separator().label("系统 Schema (SYS)");
                     for sc in system {
                         let sc_val = sc.clone();
                         let st = state_for_schema.clone();
                         let checked = cur_explorer_schema.as_deref() == Some(sc.as_str());
                         menu = menu.item(
-                            PopupMenuItem::new(sc.clone())
+                            PopupMenuItem::new(format!("{sc} · SYS"))
                                 .checked(checked)
                                 .on_click(move |_, _, cx| {
                                     st.update(cx, |s, cx| {
@@ -867,6 +886,7 @@ impl ResourceExplorerView {
             .h(px(ROW_MENU))
             .flex_shrink_0()
             .px(px(SPACE_MD))
+            .bg(ThemeTokens::color(tokens.surface_subtle))
             .flex()
             .items_center()
             .justify_between()
@@ -1000,13 +1020,18 @@ impl ResourceExplorerView {
                         if col.foreign_key {
                             row = row.child(key_badge("FK", tokens));
                         }
+                        if !col.nullable && !col.primary_key {
+                            row = row.child(key_badge("NN", tokens));
+                        }
+                        let type_accent = tokens.sql_type_accent(&col.type_name);
                         row = row.child(
                             div()
                                 .flex_shrink_0()
                                 .max_w(px(96.0))
                                 .truncate()
-                                .text_size(px(FONT_SM))
-                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .font_family("monospace")
+                                .text_size(px(FONT_XS))
+                                .text_color(ThemeTokens::color(type_accent))
                                 .child(col.type_name.clone()),
                         );
                         list = list.child(row);
@@ -1122,8 +1147,15 @@ impl ResourceExplorerView {
                     )
                     .child(
                         div()
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .h(px(BADGE_HEIGHT - SPACE_2XS))
+                            .px(px(SPACE_XS + 1.0))
+                            .rounded(ThemeTokens::radius_xs())
+                            .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
+                            .flex()
+                            .items_center()
+                            .font_family("monospace")
+                            .text_size(px(FONT_XS))
+                            .text_color(ThemeTokens::color(tokens.warning))
                             .child(format!("{}", fav_items.len())),
                     ),
             );
@@ -1220,7 +1252,14 @@ impl ResourceExplorerView {
                 )
                 .child(
                     div()
-                        .text_size(px(FONT_SM))
+                        .h(px(BADGE_HEIGHT - SPACE_2XS))
+                        .px(px(SPACE_XS + 1.0))
+                        .rounded(ThemeTokens::radius_xs())
+                        .bg(ThemeTokens::color(tokens.surface_inset))
+                        .flex()
+                        .items_center()
+                        .font_family("monospace")
+                        .text_size(px(FONT_XS))
                         .text_color(ThemeTokens::color(tokens.text_muted))
                         .child(format!("{}", matched.len())),
                 );
@@ -1429,13 +1468,26 @@ impl ResourceExplorerView {
         let item_sql_quick = item.clone();
         let item_fav_quick = item.clone();
         let app_state_menu = self.app_state.clone();
+        let active_bg = ThemeTokens::color_alpha(
+            tokens.primary,
+            if tokens.mode.is_dark() { 0.16 } else { 0.10 },
+        );
+        let active_border = ThemeTokens::color_alpha(
+            tokens.primary,
+            if tokens.mode.is_dark() { 0.30 } else { 0.20 },
+        );
         let hover_bg = if is_active {
+            active_bg
+        } else {
+            ThemeTokens::color(tokens.surface_hover)
+        };
+        let quick_overlay_bg = if is_active {
             ThemeTokens::color(tokens.surface_active)
         } else {
             ThemeTokens::color(tokens.surface_hover)
         };
         let row_bg = if is_active {
-            ThemeTokens::color(tokens.surface_active)
+            active_bg
         } else {
             ThemeTokens::transparent()
         };
@@ -1529,6 +1581,18 @@ impl ResourceExplorerView {
             .pr(px(SPACE_XS))
             .rounded(ThemeTokens::radius_md())
             .bg(row_bg)
+            .when(is_active, |d| {
+                d.border_1().border_color(active_border).child(
+                    div()
+                        .absolute()
+                        .left(px(1.0))
+                        .top(px(5.0))
+                        .bottom(px(5.0))
+                        .w(px(2.0))
+                        .rounded(px(1.0))
+                        .bg(ThemeTokens::color(tokens.primary)),
+                )
+            })
             .flex()
             .items_center()
             .gap(px(SPACE_XS))
@@ -1573,7 +1637,7 @@ impl ResourceExplorerView {
             .items_center()
             .gap(px(0.0))
             .opacity(0.0)
-            .group_hover(group_name, move |s| s.opacity(1.0).bg(hover_bg));
+            .group_hover(group_name, move |s| s.opacity(1.0).bg(quick_overlay_bg));
 
         if is_table {
             quick = quick
@@ -1930,11 +1994,12 @@ impl ResourceExplorerView {
                             .bg(ThemeTokens::color(if col.nullable {
                                 tokens.border_strong
                             } else {
-                                tokens.text_muted
+                                tokens.primary
                             }))
                             .flex_shrink_0(),
                     );
                 }
+                let type_accent = tokens.sql_type_accent(&col.type_name);
                 col_left = col_left.child(
                     div()
                         .truncate()
@@ -1951,8 +2016,9 @@ impl ResourceExplorerView {
                         .max_w(px(88.0))
                         .truncate()
                         .flex_shrink_0()
-                        .text_size(px(FONT_SM))
-                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .font_family("monospace")
+                        .text_size(px(FONT_XS))
+                        .text_color(ThemeTokens::color(type_accent))
                         .child(col.type_name),
                 );
                 let st_col_menu = self.app_state.clone();
@@ -2056,21 +2122,14 @@ fn object_type_to_kind(object_type: &str) -> Option<SchemaObjectKind> {
     }
 }
 
-/// Object-type icon tint (neutral tables, restrained accent per programmable object kind).
+/// 6-object semantic icon spectrum (`None` = Table -> `object_table`).
 fn object_icon_color(kind: Option<SchemaObjectKind>, tokens: &ThemeTokens) -> u32 {
-    match kind {
-        None => tokens.text_secondary,
-        Some(SchemaObjectKind::View) => tokens.object_view,
-        Some(SchemaObjectKind::MaterializedView) => tokens.object_matview,
-        Some(SchemaObjectKind::Procedure | SchemaObjectKind::Function) => tokens.object_routine,
-        Some(SchemaObjectKind::Trigger) => tokens.object_trigger,
-        Some(SchemaObjectKind::Sequence) => tokens.object_sequence,
-    }
+    tokens.object_accent(kind)
 }
 
 fn kind_icon_color(kind: ExplorerObjectKind, tokens: &ThemeTokens) -> u32 {
     match kind {
-        ExplorerObjectKind::Tables => tokens.text_secondary,
+        ExplorerObjectKind::Tables => tokens.object_table,
         ExplorerObjectKind::Views => tokens.object_view,
         ExplorerObjectKind::MaterializedViews => tokens.object_matview,
         ExplorerObjectKind::Sequences => tokens.object_sequence,

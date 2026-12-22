@@ -387,4 +387,29 @@ mod tests {
             FormatSqlTarget::Whole(_)
         ));
     }
+
+    #[test]
+    fn completion_preserves_distinct_schema_object_kinds_for_semantic_badges() {
+        use zql_core::SchemaObjectKind;
+        let mut catalog = SchemaCatalog::default();
+        catalog.views.push(CatalogObjectItem {
+            connection_id: 1,
+            schema: Some("public".into()),
+            name: "v_active_users".into(),
+            object_type: "VIEW".into(),
+            kind: Some(SchemaObjectKind::View),
+            comment: None,
+        });
+        catalog.sequences.push(CatalogObjectItem {
+            connection_id: 1,
+            schema: Some("public".into()),
+            name: "seq_order_id".into(),
+            object_type: "SEQUENCE".into(),
+            kind: Some(SchemaObjectKind::Sequence),
+            comment: None,
+        });
+        let items = compute_sql_completions("SELECT ", Some(&catalog), &[], "");
+        assert!(items.iter().any(|i| i.label == "v_active_users" && i.kind == "VIEW"));
+        assert!(items.iter().any(|i| i.label == "seq_order_id" && i.kind == "SEQ"));
+    }
 }

@@ -2,8 +2,8 @@ use crate::{
     lifecycle::{TableLifecycleEvent, TableLifecycleMode, TableLifecyclePanel},
     runtime::{ensure_production_confirmation, run_on_tokio, update_weak},
     style::{
-        action_bar, form_row, group_header, labeled_field, metadata_row, sub_tab_pill, sub_toolbar,
-        table_head_strip, workspace_toolbar,
+        accent_sub_tab_pill, action_bar, form_row, group_header, labeled_field, metadata_row,
+        sub_toolbar, table_head_strip, workspace_toolbar,
     },
     table_designer::{TableDefinitionEditor, TableDesignerEvent},
 };
@@ -27,10 +27,11 @@ use zql_engine::{
     EngineHub, MySqlTableProperties, MySqlTablePropertiesChange, OracleTableStorage,
 };
 use zql_ui_shell::{
-    AppState, DocumentTab, DocumentTabId, ErrorBanner, FONT_MD, FONT_SM, HeaderDockAction,
-    HeaderDockState, ICON_SM, PanelEmpty, PanelLoading, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
-    SPACE_XL, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, hairline_v,
-    inline_feedback_banner, key_badge, pill_badge,
+    AppState, DocumentTab, DocumentTabId, ErrorBanner, FONT_MD, FONT_SM, FONT_XS, HeaderDockAction,
+    HeaderDockState, ICON_SM, PanelEmpty, PanelLoading, SPACE_LG, SPACE_MD, SPACE_SM,
+    SPACE_XL, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, db_type_badge,
+    hairline_v, inline_feedback_banner, key_badge, object_type_badge, pill_badge, tinted_badge,
+    type_chip,
 };
 use std::sync::Arc;
 
@@ -749,10 +750,14 @@ impl ObjectDetailWorkspaceView {
                 (Some(s), _) => format!("{s}"),
                 _ => "-".into(),
             };
+            let is_fk = detail
+                .foreign_keys
+                .iter()
+                .any(|fk| fk.column.eq_ignore_ascii_case(&c.name));
             metadata_row(tokens)
                 .child(
                     div()
-                        .w(px(190.0))
+                        .w(px(210.0))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
@@ -767,45 +772,54 @@ impl ObjectDetailWorkspaceView {
                                 .child(c.name.clone()),
                         )
                         .when(c.primary_key, |d| d.child(key_badge("PK", tokens)))
-                        .when(c.auto_increment, |d| {
-                            d.child(pill_badge("AI", tokens.primary, tokens.primary_soft))
-                        }),
+                        .when(is_fk, |d| d.child(key_badge("FK", tokens)))
+                        .when(c.auto_increment, |d| d.child(key_badge("AI", tokens))),
                 )
                 .child(
                     div()
                         .w(px(140.0))
                         .flex_shrink_0()
-                        .text_size(px(FONT_SM))
-                        .text_color(ThemeTokens::color(tokens.code_type))
-                        .truncate()
-                        .child(c.type_name.clone()),
+                        .flex()
+                        .items_center()
+                        .overflow_hidden()
+                        .child(type_chip(c.type_name.clone(), tokens)),
                 )
                 .child(
                     div()
                         .w(px(72.0))
                         .flex_shrink_0()
+                        .font_family("monospace")
                         .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(size_text),
                 )
                 .child(
                     div()
-                        .w(px(64.0))
+                        .w(px(72.0))
                         .flex_shrink_0()
-                        .text_size(px(FONT_SM))
-                        .text_color(ThemeTokens::color(if c.nullable {
-                            tokens.text_secondary
+                        .flex()
+                        .items_center()
+                        .child(if c.nullable {
+                            div()
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child("NULL")
+                                .into_any_element()
                         } else {
-                            tokens.danger
-                        }))
-                        .child(if c.nullable { "YES" } else { "NO" }),
+                            key_badge("NN", tokens).into_any_element()
+                        }),
                 )
                 .child(
                     div()
                         .w(px(130.0))
                         .flex_shrink_0()
+                        .font_family("monospace")
                         .text_size(px(FONT_SM))
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .text_color(ThemeTokens::color(if c.default_value.is_some() {
+                            tokens.code_string
+                        } else {
+                            tokens.text_muted
+                        }))
                         .truncate()
                         .child(c.default_value.clone().unwrap_or_else(|| "-".into())),
                 )
@@ -826,10 +840,10 @@ impl ObjectDetailWorkspaceView {
             .flex_col()
             .child(
                 table_head_strip(tokens)
-                    .child(div().w(px(190.0)).flex_shrink_0().child("列名"))
+                    .child(div().w(px(210.0)).flex_shrink_0().child("列名"))
                     .child(div().w(px(140.0)).flex_shrink_0().child("数据类型"))
                     .child(div().w(px(72.0)).flex_shrink_0().child("长度/精度"))
-                    .child(div().w(px(64.0)).flex_shrink_0().child("可空"))
+                    .child(div().w(px(72.0)).flex_shrink_0().child("约束"))
                     .child(div().w(px(130.0)).flex_shrink_0().child("默认值"))
                     .child(div().flex_1().min_w_0().child("注释")),
             )
@@ -867,10 +881,10 @@ impl ObjectDetailWorkspaceView {
                         .items_center()
                         .gap(px(SPACE_XS))
                         .when(idx.primary_key_backing, |d| {
-                            d.child(pill_badge("PRIMARY", tokens.warning, tokens.surface_inset))
+                            d.child(tinted_badge("PRIMARY", tokens.warning, tokens))
                         })
                         .when(idx.unique && !idx.primary_key_backing, |d| {
-                            d.child(pill_badge("UNIQUE", tokens.primary, tokens.primary_soft))
+                            d.child(tinted_badge("UNIQUE", tokens.object_routine, tokens))
                         })
                         .when(!idx.unique && !idx.primary_key_backing, |d| {
                             d.child(pill_badge(
@@ -885,6 +899,7 @@ impl ObjectDetailWorkspaceView {
                         .flex_1()
                         .min_w_0()
                         .truncate()
+                        .font_family("monospace")
                         .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text))
                         .child(idx.columns.join(", ")),
@@ -893,9 +908,13 @@ impl ObjectDetailWorkspaceView {
                     div()
                         .w(px(100.0))
                         .flex_shrink_0()
-                        .text_size(px(FONT_SM))
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(idx.index_type.clone().unwrap_or_else(|| "BTREE".into())),
+                        .flex()
+                        .items_center()
+                        .child(pill_badge(
+                            idx.index_type.clone().unwrap_or_else(|| "BTREE".into()),
+                            tokens.text_secondary,
+                            tokens.surface_inset,
+                        )),
                 )
         });
         div()
@@ -1073,6 +1092,74 @@ impl ObjectDetailWorkspaceView {
                 )
         });
 
+        let metrics_strip = div()
+            .w_full()
+            .p(px(SPACE_MD))
+            .rounded(ThemeTokens::radius_lg())
+            .bg(ThemeTokens::color(tokens.surface_subtle))
+            .border_1()
+            .border_color(ThemeTokens::color(tokens.border))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(SPACE_XL))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
+                    .child(tinted_badge("TABLESPACE", tokens.object_table, tokens))
+                    .child(
+                        div()
+                            .font_family("monospace")
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_size(px(FONT_MD))
+                            .text_color(ThemeTokens::color(tokens.text))
+                            .child(st.tablespace_name.clone().unwrap_or_else(|| "-".into())),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
+                    .child(tinted_badge("NUM_ROWS", tokens.code_number, tokens))
+                    .child(
+                        div()
+                            .font_family("monospace")
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_size(px(FONT_MD))
+                            .text_color(ThemeTokens::color(tokens.code_number))
+                            .child(
+                                st.num_rows
+                                    .map(|n| n.to_string())
+                                    .unwrap_or_else(|| "-".into()),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
+                    .child(tinted_badge(
+                        if st.partitioned { "PARTITIONED" } else { "NON-PART" },
+                        if st.partitioned {
+                            tokens.object_matview
+                        } else {
+                            tokens.text_muted
+                        },
+                        tokens,
+                    ))
+                    .child(
+                        div()
+                            .font_family("monospace")
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(format!("{} 分区", st.partitions.len())),
+                    ),
+            );
+
         div()
             .id("od-oracle-storage-scroll")
             .size_full()
@@ -1084,6 +1171,7 @@ impl ObjectDetailWorkspaceView {
                     .flex()
                     .flex_col()
                     .gap(px(SPACE_XL))
+                    .child(metrics_strip)
                     .child(
                         div()
                             .flex()
@@ -1098,9 +1186,15 @@ impl ObjectDetailWorkspaceView {
                                     .text_color(ThemeTokens::color(tokens.text))
                                     .child("表空间与物理存储参数"),
                             )
-                            .children(kv.into_iter().map(|(k, v)| {
+                            .children(kv.into_iter().enumerate().map(|(ix, (k, v))| {
                                 div()
+                                    .px(px(SPACE_SM))
                                     .py(px(SPACE_MD))
+                                    .bg(ThemeTokens::color(if ix % 2 == 1 {
+                                        tokens.table_stripe
+                                    } else {
+                                        tokens.surface
+                                    }))
                                     .border_b_1()
                                     .border_color(ThemeTokens::color(tokens.border_subtle))
                                     .flex()
@@ -1115,6 +1209,7 @@ impl ObjectDetailWorkspaceView {
                                     )
                                     .child(
                                         div()
+                                            .font_family("monospace")
                                             .text_size(px(FONT_SM))
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(ThemeTokens::color(tokens.text))
@@ -1335,15 +1430,15 @@ impl ObjectDetailWorkspaceView {
                 let target_table = fk.referenced_table.clone();
                 let target_table_for_data = target_table.clone();
                 let target_schema_for_data = target_schema.clone();
-                let desc = if inbound {
-                    format!(
-                        "{}.{}  →  {}.{}",
-                        fk.referenced_table, fk.referenced_column, detail.name, fk.column
+                let (lhs_text, rhs_text) = if inbound {
+                    (
+                        format!("{}.{}", fk.referenced_table, fk.referenced_column),
+                        format!("{}.{}", detail.name, fk.column),
                     )
                 } else {
-                    format!(
-                        "{}.{}  →  {}.{}",
-                        detail.name, fk.column, fk.referenced_table, fk.referenced_column
+                    (
+                        format!("{}.{}", detail.name, fk.column),
+                        format!("{}.{}", fk.referenced_table, fk.referenced_column),
                     )
                 };
                 div()
@@ -1360,22 +1455,59 @@ impl ObjectDetailWorkspaceView {
                             .flex_1()
                             .flex()
                             .flex_col()
-                            .gap(px(SPACE_2XS))
+                            .gap(px(SPACE_XS))
                             .child(
                                 div()
-                                    .truncate()
-                                    .text_size(px(FONT_MD))
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(ThemeTokens::color(tokens.text))
-                                    .child(desc),
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(SPACE_XS))
+                                    .child(key_badge("FK", tokens))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_family("monospace")
+                                            .text_size(px(FONT_MD))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(ThemeTokens::color(tokens.primary))
+                                            .child(lhs_text),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .text_color(ThemeTokens::color(tokens.text_muted))
+                                            .child("→"),
+                                    )
+                                    .child(key_badge("PK", tokens))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_family("monospace")
+                                            .text_size(px(FONT_MD))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(ThemeTokens::color(tokens.warning))
+                                            .child(rhs_text),
+                                    ),
                             )
                             .when_some(fk.name.clone(), |d, cname| {
                                 d.child(
                                     div()
-                                        .truncate()
-                                        .text_size(px(FONT_SM))
-                                        .text_color(ThemeTokens::color(tokens.text_muted))
-                                        .child(format!("约束名：{cname}")),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(SPACE_XS))
+                                        .child(
+                                            div()
+                                                .px(px(SPACE_XS))
+                                                .rounded(ThemeTokens::radius_xs())
+                                                .bg(ThemeTokens::color(tokens.kbd_bg))
+                                                .font_family("monospace")
+                                                .text_size(px(FONT_XS))
+                                                .text_color(ThemeTokens::color(
+                                                    tokens.text_secondary,
+                                                ))
+                                                .child(cname),
+                                        ),
                                 )
                             }),
                     )
@@ -1439,10 +1571,20 @@ impl ObjectDetailWorkspaceView {
                                     .pb(px(SPACE_SM))
                                     .border_b_1()
                                     .border_color(ThemeTokens::color(tokens.border))
-                                    .text_size(px(FONT_MD))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(ThemeTokens::color(tokens.text))
-                                    .child(format!("出向外键 — 引用其他表 ({})", detail.foreign_keys.len())),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_SM))
+                                    .child(tinted_badge("↗ OUTBOUND", tokens.primary, tokens))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_MD))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child(format!(
+                                                "出向外键 — 引用其他表 ({})",
+                                                detail.foreign_keys.len()
+                                            )),
+                                    ),
                             )
                             .child(if detail.foreign_keys.is_empty() {
                                 div()
@@ -1464,10 +1606,24 @@ impl ObjectDetailWorkspaceView {
                                     .pb(px(SPACE_SM))
                                     .border_b_1()
                                     .border_color(ThemeTokens::color(tokens.border))
-                                    .text_size(px(FONT_MD))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(ThemeTokens::color(tokens.text))
-                                    .child(format!("入向外键 — 被其他表引用 ({})", self.incoming_fks.len())),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_SM))
+                                    .child(tinted_badge(
+                                        "↙ INBOUND",
+                                        tokens.object_matview,
+                                        tokens,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_MD))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child(format!(
+                                                "入向外键 — 被其他表引用 ({})",
+                                                self.incoming_fks.len()
+                                            )),
+                                    ),
                             )
                             .child(if self.incoming_fks.is_empty() {
                                 div()
@@ -1484,6 +1640,12 @@ impl ObjectDetailWorkspaceView {
     }
 
     fn render_ddl_tab(&self, tokens: &ThemeTokens, cx: &mut Context<Self>) -> impl IntoElement {
+        let db_type = self.db_type(cx);
+        let line_cnt = if self.ddl_text.is_empty() {
+            0
+        } else {
+            self.ddl_text.lines().count()
+        };
         div()
             .size_full()
             .flex()
@@ -1492,9 +1654,20 @@ impl ObjectDetailWorkspaceView {
                 sub_toolbar(tokens)
                     .child(
                         div()
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child("只读对象 DDL 定义"),
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_SM))
+                            .child(db_type_badge(db_type, tokens))
+                            .child(object_type_badge(None, "READ-ONLY DDL", tokens))
+                            .when(line_cnt > 0, |d| {
+                                d.child(
+                                    div()
+                                        .font_family("monospace")
+                                        .text_size(px(FONT_XS))
+                                        .text_color(ThemeTokens::color(tokens.text_muted))
+                                        .child(format!("{line_cnt} lines")),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -1659,6 +1832,7 @@ impl Render for ObjectDetailWorkspaceView {
                         )
                 });
 
+            let (tbl_fg, tbl_bg, tbl_border) = tokens.badge_tint(tokens.object_table);
             workspace_toolbar(&tokens)
                 .child(
                     div()
@@ -1669,10 +1843,21 @@ impl Render for ObjectDetailWorkspaceView {
                         .items_center()
                         .gap(px(SPACE_SM))
                         .child(
-                            Icon::new(IconName::Table)
-                                .size(px(ICON_SM))
+                            div()
+                                .size(px(22.0))
+                                .rounded(ThemeTokens::radius_sm())
+                                .bg(tbl_bg)
+                                .border_1()
+                                .border_color(tbl_border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .flex_shrink_0()
-                                .text_color(ThemeTokens::color(tokens.text_secondary)),
+                                .child(
+                                    Icon::new(IconName::Table)
+                                        .size(px(ICON_SM))
+                                        .text_color(tbl_fg),
+                                ),
                         )
                         .child(
                             div()
@@ -1683,16 +1868,13 @@ impl Render for ObjectDetailWorkspaceView {
                                 .text_color(ThemeTokens::color(tokens.text))
                                 .child(display_name),
                         )
-                        .child(pill_badge(
-                            obj_type,
-                            tokens.text_secondary,
-                            tokens.surface_inset,
-                        ))
+                        .child(object_type_badge(None, obj_type, &tokens))
+                        .child(db_type_badge(db_type, &tokens))
                         .when_some(display_schema, |el, sc| {
-                            el.child(pill_badge(sc, tokens.text_secondary, tokens.surface_inset))
+                            el.child(tinted_badge(sc, tokens.text_secondary, &tokens))
                         })
                         .when_some(pk_label, |el, pk| {
-                            el.child(pill_badge(pk, tokens.warning, tokens.surface_inset))
+                            el.child(tinted_badge(pk, tokens.warning, &tokens))
                         })
                         .when_some(remarks, |el, r| {
                             el.child(
@@ -1775,10 +1957,58 @@ impl Render for ObjectDetailWorkspaceView {
             .gap(px(SPACE_XS))
             .children(tabs.iter().enumerate().map(|(ix, &t)| {
                 let active = t == self.active_tab;
-                sub_tab_pill(
+                let (tab_icon, tab_title, tab_cnt, tab_accent) = match t {
+                    ObjectDetailTab::Columns => (
+                        Some(IconName::Table2),
+                        "字段",
+                        col_count,
+                        tokens.object_table,
+                    ),
+                    ObjectDetailTab::Indexes => (
+                        Some(IconName::Key),
+                        "索引",
+                        idx_count,
+                        tokens.object_routine,
+                    ),
+                    ObjectDetailTab::OracleStorage => (
+                        Some(IconName::Database),
+                        "存储与分区",
+                        None,
+                        tokens.object_trigger,
+                    ),
+                    ObjectDetailTab::MySqlProperties => (
+                        Some(IconName::Settings),
+                        "表属性",
+                        None,
+                        tokens.object_matview,
+                    ),
+                    ObjectDetailTab::Relations => (
+                        Some(IconName::Link),
+                        "外键关系",
+                        rel_count,
+                        tokens.primary,
+                    ),
+                    ObjectDetailTab::Ddl => (
+                        Some(IconName::FileCode),
+                        "DDL",
+                        None,
+                        tokens.code_keyword,
+                    ),
+                    ObjectDetailTab::Designer => (
+                        Some(IconName::Pencil),
+                        "表设计器",
+                        None,
+                        tokens.primary,
+                    ),
+                };
+                accent_sub_tab_pill(
                     ("object-detail-tab", ix),
-                    t.label_with_counts(col_count, idx_count, rel_count, designer_dirty),
+                    tab_icon,
+                    tab_title,
+                    tab_cnt,
+                    t == ObjectDetailTab::Designer && designer_dirty,
                     active,
+                    tab_accent,
                     &tokens,
                 )
                 .on_mouse_down(

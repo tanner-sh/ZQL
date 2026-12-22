@@ -1,9 +1,9 @@
 use crate::{
-    routine_invoke::{RoutineInvokeModal, extract_routine_params},
+    routine_invoke::{RoutineInvokeModal, extract_routine_params, routine_param_mode_visual},
     runtime::{ensure_production_confirmation, request_confirmation, run_on_tokio, update_weak},
     style::{
-        action_bar, metadata_row, modal_header, segmented_sm_item, sub_tab_pill, sub_toolbar,
-        workspace_toolbar,
+        accent_sub_tab_pill, action_bar, metadata_row, modal_header, segmented_sm_item,
+        segmented_sm_tinted_item, sub_toolbar, workspace_toolbar,
     },
 };
 use gpui_kit::{
@@ -20,18 +20,19 @@ use gpui_kit::{
     div, px,
 };
 use zql_core::{
-    CompilationError, RoutineParameterMeta, SchemaObjectKind, SchemaObjectOperation, StatusKind,
-    WorkspaceStatus,
+    CompilationError, RoutineParameterMeta, RoutineParameterMode, SchemaObjectKind,
+    SchemaObjectOperation, StatusKind, WorkspaceStatus,
 };
 use zql_engine::{
     CapabilityReport, EngineHub, SchemaObjectLifecycleRequest, SchemaObjectSummary,
 };
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, DocumentTabId, ErrorBanner, FONT_MD, FONT_SM, HeaderDockAction,
-    HeaderDockState, ICON_SM, MODAL_FORM_WIDTH, PanelEmpty, PanelLoading, ROW_LIST, SPACE_2XS,
-    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT,
-    WorkbenchEvent, hairline_v, inline_feedback_banner, pill_badge, segmented_trough,
-    shortcuts::CloseModal, type_chip,
+    AppState, ConfirmationPrompt, DocumentTabId, ErrorBanner, FONT_MD, FONT_SM, FONT_XS,
+    HeaderDockAction, HeaderDockState, ICON_SM, MODAL_FORM_WIDTH, PanelEmpty, PanelLoading,
+    ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
+    WIDE_DOCK_BREAKPOINT, WorkbenchEvent, db_type_badge, hairline_v, inline_feedback_banner,
+    key_badge, matched_text, object_type_badge, segmented_trough, shortcuts::CloseModal,
+    status_dot, tinted_badge, type_chip,
 };
 use std::sync::Arc;
 
@@ -918,50 +919,46 @@ impl Render for SchemaObjectManagerView {
             SchemaObjectKind::Procedure | SchemaObjectKind::Function
         ) && supports_schema_object_op(cap, active_kind, SchemaObjectOperation::Invoke);
 
+        let db_type = self
+            .app_state
+            .read(cx)
+            .connection_by_id(self.connection_id)
+            .map(|c| c.db_type);
         let hover_bg = ThemeTokens::color(tokens.surface_hover);
-        let active_bg = ThemeTokens::color(tokens.surface_active);
-        let kind_bar = if kinds.len() <= 4 {
-            segmented_trough(&tokens)
-                .children(kinds.iter().enumerate().map(|(ix, &k)| {
-                    let active = k == active_kind;
-                    segmented_sm_item(("so-kind-tab", ix), k.label(), active, false, &tokens)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                this.active_kind = k;
-                                this.selected_name.clear();
-                                this.introspected_params.clear();
-                                this.compilation_errors.clear();
-                                this.dependencies.clear();
-                                this.load_list(window, cx);
-                            }),
-                        )
-                }))
-                .into_any_element()
-        } else {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(SPACE_XS))
-                .children(kinds.iter().enumerate().map(|(ix, &k)| {
-                    let active = k == active_kind;
-                    sub_tab_pill(("so-kind-tab", ix), k.label(), active, &tokens).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            this.active_kind = k;
-                            this.selected_name.clear();
-                            this.introspected_params.clear();
-                            this.compilation_errors.clear();
-                            this.dependencies.clear();
-                            this.load_list(window, cx);
-                        }),
-                    )
-                }))
-                .into_any_element()
-        };
+        let kind_bar = div()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_XS))
+            .children(kinds.iter().enumerate().map(|(ix, &k)| {
+                let active = k == active_kind;
+                let (k_icon, k_color) = kind_icon_and_color(k, &tokens);
+                accent_sub_tab_pill(
+                    ("so-kind-tab", ix),
+                    Some(k_icon),
+                    k.label(),
+                    active.then_some(self.objects.len()),
+                    false,
+                    active,
+                    k_color,
+                    &tokens,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.active_kind = k;
+                        this.selected_name.clear();
+                        this.introspected_params.clear();
+                        this.compilation_errors.clear();
+                        this.dependencies.clear();
+                        this.load_list(window, cx);
+                    }),
+                )
+            }))
+            .into_any_element();
 
         // Left list sidebar (hairline master-detail split, no boxed cards)
-        let kw_lower = self.keyword_input.read(cx).value().trim().to_lowercase();
+        let kw_raw = self.keyword_input.read(cx).value().trim().to_string();
+        let kw_lower = kw_raw.to_lowercase();
         let filtered_objects: Vec<SchemaObjectSummary> = self
             .objects
             .iter()
@@ -970,6 +967,12 @@ impl Render for SchemaObjectManagerView {
             .collect();
 
         let (item_icon, item_icon_color) = kind_icon_and_color(active_kind, &tokens);
+        let (_, sel_item_bg, sel_item_border) = tokens.badge_tint(item_icon_color);
+        let selected_obj_status = self
+            .objects
+            .iter()
+            .find(|o| o.name == self.selected_name)
+            .map(|o| o.status.clone());
 
         let object_list = div()
             .w(px(268.0))
@@ -1007,11 +1010,16 @@ impl Render for SchemaObjectManagerView {
                                     .enumerate()
                                     .map(|(i, sf)| {
                                         let active = self.status_filter == sf;
-                                        segmented_sm_item(
+                                        let sf_accent = match sf {
+                                            ObjectStatusFilter::All => None,
+                                            ObjectStatusFilter::Valid => Some(tokens.success),
+                                            ObjectStatusFilter::Invalid => Some(tokens.danger),
+                                        };
+                                        segmented_sm_tinted_item(
                                             ("so-sf", i),
                                             sf.short_label(),
                                             active,
-                                            sf == ObjectStatusFilter::Invalid,
+                                            sf_accent,
                                             &tokens,
                                         )
                                         .on_mouse_down(
@@ -1060,20 +1068,31 @@ impl Render for SchemaObjectManagerView {
                             .gap(px(SPACE_2XS))
                             .children(filtered_objects.into_iter().enumerate().map(|(i, item)| {
                                 let is_sel = item.name == self.selected_name;
-                                let is_invalid = item.status.eq_ignore_ascii_case("INVALID");
+                                let status_up = item.status.trim().to_ascii_uppercase();
+                                let is_invalid = status_up == "INVALID";
+                                let is_disabled = status_up.contains("DISABLE");
                                 let name_click = item.name.clone();
-                                div()
+                                let mut row_el = div()
                                     .id(("so-item", i))
+                                    .relative()
                                     .h(px(ROW_LIST))
                                     .px(px(SPACE_MD))
                                     .rounded(ThemeTokens::radius_md())
                                     .cursor_pointer()
                                     .bg(if is_sel {
-                                        active_bg
+                                        sel_item_bg
                                     } else {
                                         ThemeTokens::transparent()
                                     })
-                                    .hover(move |s| s.bg(if is_sel { active_bg } else { hover_bg }))
+                                    .border_1()
+                                    .border_color(if is_sel {
+                                        sel_item_border
+                                    } else {
+                                        ThemeTokens::transparent()
+                                    })
+                                    .hover(move |s| {
+                                        s.bg(if is_sel { sel_item_bg } else { hover_bg })
+                                    })
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, window, cx| {
@@ -1083,7 +1102,22 @@ impl Render for SchemaObjectManagerView {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(SPACE_SM))
+                                    .gap(px(SPACE_SM));
+
+                                if is_sel {
+                                    row_el = row_el.child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .top(px(SPACE_XS))
+                                            .bottom(px(SPACE_XS))
+                                            .w(px(2.5))
+                                            .rounded(px(1.5))
+                                            .bg(ThemeTokens::color(item_icon_color)),
+                                    );
+                                }
+
+                                row_el
                                     .child(
                                         div()
                                             .min_w_0()
@@ -1096,28 +1130,27 @@ impl Render for SchemaObjectManagerView {
                                                 Icon::new(item_icon)
                                                     .size(px(ICON_SM))
                                                     .flex_shrink_0()
-                                                    .text_color(ThemeTokens::color(item_icon_color)),
+                                                    .text_color(ThemeTokens::color(
+                                                        item_icon_color,
+                                                    )),
                                             )
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(px(FONT_MD))
-                                                    .font_weight(if is_sel {
-                                                        gpui_kit::FontWeight::MEDIUM
-                                                    } else {
-                                                        gpui_kit::FontWeight::NORMAL
-                                                    })
-                                                    .text_color(ThemeTokens::color(tokens.text))
-                                                    .child(item.name),
-                                            ),
+                                            .child(matched_text(
+                                                &item.name,
+                                                &kw_raw,
+                                                tokens.text,
+                                                &tokens,
+                                                FONT_MD,
+                                                is_sel,
+                                            )),
                                     )
-                                    .when(is_invalid, |d| {
-                                        d.child(pill_badge(
-                                            "INVALID",
-                                            tokens.danger,
-                                            tokens.surface_inset,
-                                        ))
+                                    .child(if is_invalid {
+                                        tinted_badge("INVALID", tokens.danger, &tokens)
+                                            .into_any_element()
+                                    } else if is_disabled {
+                                        tinted_badge("DISABLED", tokens.warning, &tokens)
+                                            .into_any_element()
+                                    } else {
+                                        status_dot(tokens.success).into_any_element()
                                     })
                             })),
                     )
@@ -1194,43 +1227,47 @@ impl Render for SchemaObjectManagerView {
                                         .flex()
                                         .items_center()
                                         .gap(px(SPACE_SM))
-                                        .child(pill_badge(
+                                        .child(tinted_badge(
                                             "服务端元数据自省",
                                             tokens.success,
-                                            tokens.surface_inset,
+                                            &tokens,
                                         )),
                                 )
                                 .children(sorted.into_iter().map(|p| {
+                                    let (m_lbl, m_accent) = match p.mode {
+                                        RoutineParameterMode::In => ("→ IN", tokens.primary),
+                                        RoutineParameterMode::Out => {
+                                            ("← OUT", tokens.object_sequence)
+                                        }
+                                        RoutineParameterMode::InOut => {
+                                            ("⇄ INOUT", tokens.object_routine)
+                                        }
+                                        RoutineParameterMode::Return => {
+                                            ("⏎ RETURN", tokens.warning)
+                                        }
+                                    };
                                     metadata_row(&tokens)
                                         .flex_wrap()
-                                        .child(pill_badge(
-                                            p.mode.as_str(),
-                                            tokens.primary,
-                                            tokens.primary_soft,
-                                        ))
+                                        .child(tinted_badge(m_lbl, m_accent, &tokens))
                                         .child(
                                             div()
+                                                .font_family("monospace")
                                                 .text_size(px(FONT_MD))
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(ThemeTokens::color(tokens.text))
                                                 .child(p.name),
                                         )
                                         .child(type_chip(p.data_type, &tokens))
-                                        .when(!p.nullable, |d| {
-                                            d.child(pill_badge(
-                                                "NOT NULL",
-                                                tokens.warning,
-                                                tokens.surface_inset,
-                                            ))
-                                        })
+                                        .when(!p.nullable, |d| d.child(key_badge("NN", &tokens)))
                                         .when_some(p.default_value, |d, dv| {
                                             d.child(
                                                 div()
+                                                    .font_family("monospace")
                                                     .text_size(px(FONT_SM))
                                                     .text_color(ThemeTokens::color(
-                                                        tokens.text_secondary,
+                                                        tokens.code_string,
                                                     ))
-                                                    .child(format!("默认: {dv}")),
+                                                    .child(format!("= {dv}")),
                                             )
                                         })
                                         .when_some(p.remarks, |d, r| {
@@ -1268,21 +1305,20 @@ impl Render for SchemaObjectManagerView {
                                         .flex()
                                         .items_center()
                                         .gap(px(SPACE_SM))
-                                        .child(pill_badge(
+                                        .child(tinted_badge(
                                             "DDL 源码解析回退",
                                             tokens.text_secondary,
-                                            tokens.surface_inset,
+                                            &tokens,
                                         )),
                                 )
                                 .children(parsed_params.into_iter().map(|p| {
+                                    let (m_lbl, m_accent) =
+                                        routine_param_mode_visual(p.mode, &tokens);
                                     metadata_row(&tokens)
-                                        .child(pill_badge(
-                                            format!("{:?}", p.mode).to_uppercase(),
-                                            tokens.primary,
-                                            tokens.primary_soft,
-                                        ))
+                                        .child(tinted_badge(m_lbl, m_accent, &tokens))
                                         .child(
                                             div()
+                                                .font_family("monospace")
                                                 .text_size(px(FONT_MD))
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(ThemeTokens::color(tokens.text))
@@ -1305,10 +1341,27 @@ impl Render for SchemaObjectManagerView {
                         .min_h_0()
                         .overflow_y_scrollbar()
                         .child(div().flex().flex_col().children(
-                            self.dependencies.iter().map(|dep| {
+                            self.dependencies.iter().enumerate().map(|(ix, dep)| {
                                 metadata_row(&tokens)
-                                    .text_color(ThemeTokens::color(tokens.text))
-                                    .child(dep.clone())
+                                    .child(
+                                        Icon::new(IconName::Link)
+                                            .size(px(ICON_SM))
+                                            .flex_shrink_0()
+                                            .text_color(ThemeTokens::color(tokens.object_table)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family("monospace")
+                                            .text_size(px(FONT_XS))
+                                            .text_color(ThemeTokens::color(tokens.text_muted))
+                                            .child(format!("#{}", ix + 1)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family("monospace")
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child(dep.clone()),
+                                    )
                             }),
                         ))
                         .into_any_element()
@@ -1376,10 +1429,10 @@ impl Render for SchemaObjectManagerView {
                                         .items_center()
                                         .gap(px(SPACE_MD))
                                         .text_size(px(FONT_SM))
-                                        .child(pill_badge(
+                                        .child(tinted_badge(
                                             format!("第 {} 行, 列 {}", e.line, e.position),
                                             tokens.danger,
-                                            tokens.surface_inset,
+                                            &tokens,
                                         ))
                                         .child(
                                             div()
@@ -1396,6 +1449,20 @@ impl Render for SchemaObjectManagerView {
 
         let entity_for_menu = cx.entity().clone();
         let drop_kind_label = active_kind.label();
+
+        let (hdr_fg, hdr_bg, hdr_border) = tokens.badge_tint(item_icon_color);
+        let status_pill_opt = selected_obj_status.as_deref().map(|st| {
+            let up = st.trim().to_ascii_uppercase();
+            if up == "INVALID" || !self.compilation_errors.is_empty() {
+                tinted_badge("● INVALID", tokens.danger, &tokens)
+            } else if up.contains("DISABLE") {
+                tinted_badge("○ DISABLED", tokens.warning, &tokens)
+            } else if active_kind == SchemaObjectKind::Trigger {
+                tinted_badge("● ENABLED", tokens.success, &tokens)
+            } else {
+                tinted_badge("● VALID", tokens.success, &tokens)
+            }
+        });
 
         let right_pane = div()
             .flex_1()
@@ -1418,17 +1485,33 @@ impl Render for SchemaObjectManagerView {
                             .gap(px(SPACE_SM))
                             .child(
                                 div()
+                                    .size(px(22.0))
+                                    .rounded(ThemeTokens::radius_sm())
+                                    .bg(hdr_bg)
+                                    .border_1()
+                                    .border_color(hdr_border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .flex_shrink_0()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("对象名称"),
+                                    .child(
+                                        Icon::new(item_icon)
+                                            .size(px(ICON_SM))
+                                            .text_color(hdr_fg),
+                                    ),
                             )
+                            .child(object_type_badge(
+                                Some(active_kind),
+                                active_kind.label(),
+                                &tokens,
+                            ))
                             .child(
                                 div()
                                     .w(px(210.0))
                                     .flex_shrink_0()
                                     .child(Input::new(&self.name_input).small()),
                             )
+                            .when_some(status_pill_opt, |d, pill| d.child(pill))
                             .when(!is_docked && can_create, |d| {
                                 d.child(
                                     Button::new("so-load-template")
@@ -1621,13 +1704,20 @@ impl Render for SchemaObjectManagerView {
             .child(
                 workspace_toolbar(&tokens)
                     .child(kind_bar)
-                    .child(pill_badge(
-                        self.schema_name
-                            .clone()
-                            .unwrap_or_else(|| "默认 Schema".into()),
-                        tokens.text_secondary,
-                        tokens.surface_inset,
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_XS))
+                            .when_some(db_type, |d, dt| d.child(db_type_badge(dt, &tokens)))
+                            .child(tinted_badge(
+                                self.schema_name
+                                    .clone()
+                                    .unwrap_or_else(|| "默认 Schema".into()),
+                                tokens.text_secondary,
+                                &tokens,
+                            )),
+                    ),
             )
             .child(
                 div()

@@ -3,9 +3,10 @@ use crate::runtime::{
     run_on_tokio, update_weak,
 };
 use crate::style::{
-    MGMT_CONTENT_MAX_W, callout_box, centered_content, control_well_bg, flat_row, form_row,
-    form_section, group_header, labeled_field, labeled_field_with_action, neutral_pill,
-    panel_toolbar, section_card, soft_pill,
+    MGMT_CONTENT_MAX_W, callout_box, callout_row, centered_content, control_well_bg, flat_row,
+    form_row, form_section, format_byte_size, group_header, labeled_field,
+    labeled_field_with_action, mono_code_pill, neutral_pill, panel_toolbar, progress_meter,
+    section_card, soft_pill,
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
@@ -36,10 +37,70 @@ use zql_store::{
     StorageProfileRequest, StorageProfileSecrets,
 };
 use zql_ui_shell::{
-    AppState, CONTROL_MD, ConfirmationPrompt, FONT_MD, FONT_SM, PanelEmpty, PanelLoading, ROW_MENU,
-    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
-    inline_feedback_banner, segmented_text_item, segmented_trough,
+    AppState, CONTROL_MD, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, FONT_XS, PanelEmpty,
+    PanelLoading, ROW_MENU, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
+    ThemeTokens, inline_feedback_banner, segmented_text_item, segmented_trough, status_beacon,
 };
+
+/// Map a remote storage protocol (+ FTP TLS mode) to a semantic label and accent color.
+pub fn storage_protocol_badge_spec(
+    storage_type: &str,
+    ftp_tls_mode: Option<&str>,
+    tokens: &ThemeTokens,
+) -> (String, u32) {
+    let up = storage_type.trim().to_ascii_uppercase();
+    match up.as_str() {
+        "LOCAL" => ("LOCAL".into(), tokens.success),
+        "SFTP" => ("SFTP".into(), tokens.primary),
+        "FTP" => {
+            let tls = ftp_tls_mode.unwrap_or("NONE").trim().to_ascii_uppercase();
+            if matches!(tls.as_str(), "EXPLICIT" | "IMPLICIT") {
+                ("FTPS · TLS".into(), tokens.object_matview)
+            } else {
+                ("FTP · 明文".into(), tokens.warning)
+            }
+        }
+        "SMB" => ("SMB".into(), tokens.object_routine),
+        "NFS" => ("NFS".into(), tokens.object_trigger),
+        "S3" | "OSS" => (up, tokens.env_test),
+        _ => (up, tokens.primary),
+    }
+}
+
+/// Detect whether an SMB/NFS storage profile is operating in mount-point mode (unconfigured direct share/export -> `501`).
+pub fn is_mount_only_storage_501(
+    storage_type: &str,
+    smb_share: Option<&str>,
+    nfs_export_path: Option<&str>,
+) -> bool {
+    let up = storage_type.trim().to_ascii_uppercase();
+    (up == "SMB" && smb_share.unwrap_or("").trim().is_empty())
+        || (up == "NFS" && nfs_export_path.unwrap_or("").trim().is_empty())
+}
+
+/// Evaluate readiness or HTTP `501` mount-point boundary status for a `StorageProfileRecord`.
+pub fn storage_readiness_badge_spec(
+    sp: &StorageProfileRecord,
+    tokens: &ThemeTokens,
+) -> (&'static str, Option<u32>) {
+    if is_mount_only_storage_501(
+        &sp.storage_type,
+        sp.smb_share.as_deref(),
+        sp.nfs_export_path.as_deref(),
+    ) {
+        return ("挂载点模式 (未配直连 -> 501)", Some(tokens.warning));
+    }
+    match sp
+        .last_test_status
+        .as_deref()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .as_deref()
+    {
+        Some("SUCCESS" | "OK" | "PASSED") => ("已就绪", Some(tokens.success)),
+        Some("FAILED" | "ERROR") => ("连接异常", Some(tokens.danger)),
+        _ => ("直连待测", None),
+    }
+}
 
 /// Map a database dialect to the exact native CLI backup method accepted by `BackupService`.
 pub fn native_backup_method_for_db(db_type: DbType) -> Option<&'static str> {
@@ -1487,7 +1548,7 @@ impl BackupPanelView {
                                         }))
                                         .into_any_element(),
                                     Input::new(&self.task_cron_input).into_any_element(),
-                                    cron_hint,
+                                    cron_hint.filter(|_| self.cron_preview.is_empty()),
                                     tokens,
                                 ))
                                 .child(labeled_field(
@@ -1497,6 +1558,13 @@ impl BackupPanelView {
                                     tokens,
                                 )),
                         )
+                        .when(!self.cron_preview.is_empty(), |d| {
+                            d.child(callout_row(
+                                IconName::Clock,
+                                tokens.primary,
+                                format!("后续 5 次触发：{}", self.cron_preview.join("  ·  ")),
+                            ))
+                        })
                         .child(
                             form_row()
                                 .child(
@@ -1657,12 +1725,33 @@ impl BackupPanelView {
                                                     )
                                             });
 
+                                        let last_status_pill = match t
+                                            .last_status
+                                            .as_deref()
+                                            .map(|s| s.trim().to_ascii_uppercase())
+                                            .as_deref()
+                                        {
+                                            Some("SUCCESS") => {
+                                                soft_pill("上次成功", tokens.success, tokens)
+                                            }
+                                            Some("RUNNING" | "PENDING") => {
+                                                soft_pill("运行中", tokens.primary, tokens)
+                                            }
+                                            Some("FAILED" | "ERROR") => {
+                                                soft_pill("上次失败", tokens.danger, tokens)
+                                            }
+                                            Some(other) if !other.is_empty() => {
+                                                soft_pill(other.to_string(), tokens.warning, tokens)
+                                            }
+                                            _ => neutral_pill("未运行", tokens),
+                                        };
+
                                         flat_row(tokens)
                                             .child(
                                                 div()
                                                     .flex()
                                                     .flex_col()
-                                                    .gap(px(SPACE_2XS))
+                                                    .gap(px(SPACE_XS))
                                                     .min_w_0()
                                                     .flex_1()
                                                     .overflow_hidden()
@@ -1697,28 +1786,40 @@ impl BackupPanelView {
                                                                 tokens.primary,
                                                                 tokens,
                                                             ))
-                                                            .child(neutral_pill(
+                                                            .child(mono_code_pill(
                                                                 t.backup_method,
                                                                 tokens,
-                                                            )),
+                                                            ))
+                                                            .child(last_status_pill),
                                                     )
                                                     .child(
                                                         div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(SPACE_SM))
                                                             .min_w_0()
                                                             .overflow_hidden()
-                                                            .truncate()
-                                                            .text_size(px(FONT_SM))
-                                                            .text_color(ThemeTokens::color(
-                                                                tokens.text_secondary,
-                                                            ))
-                                                            .child(format!(
-                                                                "计划: {} · 保留 {} 份{days_text} · 上次状态: {}",
-                                                                t.cron.as_deref().unwrap_or("仅手动"),
-                                                                t.retention_count.unwrap_or(10),
-                                                                t.last_status
+                                                            .child(mono_code_pill(
+                                                                t.cron
                                                                     .as_deref()
-                                                                    .unwrap_or("未运行")
-                                                            )),
+                                                                    .unwrap_or("仅手动触发"),
+                                                                tokens,
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .overflow_hidden()
+                                                                    .truncate()
+                                                                    .text_size(px(FONT_SM))
+                                                                    .text_color(ThemeTokens::color(
+                                                                        tokens.text_secondary,
+                                                                    ))
+                                                                    .child(format!(
+                                                                        "保留 {} 份{days_text}",
+                                                                        t.retention_count
+                                                                            .unwrap_or(10),
+                                                                    )),
+                                                            ),
                                                     ),
                                             )
                                             .child(
@@ -1880,12 +1981,21 @@ impl BackupPanelView {
                                             )
                                     });
 
+                                let size_txt = format_byte_size(
+                                    h.file_size.unwrap_or(0).max(0) as u64,
+                                );
+                                let short_sha = h
+                                    .checksum_sha256
+                                    .as_deref()
+                                    .map(|s| format!("SHA256:{}", &s[..s.len().min(12)]))
+                                    .unwrap_or_else(|| "SHA256:-".into());
+
                                 flat_row(tokens)
                                     .child(
                                         div()
                                             .flex()
                                             .flex_col()
-                                            .gap(px(SPACE_2XS))
+                                            .gap(px(SPACE_XS))
                                             .min_w_0()
                                             .flex_1()
                                             .overflow_hidden()
@@ -1894,6 +2004,13 @@ impl BackupPanelView {
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(SPACE_SM))
+                                                    .when(is_running, |d| {
+                                                        d.child(status_beacon(
+                                                            tokens.primary,
+                                                            12.0,
+                                                            tokens,
+                                                        ))
+                                                    })
                                                     .child(soft_pill(
                                                         h.status.clone(),
                                                         if h.status == "SUCCESS" {
@@ -1923,22 +2040,24 @@ impl BackupPanelView {
                                             )
                                             .child(
                                                 div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(SPACE_SM))
                                                     .min_w_0()
                                                     .overflow_hidden()
-                                                    .truncate()
-                                                    .text_size(px(FONT_SM))
-                                                    .text_color(ThemeTokens::color(
-                                                        tokens.text_secondary,
-                                                    ))
-                                                    .child(format!(
-                                                        "大小: {} B · 时间: {} · SHA-256: {}",
-                                                        h.file_size.unwrap_or(0),
-                                                        h.started_at,
-                                                        h.checksum_sha256
-                                                            .as_deref()
-                                                            .map(|s| &s[..s.len().min(16)])
-                                                            .unwrap_or("-")
-                                                    )),
+                                                    .child(neutral_pill(size_txt, tokens))
+                                                    .child(mono_code_pill(short_sha, tokens))
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .truncate()
+                                                            .text_size(px(FONT_SM))
+                                                            .text_color(ThemeTokens::color(
+                                                                tokens.text_secondary,
+                                                            ))
+                                                            .child(h.started_at),
+                                                    ),
                                             ),
                                     )
                                     .child(
@@ -2278,6 +2397,32 @@ impl BackupPanelView {
                         } else {
                             p.conflicting_tables.join("、")
                         };
+                        let metric_slot = |lbl: &'static str, val: String, val_color: u32| {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(SPACE_MD))
+                                .py(px(SPACE_SM))
+                                .rounded(ThemeTokens::radius_md())
+                                .bg(control_well_bg(tokens))
+                                .flex()
+                                .flex_col()
+                                .gap(px(SPACE_2XS))
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_XS))
+                                        .text_color(ThemeTokens::color(tokens.text_muted))
+                                        .child(lbl),
+                                )
+                                .child(
+                                    div()
+                                        .font_family("monospace")
+                                        .text_size(px(FONT_LG))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(ThemeTokens::color(val_color))
+                                        .child(val),
+                                )
+                        };
                         d.child(
                             callout_box(banner_color)
                                 .child(
@@ -2289,15 +2434,34 @@ impl BackupPanelView {
                                         .flex_wrap()
                                         .child(
                                             div()
-                                                .text_size(px(FONT_MD))
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .text_color(ThemeTokens::color(tokens.text))
-                                                .child(format!(
-                                                    "预检摘要：目标 {} · 格式 {} · {} 条语句 · 令牌 {}",
-                                                    p.target_db_type,
-                                                    p.file_format,
-                                                    p.statement_count,
-                                                    &p.plan_token[..p.plan_token.len().min(12)]
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(SPACE_SM))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(FONT_MD))
+                                                        .font_weight(
+                                                            gpui_kit::FontWeight::SEMIBOLD,
+                                                        )
+                                                        .text_color(ThemeTokens::color(
+                                                            tokens.text,
+                                                        ))
+                                                        .child(format!(
+                                                            "恢复预检摘要 · 目标 {}",
+                                                            p.target_db_type
+                                                        )),
+                                                )
+                                                .child(soft_pill(
+                                                    p.file_format.clone(),
+                                                    tokens.primary,
+                                                    tokens,
+                                                ))
+                                                .child(mono_code_pill(
+                                                    format!(
+                                                        "plan:{}",
+                                                        &p.plan_token[..p.plan_token.len().min(10)]
+                                                    ),
+                                                    tokens,
                                                 )),
                                         )
                                         .when(p.requires_native_tool, |d2| {
@@ -2310,6 +2474,32 @@ impl BackupPanelView {
                                                 tokens,
                                             ))
                                         }),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_stretch()
+                                        .gap(px(SPACE_SM))
+                                        .child(metric_slot(
+                                            "解析语句数",
+                                            p.statement_count.to_string(),
+                                            tokens.primary,
+                                        ))
+                                        .child(metric_slot(
+                                            "涉及目标表",
+                                            p.target_tables.len().to_string(),
+                                            tokens.text,
+                                        ))
+                                        .child(metric_slot(
+                                            "冲突已存在表",
+                                            p.conflicting_tables.len().to_string(),
+                                            if has_conflicts {
+                                                tokens.danger
+                                            } else {
+                                                tokens.success
+                                            },
+                                        )),
                                 )
                                 .when(!p.target_tables.is_empty(), |d2| {
                                     d2.child(
@@ -2375,6 +2565,23 @@ impl BackupPanelView {
                                     .flex()
                                     .flex_col()
                                     .children(jobs.into_iter().map(|j| {
+                                        let status_hex = if j.status == "SUCCESS" {
+                                            tokens.success
+                                        } else if j.status == "FAILED" {
+                                            tokens.danger
+                                        } else if j.status == "RUNNING" {
+                                            tokens.primary
+                                        } else {
+                                            tokens.warning
+                                        };
+                                        let pct = if j.progress_total > 0 {
+                                            (j.progress_current as f32 / j.progress_total as f32)
+                                                * 100.0
+                                        } else if j.status == "SUCCESS" {
+                                            100.0
+                                        } else {
+                                            0.0
+                                        };
                                         flat_row(tokens)
                                             .child(
                                                 div()
@@ -2393,17 +2600,28 @@ impl BackupPanelView {
                                                         j.progress_total
                                                     )),
                                             )
-                                            .child(soft_pill(
-                                                j.status.clone(),
-                                                if j.status == "SUCCESS" {
-                                                    tokens.success
-                                                } else if j.status == "FAILED" {
-                                                    tokens.danger
-                                                } else {
-                                                    tokens.warning
-                                                },
-                                                tokens,
-                                            ))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(SPACE_MD))
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        div()
+                                                            .w(px(84.0))
+                                                            .child(progress_meter(
+                                                                pct,
+                                                                status_hex,
+                                                                5.0,
+                                                                tokens,
+                                                            )),
+                                                    )
+                                                    .child(soft_pill(
+                                                        j.status.clone(),
+                                                        status_hex,
+                                                        tokens,
+                                                    )),
+                                            )
                                     }))
                                     .into_any_element()
                             }),
@@ -2871,20 +3089,40 @@ impl BackupPanelView {
                                                 )
                                             });
 
+                                        let (proto_lbl, proto_hex) = storage_protocol_badge_spec(
+                                            &sp.storage_type,
+                                            sp.ftp_tls_mode.as_deref(),
+                                            tokens,
+                                        );
+                                        let (ready_lbl, ready_hex) =
+                                            storage_readiness_badge_spec(&sp, tokens);
+                                        let skip_v = sp.skip_server_verification;
+
                                         flat_row(tokens)
                                             .child(
                                                 div()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(SPACE_MD))
+                                                    .gap(px(SPACE_SM))
                                                     .min_w_0()
                                                     .flex_1()
                                                     .overflow_hidden()
                                                     .child(soft_pill(
-                                                        sp.storage_type,
-                                                        tokens.primary,
+                                                        proto_lbl,
+                                                        proto_hex,
                                                         tokens,
                                                     ))
+                                                    .child(match ready_hex {
+                                                        Some(c) => soft_pill(ready_lbl, c, tokens),
+                                                        None => neutral_pill(ready_lbl, tokens),
+                                                    })
+                                                    .when(skip_v, |d| {
+                                                        d.child(soft_pill(
+                                                            "跳过校验",
+                                                            tokens.warning,
+                                                            tokens,
+                                                        ))
+                                                    })
                                                     .child(
                                                         div()
                                                             .min_w_0()
@@ -3233,5 +3471,26 @@ mod tests {
         assert_eq!(parse_retention_days("30").unwrap(), Some(30));
         assert!(parse_retention_days("0").is_err());
         assert!(parse_retention_days("-5").is_err());
+    }
+
+    #[test]
+    fn storage_protocol_and_mount_501_boundary_specs_distinguish_security_modes() {
+        let light = ThemeTokens::light();
+        assert_eq!(
+            storage_protocol_badge_spec("FTP", Some("NONE"), &light),
+            ("FTP · 明文".to_string(), light.warning)
+        );
+        assert_eq!(
+            storage_protocol_badge_spec("FTP", Some("EXPLICIT"), &light),
+            ("FTPS · TLS".to_string(), light.object_matview)
+        );
+        assert_eq!(
+            storage_protocol_badge_spec("LOCAL", None, &light),
+            ("LOCAL".to_string(), light.success)
+        );
+        assert!(is_mount_only_storage_501("SMB", None, None));
+        assert!(is_mount_only_storage_501("NFS", None, Some("   ")));
+        assert!(!is_mount_only_storage_501("SMB", Some("backups"), None));
+        assert!(!is_mount_only_storage_501("SFTP", None, None));
     }
 }

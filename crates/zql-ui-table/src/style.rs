@@ -8,9 +8,9 @@ use gpui_kit::{
     div, px,
 };
 use zql_ui_shell::{
-    CONTROL_MD, CONTROL_SM, FONT_LG, FONT_MD, FONT_SM, ICON_MD, PAGE_HEADER_HEIGHT, ROW_GRID,
-    ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TOOLBAR_HEIGHT,
-    ThemeTokens,
+    BADGE_HEIGHT, CONTROL_MD, CONTROL_SM, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_MD, ICON_SM,
+    ICON_XS, PAGE_HEADER_HEIGHT, ROW_GRID, ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
+    SPACE_XL, SPACE_XS, TOOLBAR_HEIGHT, ThemeTokens, tinted_badge,
 };
 
 /// Inline workspace toolbar (`TOOLBAR_HEIGHT = 36px`) used when viewport `< WIDE_DOCK_BREAKPOINT`
@@ -91,30 +91,95 @@ pub fn segmented_sm_item(
     item
 }
 
-/// Capsule sub-tab item (`28px` height, `FONT_MD = 14px` text) for 5+ sub-tab bars
-/// (e.g. Object Detail tabs, Schema Object kind tabs).
-pub fn sub_tab_pill(
+/// Compact `CONTROL_SM`-aligned segment item whose selected thumb highlights with a semantic accent
+/// (tinted text + subtle accent border on raised thumb), used for `AND/OR`, `ASC/DESC`, `UQ`, `IN/OUT/INOUT`.
+pub fn segmented_sm_tinted_item(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
-    active: bool,
+    selected: bool,
+    accent_hex: Option<u32>,
     tokens: &ThemeTokens,
 ) -> Stateful<Div> {
-    let hover_bg = ThemeTokens::color(tokens.surface_hover);
-    let active_bg = ThemeTokens::color(tokens.surface_active);
-    div()
+    let hover_fg = ThemeTokens::color(tokens.text);
+    let selected_fg = accent_hex
+        .map(ThemeTokens::color)
+        .unwrap_or_else(|| ThemeTokens::color(tokens.text));
+    let mut item = div()
         .id(id)
-        .h(px(CONTROL_SM + SPACE_XS))
-        .px(px(SPACE_LG))
-        .rounded(ThemeTokens::radius_md())
+        .h(px(CONTROL_SM - SPACE_2XS * 2.0))
+        .px(px(SPACE_MD))
+        .rounded(ThemeTokens::radius_sm())
         .flex()
         .items_center()
         .justify_center()
         .flex_shrink_0()
         .cursor_pointer()
         .whitespace_nowrap()
+        .text_size(px(FONT_SM))
+        .text_color(if selected {
+            selected_fg
+        } else {
+            ThemeTokens::color(tokens.text_secondary)
+        })
+        .hover(move |s| {
+            if selected {
+                s
+            } else {
+                s.text_color(hover_fg)
+            }
+        })
+        .child(label.into());
+    if selected {
+        item = item
+            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+            .bg(ThemeTokens::color(tokens.surface_raised))
+            .shadow(tokens.thumb_shadow());
+        if let Some(hex) = accent_hex {
+            let (_, _, border) = tokens.badge_tint(hex);
+            item = item.border_1().border_color(border);
+        }
+    }
+    item
+}
+
+/// Semantic capsule sub-tab item (`28px` height, `FONT_MD = 14px` text) with optional colored icon,
+/// count micro-pill, dirty amber dot, and bottom `2px` semantic indicator bar when active.
+#[allow(clippy::too_many_arguments)]
+pub fn accent_sub_tab_pill(
+    id: impl Into<ElementId>,
+    icon: Option<IconName>,
+    label: impl Into<SharedString>,
+    count: Option<usize>,
+    dirty_dot: bool,
+    active: bool,
+    accent_hex: u32,
+    tokens: &ThemeTokens,
+) -> Stateful<Div> {
+    let hover_bg = ThemeTokens::color(tokens.surface_hover);
+    let (accent_fg, active_bg, active_border) = tokens.badge_tint(accent_hex);
+    let icon_color = if active {
+        accent_fg
+    } else {
+        ThemeTokens::color_alpha(accent_hex, if tokens.mode.is_dark() { 0.82 } else { 0.76 })
+    };
+
+    let mut pill = div()
+        .id(id)
+        .relative()
+        .h(px(CONTROL_SM + SPACE_XS))
+        .px(px(SPACE_MD))
+        .rounded(ThemeTokens::radius_md())
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(SPACE_XS))
+        .flex_shrink_0()
+        .cursor_pointer()
+        .whitespace_nowrap()
+        .overflow_hidden()
         .text_size(px(FONT_MD))
         .font_weight(if active {
-            gpui_kit::FontWeight::MEDIUM
+            gpui_kit::FontWeight::SEMIBOLD
         } else {
             gpui_kit::FontWeight::NORMAL
         })
@@ -123,13 +188,282 @@ pub fn sub_tab_pill(
         } else {
             ThemeTokens::transparent()
         })
-        .text_color(ThemeTokens::color(if active {
-            tokens.text
+        .border_1()
+        .border_color(if active {
+            active_border
         } else {
-            tokens.text_secondary
-        }))
-        .hover(move |s| s.bg(if active { active_bg } else { hover_bg }))
-        .child(label.into())
+            ThemeTokens::transparent()
+        })
+        .text_color(if active {
+            ThemeTokens::color(tokens.text)
+        } else {
+            ThemeTokens::color(tokens.text_secondary)
+        })
+        .hover(move |s| s.bg(if active { active_bg } else { hover_bg }));
+
+    if let Some(ic) = icon {
+        pill = pill.child(
+            Icon::new(ic)
+                .size(px(ICON_SM))
+                .flex_shrink_0()
+                .text_color(icon_color),
+        );
+    }
+    pill = pill.child(div().child(label.into()));
+
+    if let Some(n) = count {
+        pill = pill.child(
+            div()
+                .h(px(BADGE_HEIGHT - SPACE_2XS))
+                .px(px(SPACE_XS))
+                .rounded(ThemeTokens::radius_xs())
+                .bg(if active {
+                    ThemeTokens::color_alpha(
+                        accent_hex,
+                        if tokens.mode.is_dark() { 0.24 } else { 0.16 },
+                    )
+                } else {
+                    ThemeTokens::color(tokens.surface_inset)
+                })
+                .flex()
+                .items_center()
+                .font_family("monospace")
+                .text_size(px(FONT_XS))
+                .line_height(px(BADGE_HEIGHT - SPACE_2XS))
+                .text_color(if active {
+                    accent_fg
+                } else {
+                    ThemeTokens::color(tokens.text_muted)
+                })
+                .child(n.to_string()),
+        );
+    }
+
+    if dirty_dot {
+        pill = pill.child(
+            div()
+                .size(px(6.0))
+                .rounded(px(99.0))
+                .bg(ThemeTokens::color(tokens.warning))
+                .flex_shrink_0(),
+        );
+    }
+
+    if active {
+        pill = pill.child(
+            div()
+                .absolute()
+                .left(px(SPACE_SM))
+                .right(px(SPACE_SM))
+                .bottom_0()
+                .h(px(2.0))
+                .rounded(px(1.0))
+                .bg(accent_fg),
+        );
+    }
+    pill
+}
+
+/// Interactive `CONTROL_SM` (`24px`, `FONT_SM = 13px`) constraint toggle pill (`PK`, `NN`, `AI`, `NULL`)
+/// with crisp semantic tinting when active and restrained cool-slate outline when inactive.
+pub fn constraint_toggle_pill(
+    id: impl Into<ElementId>,
+    icon: Option<IconName>,
+    label: impl Into<SharedString>,
+    active: bool,
+    disabled: bool,
+    accent_hex: u32,
+    tokens: &ThemeTokens,
+) -> Stateful<Div> {
+    let (fg, bg, border) = if active {
+        tokens.badge_tint(accent_hex)
+    } else {
+        (
+            ThemeTokens::color(tokens.text_muted),
+            ThemeTokens::transparent(),
+            ThemeTokens::color(tokens.border_subtle),
+        )
+    };
+    let hover_bg = if active {
+        ThemeTokens::color_alpha(accent_hex, if tokens.mode.is_dark() { 0.24 } else { 0.16 })
+    } else {
+        ThemeTokens::color(tokens.surface_hover)
+    };
+    let hover_fg = if active {
+        fg
+    } else {
+        ThemeTokens::color(tokens.text_secondary)
+    };
+
+    let mut el = div()
+        .id(id)
+        .w_full()
+        .h(px(CONTROL_SM))
+        .px(px(SPACE_SM))
+        .rounded(ThemeTokens::radius_md())
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(SPACE_2XS))
+        .whitespace_nowrap()
+        .text_size(px(FONT_SM))
+        .font_weight(if active {
+            gpui_kit::FontWeight::SEMIBOLD
+        } else {
+            gpui_kit::FontWeight::NORMAL
+        })
+        .text_color(fg);
+
+    if disabled {
+        el = el.opacity(0.55).cursor_default();
+    } else {
+        el = el
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg).text_color(hover_fg));
+    }
+
+    if let Some(ic) = icon {
+        el = el.child(Icon::new(ic).size(px(ICON_XS)).flex_shrink_0());
+    }
+    el.child(label.into())
+}
+
+/// SQL clause section header with `3px` semantic accent bar + monospace clause keyword badge.
+pub fn clause_section_header(
+    keyword: &'static str,
+    title: impl Into<SharedString>,
+    accent_hex: u32,
+    trailing: Option<AnyElement>,
+    tokens: &ThemeTokens,
+) -> Div {
+    let left = div()
+        .flex()
+        .items_center()
+        .gap(px(SPACE_SM))
+        .min_w_0()
+        .flex_1()
+        .child(
+            div()
+                .w(px(3.0))
+                .h(px(16.0))
+                .rounded(px(1.5))
+                .bg(ThemeTokens::color(accent_hex))
+                .flex_shrink_0(),
+        )
+        .child(tinted_badge(keyword, accent_hex, tokens))
+        .child(
+            div()
+                .text_size(px(FONT_MD))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(ThemeTokens::color(tokens.text))
+                .truncate()
+                .child(title.into()),
+        );
+
+    let mut row = div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .pb(px(SPACE_SM))
+        .border_b_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(SPACE_MD))
+        .child(left);
+    if let Some(el) = trailing {
+        row = row.child(div().flex_shrink_0().child(el));
+    }
+    row
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffLineKind {
+    Add,
+    Remove,
+    Context,
+}
+
+/// Single precision DDL / data diff line utilizing `diff_add_bg` / `diff_del_bg` and a `3px` leading rail.
+pub fn diff_line_row(
+    kind: DiffLineKind,
+    text: impl Into<SharedString>,
+    tokens: &ThemeTokens,
+) -> Div {
+    let (bg, rail, prefix, fg) = match kind {
+        DiffLineKind::Add => (
+            ThemeTokens::color(tokens.diff_add_bg),
+            Some(ThemeTokens::color(tokens.success)),
+            "+",
+            ThemeTokens::color(tokens.text),
+        ),
+        DiffLineKind::Remove => (
+            ThemeTokens::color(tokens.diff_del_bg),
+            Some(ThemeTokens::color(tokens.danger)),
+            "-",
+            ThemeTokens::color(tokens.text),
+        ),
+        DiffLineKind::Context => (
+            ThemeTokens::color(tokens.surface),
+            None,
+            " ",
+            ThemeTokens::color(tokens.text_secondary),
+        ),
+    };
+    let prefix_color = match kind {
+        DiffLineKind::Add => ThemeTokens::color(tokens.success),
+        DiffLineKind::Remove => ThemeTokens::color(tokens.danger),
+        DiffLineKind::Context => ThemeTokens::color(tokens.text_muted),
+    };
+
+    let mut row = div()
+        .relative()
+        .w_full()
+        .min_w_0()
+        .min_h(px(26.0))
+        .px(px(SPACE_MD))
+        .py(px(SPACE_2XS))
+        .bg(bg)
+        .border_b_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .flex()
+        .items_center()
+        .gap(px(SPACE_SM))
+        .font_family("monospace")
+        .text_size(px(FONT_SM));
+
+    if let Some(rc) = rail {
+        row = row.child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(px(3.0))
+                .bg(rc),
+        );
+    }
+
+    row.child(
+        div()
+            .w(px(14.0))
+            .flex_shrink_0()
+            .text_center()
+            .font_weight(gpui_kit::FontWeight::BOLD)
+            .text_color(prefix_color)
+            .child(prefix),
+    )
+    .child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .text_color(fg)
+            .child(text.into()),
+    )
 }
 
 /// Single-row `PAGE_HEADER_HEIGHT` (`52px`) header for modals and slide-over drawers.
