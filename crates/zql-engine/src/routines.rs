@@ -562,6 +562,7 @@ fn extra_rs_to_sql_result(
         columns: rs.columns,
         rows: rs.rows,
         row_locators: vec![None; row_len],
+        edit_pk_columns: Vec::new(),
         affected_rows: rs.affected_rows,
         elapsed_ms,
         has_more: rs.has_more,

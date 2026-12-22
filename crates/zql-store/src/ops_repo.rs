@@ -633,6 +633,7 @@ impl Store {
             tx.commit().map_err(sqlite_err)?;
             task_id
         };
+        self.bump_schedule_revision();
         self.get_backup_task(id)
     }
 
@@ -684,6 +685,7 @@ impl Store {
     pub fn set_backup_enabled(&self, id: i64, enabled: bool) -> ZqlResult<BackupTask> {
         self.lock_conn()?.execute("UPDATE backup_task SET enabled=?1 WHERE id=?2", params![enabled,id])
             .map_err(sqlite_err)?;
+        self.bump_schedule_revision();
         self.get_backup_task(id)
     }
 
@@ -706,6 +708,7 @@ impl Store {
         let conn = self.lock_conn()?;
         conn.execute("DELETE FROM backup_task WHERE id = ?1", params![id])
             .map_err(sqlite_err)?;
+        self.bump_schedule_revision();
         Ok(())
     }
 
@@ -1178,6 +1181,7 @@ impl Store {
                 "快照计划不存在。",
             ));
         }
+        self.bump_schedule_revision();
         self.get_schema_snapshot_target(id)
     }
 
@@ -1203,6 +1207,7 @@ impl Store {
                 "快照计划不存在。",
             ));
         }
+        self.bump_schedule_revision();
         self.get_schema_snapshot_target(id)
     }
 
@@ -1226,6 +1231,7 @@ impl Store {
     pub fn delete_snapshot_target(&self, id: i64, connection_id: i64) -> ZqlResult<()> {
         self.lock_conn()?.execute("DELETE FROM schema_snapshot_target WHERE id=?1 AND connection_id=?2",
             params![id,connection_id]).map_err(sqlite_err)?;
+        self.bump_schedule_revision();
         Ok(())
     }
 
@@ -1261,14 +1267,16 @@ impl Store {
             ],
         )
         .map_err(sqlite_err)?;
-        conn.query_row(
+        let out = conn.query_row(
             "SELECT id, connection_id, schema_name, cron, schedule_zone, enabled, keep_snapshots,
                     last_run_at, last_status, last_message, created_at, updated_at
              FROM schema_snapshot_target WHERE connection_id = ?1 AND schema_name = ?2",
             params![connection_id, schema_name],
             map_snapshot_target,
         )
-        .map_err(sqlite_err)
+        .map_err(sqlite_err)?;
+        self.bump_schedule_revision();
+        Ok(out)
     }
 
     // ── Scheduled Queries & Runs ─────────────────────────────────────────────
@@ -1306,6 +1314,8 @@ impl Store {
         )
         .map_err(sqlite_err)?;
         let id = conn.last_insert_rowid();
+        drop(conn);
+        self.bump_schedule_revision();
         Ok(ScheduledQueryRecord {
             id,
             connection_id,
@@ -1336,12 +1346,14 @@ impl Store {
         if changed == 0 {
             return Err(ZqlError::bad_request("定时任务不存在或连接已改变。"));
         }
+        self.bump_schedule_revision();
         self.get_scheduled_query(task.id)
     }
 
     pub fn set_scheduled_query_enabled(&self, id: i64, enabled: bool) -> ZqlResult<ScheduledQueryRecord> {
         self.lock_conn()?.execute("UPDATE scheduled_query SET enabled=?1, updated_at=?2 WHERE id=?3",
             params![enabled, Utc::now().to_rfc3339(), id]).map_err(sqlite_err)?;
+        self.bump_schedule_revision();
         self.get_scheduled_query(id)
     }
 
@@ -1479,6 +1491,8 @@ impl Store {
                 format!("Scheduled query {id} not found"),
             ));
         }
+        drop(conn);
+        self.bump_schedule_revision();
         Ok(())
     }
 

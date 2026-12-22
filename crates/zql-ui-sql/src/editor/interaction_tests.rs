@@ -511,3 +511,81 @@ fn format_selected_sql_supports_cmd_z_undo(cx: &mut TestAppContext) {
     let after_undo = cx.update(|cx| editor.view.read(cx).sql_text(cx));
     assert_eq!(after_undo, raw, "局部选区格式化后按撤回应恢复原文本");
 }
+
+#[gpui_kit::test]
+fn set_connection_switches_pure_rust_highlighter_dialect_and_preserves_status_colors(
+    cx: &mut TestAppContext,
+) {
+    use zql_core::{ConnectionProfile, DbType, DriverMode, Environment, SshTunnelSummary};
+
+    fn test_conn(id: i64, name: &str, db_type: DbType) -> ConnectionProfile {
+        ConnectionProfile {
+            id,
+            name: name.to_string(),
+            db_type,
+            jdbc_url: "jdbc:sqlite::memory:".to_string(),
+            username: String::new(),
+            environment: Environment::Dev,
+            readonly: false,
+            driver_mode: DriverMode::Auto,
+            group_name: None,
+            tags: Vec::new(),
+            default_schema: Some("main".to_string()),
+            init_sql: None,
+            description: None,
+            ssh: SshTunnelSummary::default(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        }
+    }
+
+    let editor = EditorWindow::open(cx);
+    cx.update(|cx| {
+        zql_ui_shell::sync_gpui_theme(zql_ui_shell::ThemeMode::Light, cx);
+        let warn_color = gpui_kit::component::theme::Theme::global(cx)
+            .highlight_theme
+            .style
+            .status
+            .warning(cx);
+        assert!(
+            warn_color.a > 0.0,
+            "移除 tree-sitter-sql 后诊断波浪线状态色仍须保持非透明: {warn_color:?}"
+        );
+    });
+
+    editor.dispatch(cx, |_, cx| {
+        let app_state = editor.view.read(cx).app_state.clone();
+        app_state.update(cx, |st, cx| {
+            st.connections = vec![
+                test_conn(1, "pg-dev", DbType::PostgreSql),
+                test_conn(2, "mysql-dev", DbType::MySql),
+            ];
+            cx.notify();
+        });
+    });
+    editor.input(
+        cx,
+        "-- 方言切换验证\nSELECT 'C:\\temp\\', COUNT(*), :uid FROM ghost_tbl;",
+    );
+    cx.update(|cx| {
+        let view = editor.view.read(cx);
+        assert_eq!(view.highlight_handle.db_type(), Some(DbType::PostgreSql));
+        assert!(
+            view.diagnostics.iter().any(|d| d.name == "ghost_tbl"),
+            "未知表诊断应正常产出"
+        );
+    });
+
+    editor.dispatch(cx, |_, cx| {
+        editor.view.update(cx, |view, cx| {
+            view.set_connection(2, Some("main".into()), cx);
+        });
+    });
+    cx.update(|cx| {
+        assert_eq!(
+            editor.view.read(cx).highlight_handle.db_type(),
+            Some(DbType::MySql),
+            "切换连接后 SQL 编辑器高亮方言应同步更新为 MySQL"
+        );
+    });
+}

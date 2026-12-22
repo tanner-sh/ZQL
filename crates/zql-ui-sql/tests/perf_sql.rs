@@ -81,6 +81,7 @@ fn result(rows: usize) -> SqlResult {
             })
             .collect(),
         row_locators: vec![None; rows],
+        edit_pk_columns: Vec::new(),
         affected_rows: 0,
         elapsed_ms: 0,
         has_more: false,
@@ -99,10 +100,10 @@ fn result(rows: usize) -> SqlResult {
 #[ignore = "手动运行发行版性能基准"]
 fn perf_sql_grid() {
     for rows in [500, 10_000] {
-        let data = result(rows);
+        let data = Arc::new(result(rows));
         let mut grid = SqlResultTableDelegate::empty(ThemeTokens::light());
         measure(&format!("结果委托加载 {rows}×8"), || {
-            grid.load(black_box(&data), ThemeTokens::light());
+            grid.load_shared(Arc::clone(black_box(&data)), ThemeTokens::light(), false);
             black_box(&grid);
         });
         assert_eq!(grid.visible_indices.len(), rows);

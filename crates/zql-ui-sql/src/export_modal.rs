@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 use zql_core::{
     CellValue, ErrorCode, ExportFormat, SqlResult, StatusKind, WorkspaceStatus,
-    sql_export::{ExportOptions, export_result},
+    sql_export::{ExportOptions, export_result_to_file},
 };
 use zql_engine::{EngineHub, QueryExportRequest};
 use zql_ui_shell::{
@@ -58,7 +58,7 @@ pub struct SqlExportContext {
     pub connection_id: i64,
     pub schema_name: Option<String>,
     pub sql: String,
-    pub result: SqlResult,
+    pub result: Arc<SqlResult>,
     pub selected_rows: Vec<Vec<CellValue>>,
 }
 
@@ -76,7 +76,7 @@ pub struct SqlExportModal {
     connection_id: i64,
     schema_name: Option<String>,
     sql: String,
-    loaded_result: Option<SqlResult>,
+    loaded_result: Option<Arc<SqlResult>>,
     selected_rows: Vec<Vec<CellValue>>,
     exporting: bool,
     last_message: Option<String>,
@@ -218,28 +218,23 @@ impl SqlExportModal {
                     csv_bom,
                     sheet_name: Some("Results".to_string()),
                 };
-                match export_result(format, &res.columns, rows, &opts) {
-                    Ok(bytes) => {
-                        if let Err(e) = std::fs::write(&file_path, &bytes) {
-                            self.last_message = Some(format!("写入文件失败: {e}"));
-                        } else {
-                            let path_str = file_path.display().to_string();
-                            let msg = format!(
-                                "已导出 {} 行 ({} 字节) 到 {path_str}",
-                                rows.len(),
-                                bytes.len()
+                match export_result_to_file(&file_path, format, &res.columns, rows, &opts) {
+                    Ok(byte_len) => {
+                        let path_str = file_path.display().to_string();
+                        let msg = format!(
+                            "已导出 {} 行 ({byte_len} 字节) 到 {path_str}",
+                            rows.len(),
+                        );
+                        self.last_message = Some(msg.clone());
+                        self.app_state.update(cx, |s, cx| {
+                            s.push_notification(
+                                NotificationKind::Success,
+                                "导出查询结果",
+                                msg,
+                                Some(path_str),
+                                cx,
                             );
-                            self.last_message = Some(msg.clone());
-                            self.app_state.update(cx, |s, cx| {
-                                s.push_notification(
-                                    NotificationKind::Success,
-                                    "导出查询结果",
-                                    msg,
-                                    Some(path_str),
-                                    cx,
-                                );
-                            });
-                        }
+                        });
                     }
                     Err(e) => {
                         self.last_message = Some(format!("导出失败: {}", e.message));
@@ -285,29 +280,38 @@ impl SqlExportModal {
             actor: Some("desktop".to_string()),
         };
         cx.spawn(async move |this, cx| {
+            let target_path = file_path.clone();
             let result = tokio::runtime::Handle::current()
-                .spawn(async move { engine.data_edit.export_query(&req).await })
+                .spawn(async move {
+                    engine
+                        .data_edit
+                        .export_query_to_file(&req, &target_path, true)
+                        .await
+                })
                 .await;
             match result {
-                Ok(Ok(artifact)) => {
+                Ok(Ok(summary)) => {
                     let _ = this.update(cx, |this, cx| {
                         this.exporting = false;
-                        if let Err(msg) = validate_complete_export(artifact.truncated, artifact.row_limit) {
+                        if let Err(msg) =
+                            validate_complete_export(summary.truncated, summary.row_limit)
+                        {
                             this.last_message = Some(msg.clone());
                             app_state.update(cx, |s, cx| {
-                                s.set_status(WorkspaceStatus {
-                                    kind: StatusKind::Error,
-                                    text: msg,
-                                    detail: None,
-                                }, cx);
+                                s.set_status(
+                                    WorkspaceStatus {
+                                        kind: StatusKind::Error,
+                                        text: msg,
+                                        detail: None,
+                                    },
+                                    cx,
+                                );
                             });
-                        } else if let Err(e) = std::fs::write(&file_path, &artifact.bytes) {
-                            this.last_message = Some(format!("写入文件失败: {e}"));
                         } else {
                             let path_str = file_path.display().to_string();
                             let msg = format!(
                                 "完整导出完成：{} 行 -> {path_str}",
-                                artifact.row_count
+                                summary.row_count
                             );
                             this.last_message = Some(msg.clone());
                             app_state.update(cx, |s, cx| {

@@ -105,6 +105,10 @@ pub struct StagingCleanupReport {
     pub removed_restore_cache: usize,
     pub removed_failed_staging: usize,
     pub total_removed: usize,
+    #[serde(default)]
+    pub pruned_sql_history_rows: usize,
+    #[serde(default)]
+    pub pruned_command_log_rows: usize,
 }
 
 /// Unified facade over all operational & background automation services.
@@ -413,6 +417,17 @@ impl OpsHub {
             + report.removed_restore_uploads
             + report.removed_restore_cache
             + report.removed_failed_staging;
+
+        // 5. Prune excessive SQL history / completed command logs and checkpoint WAL passively
+        if let Ok((pruned_hist, pruned_cmd)) = self.store.prune_local_history(
+            zql_store::DEFAULT_MAX_SQL_HISTORY_ROWS,
+            zql_store::DEFAULT_MAX_COMPLETED_COMMAND_LOG_JOBS,
+        ) {
+            report.pruned_sql_history_rows = pruned_hist;
+            report.pruned_command_log_rows = pruned_cmd;
+        }
+        let _ = self.store.checkpoint_wal_passive();
+
         Ok(report)
     }
 }

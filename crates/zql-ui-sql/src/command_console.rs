@@ -76,9 +76,12 @@ impl CommandConsoleView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let db_type = app_state
+            .read(cx)
+            .connection_by_id(connection_id)
+            .map(|c| c.db_type);
         let editor_state = cx.new(|cx| {
-            let mut st = EditorState::new(window, cx)
-                .language("sql")
+            let mut st = zql_ui_shell::configure_sql_editor(EditorState::new(window, cx), db_type)
                 .line_number(true)
                 .soft_wrap(false)
                 .searchable(true);

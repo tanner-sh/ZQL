@@ -345,11 +345,19 @@ impl SchemaDiffPanelView {
                         this.ddl_editor = if script.trim().is_empty() {
                             None
                         } else {
+                            let db_type = this.target_conn_id.and_then(|id| {
+                                this.app_state
+                                    .read(cx)
+                                    .connection_by_id(id)
+                                    .map(|c| c.db_type)
+                            });
                             Some(cx.new(|cx| {
-                                EditorState::new(window, cx)
-                                    .language("sql")
-                                    .line_number(true)
-                                    .default_value(script)
+                                zql_ui_shell::configure_sql_editor(
+                                    EditorState::new(window, cx),
+                                    db_type,
+                                )
+                                .line_number(true)
+                                .default_value(script)
                             }))
                         };
                         this.result = Some(resp);
@@ -1754,11 +1762,19 @@ impl DataDiffPanelView {
                         this.sync_editor = if sql.trim().is_empty() {
                             None
                         } else {
+                            let db_type = this.target_conn_id.and_then(|id| {
+                                this.app_state
+                                    .read(cx)
+                                    .connection_by_id(id)
+                                    .map(|c| c.db_type)
+                            });
                             Some(cx.new(|cx| {
-                                EditorState::new(window, cx)
-                                    .language("sql")
-                                    .line_number(true)
-                                    .default_value(sql)
+                                zql_ui_shell::configure_sql_editor(
+                                    EditorState::new(window, cx),
+                                    db_type,
+                                )
+                                .line_number(true)
+                                .default_value(sql)
                             }))
                         };
                         this.result = Some(resp);
@@ -2499,11 +2515,18 @@ impl SchemaExportPanelView {
                                 resp.cycles.len()
                             ),
                         ));
+                        let db_type = this
+                            .app_state
+                            .read(cx)
+                            .connection_by_id(cid)
+                            .map(|c| c.db_type);
                         this.ddl_editor = Some(cx.new(|cx| {
-                            EditorState::new(window, cx)
-                                .language("sql")
-                                .line_number(true)
-                                .default_value(script)
+                            zql_ui_shell::configure_sql_editor(
+                                EditorState::new(window, cx),
+                                db_type,
+                            )
+                            .line_number(true)
+                            .default_value(script)
                         }));
                         this.result = Some(resp);
                     }
@@ -2975,8 +2998,7 @@ impl ScheduledExportsPanelView {
             }),
             cron_preview: Vec::new(),
             sql_editor: cx.new(|cx| {
-                EditorState::new(window, cx)
-                    .language("sql")
+                zql_ui_shell::configure_sql_editor(EditorState::new(window, cx), None)
                     .line_number(true)
                     .default_value("SELECT * FROM orders LIMIT 1000")
             }),
@@ -3880,8 +3902,7 @@ impl DataTransferPanelView {
             src_schema: cx.new(|cx| InputState::new(window, cx).placeholder("留空使用默认 Schema")),
             src_table: cx.new(|cx| InputState::new(window, cx).placeholder("输入或从右侧选表")),
             src_sql: cx.new(|cx| {
-                EditorState::new(window, cx)
-                    .language("sql")
+                zql_ui_shell::configure_sql_editor(EditorState::new(window, cx), None)
                     .line_number(true)
                     .default_value("SELECT * FROM orders")
             }),

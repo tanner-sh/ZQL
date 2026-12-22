@@ -48,7 +48,8 @@ pub use rbac_repo::{
     verify_password_argon2,
 };
 pub use sql_dev::{
-    ActorStat, FailedSqlStat, HistoryGroup, HistorySummary, HistoryWindow, SqlCommandJobRecord,
+    ActorStat, DEFAULT_MAX_COMPLETED_COMMAND_LOG_JOBS, DEFAULT_MAX_SQL_HISTORY_ROWS,
+    FailedSqlStat, HistoryGroup, HistorySummary, HistoryWindow, SqlCommandJobRecord,
     SqlCommandLogRecord, SqlFileExecutionRecord, SqlHistoryQuery, SqlHistoryRecord,
     SqlHistoryStats, SqlSnippetRecord, SqlSnippetRequest, TableRelationRecord,
     canonical_relation_key,

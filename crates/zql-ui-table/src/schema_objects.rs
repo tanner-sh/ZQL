@@ -203,9 +203,12 @@ impl SchemaObjectManagerView {
                 .placeholder("对象名称...")
                 .default_value(initial_name.clone())
         });
+        let db_type = app_state
+            .read(cx)
+            .connection_by_id(connection_id)
+            .map(|c| c.db_type);
         let source_editor = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language("sql")
+            zql_ui_shell::configure_sql_editor(EditorState::new(window, cx), db_type)
                 .line_number(true)
                 .soft_wrap(false)
                 .searchable(true)
@@ -614,9 +617,13 @@ impl SchemaObjectManagerView {
         {
             Ok(resp) => {
                 let sql = resp.statements.join(";\n");
+                let db_type = self
+                    .app_state
+                    .read(cx)
+                    .connection_by_id(self.connection_id)
+                    .map(|c| c.db_type);
                 let editor = cx.new(|cx| {
-                    EditorState::new(window, cx)
-                        .language("sql")
+                    zql_ui_shell::configure_sql_editor(EditorState::new(window, cx), db_type)
                         .line_number(true)
                         .soft_wrap(true)
                         .default_value(sql)

@@ -26,8 +26,8 @@ use gpui_kit::{
     px,
 };
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use zql_core::{
     DbType, Environment, SchemaObjectKind,
     join_inference::{
@@ -1009,11 +1009,97 @@ fn complete_catalog(cat: &SchemaCatalog) -> bool {
     !cat.has_more && !cat.loading && cat.error.is_none() && cat.loaded_keyword.trim().is_empty()
 }
 
+const LARGE_SQL_DEBOUNCE_BYTES: usize = 64 * 1024;
+const LARGE_SQL_DEBOUNCE_MS: u64 = 100;
+const MAX_SHARED_EDITOR_CATALOGS: usize = 32;
+const MAX_SHARED_EDITOR_TABLES: usize = 512;
+
+#[derive(Clone)]
+struct SharedTableColumns {
+    table_name: String,
+    columns: Vec<JoinColumn>,
+    primary_keys: Vec<String>,
+    fk_pairs: Vec<TableRelationPair>,
+}
+
+#[derive(Default)]
+struct SharedEditorMetadataStore {
+    catalogs: HashMap<(i64, String), Arc<SchemaCatalog>>,
+    tables: HashMap<(i64, String, String), Arc<SharedTableColumns>>,
+}
+
+impl SharedEditorMetadataStore {
+    fn get_catalog(&self, conn_id: i64, schema: &str) -> Option<Arc<SchemaCatalog>> {
+        self.catalogs
+            .get(&(conn_id, schema.to_ascii_lowercase()))
+            .cloned()
+    }
+
+    fn put_catalog(&mut self, conn_id: i64, schema: &str, catalog: Arc<SchemaCatalog>) {
+        let key = (conn_id, schema.to_ascii_lowercase());
+        if self.catalogs.len() >= MAX_SHARED_EDITOR_CATALOGS
+            && !self.catalogs.contains_key(&key)
+            && let Some(evict) = self.catalogs.keys().next().cloned()
+        {
+            self.catalogs.remove(&evict);
+        }
+        self.catalogs.insert(key, catalog);
+    }
+
+    fn get_table(
+        &self,
+        conn_id: i64,
+        schema: Option<&str>,
+        table_lower: &str,
+    ) -> Option<Arc<SharedTableColumns>> {
+        let sc = schema.unwrap_or_default().to_ascii_lowercase();
+        self.tables
+            .get(&(conn_id, sc, table_lower.to_string()))
+            .cloned()
+    }
+
+    fn put_table(
+        &mut self,
+        conn_id: i64,
+        schema: Option<&str>,
+        table_lower: String,
+        entry: Arc<SharedTableColumns>,
+    ) {
+        let sc = schema.unwrap_or_default().to_ascii_lowercase();
+        let key = (conn_id, sc, table_lower);
+        if self.tables.len() >= MAX_SHARED_EDITOR_TABLES
+            && !self.tables.contains_key(&key)
+            && let Some(evict) = self.tables.keys().next().cloned()
+        {
+            self.tables.remove(&evict);
+        }
+        self.tables.insert(key, entry);
+    }
+
+    fn invalidate(&mut self, conn_id: i64, schema: Option<&str>) {
+        match schema {
+            Some(sc) => {
+                let sc_low = sc.to_ascii_lowercase();
+                self.catalogs.remove(&(conn_id, sc_low.clone()));
+                self.tables
+                    .retain(|(cid, s, _), _| *cid != conn_id || s != &sc_low);
+            }
+            None => {
+                self.catalogs.retain(|(cid, _), _| *cid != conn_id);
+                self.tables.retain(|(cid, _, _), _| *cid != conn_id);
+            }
+        }
+    }
+}
+
+static SHARED_EDITOR_METADATA: LazyLock<Mutex<SharedEditorMetadataStore>> =
+    LazyLock::new(|| Mutex::new(SharedEditorMetadataStore::default()));
+
 fn full_catalog(
     conn_id: i64,
     exec_sc: String,
     known_schemas: Vec<String>,
-    raw_objects: Vec<zql_engine::RawObjectSummary>,
+    raw_objects: &[zql_engine::RawObjectSummary],
 ) -> SchemaCatalog {
     let mut cat = SchemaCatalog {
         active_schema: Some(exec_sc.clone()),
@@ -1023,7 +1109,7 @@ fn full_catalog(
         ..Default::default()
     };
     for obj in raw_objects {
-        let schema = obj.schema_name.or_else(|| Some(exec_sc.clone()));
+        let schema = obj.schema_name.clone().or_else(|| Some(exec_sc.clone()));
         let upper = obj.object_type.to_ascii_uppercase();
         let kind = match upper.as_str() {
             "VIEW" => Some(SchemaObjectKind::View),
@@ -1037,10 +1123,10 @@ fn full_catalog(
         let item = CatalogObjectItem {
             connection_id: conn_id,
             schema,
-            name: obj.name,
-            object_type: obj.object_type,
+            name: obj.name.clone(),
+            object_type: obj.object_type.clone(),
             kind,
-            comment: obj.remarks,
+            comment: obj.remarks.clone(),
         };
         let group = match item.kind {
             None => &mut cat.tables,
@@ -1060,6 +1146,10 @@ fn full_catalog(
 pub type SaveSnippetCallback =
     std::rc::Rc<dyn Fn(String, &mut Window, &mut gpui_kit::App)>;
 
+type KnownObjectsCacheKey = (u64, String, usize);
+type StmtCountCacheKey = (u64, DbType, Option<String>);
+type CursorSyncKey = (u64, usize, usize, usize, DbType, Option<String>);
+
 /// 只有这些共享状态参与补全和诊断。加载开始可能直接修改目录的完整性。
 #[derive(PartialEq, Eq)]
 struct AnalysisInputs {
@@ -1067,8 +1157,8 @@ struct AnalysisInputs {
     catalog: Option<(u64, bool)>,
 }
 
-/// GPUI SQL Editor wrapping `gpui-kit`'s Tree-sitter SQL `Editor` with interactive autocomplete popup,
-/// real in-editor squiggly unknown-object diagnostics, relation-backed JOIN inference,
+/// GPUI SQL Editor wrapping `gpui-kit`'s `Editor` with pure-Rust dialect-aware incremental SQL highlighting,
+/// interactive autocomplete popup, real in-editor squiggly unknown-object diagnostics, relation-backed JOIN inference,
 /// cursor-aware Go-to-Definition, statement-at-cursor extraction, delimiter picker, and formatter.
 pub struct SqlEditorView {
     connection_id: i64,
@@ -1076,6 +1166,7 @@ pub struct SqlEditorView {
     engine: Arc<EngineHub>,
     app_state: Entity<AppState>,
     pub editor_state: Entity<EditorState>,
+    highlight_handle: zql_ui_shell::SqlHighlightHandle,
     pub delimiter: Option<String>,
     pub on_save_snippet: Option<SaveSnippetCallback>,
     pub show_completions: bool,
@@ -1097,12 +1188,18 @@ pub struct SqlEditorView {
     relation_knowledge: RelationKnowledge,
     loaded_column_tables: HashSet<String>,
     pending_column_tables: HashSet<String>,
-    tab_schema_catalog: Option<SchemaCatalog>,
+    tab_schema_catalog: Option<Arc<SchemaCatalog>>,
     metadata_schema: Option<String>,
     metadata_generation: u64,
     last_analysis_inputs: Option<AnalysisInputs>,
     catalog_fetch_failed: bool,
     tab_schema_catalog_loading: bool,
+    buffer_revision: u64,
+    cached_sql: Option<Arc<String>>,
+    cached_known_objects: Option<(KnownObjectsCacheKey, Arc<KnownSchemaObjects>)>,
+    cached_stmt_count: Option<(StmtCountCacheKey, usize)>,
+    last_cursor_sync_key: Option<CursorSyncKey>,
+    large_script_debounce_seq: u64,
     def_link_decorations: TextDecorationCollection,
     pub(crate) hovered_def_ref: Option<SqlObjectRef>,
     _subscriptions: Vec<Subscription>,
@@ -1147,9 +1244,16 @@ impl SqlEditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let initial_db_type = app_state
+            .read(cx)
+            .connection_by_id(connection_id)
+            .map(|c| c.db_type)
+            .unwrap_or(DbType::PostgreSql);
+        let highlight_handle = zql_ui_shell::SqlHighlightHandle::new(Some(initial_db_type));
+        let handle_for_editor = highlight_handle.clone();
         let editor_state = cx.new(|cx| {
-            let mut st = EditorState::new(window, cx)
-                .language("sql")
+            let mut st = handle_for_editor
+                .configure(EditorState::new(window, cx))
                 .line_number(true)
                 .soft_wrap(false)
                 .searchable(true)
@@ -1168,6 +1272,7 @@ impl SqlEditorView {
             |this, editor, ev: &InputEvent, window, cx| {
                 match ev {
                     InputEvent::Change => {
+                        this.bump_buffer_revision();
                         this.update_hovered_definition(None, cx);
                         // replace 也会异步发送 Change，确认候选时不能再次触发自动补全。
                         let automatic = !std::mem::take(&mut this.accepting_completion)
@@ -1211,6 +1316,9 @@ impl SqlEditorView {
                             .is_none_or(|current| current.eq_ignore_ascii_case(s))
                     })
                 {
+                    if let Ok(mut shared) = SHARED_EDITOR_METADATA.lock() {
+                        shared.invalidate(*connection_id, schema.as_deref());
+                    }
                     this.invalidate_metadata();
                     this.recompute_intelligence(false, cx);
                     cx.notify();
@@ -1223,6 +1331,7 @@ impl SqlEditorView {
             engine,
             app_state,
             editor_state,
+            highlight_handle,
             delimiter: None,
             on_save_snippet: None,
             show_completions: false,
@@ -1250,6 +1359,12 @@ impl SqlEditorView {
             last_analysis_inputs: None,
             catalog_fetch_failed: false,
             tab_schema_catalog_loading: false,
+            buffer_revision: 1,
+            cached_sql: None,
+            cached_known_objects: None,
+            cached_stmt_count: None,
+            last_cursor_sync_key: None,
+            large_script_debounce_seq: 0,
             def_link_decorations,
             hovered_def_ref: None,
             _subscriptions: vec![input_sub, caret_obs, app_obs, app_ev_sub],
@@ -1326,6 +1441,29 @@ impl SqlEditorView {
         cx.notify();
     }
 
+    fn bump_buffer_revision(&mut self) {
+        self.buffer_revision = self.buffer_revision.wrapping_add(1);
+        self.cached_sql = None;
+        self.cached_stmt_count = None;
+        self.last_cursor_sync_key = None;
+    }
+
+    pub fn buffer_revision(&self) -> u64 {
+        self.buffer_revision
+    }
+
+    pub fn sql_arc(&mut self, cx: &gpui_kit::App) -> Arc<String> {
+        let current_len = self.editor_state.read(cx).value().len();
+        if let Some(ref cached) = self.cached_sql
+            && cached.len() == current_len
+        {
+            return Arc::clone(cached);
+        }
+        let fresh = Arc::new(self.editor_state.read(cx).value().to_string());
+        self.cached_sql = Some(Arc::clone(&fresh));
+        fresh
+    }
+
     fn invalidate_metadata(&mut self) {
         self.metadata_generation += 1;
         self.known_columns.clear();
@@ -1335,12 +1473,19 @@ impl SqlEditorView {
         self.loaded_column_tables.clear();
         self.pending_column_tables.clear();
         self.tab_schema_catalog = None;
+        self.cached_known_objects = None;
         self.catalog_fetch_failed = false;
         self.tab_schema_catalog_loading = false;
         self.relation_knowledge = build_relation_knowledge(&[]);
     }
 
     pub fn sql_text(&self, cx: &gpui_kit::App) -> String {
+        let current_len = self.editor_state.read(cx).value().len();
+        if let Some(ref cached) = self.cached_sql
+            && cached.len() == current_len
+        {
+            return (**cached).clone();
+        }
         self.editor_state.read(cx).value().to_string()
     }
 
@@ -1375,6 +1520,7 @@ impl SqlEditorView {
         self.dismiss_completions(cx);
         self.editor_state
             .update(cx, |st, cx| st.set_value(s, window, cx));
+        self.bump_buffer_revision();
         self.recompute_intelligence(false, cx);
         cx.notify();
     }
@@ -1388,6 +1534,7 @@ impl SqlEditorView {
         let t = text.into();
         self.editor_state
             .update(cx, |st, cx| st.insert(t, window, cx));
+        self.bump_buffer_revision();
         self.recompute_intelligence(false, cx);
         cx.notify();
     }
@@ -1434,22 +1581,21 @@ impl SqlEditorView {
         self.deferred_diagnostic = None;
         self.dismiss_completions(cx);
         self.accepting_completion = true;
+        let current_sql = self.sql_arc(cx);
         self.editor_state.update(cx, |st, cx| {
-            let text = st.value().to_string();
-            let (range, insert, caret) = completion_edit(&text, st.cursor(), item);
+            let (range, insert, caret) = completion_edit(&current_sql, st.cursor(), item);
             st.set_selected_range(range, cx);
             st.replace(insert.to_owned(), window, cx);
             st.set_selected_range(caret..caret, cx);
             st.focus(window, cx);
         });
+        self.bump_buffer_revision();
         cx.notify();
     }
 
     pub fn format_sql(&mut self, db_type: DbType, window: &mut Window, cx: &mut Context<Self>) {
-        let (full, sel_range) = {
-            let st = self.editor_state.read(cx);
-            (st.value().to_string(), st.selected_range())
-        };
+        let full = self.sql_arc(cx);
+        let sel_range = self.editor_state.read(cx).selected_range();
         if full.trim().is_empty() {
             return;
         }
@@ -1472,13 +1618,14 @@ impl SqlEditorView {
                     st.set_selected_range(start..next_end, cx);
                     st.focus(window, cx);
                 });
+                self.bump_buffer_revision();
                 self.recompute_intelligence(false, cx);
                 self.sync_cursor_to_status_bar(cx);
                 cx.notify();
             }
             FormatSqlTarget::Whole(formatted) => {
                 self.dismiss_completions(cx);
-                if formatted == full {
+                if formatted == *full {
                     self.editor_state.update(cx, |st, cx| st.focus(window, cx));
                     return;
                 }
@@ -1489,6 +1636,7 @@ impl SqlEditorView {
                     st.replace_all(formatted, window, cx);
                     st.focus(window, cx);
                 });
+                self.bump_buffer_revision();
                 self.recompute_intelligence(false, cx);
                 self.sync_cursor_to_status_bar(cx);
                 cx.notify();
@@ -1549,13 +1697,54 @@ impl SqlEditorView {
         self.known_columns = ordered;
     }
 
+    fn known_schema_objects_for(&mut self, cat: &SchemaCatalog) -> Arc<KnownSchemaObjects> {
+        let schema_name = self.metadata_schema.clone().unwrap_or_default();
+        let key = (cat.revision, schema_name.clone(), cat.loaded_count());
+        if let Some((ref cached_key, ref arc_known)) = self.cached_known_objects
+            && cached_key == &key
+        {
+            return Arc::clone(arc_known);
+        }
+        let built = Arc::new(KnownSchemaObjects {
+            has_more: false,
+            loaded_keyword: String::new(),
+            schema_name,
+            names: cat
+                .all_items()
+                .into_iter()
+                .map(|i| i.name.clone())
+                .collect(),
+        });
+        self.cached_known_objects = Some((key, Arc::clone(&built)));
+        built
+    }
+
+    fn apply_shared_table_columns(&mut self, low: String, shared: &SharedTableColumns) {
+        self.loaded_column_tables.insert(low.clone());
+        self.known_primary_keys
+            .insert(low.clone(), shared.primary_keys.clone());
+        self.known_fk_pairs.extend(shared.fk_pairs.iter().cloned());
+        self.relation_knowledge = build_relation_knowledge(&self.known_fk_pairs);
+        self.known_columns_map
+            .insert(low, (shared.table_name.clone(), shared.columns.clone()));
+    }
+
     pub fn recompute_intelligence(&mut self, from_user_edit: bool, cx: &mut Context<Self>) {
-        let (sql, cursor) = {
-            let st = self.editor_state.read(cx);
-            (st.value().to_string(), st.cursor())
-        };
+        self.recompute_intelligence_inner(from_user_edit, false, cx);
+    }
+
+    fn recompute_intelligence_inner(
+        &mut self,
+        from_user_edit: bool,
+        force_full_scan: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let sql = self.sql_arc(cx);
+        let cursor = self.editor_state.read(cx).cursor();
         let inputs = self.analysis_inputs(cx);
         let db_type = inputs.dialect;
+        self.highlight_handle
+            .set_db_type(Some(db_type), &self.editor_state, cx);
         self.last_analysis_inputs = Some(inputs);
         let schema = self.execution_schema.clone().or_else(|| {
             self.app_state
@@ -1568,9 +1757,29 @@ impl SqlEditorView {
             self.invalidate_metadata();
             self.metadata_schema = schema;
         }
+        if self.tab_schema_catalog.is_none()
+            && let Some(ref sc) = self.metadata_schema
+            && !sc.trim().is_empty()
+            && let Ok(shared) = SHARED_EDITOR_METADATA.lock()
+            && let Some(cached_cat) = shared.get_catalog(self.connection_id, sc)
+        {
+            self.tab_schema_catalog = Some(cached_cat);
+        }
         let generation = self.metadata_generation;
-        let context =
-            SqlSplitter::completion_context(&sql, cursor, db_type, self.delimiter.as_deref());
+        let is_large_script = sql.len() > LARGE_SQL_DEBOUNCE_BYTES;
+        let context = if is_large_script {
+            let safe_cursor = sql.floor_char_boundary(cursor.min(sql.len()));
+            let window_start = sql.floor_char_boundary(safe_cursor.saturating_sub(16 * 1024));
+            let window_end = sql.ceil_char_boundary((safe_cursor + 16 * 1024).min(sql.len()));
+            SqlSplitter::completion_context(
+                &sql[window_start..window_end],
+                safe_cursor - window_start,
+                db_type,
+                self.delimiter.as_deref(),
+            )
+        } else {
+            SqlSplitter::completion_context(&sql, cursor, db_type, self.delimiter.as_deref())
+        };
         let in_code = context.is_some();
         let (statement, offset) = context.unwrap_or_default();
         let prefix_src = &statement[..offset];
@@ -1583,7 +1792,7 @@ impl SqlEditorView {
             && let Some(cat) = resolve_editor_catalog(
                 self.metadata_schema.as_deref(),
                 self.app_state.read(cx).catalogs.get(&self.connection_id),
-                self.tab_schema_catalog.as_ref(),
+                self.tab_schema_catalog.as_deref(),
             )
             && cat
                 .tables
@@ -1594,53 +1803,120 @@ impl SqlEditorView {
         {
             referenced.push(qual.clone());
         }
+
+        // Hydrate any already-cached table column metadata across tabs synchronously before completion
+        let mut hydrated_from_shared = false;
+        for tbl in &referenced {
+            let low = tbl.to_ascii_lowercase();
+            if !self.loaded_column_tables.contains(&low)
+                && !self.known_columns_map.contains_key(&low)
+                && let Ok(shared) = SHARED_EDITOR_METADATA.lock()
+                && let Some(entry) =
+                    shared.get_table(self.connection_id, self.metadata_schema.as_deref(), &low)
+            {
+                drop(shared);
+                self.apply_shared_table_columns(low, &entry);
+                hydrated_from_shared = true;
+            }
+        }
+        let _ = hydrated_from_shared;
         self.rebuild_known_columns_order(&referenced);
+
         let mut tables_to_fetch: Vec<String> = Vec::new();
         let mut schema_to_fetch: Option<(String, Vec<String>)> = None;
-        let old_marks = std::mem::take(&mut self.diagnostics);
+        let defer_large_diagnostics = is_large_script && from_user_edit && !force_full_scan;
+        let old_marks = if defer_large_diagnostics {
+            self.diagnostics.clone()
+        } else {
+            std::mem::take(&mut self.diagnostics)
+        };
+
+        let complete_known = {
+            let state = self.app_state.read(cx);
+            let explorer_cat = state.catalogs.get(&self.connection_id);
+            let effective_cat = resolve_editor_catalog(
+                self.metadata_schema.as_deref(),
+                explorer_cat,
+                self.tab_schema_catalog.as_deref(),
+            );
+            if let Some(cat) = effective_cat.filter(|c| complete_catalog(c)) {
+                (!sql.trim().is_empty() && cat.loaded_count() > 0).then(|| {
+                    (
+                        cat.revision,
+                        self.metadata_schema.clone().unwrap_or_default(),
+                        cat.loaded_count(),
+                    )
+                })
+            } else {
+                if let Some(sc) = self
+                    .metadata_schema
+                    .as_ref()
+                    .filter(|sc| !sc.trim().is_empty())
+                    && !self.tab_schema_catalog_loading
+                    && !self.catalog_fetch_failed
+                {
+                    schema_to_fetch = Some((
+                        sc.clone(),
+                        explorer_cat.map(|c| c.schemas.clone()).unwrap_or_default(),
+                    ));
+                }
+                None
+            }
+        };
+
+        if !defer_large_diagnostics && complete_known.is_some() {
+            let known_opt = {
+                let state = self.app_state.read(cx);
+                let explorer_cat = state.catalogs.get(&self.connection_id);
+                let tab_cat = self.tab_schema_catalog.clone();
+                resolve_editor_catalog(
+                    self.metadata_schema.as_deref(),
+                    explorer_cat,
+                    tab_cat.as_deref(),
+                )
+                .filter(|c| complete_catalog(c))
+                .cloned()
+            };
+            if let Some(ref cat_val) = known_opt {
+                let known = self.known_schema_objects_for(cat_val);
+                self.diagnostics = find_unknown_objects(&sql, &known);
+            }
+        } else if defer_large_diagnostics {
+            self.large_script_debounce_seq = self.large_script_debounce_seq.wrapping_add(1);
+            let seq = self.large_script_debounce_seq;
+            let rev = self.buffer_revision;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(LARGE_SQL_DEBOUNCE_MS))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.large_script_debounce_seq == seq && this.buffer_revision == rev {
+                        this.recompute_intelligence_inner(false, true, cx);
+                        this.sync_cursor_to_status_bar_inner(true, cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+
         {
             let state = self.app_state.read(cx);
             let explorer_cat = state.catalogs.get(&self.connection_id);
             let effective_cat = resolve_editor_catalog(
                 self.metadata_schema.as_deref(),
                 explorer_cat,
-                self.tab_schema_catalog.as_ref(),
+                self.tab_schema_catalog.as_deref(),
             );
-
-            // 侧栏分页或搜索过滤时，使用当前查询标签的完整目录，不据残缺信息报错。
-            if let Some(cat) = effective_cat.filter(|c| complete_catalog(c)) {
-                if !sql.trim().is_empty() && cat.loaded_count() > 0 {
-                    let known = KnownSchemaObjects {
-                        has_more: false,
-                        loaded_keyword: String::new(),
-                        schema_name: self.metadata_schema.clone().unwrap_or_default(),
-                        names: cat
-                            .all_items()
-                            .into_iter()
-                            .map(|i| i.name.clone())
-                            .collect(),
-                    };
-                    self.diagnostics = find_unknown_objects(&sql, &known);
-                }
-            } else if let Some(sc) = self
-                .metadata_schema
-                .as_ref()
-                .filter(|sc| !sc.trim().is_empty())
-                && !self.tab_schema_catalog_loading
-                && !self.catalog_fetch_failed
-            {
-                schema_to_fetch = Some((
-                    sc.clone(),
-                    explorer_cat.map(|c| c.schemas.clone()).unwrap_or_default(),
-                ));
-            }
 
             if !in_code {
                 self.completion_anchor = None;
             } else if from_user_edit {
+                let safe_cursor = sql.floor_char_boundary(cursor.min(sql.len()));
                 let trigger = (!prefix.is_empty() && !prefix.starts_with(char::is_numeric))
                     || qualifier.is_some()
-                    || (sql[..cursor].ends_with(' ') && completion_context_trigger(prefix_src));
+                    || (sql[..safe_cursor].ends_with(' ')
+                        && completion_context_trigger(prefix_src));
                 self.completion_anchor = trigger.then_some(cursor);
             }
             let mut candidates = if self.completion_anchor_valid(cx) {
@@ -1717,7 +1993,8 @@ impl SqlEditorView {
         }
 
         // 光标下的表名尚在补全时暂缓告警，其他错误仍然可见。
-        self.deferred_diagnostic = if self.show_completions
+        self.deferred_diagnostic = if !defer_large_diagnostics
+            && self.show_completions
             && self.completions.iter().any(|item| {
                 matches!(
                     item.kind,
@@ -1729,10 +2006,14 @@ impl SqlEditorView {
                 .iter()
                 .position(|m| m.start < cursor && cursor <= m.end)
                 .map(|i| self.diagnostics.remove(i))
+        } else if defer_large_diagnostics {
+            self.deferred_diagnostic.take()
         } else {
             None
         };
-        if old_marks != self.diagnostics || (from_user_edit && !old_marks.is_empty()) {
+        if !defer_large_diagnostics
+            && (old_marks != self.diagnostics || (from_user_edit && !old_marks.is_empty()))
+        {
             self.sync_editor_diagnostics(&sql, cx);
         }
 
@@ -1743,12 +2024,15 @@ impl SqlEditorView {
             let conn_id = self.connection_id;
             let eng = self.engine.clone();
             cx.spawn(async move |this, cx| {
+                let sc_for_cache = exec_sc.clone();
                 let outcome = rt_handle
                     .spawn(async move {
                         eng.metadata
-                            .list_all_objects(conn_id, Some(exec_sc.as_str()))
+                            .list_all_objects_shared(conn_id, Some(exec_sc.as_str()))
                             .await
-                            .map(|objects| full_catalog(conn_id, exec_sc, known_schemas, objects))
+                            .map(|objects| {
+                                Arc::new(full_catalog(conn_id, exec_sc, known_schemas, &objects))
+                            })
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
@@ -1758,6 +2042,9 @@ impl SqlEditorView {
                     this.tab_schema_catalog_loading = false;
                     this.catalog_fetch_failed = !matches!(outcome, Ok(Ok(_)));
                     if let Ok(Ok(cat)) = outcome {
+                        if let Ok(mut shared) = SHARED_EDITOR_METADATA.lock() {
+                            shared.put_catalog(conn_id, &sc_for_cache, Arc::clone(&cat));
+                        }
                         this.tab_schema_catalog = Some(cat);
                         this.recompute_intelligence(false, cx);
                         cx.notify();
@@ -1778,13 +2065,14 @@ impl SqlEditorView {
                 self.pending_column_tables.insert(low.clone());
                 let eng = engine.clone();
                 let sc = schema.clone();
+                let sc_cache = schema.clone();
                 let handle = rt_handle.clone();
                 cx.spawn(async move |this, cx| {
                     let tbl_req = tbl.clone();
                     let outcome = handle
                         .spawn(async move {
                             eng.metadata
-                                .object_detail(conn_id, sc.as_deref(), &tbl_req)
+                                .object_detail_shared(conn_id, sc.as_deref(), &tbl_req)
                                 .await
                         })
                         .await;
@@ -1796,27 +2084,38 @@ impl SqlEditorView {
                         if let Ok(Ok(detail)) = outcome {
                             let cols: Vec<JoinColumn> = detail
                                 .columns
-                                .into_iter()
+                                .iter()
                                 .map(|c| JoinColumn {
-                                    name: c.name,
-                                    col_type: Some(c.type_name),
+                                    name: c.name.clone(),
+                                    col_type: Some(c.type_name.clone()),
                                 })
                                 .collect();
                             let tbl_name = detail.name.clone();
-                            this.loaded_column_tables.insert(low.clone());
-                            this.known_primary_keys
-                                .insert(low.clone(), detail.primary_keys);
-                            for fk in detail.foreign_keys {
-                                this.known_fk_pairs.push(TableRelationPair {
+                            let fk_pairs: Vec<TableRelationPair> = detail
+                                .foreign_keys
+                                .iter()
+                                .map(|fk| TableRelationPair {
                                     left_table: tbl_name.clone(),
-                                    left_column: fk.column,
-                                    right_table: fk.referenced_table,
-                                    right_column: fk.referenced_column,
-                                });
+                                    left_column: fk.column.clone(),
+                                    right_table: fk.referenced_table.clone(),
+                                    right_column: fk.referenced_column.clone(),
+                                })
+                                .collect();
+                            let entry = Arc::new(SharedTableColumns {
+                                table_name: tbl_name,
+                                columns: cols,
+                                primary_keys: detail.primary_keys.clone(),
+                                fk_pairs,
+                            });
+                            if let Ok(mut shared) = SHARED_EDITOR_METADATA.lock() {
+                                shared.put_table(
+                                    conn_id,
+                                    sc_cache.as_deref(),
+                                    low.clone(),
+                                    Arc::clone(&entry),
+                                );
                             }
-                            this.relation_knowledge =
-                                build_relation_knowledge(&this.known_fk_pairs);
-                            this.known_columns_map.insert(low, (tbl_name, cols));
+                            this.apply_shared_table_columns(low, &entry);
                             this.recompute_intelligence(false, cx);
                             cx.notify();
                         }
@@ -1906,7 +2205,7 @@ impl SqlEditorView {
             }
         };
         let mut candidates = Vec::new();
-        if let Some(cat) = self.tab_schema_catalog.as_ref() {
+        if let Some(cat) = self.tab_schema_catalog.as_deref() {
             candidates.extend(cat.all_items().into_iter().cloned());
         }
         if let Some(cat) = explorer_cat {
@@ -1935,7 +2234,7 @@ impl SqlEditorView {
         let preferred_cat = resolve_editor_catalog(
             self.execution_schema.as_deref(),
             explorer_cat,
-            self.tab_schema_catalog.as_ref(),
+            self.tab_schema_catalog.as_deref(),
         )
         .or(explorer_cat)?;
         if let Some(exact) = preferred_cat.all_items().into_iter().find(|i| i.name == name) {
@@ -2056,38 +2355,62 @@ impl SqlEditorView {
         self.open_catalog_item_tab(item, cx);
         true
     }
-    pub fn sync_cursor_to_status_bar(&self, cx: &mut Context<Self>) {
-        let (sql, cursor, sel_chars) = {
+    pub fn sync_cursor_to_status_bar(&mut self, cx: &mut Context<Self>) {
+        self.sync_cursor_to_status_bar_inner(false, cx);
+    }
+
+    fn sync_cursor_to_status_bar_inner(&mut self, force_stmt_split: bool, cx: &mut Context<Self>) {
+        let (raw_cursor, sel) = {
             let st = self.editor_state.read(cx);
-            let sql = st.value().to_string();
-            let sel = st.selected_range();
-            let start = sel.start.min(sql.len());
-            let end = sel.end.min(sql.len());
-            let mut safe_start = start;
-            while safe_start > 0 && !sql.is_char_boundary(safe_start) {
-                safe_start -= 1;
-            }
-            let mut safe_end = end;
-            while safe_end > 0 && !sql.is_char_boundary(safe_end) {
-                safe_end -= 1;
-            }
-            let selected = if safe_end > safe_start {
-                sql[safe_start..safe_end].chars().count()
-            } else {
-                0
-            };
-            (sql, st.cursor().min(end.max(start)), selected)
+            (st.cursor(), st.selected_range())
         };
-        let pos = byte_offset_to_lsp_position(&sql, cursor);
         let db_type = self.db_type(cx);
-        let stmt_count = if sql.trim().is_empty() {
-            0
+        let sync_key = (
+            self.buffer_revision,
+            raw_cursor,
+            sel.start,
+            sel.end,
+            db_type,
+            self.delimiter.clone(),
+        );
+        if !force_stmt_split && self.last_cursor_sync_key.as_ref() == Some(&sync_key) {
+            return;
+        }
+        self.last_cursor_sync_key = Some(sync_key);
+
+        let sql = self.sql_arc(cx);
+        let start = sel.start.min(sql.len());
+        let end = sel.end.min(sql.len());
+        let safe_start = sql.floor_char_boundary(start);
+        let safe_end = sql.floor_char_boundary(end);
+        let sel_chars = if safe_end > safe_start {
+            sql[safe_start..safe_end].chars().count()
         } else {
-            SqlSplitter::split(&sql, db_type, self.delimiter.as_deref())
+            0
+        };
+        let cursor = raw_cursor.min(end.max(start));
+        let pos = byte_offset_to_lsp_position(&sql, cursor);
+
+        let stmt_key = (self.buffer_revision, db_type, self.delimiter.clone());
+        let stmt_count = if let Some((ref k, count)) = self.cached_stmt_count
+            && k == &stmt_key
+        {
+            count
+        } else if sql.trim().is_empty() {
+            self.cached_stmt_count = Some((stmt_key, 0));
+            0
+        } else if !force_stmt_split && sql.len() > LARGE_SQL_DEBOUNCE_BYTES {
+            // Defer full-script statement counting on >64KiB scripts until the 100ms debounce timer fires
+            self.cached_stmt_count.as_ref().map(|(_, c)| *c).unwrap_or(1)
+        } else {
+            let count = SqlSplitter::split(&sql, db_type, self.delimiter.as_deref())
                 .into_iter()
                 .filter(|s| !s.sql.trim().is_empty())
-                .count()
+                .count();
+            self.cached_stmt_count = Some((stmt_key, count));
+            count
         };
+
         self.app_state.update(cx, |s, cx| {
             s.set_editor_cursor(
                 Some(EditorCursorStatus {
@@ -2112,6 +2435,7 @@ impl SqlEditorView {
             st.insert(text.to_string(), window, cx);
             st.focus(window, cx);
         });
+        self.bump_buffer_revision();
         self.sync_cursor_to_status_bar(cx);
         cx.notify();
     }

@@ -1,5 +1,5 @@
 use crate::{
-    drawers::{SqlFileExecutionDrawer, SqlHistoryDrawer, SqlSnippetDrawer},
+    drawers::{SqlFileExecutionDrawer, SqlFileSubmitHook, SqlHistoryDrawer, SqlSnippetDrawer},
     editor::SqlEditorView,
     export_modal::SqlExportModal,
     params_modal::SqlParameterModal,
@@ -126,11 +126,12 @@ pub struct SqlWorkspaceView {
 
     pub editor: Entity<SqlEditorView>,
     pub results: Entity<ResultGridView>,
-    pub param_modal: Entity<SqlParameterModal>,
-    pub export_modal: Entity<SqlExportModal>,
-    pub history_drawer: Entity<SqlHistoryDrawer>,
-    pub snippet_drawer: Entity<SqlSnippetDrawer>,
-    pub file_drawer: Entity<SqlFileExecutionDrawer>,
+    pub param_modal: Option<Entity<SqlParameterModal>>,
+    pub export_modal: Option<Entity<SqlExportModal>>,
+    pub history_drawer: Option<Entity<SqlHistoryDrawer>>,
+    pub snippet_drawer: Option<Entity<SqlSnippetDrawer>>,
+    pub file_drawer: Option<Entity<SqlFileExecutionDrawer>>,
+    on_submit_file: Option<SqlFileSubmitHook>,
 
     pub results_mode: ResultsPaneMode,
     pub editor_split_ratio: f32,
@@ -171,29 +172,6 @@ impl SqlWorkspaceView {
         });
         let results =
             cx.new(|cx| ResultGridView::new(engine.clone(), app_state.clone(), window, cx));
-        let param_modal = cx.new(|cx| SqlParameterModal::new(app_state.clone(), cx));
-        let export_modal =
-            cx.new(|cx| SqlExportModal::new(engine.clone(), app_state.clone(), window, cx));
-        let history_drawer =
-            cx.new(|cx| SqlHistoryDrawer::new(engine.clone(), app_state.clone(), window, cx));
-        let snippet_drawer =
-            cx.new(|cx| SqlSnippetDrawer::new(engine.clone(), app_state.clone(), window, cx));
-        let file_drawer =
-            cx.new(|cx| SqlFileExecutionDrawer::new(engine.clone(), app_state.clone(), window, cx));
-
-        // Wire history/snippet load callbacks back into editor
-        let ed_for_hist = editor.clone();
-        history_drawer.update(cx, |d, _| {
-            d.on_load_sql = Some(Rc::new(move |sql, window, cx| {
-                ed_for_hist.update(cx, |ed, cx| ed.set_sql(sql, window, cx));
-            }));
-        });
-        let ed_for_snip = editor.clone();
-        snippet_drawer.update(cx, |d, _| {
-            d.on_insert_sql = Some(Rc::new(move |sql, window, cx| {
-                ed_for_snip.update(cx, |ed, cx| ed.insert_text(sql, window, cx));
-            }));
-        });
 
         // Wire ResultGrid Retry / Page (with pushdown TableQuery) / Export callbacks
         let this_weak = cx.weak_entity();
@@ -229,7 +207,7 @@ impl SqlWorkspaceView {
         editor.update(cx, |ed, _| {
             ed.on_save_snippet = Some(Rc::new(move |sql, window, cx| {
                 let _ = w_snip.update(cx, |this, cx| {
-                    this.snippet_drawer
+                    this.ensure_snippet_drawer(window, cx)
                         .update(cx, |d, cx| d.open_with_sql(sql, window, cx));
                 });
             }));
@@ -319,18 +297,9 @@ impl SqlWorkspaceView {
                         "sql.explain" => this.trigger_explain(cx),
                         "sql.format" => this.format_sql(window, cx),
                         "sql.cancel" => this.cancel_execution(cx),
-                        "sql.history" => {
-                            let cid = Some(this.connection_id);
-                            this.history_drawer.update(cx, |d, cx| d.open(cid, cx));
-                        }
-                        "sql.snippets" => {
-                            this.snippet_drawer.update(cx, |d, cx| d.open(cx));
-                        }
-                        "sql.files" => {
-                            let cid = this.connection_id;
-                            let sc = this.execution_schema.clone();
-                            this.file_drawer.update(cx, |d, cx| d.open(cid, sc, cx));
-                        }
+                        "sql.history" => this.open_history(window, cx),
+                        "sql.snippets" => this.open_snippets(window, cx),
+                        "sql.files" => this.open_files(window, cx),
                         "sql.cmd_window" => {
                             let cid = this.connection_id;
                             let sc = this.execution_schema.clone();
@@ -378,11 +347,18 @@ impl SqlWorkspaceView {
             }
         });
 
-        // 缓冲区立即同步，工作台合并短时间内的磁盘写入。
+        // 缓冲区立即同步，工作台合并短时间内的磁盘写入；非文本变更（悬停、计时、弹窗）不触发重提取。
         let editor_tab_id = tab_id.clone();
         let editor_state = app_state.clone();
+        let last_rev = std::cell::Cell::new(editor.read(cx).buffer_revision());
         let editor_obs = cx.observe(&editor, move |_, editor, cx| {
-            let sql = editor.read(cx).sql_text(cx);
+            let ed = editor.read(cx);
+            let rev = ed.buffer_revision();
+            if rev == last_rev.get() {
+                return;
+            }
+            last_rev.set(rev);
+            let sql = ed.sql_text(cx);
             editor_state.update(cx, |state, cx| {
                 state.update_sql_tab_content(&editor_tab_id, sql, cx);
             });
@@ -398,11 +374,12 @@ impl SqlWorkspaceView {
             app_state,
             editor,
             results,
-            param_modal,
-            export_modal,
-            history_drawer,
-            snippet_drawer,
-            file_drawer,
+            param_modal: None,
+            export_modal: None,
+            history_drawer: None,
+            snippet_drawer: None,
+            file_drawer: None,
+            on_submit_file: None,
             results_mode: ResultsPaneMode::Normal,
             editor_split_ratio: 0.46,
             resizing_split: false,
@@ -592,19 +569,127 @@ impl SqlWorkspaceView {
             .update(cx, |ed, cx| ed.goto_definition_under_cursor(cx))
     }
 
-    pub fn open_history(&mut self, cx: &mut Context<Self>) {
+    pub fn set_file_submit_callback(
+        &mut self,
+        callback: SqlFileSubmitHook,
+        cx: &mut Context<Self>,
+    ) {
+        self.on_submit_file = Some(callback.clone());
+        if let Some(ref drawer) = self.file_drawer {
+            drawer.update(cx, |d, _| {
+                d.on_submit_file = Some(callback);
+            });
+        }
+    }
+
+    fn ensure_param_modal(&mut self, cx: &mut Context<Self>) -> Entity<SqlParameterModal> {
+        if let Some(ref m) = self.param_modal {
+            return m.clone();
+        }
+        let app_state = self.app_state.clone();
+        let modal = cx.new(|cx| SqlParameterModal::new(app_state, cx));
+        self.param_modal = Some(modal.clone());
+        modal
+    }
+
+    fn ensure_export_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SqlExportModal> {
+        if let Some(ref m) = self.export_modal {
+            return m.clone();
+        }
+        let engine = self.engine.clone();
+        let app_state = self.app_state.clone();
+        let modal = cx.new(|cx| SqlExportModal::new(engine, app_state, window, cx));
+        self.export_modal = Some(modal.clone());
+        modal
+    }
+
+    fn ensure_history_drawer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SqlHistoryDrawer> {
+        if let Some(ref d) = self.history_drawer {
+            return d.clone();
+        }
+        let engine = self.engine.clone();
+        let app_state = self.app_state.clone();
+        let ed_for_hist = self.editor.clone();
+        let drawer = cx.new(|cx| {
+            let mut d = SqlHistoryDrawer::new(engine, app_state, window, cx);
+            d.on_load_sql = Some(Rc::new(move |sql, window, cx| {
+                ed_for_hist.update(cx, |ed, cx| ed.set_sql(sql, window, cx));
+            }));
+            d
+        });
+        self.history_drawer = Some(drawer.clone());
+        drawer
+    }
+
+    fn ensure_snippet_drawer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SqlSnippetDrawer> {
+        if let Some(ref d) = self.snippet_drawer {
+            return d.clone();
+        }
+        let engine = self.engine.clone();
+        let app_state = self.app_state.clone();
+        let ed_for_snip = self.editor.clone();
+        let drawer = cx.new(|cx| {
+            let mut d = SqlSnippetDrawer::new(engine, app_state, window, cx);
+            d.on_insert_sql = Some(Rc::new(move |sql, window, cx| {
+                ed_for_snip.update(cx, |ed, cx| ed.insert_text(sql, window, cx));
+            }));
+            d
+        });
+        self.snippet_drawer = Some(drawer.clone());
+        drawer
+    }
+
+    fn ensure_file_drawer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SqlFileExecutionDrawer> {
+        if let Some(ref d) = self.file_drawer {
+            return d.clone();
+        }
+        let engine = self.engine.clone();
+        let app_state = self.app_state.clone();
+        let submit_cb = self.on_submit_file.clone();
+        let drawer = cx.new(|cx| {
+            let mut d = SqlFileExecutionDrawer::new(engine, app_state, window, cx);
+            d.on_submit_file = submit_cb;
+            d
+        });
+        self.file_drawer = Some(drawer.clone());
+        drawer
+    }
+
+    pub fn open_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cid = Some(self.connection_id);
-        self.history_drawer.update(cx, |d, cx| d.open(cid, cx));
+        let drawer = self.ensure_history_drawer(window, cx);
+        drawer.update(cx, |d, cx| d.open(cid, cx));
+        cx.notify();
     }
 
-    pub fn open_snippets(&mut self, cx: &mut Context<Self>) {
-        self.snippet_drawer.update(cx, |d, cx| d.open(cx));
+    pub fn open_snippets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let drawer = self.ensure_snippet_drawer(window, cx);
+        drawer.update(cx, |d, cx| d.open(cx));
+        cx.notify();
     }
 
-    pub fn open_files(&mut self, cx: &mut Context<Self>) {
+    pub fn open_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cid = self.connection_id;
         let sc = self.execution_schema.clone();
-        self.file_drawer.update(cx, |d, cx| d.open(cid, sc, cx));
+        let drawer = self.ensure_file_drawer(window, cx);
+        drawer.update(cx, |d, cx| d.open(cid, sc, cx));
+        cx.notify();
     }
 
     pub fn trigger_begin_tx(&mut self, cx: &mut Context<Self>) {
@@ -649,7 +734,8 @@ impl SqlWorkspaceView {
                     .map(|(k, v)| (k.clone(), v.as_display_string()))
                     .collect();
                 let sql_owned = sql.clone();
-                self.param_modal.update(cx, |modal, cx| {
+                let modal = self.ensure_param_modal(cx);
+                modal.update(cx, |modal, cx| {
                     modal.open_for_params(
                         &param_names,
                         &defaults,
@@ -741,7 +827,7 @@ impl SqlWorkspaceView {
                             unscoped_mutation_confirmed: unscoped_confirm,
                             actor: Some("desktop".to_string()),
                         };
-                        match engine.sql.execute_script(&req).await {
+                        match engine.sql.execute_script_lazy(&req).await {
                             Ok(resp) => ExecOutcome::Script(resp),
                             Err(e) => ExecOutcome::Err(e),
                         }
@@ -758,7 +844,7 @@ impl SqlWorkspaceView {
                             unscoped_mutation_confirmed: unscoped_confirm,
                             actor: Some("desktop".to_string()),
                         };
-                        match engine.sql.execute_multi(&req, false).await {
+                        match engine.sql.execute_multi_lazy(&req, false).await {
                             Ok(res) => ExecOutcome::Single(res),
                             Err(e) => ExecOutcome::Err(e),
                         }
@@ -1089,7 +1175,7 @@ impl SqlWorkspaceView {
         };
         cx.spawn(async move |this, cx| {
             let outcome = tokio::runtime::Handle::current()
-                .spawn(async move { engine.sql.query_page(&req).await })
+                .spawn(async move { engine.sql.query_page_lazy(&req).await })
                 .await;
             if !this
                 .update(cx, |this, cx| this.complete_execution(&request_id, cx))
@@ -1407,7 +1493,7 @@ impl SqlWorkspaceView {
     }
 
     fn open_export_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(res) = self.results.read(cx).active_result().cloned() else {
+        let Some(res) = self.results.read(cx).active_result_arc() else {
             return;
         };
         let selected_rows = self.results.read(cx).selected_row_values(cx);
@@ -1426,7 +1512,8 @@ impl SqlWorkspaceView {
             });
         let conn_id = self.connection_id;
         let schema = self.execution_schema.clone();
-        self.export_modal.update(cx, |m, cx| {
+        let modal = self.ensure_export_modal(window, cx);
+        modal.update(cx, |m, cx| {
             m.open_for(
                 crate::export_modal::SqlExportContext {
                     connection_id: conn_id,
@@ -1483,16 +1570,15 @@ impl Render for SqlWorkspaceView {
                 )
                 .child(
                     tool_button("sql-tb-history", IconName::Clock, Some("历史".into()))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let cid = Some(this.connection_id);
-                            this.history_drawer.update(cx, |d, cx| d.open(cid, cx));
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_history(window, cx);
                         })),
                 )
                 .child(
                     tool_button("sql-tb-snippets", IconName::BookOpen, Some("片段".into()))
                         .tooltip("SQL 片段库")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.snippet_drawer.update(cx, |d, cx| d.open(cx));
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_snippets(window, cx);
                         })),
                 )
                 .child(
@@ -1979,11 +2065,11 @@ impl Render for SqlWorkspaceView {
             .children(inline_toolbar)
             .children(tx_banner)
             .child(split_body)
-            .child(self.param_modal.clone())
-            .child(self.export_modal.clone())
-            .child(self.history_drawer.clone())
-            .child(self.snippet_drawer.clone())
-            .child(self.file_drawer.clone())
+            .children(self.param_modal.clone())
+            .children(self.export_modal.clone())
+            .children(self.history_drawer.clone())
+            .children(self.snippet_drawer.clone())
+            .children(self.file_drawer.clone())
     }
 }
 

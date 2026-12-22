@@ -8,12 +8,6 @@ use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
 
-fn sign_payload(payload_b64: &str, key: &[u8; 32]) -> String {
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key size");
-    mac.update(payload_b64.as_bytes());
-    URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
-}
-
 fn verify_and_decode<T: for<'de> Deserialize<'de>>(
     token: &str,
     key: &[u8; 32],
@@ -39,9 +33,16 @@ fn verify_and_decode<T: for<'de> Deserialize<'de>>(
 fn encode_signed<T: Serialize>(value: &T, key: &[u8; 32]) -> ZqlResult<String> {
     let json = serde_json::to_vec(value)
         .map_err(|e| ZqlError::internal(format!("序列化令牌失败：{e}")))?;
-    let payload_b64 = URL_SAFE_NO_PAD.encode(json);
-    let sig_b64 = sign_payload(&payload_b64, key);
-    Ok(format!("{payload_b64}.{sig_b64}"))
+    let payload_b64_len = json.len().div_ceil(3) * 4;
+    // payload_b64 + '.' (1) + HMAC-SHA256 URL_SAFE_NO_PAD (43)
+    let mut token = String::with_capacity(payload_b64_len + 44);
+    URL_SAFE_NO_PAD.encode_string(&json, &mut token);
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key size");
+    mac.update(token.as_bytes());
+    let sig = mac.finalize().into_bytes();
+    token.push('.');
+    URL_SAFE_NO_PAD.encode_string(sig, &mut token);
+    Ok(token)
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

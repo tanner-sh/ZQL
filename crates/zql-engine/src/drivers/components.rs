@@ -7,7 +7,7 @@
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{Cursor, Read};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use tar::Archive;
 use tokio::sync::watch;
@@ -286,17 +286,29 @@ fn safe_archive_path(path: &Path) -> bool {
             .any(|component| matches!(component, std::path::Component::ParentDir))
 }
 
-fn extract_jre_archive(bytes: &[u8], archive_name: &str, destination: &Path) -> ZqlResult<()> {
+fn extract_jre_archive_file(
+    archive_path: &Path,
+    archive_name: &str,
+    destination: &Path,
+) -> ZqlResult<()> {
     fs::create_dir_all(destination)
         .map_err(|err| ZqlError::internal(format!("创建 JRE 解压目录失败：{err}")))?;
+    let archive_file = File::open(archive_path).map_err(|err| {
+        ZqlError::new(
+            404,
+            ErrorCode::ArtifactFileMissing,
+            format!("无法打开 JRE 压缩包 {}：{err}", archive_path.display()),
+        )
+    })?;
     if archive_name.ends_with(".zip") {
-        let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|err| {
-            ZqlError::new(
-                422,
-                ErrorCode::ArtifactFileMissing,
-                format!("JRE ZIP 无效：{err}"),
-            )
-        })?;
+        let mut archive = ZipArchive::new(BufReader::with_capacity(64 * 1024, archive_file))
+            .map_err(|err| {
+                ZqlError::new(
+                    422,
+                    ErrorCode::ArtifactFileMissing,
+                    format!("JRE ZIP 无效：{err}"),
+                )
+            })?;
         for index in 0..archive.len() {
             let mut entry = archive.by_index(index).map_err(|err| {
                 ZqlError::new(
@@ -337,7 +349,7 @@ fn extract_jre_archive(bytes: &[u8], archive_name: &str, destination: &Path) -> 
         return Ok(());
     }
     if archive_name.ends_with(".tar.gz") || archive_name.ends_with(".tgz") {
-        let decoder = GzDecoder::new(Cursor::new(bytes));
+        let decoder = GzDecoder::new(BufReader::with_capacity(64 * 1024, archive_file));
         let mut archive = Archive::new(decoder);
         for entry in archive.entries().map_err(|err| {
             ZqlError::new(
@@ -387,6 +399,31 @@ fn extract_jre_archive(bytes: &[u8], archive_name: &str, destination: &Path) -> 
         return Ok(());
     }
     Err(ZqlError::bad_request("JRE 组件仅支持 ZIP 或 TAR.GZ 格式"))
+}
+
+fn prune_superseded_jre_dirs(jre_root: &Path, keep_dir: &Path) {
+    let Ok(entries) = fs::read_dir(jre_root) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep_dir || !path.is_dir() {
+            continue;
+        }
+        // Only remove broken/incomplete directories or older superseded JRE directories (>10s old)
+        // so concurrent in-flight installation directories are never touched.
+        let broken = find_java_executable(&path).is_none();
+        let older = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age.as_secs() >= 10);
+        if broken || older {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
 }
 
 fn find_java_executable(root: &Path) -> Option<PathBuf> {
@@ -525,15 +562,25 @@ pub(super) async fn ensure_jre_with_progress(
     {
         return Err(ZqlError::bad_request("Java 运行时版本无效"));
     }
-    let bytes = download_bytes(client, url, "Java 运行时", progress).await?;
-    report(progress, "正在校验并安装 Java 运行时…");
-    if !format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(expected) {
-        return Err(ZqlError::bad_request("Java 运行时 SHA-256 校验失败"));
-    }
     let staging = staging_dir(drivers_root).join(format!("jre-{}", Uuid::new_v4()));
+    fs::create_dir_all(&staging)
+        .map_err(|err| ZqlError::internal(format!("创建 Java 运行时暂存目录失败：{err}")))?;
     let _cleanup = StagingDir(&staging);
+    let archive_file_path = staging.join("jre-archive.part");
+    download_to_file_verified(
+        client,
+        url,
+        expected,
+        &archive_file_path,
+        "Java 运行时",
+        progress,
+    )
+    .await?;
+    report(progress, "正在校验并安装 Java 运行时…");
     let extracted = staging.join("extracted");
-    extract_jre_archive(&bytes, name, &extracted)?;
+    extract_jre_archive_file(&archive_file_path, name, &extracted)?;
+    // Remove downloaded archive immediately after extraction to reduce peak temporary disk footprint
+    let _ = fs::remove_file(&archive_file_path);
     let java = find_java_executable(&extracted).ok_or_else(|| {
         ZqlError::new(
             422,
@@ -541,17 +588,19 @@ pub(super) async fn ensure_jre_with_progress(
             "Java 运行时包中没有找到 java 可执行文件",
         )
     })?;
-    let version_dir = managed_jre_dir(drivers_root).join(version);
+    let jre_root = managed_jre_dir(drivers_root);
+    let version_dir = jre_root.join(version);
     // 保留已存在的目录，避免覆盖另一个安装任务的结果。
     let version_dir = if version_dir.exists() {
-        managed_jre_dir(drivers_root).join(format!("{version}-{}", Uuid::new_v4()))
+        jre_root.join(format!("{version}-{}", Uuid::new_v4()))
     } else {
         version_dir
     };
-    fs::create_dir_all(managed_jre_dir(drivers_root))
+    fs::create_dir_all(&jre_root)
         .map_err(|err| ZqlError::internal(format!("创建 Java 运行时目录失败：{err}")))?;
     fs::rename(&extracted, &version_dir)
         .map_err(|err| ZqlError::internal(format!("安装 Java 运行时失败：{err}")))?;
+    prune_superseded_jre_dirs(&jre_root, &version_dir);
     super::summary::component_installed();
     let relative = java
         .strip_prefix(&extracted)
@@ -916,24 +965,30 @@ async fn download_verified_with_label(
     label: &str,
     progress: Progress<'_>,
 ) -> ZqlResult<PathBuf> {
-    let body = download_bytes(client, url, label, progress).await?;
-    report(progress, format!("正在校验并安装{label}…"));
     let staging = staging_dir(drivers_root).join(Uuid::new_v4().to_string());
     fs::create_dir_all(&staging)
         .map_err(|err| ZqlError::internal(format!("创建组件暂存目录失败：{err}")))?;
     let _cleanup = StagingDir(&staging);
     let temp = staging.join(safe_file_name(destination)?);
-    fs::write(&temp, body)
-        .map_err(|err| ZqlError::internal(format!("写入组件暂存文件失败：{err}")))?;
+    download_to_file_verified(client, url, sha256, &temp, label, progress).await?;
+    report(progress, format!("正在校验并安装{label}…"));
     install_file_atomically(&temp, destination, sha256)
 }
 
-async fn download_bytes(
+async fn download_to_file_verified(
     client: &reqwest::Client,
     url: &str,
+    expected_sha256: &str,
+    temp_path: &Path,
     label: &str,
     progress: Progress<'_>,
-) -> ZqlResult<Vec<u8>> {
+) -> ZqlResult<u64> {
+    let expected = expected_sha256.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ZqlError::bad_request(
+            "组件 SHA-256 必须是 64 位十六进制字符串",
+        ));
+    }
     report(progress, format!("正在下载{label}…"));
     let mut response = client.get(url).send().await.map_err(|err| {
         ZqlError::new(
@@ -949,30 +1004,68 @@ async fn download_bytes(
             format!("下载组件失败，HTTP 状态 {}", response.status()),
         ));
     }
-    let total = response.content_length().filter(|n| *n > 0);
-    let mut bytes = Vec::new();
-    let mut reported = 0;
-    while let Some(chunk) = response.chunk().await.map_err(|err| {
-        ZqlError::new(
-            502,
-            ErrorCode::ArtifactFileMissing,
-            format!("读取{label}失败：{err}"),
-        )
-    })? {
-        if bytes.len() + chunk.len() > 128 * 1024 * 1024 {
-            return Err(ZqlError::bad_request("驱动组件超过 128 MiB 限制"));
-        }
-        bytes.extend_from_slice(&chunk);
-        if progress.is_some() && bytes.len() - reported >= 128 * 1024 {
-            reported = bytes.len();
-            let amount = match total {
-                Some(total) => format!("{}%", (reported as u64 * 100 / total).min(100)),
-                None => format!("{} KiB", reported / 1024),
-            };
-            report(progress, format!("正在下载{label} · {amount}"));
-        }
+    if let Some(parent) = temp_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| ZqlError::internal(format!("创建下载暂存目录失败：{err}")))?;
     }
-    Ok(bytes)
+    let file = File::create(temp_path)
+        .map_err(|err| ZqlError::internal(format!("创建下载暂存文件失败：{err}")))?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, file);
+    let mut hasher = Sha256::new();
+    let total = response.content_length().filter(|n| *n > 0);
+    let mut written: u64 = 0;
+    let mut reported: u64 = 0;
+
+    let stream_res = async {
+        while let Some(chunk) = response.chunk().await.map_err(|err| {
+            ZqlError::new(
+                502,
+                ErrorCode::ArtifactFileMissing,
+                format!("读取{label}失败：{err}"),
+            )
+        })? {
+            let next_len = written + chunk.len() as u64;
+            if next_len > 128 * 1024 * 1024 {
+                return Err(ZqlError::bad_request("驱动组件超过 128 MiB 限制"));
+            }
+            hasher.update(&chunk);
+            writer
+                .write_all(&chunk)
+                .map_err(|err| ZqlError::internal(format!("写入{label}暂存文件失败：{err}")))?;
+            written = next_len;
+            if progress.is_some() && written - reported >= 128 * 1024 {
+                reported = written;
+                let amount = match total {
+                    Some(total) => format!("{}%", (reported * 100 / total).min(100)),
+                    None => format!("{} KiB", reported / 1024),
+                };
+                report(progress, format!("正在下载{label} · {amount}"));
+            }
+        }
+        writer
+            .flush()
+            .map_err(|err| ZqlError::internal(format!("刷新{label}暂存文件失败：{err}")))?;
+        let file = writer
+            .into_inner()
+            .map_err(|err| ZqlError::internal(format!("落盘{label}暂存文件失败：{err}")))?;
+        file.sync_all()
+            .map_err(|err| ZqlError::internal(format!("同步{label}暂存文件失败：{err}")))?;
+        let actual = format!("{:x}", hasher.finalize());
+        if actual != expected {
+            return Err(ZqlError::new(
+                422,
+                ErrorCode::ArtifactFileMissing,
+                format!("{label} SHA-256 校验失败：期望 {expected}，实际为 {actual}"),
+            ));
+        }
+        Ok(written)
+    }
+    .await;
+
+    if stream_res.is_err() {
+        let _ = fs::remove_file(temp_path);
+    }
+    stream_res
 }
 
 /// Resolve the application-managed drivers root.
@@ -1148,5 +1241,39 @@ mod tests {
             "https://repo1.maven.org/maven2/com/h2database/h2/2.2.224/h2-2.2.224.jar"
         );
         assert!(default_maven_artifact(DbType::PostgreSql).is_none());
+    }
+
+    #[test]
+    fn extracts_jre_from_file_and_prunes_broken_sibling_jre_dirs() {
+        let dir = tempdir();
+        let zip_path = dir.join("jre-test.zip");
+        {
+            let mut zip = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+            let bin_name = if cfg!(windows) {
+                "jdk-17.0.12-jre/bin/java.exe"
+            } else {
+                "jdk-17.0.12-jre/bin/java"
+            };
+            zip.start_file(bin_name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"#!/bin/sh\n").unwrap();
+            zip.finish().unwrap();
+        }
+        let jre_root = managed_jre_dir(&dir);
+        let stale_broken = jre_root.join("17.0.1-broken");
+        fs::create_dir_all(&stale_broken).unwrap();
+        fs::write(stale_broken.join("partial.txt"), b"incomplete").unwrap();
+
+        let keep_dir = jre_root.join("17.0.12");
+        extract_jre_archive_file(&zip_path, "jre-test.zip", &keep_dir).unwrap();
+        assert!(find_java_executable(&keep_dir).is_some());
+
+        prune_superseded_jre_dirs(&jre_root, &keep_dir);
+        assert!(keep_dir.exists(), "active JRE dir must be preserved");
+        assert!(
+            !stale_broken.exists(),
+            "stale broken JRE sibling dir must be pruned"
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 }

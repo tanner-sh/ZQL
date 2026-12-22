@@ -502,6 +502,11 @@ pub struct EditorCursorStatus {
     pub statement_count: usize,
 }
 
+/// Dedicated lightweight entity isolating high-frequency caret/keystroke updates
+/// so `WorkspaceStatusBarView` refreshes without notifying every `AppState` observer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EditorCursorModel(pub Option<EditorCursorStatus>);
+
 /// Active manual transaction summary surfaced in the bottom status bar.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveTxStatus {
@@ -804,8 +809,12 @@ pub struct AppState {
     pub status: WorkspaceStatus,
     pub trailing_status: Option<String>,
     pub editor_cursor: Option<EditorCursorStatus>,
+    editor_cursor_entity: Option<gpui_kit::Entity<EditorCursorModel>>,
     pub active_tx_badge: Option<ActiveTxStatus>,
     pub explorer_table_columns: HashMap<TableColumnCacheKey, TableColumnsEntry>,
+    pub explorer_columns_revision: u64,
+    pub favorites_revision: u64,
+    pub connections_revision: u64,
     pub error_logs: Vec<ErrorLogEntry>,
     pub notifications: Vec<NotificationEntry>,
     pub notification_tab: NotificationTab,
@@ -921,8 +930,12 @@ impl AppState {
             },
             trailing_status: None,
             editor_cursor: None,
+            editor_cursor_entity: None,
             active_tx_badge: None,
             explorer_table_columns: HashMap::new(),
+            explorer_columns_revision: 0,
+            favorites_revision: 0,
+            connections_revision: 0,
             error_logs: Vec::new(),
             notifications: Vec::new(),
             notification_tab: NotificationTab::All,
@@ -1099,6 +1112,7 @@ impl AppState {
             }
         }
         events.push(WorkbenchEvent::ConnectionsChanged);
+        self.connections_revision = self.connections_revision.wrapping_add(1);
         events
     }
 
@@ -1128,6 +1142,7 @@ impl AppState {
         if !self.favorite_connection_ids.remove(&connection_id) {
             self.favorite_connection_ids.insert(connection_id);
         }
+        self.favorites_revision = self.favorites_revision.wrapping_add(1);
         self.persist_preferences();
         cx.notify();
     }
@@ -1474,6 +1489,14 @@ impl AppState {
             if !matches!(tab.id, DocumentTabId::Sql(_)) {
                 self.editor_cursor = None;
                 self.active_tx_badge = None;
+                if let Some(ent) = self.editor_cursor_entity.clone() {
+                    ent.update(cx, |m, cx| {
+                        if m.0.is_some() {
+                            m.0 = None;
+                            cx.notify();
+                        }
+                    });
+                }
             }
             self.management_open = matches!(tab.id, DocumentTabId::Management);
             let tab_id = tab.id.clone();
@@ -1516,10 +1539,31 @@ impl AppState {
         cx.notify();
     }
 
+    pub fn ensure_editor_cursor_entity(
+        &mut self,
+        cx: &mut gpui_kit::App,
+    ) -> gpui_kit::Entity<EditorCursorModel> {
+        use gpui_kit::AppContext as _;
+        if let Some(ref existing) = self.editor_cursor_entity {
+            return existing.clone();
+        }
+        let initial = self.editor_cursor.clone();
+        let ent = cx.new(|_| EditorCursorModel(initial));
+        self.editor_cursor_entity = Some(ent.clone());
+        ent
+    }
+
     pub fn set_editor_cursor(&mut self, cursor: Option<EditorCursorStatus>, cx: &mut Context<Self>) {
         if self.editor_cursor != cursor {
-            self.editor_cursor = cursor;
-            cx.notify();
+            self.editor_cursor = cursor.clone();
+            if let Some(ent) = self.editor_cursor_entity.clone() {
+                ent.update(cx, |m, cx| {
+                    m.0 = cursor;
+                    cx.notify();
+                });
+            } else {
+                cx.notify();
+            }
         }
     }
 
@@ -1527,6 +1571,23 @@ impl AppState {
         if self.active_tx_badge != badge {
             self.active_tx_badge = badge;
             cx.notify();
+        }
+    }
+
+    fn trim_explorer_columns_cache(&mut self, keep_key: &TableColumnCacheKey) {
+        const MAX_CACHED_TABLES: usize = 256;
+        if self.explorer_table_columns.len() <= MAX_CACHED_TABLES {
+            return;
+        }
+        let active_cid = self.active_connection_id;
+        if let Some(victim) = self
+            .explorer_table_columns
+            .keys()
+            .find(|k| *k != keep_key && Some(k.connection_id) != active_cid)
+            .or_else(|| self.explorer_table_columns.keys().find(|k| *k != keep_key))
+            .cloned()
+        {
+            self.explorer_table_columns.remove(&victim);
         }
     }
 
@@ -1538,9 +1599,11 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         let key = TableColumnCacheKey::new(connection_id, schema, table);
+        self.trim_explorer_columns_cache(&key);
         let entry = self.explorer_table_columns.entry(key).or_default();
         entry.loading = true;
         entry.error = None;
+        self.explorer_columns_revision = self.explorer_columns_revision.wrapping_add(1);
         cx.notify();
     }
 
@@ -1553,6 +1616,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         let key = TableColumnCacheKey::new(connection_id, schema, table);
+        self.trim_explorer_columns_cache(&key);
         self.explorer_table_columns.insert(
             key,
             TableColumnsEntry {
@@ -1561,6 +1625,7 @@ impl AppState {
                 columns,
             },
         );
+        self.explorer_columns_revision = self.explorer_columns_revision.wrapping_add(1);
         cx.notify();
     }
 
@@ -1573,6 +1638,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         let key = TableColumnCacheKey::new(connection_id, schema, table);
+        self.trim_explorer_columns_cache(&key);
         self.explorer_table_columns.insert(
             key,
             TableColumnsEntry {
@@ -1581,12 +1647,14 @@ impl AppState {
                 columns: Vec::new(),
             },
         );
+        self.explorer_columns_revision = self.explorer_columns_revision.wrapping_add(1);
         cx.notify();
     }
 
     pub fn invalidate_explorer_columns_for_connection(&mut self, connection_id: i64) {
         self.explorer_table_columns
             .retain(|k, _| k.connection_id != connection_id);
+        self.explorer_columns_revision = self.explorer_columns_revision.wrapping_add(1);
     }
 
     pub fn activate_tab_index(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -1691,7 +1759,8 @@ impl AppState {
         sql: String,
         cx: &mut Context<Self>,
     ) {
-        if self.record_sql_buffer(id, sql) {
+        let (changed, dirty_flipped) = self.record_sql_buffer_with_dirty(id, sql);
+        if changed {
             // 替换任务会取消上一个计时器，所有编辑器共享同一次会话写入。
             if self.prefs_store.is_some() {
                 self.session_save_task = Some(cx.spawn(async move |state, cx| {
@@ -1701,7 +1770,9 @@ impl AppState {
                     let _ = state.update(cx, |state, _| state.flush_sql_session());
                 }));
             }
-            cx.notify();
+            if dirty_flipped {
+                cx.notify();
+            }
         }
     }
 
@@ -1726,26 +1797,31 @@ impl AppState {
     }
 
     fn record_sql_buffer(&mut self, id: &DocumentTabId, sql: String) -> bool {
+        self.record_sql_buffer_with_dirty(id, sql).0
+    }
+
+    fn record_sql_buffer_with_dirty(&mut self, id: &DocumentTabId, sql: String) -> (bool, bool) {
         let Some(tab) = self.tabs.iter_mut().find(|t| &t.id == id) else {
-            return false;
+            return (false, false);
         };
         if !matches!(tab.id, DocumentTabId::Sql(_)) {
-            return false;
+            return (false, false);
         }
         let current = tab.initial_sql.as_deref().unwrap_or("");
         if current == sql.as_str() {
-            return false;
+            return (false, false);
         }
         let baseline = self
             .saved_sql_baselines
             .get(id)
             .map(String::as_str)
             .unwrap_or("");
+        let was_dirty = tab.dirty;
         let is_dirty = !sql.is_empty() && sql.as_str() != baseline;
         tab.initial_sql = if sql.is_empty() { None } else { Some(sql) };
         tab.dirty = is_dirty;
         self.session_save_pending.set(true);
-        true
+        (true, was_dirty != is_dirty)
     }
 
     pub fn flush_sql_session(&self) {
@@ -1826,6 +1902,7 @@ impl AppState {
         } else {
             self.favorite_objects.insert(0, obj);
         }
+        self.favorites_revision = self.favorites_revision.wrapping_add(1);
         self.persist_preferences();
         cx.notify();
     }

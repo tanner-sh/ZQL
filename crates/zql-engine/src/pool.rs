@@ -9,12 +9,27 @@ use zql_core::{
 use zql_store::{ConnectionSecrets, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 
 pub const DEFAULT_MAX_POOLS: usize = 50;
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
+pub const DEFAULT_IDLE_SESSION_TTL: Duration = Duration::from_secs(300);
+pub const DEFAULT_IDLE_POOL_TTL: Duration = Duration::from_secs(600);
+const POOL_REAPER_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+static POOL_MONOTONIC_ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn pool_monotonic_ms() -> u64 {
+    POOL_MONOTONIC_ORIGIN.elapsed().as_millis() as u64
+}
+
+struct IdleSession {
+    session: Arc<dyn DbSession>,
+    returned_at: Instant,
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -50,10 +65,11 @@ struct PoolEntry {
     max_size: Arc<AtomicUsize>,
     pending_shrink: Arc<AtomicUsize>,
     semaphore: Arc<Semaphore>,
-    idle: Arc<Mutex<VecDeque<Arc<dyn DbSession>>>>,
+    idle: Arc<Mutex<VecDeque<IdleSession>>>,
     active_count: Arc<AtomicUsize>,
     waiting_count: Arc<AtomicUsize>,
     last_used_epoch_ms: Arc<AtomicU64>,
+    last_used_mono_ms: Arc<AtomicU64>,
 }
 
 impl PoolEntry {
@@ -115,9 +131,10 @@ impl PoolEntry {
 pub struct PooledSession {
     session: Option<Arc<dyn DbSession>>,
     _ssh_tunnel: Option<Arc<SshTunnelGuard>>,
-    idle: Arc<Mutex<VecDeque<Arc<dyn DbSession>>>>,
+    idle: Arc<Mutex<VecDeque<IdleSession>>>,
     active_count: Arc<AtomicUsize>,
     last_used_epoch_ms: Arc<AtomicU64>,
+    last_used_mono_ms: Arc<AtomicU64>,
     pending_shrink: Arc<AtomicUsize>,
     permit: Option<OwnedSemaphorePermit>,
     discard: bool,
@@ -176,6 +193,8 @@ impl Drop for PooledSession {
         self.active_count.fetch_sub(1, Ordering::Relaxed);
         self.last_used_epoch_ms
             .store(Utc::now().timestamp_millis() as u64, Ordering::Relaxed);
+        self.last_used_mono_ms
+            .store(pool_monotonic_ms(), Ordering::Release);
         let permit = self.permit.take();
 
         // If the pool was shrunk in-place while this session was active, consume one pending
@@ -201,20 +220,24 @@ impl Drop for PooledSession {
             && let Some(sess) = self.session.take()
             && !sess.is_broken()
         {
+            let wrapped = IdleSession {
+                session: sess,
+                returned_at: Instant::now(),
+            };
             if let Ok(mut guard) = self.idle.try_lock() {
-                guard.push_back(sess);
+                guard.push_back(wrapped);
                 drop(guard);
                 drop(permit);
             } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let idle = self.idle.clone();
                 handle.spawn(async move {
                     // Hold semaphore permit until session is back in idle queue so we never over-allocate
-                    idle.lock().await.push_back(sess);
+                    idle.lock().await.push_back(wrapped);
                     drop(permit);
                 });
             } else {
                 // Outside Tokio runtime: safely drop session and permit without panicking
-                drop(sess);
+                drop(wrapped);
                 drop(permit);
             }
         } else {
@@ -229,7 +252,8 @@ impl Drop for PooledSession {
 pub struct PoolRegistry {
     store: Arc<Store>,
     max_pools: usize,
-    pools: RwLock<HashMap<i64, Arc<PoolEntry>>>,
+    pools: Arc<RwLock<HashMap<i64, Arc<PoolEntry>>>>,
+    reaper_active: Arc<AtomicBool>,
 }
 
 impl PoolRegistry {
@@ -237,8 +261,53 @@ impl PoolRegistry {
         Self {
             store,
             max_pools: DEFAULT_MAX_POOLS,
-            pools: RwLock::new(HashMap::new()),
+            pools: Arc::new(RwLock::new(HashMap::new())),
+            reaper_active: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn ensure_idle_reaper_spawned(&self) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self
+            .reaper_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let pools_weak = Arc::downgrade(&self.pools);
+        let flag = self.reaper_active.clone();
+        handle.spawn(async move {
+            loop {
+                tokio::time::sleep(POOL_REAPER_SWEEP_INTERVAL).await;
+                let Some(pools_arc) = pools_weak.upgrade() else {
+                    flag.store(false, Ordering::Release);
+                    break;
+                };
+                let _ = reap_idle_entries(
+                    &pools_arc,
+                    DEFAULT_IDLE_SESSION_TTL,
+                    DEFAULT_IDLE_POOL_TTL,
+                )
+                .await;
+                let empty = pools_arc.read().await.is_empty();
+                drop(pools_arc);
+                if empty {
+                    flag.store(false, Ordering::Release);
+                    if let Some(p2) = pools_weak.upgrade()
+                        && !p2.read().await.is_empty()
+                        && flag
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        });
     }
 
     pub fn max_pool_size(&self) -> usize {
@@ -278,9 +347,12 @@ impl PoolRegistry {
         let existing = {
             let mut guard = entry.idle.lock().await;
             let mut healthy = None;
-            while let Some(candidate) = guard.pop_front() {
-                if !candidate.is_broken() {
-                    healthy = Some(candidate);
+            // LIFO (`pop_back`): reuse warmest session so cold burst sessions age out at front
+            while let Some(candidate) = guard.pop_back() {
+                if !candidate.session.is_broken()
+                    && candidate.returned_at.elapsed() < DEFAULT_IDLE_SESSION_TTL
+                {
+                    healthy = Some(candidate.session);
                     break;
                 }
             }
@@ -296,6 +368,9 @@ impl PoolRegistry {
         entry
             .last_used_epoch_ms
             .store(Utc::now().timestamp_millis() as u64, Ordering::Relaxed);
+        entry
+            .last_used_mono_ms
+            .store(pool_monotonic_ms(), Ordering::Release);
 
         Ok(PooledSession {
             session: Some(session),
@@ -303,6 +378,7 @@ impl PoolRegistry {
             idle: entry.idle.clone(),
             active_count: entry.active_count.clone(),
             last_used_epoch_ms: entry.last_used_epoch_ms.clone(),
+            last_used_mono_ms: entry.last_used_mono_ms.clone(),
             pending_shrink: entry.pending_shrink.clone(),
             permit: Some(permit),
             discard: false,
@@ -368,6 +444,7 @@ impl PoolRegistry {
             active_count: Arc::new(AtomicUsize::new(0)),
             waiting_count: Arc::new(AtomicUsize::new(0)),
             last_used_epoch_ms: Arc::new(AtomicU64::new(Utc::now().timestamp_millis() as u64)),
+            last_used_mono_ms: Arc::new(AtomicU64::new(pool_monotonic_ms())),
         });
 
         let mut guard = self.pools.write().await;
@@ -395,7 +472,15 @@ impl PoolRegistry {
             }
         }
         guard.insert(connection_id, new_entry.clone());
+        drop(guard);
+        self.ensure_idle_reaper_spawned();
         Ok(new_entry)
+    }
+
+    /// Reap expired idle DB sessions (releasing TCP sockets / SQLite worker threads) and evict
+    /// completely idle `PoolEntry`s (closing idle SSH tunnels). Returns `(sessions_reaped, pools_reaped)`.
+    pub async fn reap_idle(&self, session_ttl: Duration, pool_ttl: Duration) -> (usize, usize) {
+        reap_idle_entries(&self.pools, session_ttl, pool_ttl).await
     }
 
     pub async fn evict(&self, connection_id: i64) -> bool {
@@ -448,6 +533,61 @@ impl PoolRegistry {
             pools,
         }
     }
+}
+
+async fn reap_idle_entries(
+    pools: &RwLock<HashMap<i64, Arc<PoolEntry>>>,
+    session_ttl: Duration,
+    pool_ttl: Duration,
+) -> (usize, usize) {
+    let entries: Vec<Arc<PoolEntry>> = pools.read().await.values().cloned().collect();
+    let mut reaped_sessions = 0usize;
+    let mut candidate_evicts: Vec<(i64, Arc<PoolEntry>)> = Vec::new();
+    let now_mono = pool_monotonic_ms();
+    let pool_ttl_ms = pool_ttl.as_millis() as u64;
+
+    for entry in entries {
+        let idle_empty = {
+            let mut idle_guard = entry.idle.lock().await;
+            let before = idle_guard.len();
+            idle_guard.retain(|item| {
+                !item.session.is_broken() && item.returned_at.elapsed() < session_ttl
+            });
+            reaped_sessions += before.saturating_sub(idle_guard.len());
+            idle_guard.is_empty()
+        };
+        let last_mono = entry.last_used_mono_ms.load(Ordering::Acquire);
+        let pool_idle_expired = now_mono.saturating_sub(last_mono) >= pool_ttl_ms;
+        if entry.has_dead_ssh_tunnel()
+            || (idle_empty
+                && pool_idle_expired
+                && entry.active_count.load(Ordering::Acquire) == 0
+                && entry.waiting_count.load(Ordering::Acquire) == 0)
+        {
+            candidate_evicts.push((entry.connection_id, entry));
+        }
+    }
+
+    let mut reaped_pools = 0usize;
+    if !candidate_evicts.is_empty() {
+        let mut guard = pools.write().await;
+        for (cid, expected) in candidate_evicts {
+            let still_evictable = guard.get(&cid).is_some_and(|cur| {
+                Arc::ptr_eq(cur, &expected)
+                    && (cur.has_dead_ssh_tunnel()
+                        || (cur.active_count.load(Ordering::Acquire) == 0
+                            && cur.waiting_count.load(Ordering::Acquire) == 0
+                            && now_mono.saturating_sub(cur.last_used_mono_ms.load(Ordering::Acquire))
+                                >= pool_ttl_ms
+                            && cur.idle.try_lock().is_ok_and(|g| g.is_empty())))
+            });
+            if still_evictable {
+                guard.remove(&cid);
+                reaped_pools += 1;
+            }
+        }
+    }
+    (reaped_sessions, reaped_pools)
 }
 
 pub async fn build_connect_params(
@@ -544,5 +684,63 @@ mod tests {
 
         drop((s1, s2, s3, s4));
         assert_eq!(entry.semaphore.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn pool_reap_idle_drops_expired_sessions_and_evicts_empty_idle_pools() {
+        let store = Arc::new(Store::open_in_memory("pool-idle-reap-key").unwrap());
+        let conn = store
+            .create_connection(&ConnectionRequest {
+                name: "idle-reap-sqlite".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: "jdbc:sqlite::memory:".into(),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: DriverMode::Auto,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+
+        let pools = PoolRegistry::new(store);
+        let s1 = pools.borrow(conn.id).await.unwrap();
+        let s2 = pools.borrow(conn.id).await.unwrap();
+        drop(s1);
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        // Return s2 later so s1 is expired (>= 25ms) while s2 is still fresh (< 25ms)
+        drop(s2);
+        assert_eq!(pools.overview().await.pools[0].idle, 2);
+
+        let (reaped_sess, reaped_pools) = pools
+            .reap_idle(Duration::from_millis(25), Duration::from_millis(60))
+            .await;
+        assert_eq!(reaped_sess, 1);
+        assert_eq!(reaped_pools, 0);
+        assert_eq!(pools.overview().await.pools[0].idle, 1);
+
+        // Keep an active borrow: pool entry must NOT be evicted even after pool_ttl elapses
+        let active = pools.borrow(conn.id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        let (_, reaped_while_active) = pools
+            .reap_idle(Duration::from_millis(10), Duration::from_millis(20))
+            .await;
+        assert_eq!(reaped_while_active, 0);
+        assert_eq!(pools.overview().await.active_pools, 1);
+
+        // Release active borrow and let both session_ttl and pool_ttl expire
+        drop(active);
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let (reaped_sess_final, reaped_pools_final) = pools
+            .reap_idle(Duration::from_millis(15), Duration::from_millis(20))
+            .await;
+        assert_eq!(reaped_sess_final, 1);
+        assert_eq!(reaped_pools_final, 1);
+        assert_eq!(pools.overview().await.active_pools, 0);
     }
 }

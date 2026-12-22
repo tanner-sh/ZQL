@@ -5,19 +5,19 @@ use crate::{
         window_drag_area,
     },
     state::{
-        AppState, CatalogObjectItem, DocumentTab, DocumentTabId, SchemaCatalog,
-        TableColumnCacheKey, WorkbenchEvent, is_system_schema,
+        AppState, CatalogObjectItem, DocumentTab, DocumentTabId, ExplorerColumnItem,
+        SchemaCatalog, TableColumnCacheKey, WorkbenchEvent, is_system_schema,
     },
     theme::{
         CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_SM, ICON_XS, ROW_LIST, ROW_TREE,
-        SIDEBAR_CONN_ROW_HEIGHT, SIDEBAR_HEAD_HEIGHT, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
-        SPACE_XS, TRAFFIC_LIGHT_SAFE_WIDTH, ThemeTokens, active_mono_font,
+        SIDEBAR_CONN_ROW_HEIGHT, SIDEBAR_HEAD_HEIGHT, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD,
+        SPACE_SM, SPACE_XS, TRAFFIC_LIGHT_SAFE_WIDTH, ThemeMode, ThemeTokens, active_mono_font,
     },
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
     MouseButton, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window,
+    Styled as _, Subscription, UniformListScrollHandle, Window,
     assets::IconName,
     component::{
         Icon, IconName as ComponentIconName, Sizable as _,
@@ -29,9 +29,9 @@ use gpui_kit::{
     },
     div,
     prelude::FluentBuilder as _,
-    px,
+    px, uniform_list,
 };
-use std::{cell::Cell, collections::HashSet, rc::Rc};
+use std::{cell::Cell, collections::HashSet, ops::Range, rc::Rc, sync::Arc};
 use zql_core::{ManagementSection, SchemaObjectKind};
 use zql_store::ObjectRef;
 
@@ -112,23 +112,178 @@ impl ExplorerObjectKind {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExplorerWatchFingerprint {
+    theme_mode: ThemeMode,
+    collapsed: bool,
+    active_connection_id: Option<i64>,
+    connections_revision: u64,
+    explorer_schema: Option<String>,
+    catalog_state: Option<(u64, bool, bool, bool, usize, usize)>,
+    columns_revision: u64,
+    favorites_revision: u64,
+    active_object_tab: Option<(i64, Option<String>, String)>,
+    obj_search_shortcut: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExplorerTreeCacheKey {
+    connection_id: i64,
+    explorer_schema: Option<String>,
+    catalog_revision: u64,
+    catalog_page: usize,
+    catalog_total: usize,
+    catalog_has_more: bool,
+    catalog_loading_more: bool,
+    catalog_loaded_keyword: String,
+    columns_revision: u64,
+    favorites_revision: u64,
+    keyword: String,
+    favorites_only: bool,
+    local_tree_version: u64,
+}
+
+#[derive(Clone, Debug)]
+enum ExplorerVirtualRow {
+    FavoritesHeader {
+        count: usize,
+        expanded: bool,
+    },
+    KindHeader {
+        kind: ExplorerObjectKind,
+        count: usize,
+        expanded: bool,
+        connection_id: i64,
+        schema: Option<String>,
+    },
+    EmptyGroupHint {
+        kind: ExplorerObjectKind,
+    },
+    ObjectItem {
+        seq: usize,
+        item: Arc<CatalogObjectItem>,
+        is_fav: bool,
+        is_expanded: bool,
+    },
+    ColumnsLoading {
+        seq: usize,
+    },
+    ColumnsError {
+        seq: usize,
+        message: String,
+    },
+    ColumnsEmpty {
+        seq: usize,
+    },
+    ColumnItem {
+        obj_seq: usize,
+        col_ix: usize,
+        table_name: SharedString,
+        col: ExplorerColumnItem,
+    },
+    LoadMore {
+        connection_id: i64,
+        schema: Option<String>,
+        loaded_keyword: String,
+        next_page: usize,
+        remaining: usize,
+        loading_more: bool,
+    },
+    ServerSearch {
+        connection_id: i64,
+        schema: Option<String>,
+        keyword: String,
+    },
+}
+
+fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        if n.len() > h.len() {
+            return false;
+        }
+        return h
+            .windows(n.len())
+            .any(|w| w.eq_ignore_ascii_case(n));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+fn active_object_tab_key(tab_id: Option<&DocumentTabId>) -> Option<(i64, Option<String>, String)> {
+    match tab_id? {
+        DocumentTabId::TableData {
+            connection_id,
+            schema,
+            table,
+        } => Some((*connection_id, schema.clone(), table.to_ascii_lowercase())),
+        DocumentTabId::ObjectDetail {
+            connection_id,
+            schema,
+            name,
+            ..
+        }
+        | DocumentTabId::SchemaObject {
+            connection_id,
+            schema,
+            name,
+            ..
+        } => Some((*connection_id, schema.clone(), name.to_ascii_lowercase())),
+        _ => None,
+    }
+}
+
 /// Winc floating sidebar panel content:
 /// - Row 1: traffic-light safe area + sidebar toggle + window drag region + explorer actions
 /// - Row 2: full-width connection monogram switcher
-/// - Body: filter + schema chip & collapsible object tree (with on-demand "收藏" group)
+/// - Body: filter + schema chip & virtualized collapsible object tree (`uniform_list`)
 pub struct ResourceExplorerView {
     app_state: Entity<AppState>,
     search_input: Entity<InputState>,
+    tree_scroll_handle: UniformListScrollHandle,
     expanded_kinds: HashSet<ExplorerObjectKind>,
     favorites_expanded: bool,
     favorites_only: bool,
     show_comments: bool,
     expanded_tables: HashSet<TableColumnCacheKey>,
+    local_tree_version: u64,
+    last_watch: Option<ExplorerWatchFingerprint>,
+    cached_tree_key: Option<ExplorerTreeCacheKey>,
+    cached_rows: Vec<ExplorerVirtualRow>,
+    cached_fav_empty: bool,
     drag_armed: Rc<Cell<bool>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl ResourceExplorerView {
+    fn compute_watch_fingerprint(state: &AppState) -> ExplorerWatchFingerprint {
+        let catalog_state = state.active_catalog().map(|c| {
+            (
+                c.revision,
+                c.loading,
+                c.loading_more,
+                c.error.is_some(),
+                c.page,
+                c.total_count,
+            )
+        });
+        ExplorerWatchFingerprint {
+            theme_mode: state.theme_mode,
+            collapsed: state.explorer_collapsed,
+            active_connection_id: state.active_connection_id,
+            connections_revision: state.connections_revision,
+            explorer_schema: state.explorer_schema.clone(),
+            catalog_state,
+            columns_revision: state.explorer_columns_revision,
+            favorites_revision: state.favorites_revision,
+            active_object_tab: active_object_tab_key(state.active_tab_id.as_ref()),
+            obj_search_shortcut: state.effective_shortcut_display("view.object_search"),
+        }
+    }
+
     pub fn new(
         app_state: Entity<AppState>,
         window: &mut Window,
@@ -166,7 +321,14 @@ impl ResourceExplorerView {
                 _ => {}
             }
         });
-        let app_obs = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let initial_watch = Self::compute_watch_fingerprint(app_state.read(cx));
+        let app_obs = cx.observe(&app_state, |this, state, cx| {
+            let next = Self::compute_watch_fingerprint(state.read(cx));
+            if this.last_watch.as_ref() != Some(&next) {
+                this.last_watch = Some(next);
+                cx.notify();
+            }
+        });
 
         let mut expanded_kinds = HashSet::new();
         expanded_kinds.insert(ExplorerObjectKind::Tables);
@@ -175,11 +337,17 @@ impl ResourceExplorerView {
         Self {
             app_state,
             search_input,
+            tree_scroll_handle: UniformListScrollHandle::new(),
             expanded_kinds,
             favorites_expanded: true,
             favorites_only: false,
             show_comments: true,
             expanded_tables: HashSet::new(),
+            local_tree_version: 0,
+            last_watch: Some(initial_watch),
+            cached_tree_key: None,
+            cached_rows: Vec::new(),
+            cached_fav_empty: true,
             drag_armed: Rc::new(Cell::new(false)),
             _subscriptions: vec![input_sub, app_obs],
         }
@@ -189,6 +357,7 @@ impl ResourceExplorerView {
         if !self.expanded_kinds.remove(&kind) {
             self.expanded_kinds.insert(kind);
         }
+        self.local_tree_version = self.local_tree_version.wrapping_add(1);
         cx.notify();
     }
 
@@ -219,12 +388,14 @@ impl ResourceExplorerView {
                 });
             }
         }
+        self.local_tree_version = self.local_tree_version.wrapping_add(1);
         cx.notify();
     }
 
     fn collapse_all_groups(&mut self, cx: &mut Context<Self>) {
         self.expanded_kinds.clear();
         self.expanded_tables.clear();
+        self.local_tree_version = self.local_tree_version.wrapping_add(1);
         cx.notify();
     }
 
@@ -232,6 +403,7 @@ impl ResourceExplorerView {
         for k in ExplorerObjectKind::ALL {
             self.expanded_kinds.insert(k);
         }
+        self.local_tree_version = self.local_tree_version.wrapping_add(1);
         cx.notify();
     }
 
@@ -454,6 +626,8 @@ impl ResourceExplorerView {
                                                     if this.favorites_only {
                                                         this.favorites_expanded = true;
                                                     }
+                                                    this.local_tree_version =
+                                                        this.local_tree_version.wrapping_add(1);
                                                     cx.notify();
                                                 });
                                             }),
@@ -535,15 +709,17 @@ impl ResourceExplorerView {
             .into_any_element()
     }
 
-    /// Object-tree segment: filter + schema chip, collapsible tree and the bottom "结构" section.
+    /// Object-tree segment: filter + schema chip, virtualized collapsible tree.
     fn render_explorer_body(&mut self, tokens: &ThemeTokens, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let (active_conn_id, explorer_schema, catalog, active_tab_id) = {
+        let (active_conn_id, explorer_schema, cat_loading, cat_error, schemas) = {
             let state = self.app_state.read(cx);
+            let cat = state.active_catalog();
             (
                 state.active_connection_id,
                 state.explorer_schema.clone(),
-                state.active_catalog().cloned(),
-                state.active_tab_id.clone(),
+                cat.is_some_and(|c| c.loading),
+                cat.and_then(|c| c.error.clone()),
+                cat.map(|c| c.schemas.clone()).unwrap_or_default(),
             )
         };
 
@@ -588,8 +764,6 @@ impl ResourceExplorerView {
         };
 
         let keyword = self.search_input.read(cx).value().trim().to_lowercase();
-        let cat_ref = catalog.as_ref();
-        let schemas = cat_ref.map(|c| c.schemas.clone()).unwrap_or_default();
         let schema_label = explorer_schema
             .clone()
             .unwrap_or_else(|| "默认".to_string());
@@ -701,13 +875,13 @@ impl ResourceExplorerView {
             )
             .child(div().flex_shrink_0().child(schema_chip));
 
-        let tree_body: gpui_kit::AnyElement = if cat_ref.is_some_and(|c| c.loading) {
+        let tree_body: gpui_kit::AnyElement = if cat_loading {
             div()
                 .flex_1()
                 .min_h_0()
                 .child(PanelLoading::render("加载元数据...", tokens))
                 .into_any_element()
-        } else if let Some(err) = cat_ref.and_then(|c| c.error.clone()) {
+        } else if let Some(err) = cat_error {
             let sc_retry = explorer_schema.clone();
             div()
                 .flex_1()
@@ -729,17 +903,7 @@ impl ResourceExplorerView {
                 ))
                 .into_any_element()
         } else {
-            let cat = catalog.clone().unwrap_or_default();
-            self.render_collapsible_tree(
-                cid,
-                explorer_schema.clone(),
-                &cat,
-                &keyword,
-                active_tab_id.as_ref(),
-                tokens,
-                cx,
-            )
-            .into_any_element()
+            self.render_virtual_tree(cid, explorer_schema, &keyword, tokens, cx)
         };
 
         div()
@@ -756,55 +920,347 @@ impl ResourceExplorerView {
 }
 
 impl ResourceExplorerView {
-    #[allow(clippy::too_many_arguments)]
-    fn render_collapsible_tree(
-        &self,
+    fn rebuild_virtual_rows_if_needed(
+        &mut self,
         connection_id: i64,
-        explorer_schema: Option<String>,
-        cat: &SchemaCatalog,
+        explorer_schema: &Option<String>,
         keyword: &str,
-        active_tab_id: Option<&DocumentTabId>,
-        tokens: &ThemeTokens,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+        cx: &gpui_kit::App,
+    ) {
+        let state = self.app_state.read(cx);
+        let empty_cat = SchemaCatalog::default();
+        let cat = state.catalogs.get(&connection_id).unwrap_or(&empty_cat);
+        let key = ExplorerTreeCacheKey {
+            connection_id,
+            explorer_schema: explorer_schema.clone(),
+            catalog_revision: cat.revision,
+            catalog_page: cat.page,
+            catalog_total: cat.total_count,
+            catalog_has_more: cat.has_more,
+            catalog_loading_more: cat.loading_more,
+            catalog_loaded_keyword: cat.loaded_keyword.clone(),
+            columns_revision: state.explorer_columns_revision,
+            favorites_revision: state.favorites_revision,
+            keyword: keyword.to_string(),
+            favorites_only: self.favorites_only,
+            local_tree_version: self.local_tree_version,
+        };
+        if self.cached_tree_key.as_ref() == Some(&key) {
+            return;
+        }
+
         let searching = !keyword.is_empty();
-        let mut tree = div().flex().flex_col().pb(px(SPACE_XS));
-        let mut any_rendered = false;
+        let mut rows = Vec::new();
         let mut row_seq = 0usize;
 
-        // On-demand "收藏" group at top of the tree (shown only when this connection has starred objects).
-        let fav_items: Vec<CatalogObjectItem> = {
-            let favs = self.app_state.read(cx).favorite_objects.clone();
-            favs.into_iter()
-                .filter(|o| {
-                    o.connection_id == connection_id
-                        && (!searching || o.object_name.to_lowercase().contains(keyword))
-                })
-                .map(|o| {
-                    let comment = cat
-                        .all_items()
-                        .into_iter()
-                        .find(|it| {
-                            it.schema == o.schema_name
-                                && it.name.eq_ignore_ascii_case(&o.object_name)
-                        })
-                        .and_then(|it| it.comment.clone());
-                    CatalogObjectItem {
-                        connection_id: o.connection_id,
-                        schema: o.schema_name,
-                        name: o.object_name,
-                        kind: object_type_to_kind(&o.object_type),
-                        object_type: o.object_type,
-                        comment,
+        let push_object_and_columns =
+            |rows: &mut Vec<ExplorerVirtualRow>,
+             seq: &mut usize,
+             item: Arc<CatalogObjectItem>,
+             is_fav: bool,
+             expanded_tables: &HashSet<TableColumnCacheKey>,
+             state: &AppState| {
+                let is_table = item.kind.is_none();
+                let col_key = is_table.then(|| {
+                    TableColumnCacheKey::new(item.connection_id, item.schema.clone(), &item.name)
+                });
+                let is_expanded = col_key
+                    .as_ref()
+                    .is_some_and(|k| expanded_tables.contains(k));
+                let cur_seq = *seq;
+                *seq += 1;
+                rows.push(ExplorerVirtualRow::ObjectItem {
+                    seq: cur_seq,
+                    item: item.clone(),
+                    is_fav,
+                    is_expanded,
+                });
+                if is_expanded
+                    && let Some(ref k) = col_key
+                {
+                    match state.explorer_table_columns.get(k) {
+                        None => rows.push(ExplorerVirtualRow::ColumnsLoading { seq: cur_seq }),
+                        Some(entry) if entry.loading => {
+                            rows.push(ExplorerVirtualRow::ColumnsLoading { seq: cur_seq });
+                        }
+                        Some(entry) if entry.error.is_some() => {
+                            rows.push(ExplorerVirtualRow::ColumnsError {
+                                seq: cur_seq,
+                                message: entry.error.clone().unwrap_or_default(),
+                            });
+                        }
+                        Some(entry) if entry.columns.is_empty() => {
+                            rows.push(ExplorerVirtualRow::ColumnsEmpty { seq: cur_seq });
+                        }
+                        Some(entry) => {
+                            let tbl_shared = SharedString::from(item.name.clone());
+                            for (col_ix, col) in entry.columns.iter().enumerate() {
+                                rows.push(ExplorerVirtualRow::ColumnItem {
+                                    obj_seq: cur_seq,
+                                    col_ix,
+                                    table_name: tbl_shared.clone(),
+                                    col: col.clone(),
+                                });
+                            }
+                        }
                     }
+                }
+            };
+
+        let fav_items: Vec<Arc<CatalogObjectItem>> = state
+            .favorite_objects
+            .iter()
+            .filter(|o| {
+                o.connection_id == connection_id
+                    && (!searching || contains_ignore_case(&o.object_name, keyword))
+            })
+            .map(|o| {
+                let kind = object_type_to_kind(&o.object_type);
+                let bucket = match kind {
+                    None => &cat.tables,
+                    Some(SchemaObjectKind::View) => &cat.views,
+                    Some(SchemaObjectKind::MaterializedView) => &cat.materialized_views,
+                    Some(SchemaObjectKind::Sequence) => &cat.sequences,
+                    Some(SchemaObjectKind::Trigger) => &cat.triggers,
+                    Some(SchemaObjectKind::Procedure) => &cat.procedures,
+                    Some(SchemaObjectKind::Function) => &cat.functions,
+                };
+                let comment = bucket
+                    .iter()
+                    .find(|it| {
+                        it.schema == o.schema_name
+                            && it.name.eq_ignore_ascii_case(&o.object_name)
+                    })
+                    .and_then(|it| it.comment.clone());
+                Arc::new(CatalogObjectItem {
+                    connection_id: o.connection_id,
+                    schema: o.schema_name.clone(),
+                    name: o.object_name.clone(),
+                    kind,
+                    object_type: o.object_type.clone(),
+                    comment,
                 })
-                .collect()
-        };
+            })
+            .collect();
+
+        self.cached_fav_empty = fav_items.is_empty();
         if !fav_items.is_empty() {
-            any_rendered = true;
             let fav_expanded = searching || self.favorites_expanded;
-            let hover_bg = ThemeTokens::color(tokens.surface_hover);
-            tree = tree.child(
+            rows.push(ExplorerVirtualRow::FavoritesHeader {
+                count: fav_items.len(),
+                expanded: fav_expanded,
+            });
+            if fav_expanded {
+                for item in fav_items {
+                    push_object_and_columns(
+                        &mut rows,
+                        &mut row_seq,
+                        item,
+                        true,
+                        &self.expanded_tables,
+                        state,
+                    );
+                }
+            }
+        }
+
+        if self.favorites_only {
+            self.cached_rows = rows;
+            self.cached_tree_key = Some(key);
+            return;
+        }
+
+        let load_more_host_kind = if !cat.tables.is_empty() {
+            ExplorerObjectKind::Tables
+        } else {
+            ExplorerObjectKind::ALL
+                .into_iter()
+                .max_by_key(|k| k.items(cat).len())
+                .filter(|k| !k.items(cat).is_empty())
+                .unwrap_or(ExplorerObjectKind::Tables)
+        };
+
+        for kind in ExplorerObjectKind::ALL {
+            let all_items = kind.items(cat);
+            let matched: Vec<&CatalogObjectItem> = all_items
+                .iter()
+                .filter(|i| {
+                    !searching
+                        || contains_ignore_case(&i.name, keyword)
+                        || i.comment
+                            .as_deref()
+                            .is_some_and(|c| contains_ignore_case(c, keyword))
+                })
+                .collect();
+
+            let hosts_load_more = cat.has_more && kind == load_more_host_kind;
+            if matched.is_empty()
+                && !hosts_load_more
+                && (searching || kind != ExplorerObjectKind::Tables)
+            {
+                continue;
+            }
+            let expanded = searching || self.expanded_kinds.contains(&kind);
+            rows.push(ExplorerVirtualRow::KindHeader {
+                kind,
+                count: matched.len(),
+                expanded,
+                connection_id,
+                schema: explorer_schema.clone(),
+            });
+
+            if expanded {
+                if matched.is_empty() && !hosts_load_more {
+                    rows.push(ExplorerVirtualRow::EmptyGroupHint { kind });
+                } else {
+                    for item in matched {
+                        let is_fav = state.is_favorite_object(
+                            item.connection_id,
+                            item.schema.as_deref(),
+                            &item.name,
+                        );
+                        push_object_and_columns(
+                            &mut rows,
+                            &mut row_seq,
+                            Arc::new(item.clone()),
+                            is_fav,
+                            &self.expanded_tables,
+                            state,
+                        );
+                    }
+                    if hosts_load_more {
+                        let loaded = cat.tables.len();
+                        let remaining = cat.total_count.saturating_sub(loaded);
+                        rows.push(ExplorerVirtualRow::LoadMore {
+                            connection_id,
+                            schema: explorer_schema.clone(),
+                            loaded_keyword: cat.loaded_keyword.clone(),
+                            next_page: cat.page + 1,
+                            remaining,
+                            loading_more: cat.loading_more,
+                        });
+                    }
+                }
+            }
+        }
+
+        if searching && (cat.has_more || !cat.loaded_keyword.eq_ignore_ascii_case(keyword)) {
+            rows.push(ExplorerVirtualRow::ServerSearch {
+                connection_id,
+                schema: explorer_schema.clone(),
+                keyword: keyword.to_string(),
+            });
+        }
+
+        self.cached_rows = rows;
+        self.cached_tree_key = Some(key);
+    }
+
+    fn render_virtual_tree(
+        &mut self,
+        connection_id: i64,
+        explorer_schema: Option<String>,
+        keyword: &str,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        self.rebuild_virtual_rows_if_needed(connection_id, &explorer_schema, keyword, cx);
+        let searching = !keyword.is_empty();
+
+        if self.favorites_only && self.cached_fav_empty {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .child(PanelEmpty::render(
+                    IconName::Star,
+                    if searching {
+                        "未找到匹配的收藏对象"
+                    } else {
+                        "当前连接暂无收藏对象"
+                    },
+                    Some("在对象行悬停或右键点击星标即可加入收藏".into()),
+                    tokens,
+                ))
+                .into_any_element();
+        }
+
+        let cat_has_more = self
+            .app_state
+            .read(cx)
+            .catalogs
+            .get(&connection_id)
+            .is_some_and(|c| c.has_more);
+        if self.cached_rows.is_empty() && !cat_has_more {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .child(PanelEmpty::render(
+                    IconName::Search,
+                    if searching {
+                        "未找到匹配对象"
+                    } else {
+                        "当前 Schema 暂无对象"
+                    },
+                    None,
+                    tokens,
+                ))
+                .into_any_element();
+        }
+
+        let row_count = self.cached_rows.len();
+        let list = uniform_list(
+            "explorer-virtual-list",
+            row_count,
+            cx.processor(move |this, visible_range: Range<usize>, _window, cx| {
+                let (tokens, active_tab_id, raw_kw) = {
+                    let st = this.app_state.read(cx);
+                    (
+                        st.tokens(),
+                        st.active_tab_id.clone(),
+                        this.search_input.read(cx).value().trim().to_string(),
+                    )
+                };
+                let mut elements = Vec::with_capacity(visible_range.len());
+                for row_ix in visible_range {
+                    if let Some(vrow) = this.cached_rows.get(row_ix).cloned() {
+                        elements.push(this.render_virtual_row(
+                            vrow,
+                            active_tab_id.as_ref(),
+                            &raw_kw,
+                            &tokens,
+                            cx,
+                        ));
+                    }
+                }
+                elements
+            }),
+        )
+        .size_full()
+        .track_scroll(&self.tree_scroll_handle);
+
+        div()
+            .id("explorer-tree-scroll")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .pb(px(SPACE_XS))
+            .child(list)
+            .vertical_scrollbar(&self.tree_scroll_handle)
+            .into_any_element()
+    }
+
+    fn render_virtual_row(
+        &self,
+        vrow: ExplorerVirtualRow,
+        active_tab_id: Option<&DocumentTabId>,
+        search_kw: &str,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        match vrow {
+            ExplorerVirtualRow::FavoritesHeader { count, expanded } => {
+                let hover_bg = ThemeTokens::color(tokens.surface_hover);
                 div()
                     .id("tree-grp-favorites")
                     .h(px(ROW_TREE))
@@ -822,6 +1278,7 @@ impl ResourceExplorerView {
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.favorites_expanded = !this.favorites_expanded;
+                        this.local_tree_version = this.local_tree_version.wrapping_add(1);
                         cx.notify();
                     }))
                     .child(
@@ -830,7 +1287,7 @@ impl ResourceExplorerView {
                             .items_center()
                             .gap(px(SPACE_XS))
                             .child(
-                                Icon::new(if fav_expanded {
+                                Icon::new(if expanded {
                                     IconName::ChevronDown
                                 } else {
                                     IconName::ChevronRight
@@ -857,279 +1314,258 @@ impl ResourceExplorerView {
                             .font_family(active_mono_font())
                             .text_size(px(FONT_XS))
                             .text_color(ThemeTokens::color(tokens.warning))
-                            .child(format!("{}", fav_items.len())),
-                    ),
-            );
-            if fav_expanded {
-                let mut fav_rows = div().flex().flex_col();
-                for item in &fav_items {
-                    fav_rows = fav_rows.child(self.render_object_row(
-                        row_seq,
-                        item,
-                        active_tab_id,
-                        tokens,
-                        true,
-                        cx,
-                    ));
-                    row_seq += 1;
-                }
-                tree = tree.child(fav_rows);
+                            .child(format!("{count}")),
+                    )
+                    .into_any_element()
             }
-        }
-        if self.favorites_only {
-            if fav_items.is_empty() {
-                return div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(PanelEmpty::render(
-                        IconName::Star,
-                        if searching {
-                            "未找到匹配的收藏对象"
-                        } else {
-                            "当前连接暂无收藏对象"
-                        },
-                        Some("在对象行悬停或右键点击星标即可加入收藏".into()),
-                        tokens,
-                    ))
-                    .into_any_element();
-            }
-            return div()
-                .id("explorer-tree-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scrollbar()
-                .child(tree)
-                .into_any_element();
-        }
-
-        let load_more_host_kind = if !cat.tables.is_empty() {
-            ExplorerObjectKind::Tables
-        } else {
-            ExplorerObjectKind::ALL
-                .into_iter()
-                .max_by_key(|k| k.items(cat).len())
-                .filter(|k| !k.items(cat).is_empty())
-                .unwrap_or(ExplorerObjectKind::Tables)
-        };
-
-        for kind in ExplorerObjectKind::ALL {
-            let all_items = kind.items(cat);
-            let matched: Vec<&CatalogObjectItem> = all_items
-                .iter()
-                .filter(|i| {
-                    !searching
-                        || i.name.to_lowercase().contains(keyword)
-                        || i.comment
-                            .as_deref()
-                            .is_some_and(|c| c.to_lowercase().contains(keyword))
-                })
-                .collect();
-
-            let hosts_load_more = cat.has_more && kind == load_more_host_kind;
-            // Always show TABLES group when not searching; hide empty non-table groups unless hosting load-more
-            if matched.is_empty() && !hosts_load_more && (searching || kind != ExplorerObjectKind::Tables) {
-                continue;
-            }
-            any_rendered = true;
-            let expanded = searching || self.expanded_kinds.contains(&kind);
-            let hover_bg = ThemeTokens::color(tokens.surface_hover);
-
-            let group_header = div()
-                .id(SharedString::from(format!("tree-grp-{kind:?}")))
-                .h(px(ROW_TREE))
-                .mx(px(SPACE_SM))
-                .px(px(SPACE_XS))
-                .rounded(ThemeTokens::radius_md())
-                .flex()
-                .items_center()
-                .justify_between()
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .active({
-                    let press_bg = ThemeTokens::color(tokens.surface_active);
-                    move |s| s.bg(press_bg)
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle_kind_group(kind, cx);
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_XS))
-                        .child(
-                            Icon::new(if expanded {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .size(px(ICON_XS))
-                            .text_color(ThemeTokens::color(tokens.text_muted)),
-                        )
-                        .child(
-                            Icon::new(kind.icon())
-                                .size(px(ICON_XS))
-                                .text_color(ThemeTokens::color_alpha(
-                                    kind_icon_color(kind, tokens),
-                                    0.82,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(FONT_SM))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(kind.label()),
-                        ),
-                )
-                .child(
-                    div()
-                        .px(px(SPACE_XS))
-                        .font_family(active_mono_font())
-                        .text_size(px(FONT_XS))
-                        .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child(format!("{}", matched.len())),
-                );
-
-            if kind == ExplorerObjectKind::Tables {
-                let st_tbl_grp = self.app_state.clone();
-                let sc_tbl_grp = explorer_schema.clone();
-                tree = tree.child(group_header.context_menu(move |menu: PopupMenu, _, _| {
-                    let st_new = st_tbl_grp.clone();
-                    let st_ref = st_tbl_grp.clone();
-                    let sc_new = sc_tbl_grp.clone();
-                    let sc_ref = sc_tbl_grp.clone();
-                    menu.min_w(px(168.0))
-                        .item(
-                            PopupMenuItem::new("新建表…")
-                                .icon(IconName::FolderPlus)
-                                .on_click(move |_, _, cx| {
-                                    let sc = sc_new.clone();
-                                    st_new.update(cx, |_, cx| {
-                                        cx.emit(WorkbenchEvent::OpenCreateTable {
-                                            connection_id,
-                                            schema: sc,
-                                        });
-                                    });
-                                }),
-                        )
-                        .item(
-                            PopupMenuItem::new("刷新表列表")
-                                .icon(IconName::RefreshCw)
-                                .on_click(move |_, _, cx| {
-                                    let sc = sc_ref.clone();
-                                    st_ref.update(cx, |_, cx| {
-                                        cx.emit(WorkbenchEvent::MetadataInvalidated {
-                                            connection_id,
-                                            schema: sc,
-                                        });
-                                    });
-                                }),
-                        )
-                }));
-            } else {
-                tree = tree.child(group_header);
-            }
-
-            if expanded {
-                if matched.is_empty() && !hosts_load_more {
-                    tree = tree.child(
+            ExplorerVirtualRow::KindHeader {
+                kind,
+                count,
+                expanded,
+                connection_id,
+                schema,
+            } => {
+                let hover_bg = ThemeTokens::color(tokens.surface_hover);
+                let group_header = div()
+                    .id(SharedString::from(format!("tree-grp-{kind:?}")))
+                    .h(px(ROW_TREE))
+                    .mx(px(SPACE_SM))
+                    .px(px(SPACE_XS))
+                    .rounded(ThemeTokens::radius_md())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .active({
+                        let press_bg = ThemeTokens::color(tokens.surface_active);
+                        move |s| s.bg(press_bg)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_kind_group(kind, cx);
+                    }))
+                    .child(
                         div()
-                            .pl(px(SPACE_LG + SPACE_XS + 16.0 + SPACE_SM))
-                            .h(px(ROW_TREE))
                             .flex()
                             .items_center()
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.text_disabled))
-                            .child("暂无对象"),
-                    );
-                } else {
-                    let mut group_rows = div().flex().flex_col();
-                    for item in matched {
-                        group_rows = group_rows.child(self.render_object_row(
-                            row_seq,
-                            item,
-                            active_tab_id,
-                            tokens,
-                            true,
-                            cx,
-                        ));
-                        row_seq += 1;
-                    }
-                    if hosts_load_more {
-                        let loaded = cat.tables.len();
-                        let remaining = cat.total_count.saturating_sub(loaded);
-                        let next_page = cat.page + 1;
-                        let loaded_kw = cat.loaded_keyword.clone();
-                        let sc_more = explorer_schema.clone();
-                        let loading_more = cat.loading_more;
-                        let label = if loading_more {
-                            "正在加载更多对象…".to_string()
-                        } else if remaining > 0 {
-                            format!("加载更多（剩余 {remaining} 个）")
-                        } else {
-                            "加载更多".to_string()
-                        };
-                        let more_hover = ThemeTokens::color(tokens.surface_hover);
-                        let mut load_more_row = div()
-                            .id("explorer-load-more")
-                            .h(px(ROW_TREE))
-                            .mx(px(SPACE_SM))
-                            .pl(px(SPACE_LG + SPACE_XS + 16.0 + SPACE_SM))
-                            .pr(px(SPACE_SM))
-                            .rounded(ThemeTokens::radius_md())
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_SM))
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(if loading_more {
-                                tokens.text_muted
-                            } else {
-                                tokens.primary
-                            }))
+                            .gap(px(SPACE_XS))
                             .child(
-                                (if loading_more {
-                                    Icon::new(ComponentIconName::LoaderCircle)
+                                Icon::new(if expanded {
+                                    IconName::ChevronDown
                                 } else {
-                                    Icon::new(IconName::ChevronDown)
+                                    IconName::ChevronRight
                                 })
                                 .size(px(ICON_XS))
-                                .flex_shrink_0(),
+                                .text_color(ThemeTokens::color(tokens.text_muted)),
                             )
-                            .child(div().min_w_0().truncate().child(label));
-                        if !loading_more {
-                            let more_press = ThemeTokens::color(tokens.surface_active);
-                            load_more_row = load_more_row
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(more_hover))
-                                .active(move |s| s.bg(more_press))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.app_state.update(cx, |s, cx| {
-                                        if let Some(c) = s.catalogs.get_mut(&connection_id) {
-                                            c.loading_more = true;
-                                        }
-                                        cx.emit(WorkbenchEvent::LoadMoreExplorerObjects {
-                                            connection_id,
-                                            schema: sc_more.clone(),
-                                            keyword: loaded_kw.clone(),
-                                            page: next_page,
-                                        });
-                                        cx.notify();
-                                    });
-                                }));
-                        }
-                        group_rows = group_rows.child(load_more_row);
-                    }
-                    tree = tree.child(group_rows);
+                            .child(
+                                Icon::new(kind.icon())
+                                    .size(px(ICON_XS))
+                                    .text_color(ThemeTokens::color_alpha(
+                                        kind_icon_color(kind, tokens),
+                                        0.82,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(kind.label()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(SPACE_XS))
+                            .font_family(active_mono_font())
+                            .text_size(px(FONT_XS))
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child(format!("{count}")),
+                    );
+
+                if kind == ExplorerObjectKind::Tables {
+                    let st_tbl_grp = self.app_state.clone();
+                    group_header
+                        .context_menu(move |menu: PopupMenu, _, _| {
+                            let st_new = st_tbl_grp.clone();
+                            let st_ref = st_tbl_grp.clone();
+                            let sc_new = schema.clone();
+                            let sc_ref = schema.clone();
+                            menu.min_w(px(168.0))
+                                .item(
+                                    PopupMenuItem::new("新建表…")
+                                        .icon(IconName::FolderPlus)
+                                        .on_click(move |_, _, cx| {
+                                            let sc = sc_new.clone();
+                                            st_new.update(cx, |_, cx| {
+                                                cx.emit(WorkbenchEvent::OpenCreateTable {
+                                                    connection_id,
+                                                    schema: sc,
+                                                });
+                                            });
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("刷新表列表")
+                                        .icon(IconName::RefreshCw)
+                                        .on_click(move |_, _, cx| {
+                                            let sc = sc_ref.clone();
+                                            st_ref.update(cx, |_, cx| {
+                                                cx.emit(WorkbenchEvent::MetadataInvalidated {
+                                                    connection_id,
+                                                    schema: sc,
+                                                });
+                                            });
+                                        }),
+                                )
+                        })
+                        .into_any_element()
+                } else {
+                    group_header.into_any_element()
                 }
             }
-        }
-
-        if searching && (cat.has_more || !cat.loaded_keyword.eq_ignore_ascii_case(keyword)) {
-            let sc_search = explorer_schema;
-            let kw_search = keyword.to_string();
-            let search_hover = ThemeTokens::color(tokens.surface_hover);
-            tree = tree.child(
+            ExplorerVirtualRow::EmptyGroupHint { kind } => div()
+                .id(SharedString::from(format!("tree-empty-{kind:?}")))
+                .pl(px(SPACE_LG + SPACE_XS + 16.0 + SPACE_SM))
+                .h(px(ROW_TREE))
+                .flex()
+                .items_center()
+                .text_size(px(FONT_SM))
+                .text_color(ThemeTokens::color(tokens.text_disabled))
+                .child("暂无对象")
+                .into_any_element(),
+            ExplorerVirtualRow::ObjectItem {
+                seq,
+                item,
+                is_fav,
+                is_expanded,
+            } => self
+                .render_virtual_object_row(
+                    seq,
+                    item,
+                    is_fav,
+                    is_expanded,
+                    active_tab_id,
+                    search_kw,
+                    tokens,
+                    cx,
+                )
+                .into_any_element(),
+            ExplorerVirtualRow::ColumnsLoading { seq } => div()
+                .id(("exp-col-loading", seq))
+                .ml(px(SPACE_2XL + SPACE_LG))
+                .h(px(ROW_TREE))
+                .pl(px(SPACE_SM))
+                .flex()
+                .items_center()
+                .text_size(px(FONT_SM))
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child("正在加载字段…")
+                .into_any_element(),
+            ExplorerVirtualRow::ColumnsError { seq, message } => div()
+                .id(("exp-col-error", seq))
+                .ml(px(SPACE_2XL + SPACE_LG))
+                .h(px(ROW_TREE))
+                .pl(px(SPACE_SM))
+                .pr(px(SPACE_SM))
+                .flex()
+                .items_center()
+                .text_size(px(FONT_SM))
+                .text_color(ThemeTokens::color(tokens.danger))
+                .truncate()
+                .child(format!("加载失败: {message}"))
+                .into_any_element(),
+            ExplorerVirtualRow::ColumnsEmpty { seq } => div()
+                .id(("exp-col-empty", seq))
+                .ml(px(SPACE_2XL + SPACE_LG))
+                .h(px(ROW_TREE))
+                .pl(px(SPACE_SM))
+                .flex()
+                .items_center()
+                .text_size(px(FONT_SM))
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child("无字段元数据")
+                .into_any_element(),
+            ExplorerVirtualRow::ColumnItem {
+                obj_seq,
+                col_ix,
+                table_name,
+                col,
+            } => self
+                .render_virtual_column_row(obj_seq, col_ix, &table_name, col, tokens, cx)
+                .into_any_element(),
+            ExplorerVirtualRow::LoadMore {
+                connection_id,
+                schema,
+                loaded_keyword,
+                next_page,
+                remaining,
+                loading_more,
+            } => {
+                let label = if loading_more {
+                    "正在加载更多对象…".to_string()
+                } else if remaining > 0 {
+                    format!("加载更多（剩余 {remaining} 个）")
+                } else {
+                    "加载更多".to_string()
+                };
+                let more_hover = ThemeTokens::color(tokens.surface_hover);
+                let mut load_more_row = div()
+                    .id("explorer-load-more")
+                    .h(px(ROW_TREE))
+                    .mx(px(SPACE_SM))
+                    .pl(px(SPACE_LG + SPACE_XS + 16.0 + SPACE_SM))
+                    .pr(px(SPACE_SM))
+                    .rounded(ThemeTokens::radius_md())
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_SM))
+                    .text_size(px(FONT_SM))
+                    .text_color(ThemeTokens::color(if loading_more {
+                        tokens.text_muted
+                    } else {
+                        tokens.primary
+                    }))
+                    .child(
+                        (if loading_more {
+                            Icon::new(ComponentIconName::LoaderCircle)
+                        } else {
+                            Icon::new(IconName::ChevronDown)
+                        })
+                        .size(px(ICON_XS))
+                        .flex_shrink_0(),
+                    )
+                    .child(div().min_w_0().truncate().child(label));
+                if !loading_more {
+                    let more_press = ThemeTokens::color(tokens.surface_active);
+                    load_more_row = load_more_row
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(more_hover))
+                        .active(move |s| s.bg(more_press))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.app_state.update(cx, |s, cx| {
+                                if let Some(c) = s.catalogs.get_mut(&connection_id) {
+                                    c.loading_more = true;
+                                }
+                                cx.emit(WorkbenchEvent::LoadMoreExplorerObjects {
+                                    connection_id,
+                                    schema: schema.clone(),
+                                    keyword: loaded_keyword.clone(),
+                                    page: next_page,
+                                });
+                                cx.notify();
+                            });
+                        }));
+                }
+                load_more_row.into_any_element()
+            }
+            ExplorerVirtualRow::ServerSearch {
+                connection_id,
+                schema,
+                keyword,
+            } => {
+                let search_hover = ThemeTokens::color(tokens.surface_hover);
+                let kw_display = keyword.clone();
                 div()
                     .id("explorer-server-search")
                     .h(px(ROW_TREE))
@@ -1152,8 +1588,8 @@ impl ResourceExplorerView {
                         this.app_state.update(cx, |_, cx| {
                             cx.emit(WorkbenchEvent::LoadMoreExplorerObjects {
                                 connection_id,
-                                schema: sc_search.clone(),
-                                keyword: kw_search.clone(),
+                                schema: schema.clone(),
+                                keyword: keyword.clone(),
                                 page: 0,
                             });
                         });
@@ -1163,69 +1599,31 @@ impl ResourceExplorerView {
                             .size(px(ICON_XS))
                             .flex_shrink_0(),
                     )
-                    .child(div().min_w_0().truncate().child(format!("在服务端检索「{keyword}」"))),
-            );
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("在服务端检索「{kw_display}」")),
+                    )
+                    .into_any_element()
+            }
         }
-
-        if !any_rendered && !cat.has_more {
-            return div()
-                .flex_1()
-                .min_h_0()
-                .child(PanelEmpty::render(
-                    IconName::Search,
-                    if searching {
-                        "未找到匹配对象"
-                    } else {
-                        "当前 Schema 暂无对象"
-                    },
-                    None,
-                    tokens,
-                ))
-                .into_any_element();
-        }
-
-        div()
-            .id("explorer-tree-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scrollbar()
-            .child(tree)
-            .into_any_element()
     }
 
-    fn render_object_row(
+    #[allow(clippy::too_many_arguments)]
+    fn render_virtual_object_row(
         &self,
         ix: usize,
-        item: &CatalogObjectItem,
+        item: Arc<CatalogObjectItem>,
+        is_fav: bool,
+        is_expanded: bool,
         active_tab_id: Option<&DocumentTabId>,
+        search_kw: &str,
         tokens: &ThemeTokens,
-        indented: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let is_active = Self::is_item_active(item, active_tab_id);
+        let is_active = Self::is_item_active(&item, active_tab_id);
         let is_table = item.kind.is_none();
-        let search_kw = self.search_input.read(cx).value().trim().to_string();
-        let (is_fav, col_entry_opt) = {
-            let st = self.app_state.read(cx);
-            let fav = st.is_favorite_object(
-                item.connection_id,
-                item.schema.as_deref(),
-                &item.name,
-            );
-            let key = TableColumnCacheKey::new(item.connection_id, item.schema.clone(), &item.name);
-            let cols = if is_table && self.expanded_tables.contains(&key) {
-                Some(
-                    st.explorer_table_columns
-                        .get(&key)
-                        .cloned()
-                        .unwrap_or_default(),
-                )
-            } else {
-                None
-            };
-            (fav, cols)
-        };
-        let is_expanded = col_entry_opt.is_some();
 
         let item_click = item.clone();
         let item_menu = item.clone();
@@ -1272,9 +1670,7 @@ impl ResourceExplorerView {
             .overflow_hidden();
 
         if is_table {
-            let cid_exp = item.connection_id;
-            let sc_exp = item.schema.clone();
-            let tbl_exp = item.name.clone();
+            let item_exp = item.clone();
             let chev_hover = ThemeTokens::color(tokens.surface_active);
             left_content = left_content.child(
                 div()
@@ -1290,7 +1686,12 @@ impl ResourceExplorerView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.toggle_table_columns(cid_exp, sc_exp.clone(), &tbl_exp, cx);
+                        this.toggle_table_columns(
+                            item_exp.connection_id,
+                            item_exp.schema.clone(),
+                            &item_exp.name,
+                            cx,
+                        );
                     }))
                     .child(
                         Icon::new(if is_expanded {
@@ -1308,14 +1709,14 @@ impl ResourceExplorerView {
 
         left_content = left_content
             .child(
-                Icon::new(Self::item_icon(item))
+                Icon::new(Self::item_icon(&item))
                     .size(px(ICON_SM))
                     .flex_shrink_0()
                     .text_color(ThemeTokens::color(icon_color)),
             )
             .child(matched_text(
                 &item.name,
-                &search_kw,
+                search_kw,
                 tokens.text,
                 tokens,
                 FONT_MD,
@@ -1326,8 +1727,6 @@ impl ResourceExplorerView {
                     .then(|| item.comment.as_ref().map(|c| c.trim()).filter(|c| !c.is_empty()))
                     .flatten()
                     .map(|c| {
-                        // `flex_1()` (flex-basis: 0%) guarantees the object name takes priority
-                        // up to full row width; the comment cleanly fills only remaining space.
                         div()
                             .flex_1()
                             .min_w_0()
@@ -1345,7 +1744,7 @@ impl ResourceExplorerView {
             .relative()
             .h(px(ROW_TREE))
             .mx(px(SPACE_SM))
-            .pl(px(if indented { SPACE_MD + SPACE_XS } else { SPACE_XS }))
+            .pl(px(SPACE_MD + SPACE_XS))
             .pr(px(SPACE_XS))
             .rounded(ThemeTokens::radius_md())
             .bg(row_bg)
@@ -1381,7 +1780,6 @@ impl ResourceExplorerView {
             }))
             .child(left_content);
 
-        // Compact indicator for starred rows when not hovered (zero width for non-starred rows).
         if is_fav {
             row = row.child(
                 div()
@@ -1397,8 +1795,6 @@ impl ResourceExplorerView {
             );
         }
 
-        // Overlay quick actions: 0px layout footprint at rest so object names get full sidebar width,
-        // revealing cleanly with matching hover background on row hover.
         let mut quick = div()
             .absolute()
             .right(px(SPACE_2XS))
@@ -1495,344 +1891,306 @@ impl ResourceExplorerView {
         );
         row = row.child(quick);
 
-        let row_with_menu = row.context_menu(move |mut menu: PopupMenu, _window, _cx| {
+        // 右键菜单闭包仅捕获单份 Arc<CatalogObjectItem>，在打开菜单时才克隆引用，消除每帧多份字符串拷贝。
+        row.context_menu(move |mut menu: PopupMenu, _window, _cx| {
             let caps = explorer_context_menu_capabilities(item_menu.kind);
-            let it_data = item_menu.clone();
-            let it_struct = item_menu.clone();
-            let it_source = item_menu.clone();
-            let it_ddl = item_menu.clone();
-            let it_rename = item_menu.clone();
-            let it_drop = item_menu.clone();
-            let it_copy = item_menu.clone();
-            let it_search = item_menu.clone();
-            let it_fav = item_menu.clone();
-
-            let st_data = app_state_menu.clone();
-            let st_struct = app_state_menu.clone();
-            let st_source = app_state_menu.clone();
-            let st_ddl = app_state_menu.clone();
-            let st_rename = app_state_menu.clone();
-            let st_drop = app_state_menu.clone();
-            let st_search = app_state_menu.clone();
-            let st_fav = app_state_menu.clone();
-
             if caps.can_open_data {
+                let it = item_menu.clone();
+                let st = app_state_menu.clone();
                 menu = menu.item(
                     PopupMenuItem::new("打开数据")
                         .icon(IconName::Table2)
                         .on_click(move |_, _, cx| {
                             let tab = DocumentTab {
                                 id: DocumentTabId::TableData {
-                                    connection_id: it_data.connection_id,
-                                    schema: it_data.schema.clone(),
-                                    table: it_data.name.clone(),
+                                    connection_id: it.connection_id,
+                                    schema: it.schema.clone(),
+                                    table: it.name.clone(),
                                 },
-                                title: it_data.name.clone(),
-                                connection_id: it_data.connection_id,
-                                execution_schema: it_data.schema.clone(),
+                                title: it.name.clone(),
+                                connection_id: it.connection_id,
+                                execution_schema: it.schema.clone(),
                                 dirty: false,
                                 initial_sql: None,
                             };
-                            st_data.update(cx, |s, cx| s.open_or_activate_tab(tab, cx));
+                            st.update(cx, |s, cx| s.open_or_activate_tab(tab, cx));
                         }),
                 );
             }
             if caps.can_open_table_design {
+                let it = item_menu.clone();
+                let st = app_state_menu.clone();
                 menu = menu.item(
                     PopupMenuItem::new("表结构 / 设计")
                         .icon(IconName::Layers)
                         .on_click(move |_, _, cx| {
                             let tab = DocumentTab {
                                 id: DocumentTabId::ObjectDetail {
-                                    connection_id: it_struct.connection_id,
-                                    schema: it_struct.schema.clone(),
-                                    name: it_struct.name.clone(),
-                                    object_type: it_struct.object_type.clone(),
+                                    connection_id: it.connection_id,
+                                    schema: it.schema.clone(),
+                                    name: it.name.clone(),
+                                    object_type: it.object_type.clone(),
                                 },
-                                title: format!("{} · 结构", it_struct.name),
-                                connection_id: it_struct.connection_id,
-                                execution_schema: it_struct.schema.clone(),
+                                title: format!("{} · 结构", it.name),
+                                connection_id: it.connection_id,
+                                execution_schema: it.schema.clone(),
                                 dirty: false,
                                 initial_sql: None,
                             };
-                            st_struct.update(cx, |s, cx| s.open_or_activate_tab(tab, cx));
+                            st.update(cx, |s, cx| s.open_or_activate_tab(tab, cx));
                         }),
                 );
             }
             if caps.can_open_source
-                && let Some(kind) = it_source.kind
+                && let Some(kind) = item_menu.kind
             {
+                let it = item_menu.clone();
+                let st = app_state_menu.clone();
                 menu = menu.item(
                     PopupMenuItem::new("查看定义 / 源码")
                         .icon(IconName::FileCode)
                         .on_click(move |_, _, cx| {
                             let tab = DocumentTab {
                                 id: DocumentTabId::SchemaObject {
-                                    connection_id: it_source.connection_id,
-                                    schema: it_source.schema.clone(),
+                                    connection_id: it.connection_id,
+                                    schema: it.schema.clone(),
                                     kind,
-                                    name: it_source.name.clone(),
+                                    name: it.name.clone(),
                                 },
-                                title: it_source.name.clone(),
-                                connection_id: it_source.connection_id,
-                                execution_schema: it_source.schema.clone(),
+                                title: it.name.clone(),
+                                connection_id: it.connection_id,
+                                execution_schema: it.schema.clone(),
                                 dirty: false,
                                 initial_sql: None,
                             };
-                            st_source.update(cx, |s, cx| s.open_or_activate_tab(tab, cx));
+                            st.update(cx, |s, cx| s.open_or_activate_tab(tab, cx));
                         }),
                 );
             }
-            menu = menu.item(
-                PopupMenuItem::new("生成 DDL")
-                    .icon(IconName::FileCode)
-                    .on_click(move |_, _, cx| {
-                        st_ddl.update(cx, |_, cx| {
-                            cx.emit(WorkbenchEvent::GenerateDdl {
-                                connection_id: it_ddl.connection_id,
-                                schema: it_ddl.schema.clone(),
-                                object_name: it_ddl.name.clone(),
-                                object_type: it_ddl.object_type.clone(),
+            {
+                let it = item_menu.clone();
+                let st = app_state_menu.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("生成 DDL")
+                        .icon(IconName::FileCode)
+                        .on_click(move |_, _, cx| {
+                            st.update(cx, |_, cx| {
+                                cx.emit(WorkbenchEvent::GenerateDdl {
+                                    connection_id: it.connection_id,
+                                    schema: it.schema.clone(),
+                                    object_name: it.name.clone(),
+                                    object_type: it.object_type.clone(),
+                                });
                             });
-                        });
-                    }),
-            );
+                        }),
+                );
+            }
             if caps.can_manage_table {
+                let it = item_menu.clone();
+                let st = app_state_menu.clone();
                 menu = menu.item(
                     PopupMenuItem::new("重命名表…")
                         .icon(IconName::Pencil)
                         .on_click(move |_, _, cx| {
-                            st_rename.update(cx, |_, cx| {
+                            st.update(cx, |_, cx| {
                                 cx.emit(WorkbenchEvent::OpenRenameTable {
-                                    connection_id: it_rename.connection_id,
-                                    schema: it_rename.schema.clone(),
-                                    table: it_rename.name.clone(),
+                                    connection_id: it.connection_id,
+                                    schema: it.schema.clone(),
+                                    table: it.name.clone(),
                                 });
                             });
                         }),
                 );
             }
-            menu = menu.separator().item(
-                PopupMenuItem::new("复制名称")
-                    .icon(IconName::Copy)
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(it_copy.name.clone()));
-                    }),
-            );
+            {
+                let it = item_menu.clone();
+                menu = menu.separator().item(
+                    PopupMenuItem::new("复制名称")
+                        .icon(IconName::Copy)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(it.name.clone()));
+                        }),
+                );
+            }
             if caps.can_search_data {
+                let it = item_menu.clone();
+                let st = app_state_menu.clone();
                 menu = menu.item(
                     PopupMenuItem::new("数据检索")
                         .icon(IconName::Search)
                         .on_click(move |_, _, cx| {
-                            st_search.update(cx, |_, cx| {
+                            st.update(cx, |_, cx| {
                                 cx.emit(WorkbenchEvent::OpenDataSearch {
-                                    connection_id: it_search.connection_id,
-                                    schema: it_search.schema.clone(),
-                                    table: Some(it_search.name.clone()),
+                                    connection_id: it.connection_id,
+                                    schema: it.schema.clone(),
+                                    table: Some(it.name.clone()),
                                 });
                             });
                         }),
                 );
             }
-            menu = menu.separator().item(
-                PopupMenuItem::new(if is_fav { "取消收藏" } else { "加入收藏" })
-                    .icon(IconName::Star)
-                    .on_click(move |_, _, cx| {
-                        let obj = ObjectRef {
-                            connection_id: it_fav.connection_id,
-                            schema_name: it_fav.schema.clone(),
-                            object_name: it_fav.name.clone(),
-                            object_type: it_fav.object_type.clone(),
-                        };
-                        st_fav.update(cx, |s, cx| s.toggle_favorite_object(obj, cx));
-                    }),
-            );
+            {
+                let it = item_menu.clone();
+                let st = app_state_menu.clone();
+                menu = menu.separator().item(
+                    PopupMenuItem::new(if is_fav { "取消收藏" } else { "加入收藏" })
+                        .icon(IconName::Star)
+                        .on_click(move |_, _, cx| {
+                            let obj = ObjectRef {
+                                connection_id: it.connection_id,
+                                schema_name: it.schema.clone(),
+                                object_name: it.name.clone(),
+                                object_type: it.object_type.clone(),
+                            };
+                            st.update(cx, |s, cx| s.toggle_favorite_object(obj, cx));
+                        }),
+                );
+            }
             if caps.can_manage_table {
+                let it = item_menu.clone();
+                let st = app_state_menu.clone();
                 menu = menu.separator().item(
                     PopupMenuItem::new("删除表…")
                         .icon(IconName::Trash)
                         .on_click(move |_, _, cx| {
-                            st_drop.update(cx, |_, cx| {
+                            st.update(cx, |_, cx| {
                                 cx.emit(WorkbenchEvent::OpenDropTable {
-                                    connection_id: it_drop.connection_id,
-                                    schema: it_drop.schema.clone(),
-                                    table: it_drop.name.clone(),
+                                    connection_id: it.connection_id,
+                                    schema: it.schema.clone(),
+                                    table: it.name.clone(),
                                 });
                             });
                         }),
                 );
             }
             menu
-        });
+        })
+    }
 
-        let Some(col_entry) = col_entry_opt else {
-            return div().child(row_with_menu);
-        };
-
-        // Expanded lightweight table columns sub-tree with vertical indent guide hairline
-        let mut cols_box = div()
-            .ml(px(if indented {
-                SPACE_LG + SPACE_MD + 3.0
-            } else {
-                SPACE_LG + 1.0
-            }))
+    fn render_virtual_column_row(
+        &self,
+        obj_seq: usize,
+        col_ix: usize,
+        table_name: &str,
+        col: ExplorerColumnItem,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let col_insert = col.name.clone();
+        let col_copy = col.name.clone();
+        let tbl_name = table_name.to_string();
+        let col_hover = ThemeTokens::color(tokens.surface_hover);
+        let mut col_row = div()
+            .id(SharedString::from(format!("exp-col-{obj_seq}-{col_ix}")))
+            .mr(px(SPACE_SM))
+            .h(px(ROW_TREE))
             .pl(px(SPACE_SM))
-            .my(px(SPACE_2XS))
+            .pr(px(SPACE_SM))
+            .rounded(ThemeTokens::radius_md())
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(SPACE_SM))
+            .cursor_pointer()
+            .hover(move |s| s.bg(col_hover))
+            .active({
+                let press_bg = ThemeTokens::color(tokens.surface_active);
+                move |s| s.bg(press_bg)
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                let name = col_insert.clone();
+                this.app_state.update(cx, |_, cx| {
+                    cx.emit(WorkbenchEvent::InsertTextIntoActiveSql(name));
+                });
+            }));
+
+        let mut col_left = div()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .min_w_0()
+            .flex_1();
+        if col.primary_key {
+            col_left = col_left.child(key_badge("PK", tokens));
+        } else if col.foreign_key {
+            col_left = col_left.child(key_badge("FK", tokens));
+        } else {
+            col_left = col_left.child(
+                div()
+                    .w(px(5.0))
+                    .h(px(5.0))
+                    .ml(px(3.0))
+                    .mr(px(2.0))
+                    .rounded(px(99.0))
+                    .bg(ThemeTokens::color(if col.nullable {
+                        tokens.border_strong
+                    } else {
+                        tokens.primary
+                    }))
+                    .flex_shrink_0(),
+            );
+        }
+        let type_accent = tokens.sql_type_accent(&col.type_name);
+        col_left = col_left.child(
+            div()
+                .truncate()
+                .text_size(px(FONT_SM))
+                .text_color(ThemeTokens::color(if col.primary_key {
+                    tokens.text
+                } else {
+                    tokens.text_secondary
+                }))
+                .child(col.name),
+        );
+        col_row = col_row.child(col_left).child(
+            div()
+                .max_w(px(88.0))
+                .truncate()
+                .flex_shrink_0()
+                .font_family(active_mono_font())
+                .text_size(px(FONT_XS))
+                .text_color(ThemeTokens::color(type_accent))
+                .child(col.type_name),
+        );
+        let st_col_menu = self.app_state.clone();
+        let row_with_menu = col_row.context_menu(move |menu: PopupMenu, _, _| {
+            let c1 = col_copy.clone();
+            let c2 = format!("{tbl_name}.{col_copy}");
+            let c3 = col_copy.clone();
+            let st = st_col_menu.clone();
+            menu.min_w(px(180.0))
+                .item(
+                    PopupMenuItem::new("插入字段名到 SQL")
+                        .icon(IconName::FileCode)
+                        .on_click(move |_, _, cx| {
+                            let txt = c3.clone();
+                            st.update(cx, |_, cx| {
+                                cx.emit(WorkbenchEvent::InsertTextIntoActiveSql(txt));
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("复制字段名")
+                        .icon(IconName::Copy)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(c1.clone()));
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("复制限定名 (表.字段)")
+                        .icon(IconName::Copy)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(c2.clone()));
+                        }),
+                )
+        });
+        div()
+            .ml(px(SPACE_LG + SPACE_MD + 3.0))
+            .pl(px(SPACE_SM))
             .border_l_1()
             .border_color(ThemeTokens::color(tokens.border_subtle))
-            .flex()
-            .flex_col();
-
-        if col_entry.loading {
-            cols_box = cols_box.child(
-                div()
-                    .h(px(ROW_TREE))
-                    .pl(px(SPACE_SM))
-                    .flex()
-                    .items_center()
-                    .text_size(px(FONT_SM))
-                    .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child("正在加载字段…"),
-            );
-        } else if let Some(err) = col_entry.error {
-            cols_box = cols_box.child(
-                div()
-                    .pl(px(SPACE_SM))
-                    .pr(px(SPACE_SM))
-                    .py(px(SPACE_XS))
-                    .text_size(px(FONT_SM))
-                    .text_color(ThemeTokens::color(tokens.danger))
-                    .truncate()
-                    .child(format!("加载失败: {err}")),
-            );
-        } else if col_entry.columns.is_empty() {
-            cols_box = cols_box.child(
-                div()
-                    .h(px(ROW_TREE))
-                    .pl(px(SPACE_SM))
-                    .flex()
-                    .items_center()
-                    .text_size(px(FONT_SM))
-                    .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child("无字段元数据"),
-            );
-        } else {
-            let tbl_for_cols = item.name.clone();
-            for (c_ix, col) in col_entry.columns.into_iter().enumerate() {
-                let col_insert = col.name.clone();
-                let col_copy = col.name.clone();
-                let qual_copy = format!("{tbl_for_cols}.{}", col.name);
-                let col_hover = ThemeTokens::color(tokens.surface_hover);
-                let mut col_row = div()
-                    .id(SharedString::from(format!("exp-col-{ix}-{c_ix}")))
-                    .h(px(ROW_TREE))
-                    .mr(px(SPACE_SM))
-                    .pl(px(SPACE_SM))
-                    .pr(px(SPACE_SM))
-                    .rounded(ThemeTokens::radius_md())
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(SPACE_SM))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(col_hover))
-                    .active({
-                        let press_bg = ThemeTokens::color(tokens.surface_active);
-                        move |s| s.bg(press_bg)
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        let name = col_insert.clone();
-                        this.app_state.update(cx, |_, cx| {
-                            cx.emit(WorkbenchEvent::InsertTextIntoActiveSql(name));
-                        });
-                    }));
-
-                let mut col_left = div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .min_w_0()
-                    .flex_1();
-                if col.primary_key {
-                    col_left = col_left.child(key_badge("PK", tokens));
-                } else if col.foreign_key {
-                    col_left = col_left.child(key_badge("FK", tokens));
-                } else {
-                    col_left = col_left.child(
-                        div()
-                            .w(px(5.0))
-                            .h(px(5.0))
-                            .ml(px(3.0))
-                            .mr(px(2.0))
-                            .rounded(px(99.0))
-                            .bg(ThemeTokens::color(if col.nullable {
-                                tokens.border_strong
-                            } else {
-                                tokens.primary
-                            }))
-                            .flex_shrink_0(),
-                    );
-                }
-                let type_accent = tokens.sql_type_accent(&col.type_name);
-                col_left = col_left.child(
-                    div()
-                        .truncate()
-                        .text_size(px(FONT_SM))
-                        .text_color(ThemeTokens::color(if col.primary_key {
-                            tokens.text
-                        } else {
-                            tokens.text_secondary
-                        }))
-                        .child(col.name),
-                );
-                col_row = col_row.child(col_left).child(
-                    div()
-                        .max_w(px(88.0))
-                        .truncate()
-                        .flex_shrink_0()
-                        .font_family(active_mono_font())
-                        .text_size(px(FONT_XS))
-                        .text_color(ThemeTokens::color(type_accent))
-                        .child(col.type_name),
-                );
-                let st_col_menu = self.app_state.clone();
-                let col_insert_menu = col_copy.clone();
-                cols_box = cols_box.child(col_row.context_menu(move |menu: PopupMenu, _, _| {
-                    let c1 = col_copy.clone();
-                    let c2 = qual_copy.clone();
-                    let c3 = col_insert_menu.clone();
-                    let st = st_col_menu.clone();
-                    menu.min_w(px(180.0))
-                        .item(
-                            PopupMenuItem::new("插入字段名到 SQL")
-                                .icon(IconName::FileCode)
-                                .on_click(move |_, _, cx| {
-                                    let txt = c3.clone();
-                                    st.update(cx, |_, cx| {
-                                        cx.emit(WorkbenchEvent::InsertTextIntoActiveSql(txt));
-                                    });
-                                }),
-                        )
-                        .item(
-                            PopupMenuItem::new("复制字段名")
-                                .icon(IconName::Copy)
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(c1.clone()));
-                                }),
-                        )
-                        .item(
-                            PopupMenuItem::new("复制限定名 (表.字段)")
-                                .icon(IconName::Copy)
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(c2.clone()));
-                                }),
-                        )
-                }));
-            }
-        }
-
-        div().flex().flex_col().child(row_with_menu).child(cols_box)
+            .child(row_with_menu)
     }
 }
 

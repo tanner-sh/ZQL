@@ -168,6 +168,9 @@ pub struct TableRelationRecord {
     pub decided_at: String,
 }
 
+pub const DEFAULT_MAX_SQL_HISTORY_ROWS: usize = 5_000;
+pub const DEFAULT_MAX_COMPLETED_COMMAND_LOG_JOBS: usize = 50;
+
 impl Store {
     // ── SQL History ──────────────────────────────────────────────────────────────
 
@@ -191,6 +194,16 @@ impl Store {
         )
         .map_err(sqlite_err)?;
         let id = conn.last_insert_rowid();
+        if id > DEFAULT_MAX_SQL_HISTORY_ROWS as i64 && id % 256 == 0 {
+            let _ = conn.execute(
+                "DELETE FROM sql_history
+                 WHERE id <= COALESCE(
+                     (SELECT id FROM sql_history ORDER BY id DESC LIMIT 1 OFFSET ?1),
+                     0
+                 )",
+                params![DEFAULT_MAX_SQL_HISTORY_ROWS as i64],
+            );
+        }
         Ok(SqlHistoryRecord {
             id,
             connection_id,
@@ -202,6 +215,71 @@ impl Store {
             actor: actor.to_string(),
             created_at: now,
         })
+    }
+
+    /// Prune older `sql_history` rows beyond `max_history_rows` and `sql_command_log` rows
+    /// belonging to completed `sql_file_execution` jobs beyond `max_completed_command_jobs`.
+    /// Never touches `audit_log` so the 11-field SHA-256 audit hash chain stays intact.
+    pub fn prune_local_history(
+        &self,
+        max_history_rows: usize,
+        max_completed_command_jobs: usize,
+    ) -> ZqlResult<(usize, usize)> {
+        let conn = self.lock_conn()?;
+        let keep_hist = max_history_rows.max(100) as i64;
+        let pruned_history = conn
+            .execute(
+                "DELETE FROM sql_history
+                 WHERE id <= COALESCE(
+                     (SELECT id FROM sql_history ORDER BY id DESC LIMIT 1 OFFSET ?1),
+                     0
+                 )",
+                params![keep_hist],
+            )
+            .map_err(sqlite_err)?;
+
+        let keep_jobs = max_completed_command_jobs.max(5) as i64;
+        let cutoff_job_id: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM sql_file_execution
+                 WHERE UPPER(status) NOT IN ('RUNNING', 'READY', 'QUEUED')
+                 ORDER BY id DESC
+                 LIMIT 1 OFFSET ?1",
+                params![keep_jobs],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+
+        let pruned_cmd_logs = if let Some(cutoff) = cutoff_job_id {
+            let removed = conn
+                .execute(
+                    "DELETE FROM sql_command_log
+                     WHERE job_id <= ?1
+                       AND job_id IN (
+                           SELECT id FROM sql_file_execution
+                           WHERE id <= ?1 AND UPPER(status) NOT IN ('RUNNING', 'READY', 'QUEUED')
+                       )",
+                    params![cutoff],
+                )
+                .map_err(sqlite_err)?;
+            if removed > 0 {
+                let _ = conn.execute(
+                    "UPDATE sql_command_job SET log_truncated = 1
+                     WHERE job_id <= ?1
+                       AND job_id IN (
+                           SELECT id FROM sql_file_execution
+                           WHERE id <= ?1 AND UPPER(status) NOT IN ('RUNNING', 'READY', 'QUEUED')
+                       )",
+                    params![cutoff],
+                );
+            }
+            removed
+        } else {
+            0
+        };
+
+        Ok((pruned_history, pruned_cmd_logs))
     }
 
     pub fn list_sql_history(&self, query: &SqlHistoryQuery) -> ZqlResult<Vec<SqlHistoryRecord>> {
