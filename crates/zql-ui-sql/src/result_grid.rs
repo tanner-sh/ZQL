@@ -6,13 +6,12 @@ use crate::{
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement as _, Render, SharedString, Stateful, Styled as _,
-    Subscription, Window,
+    ParentElement as _, Render, SharedString, Stateful, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::{Editor, EditorState, GutterStyle, Input, InputEvent, InputState},
+        input::{Input, InputEvent, InputState},
         menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
         table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState},
@@ -28,12 +27,11 @@ use zql_engine::{
     DataChangeBatch, EngineHub, ExplainResponse, RowUpdateChange, SqlStatementResult,
 };
 use zql_ui_shell::{
-    AppState, BREADCRUMB_HEIGHT, CONTROL_SM, ConfirmationPrompt, ErrorBanner, FONT_GRID, FONT_LG,
-    FONT_MD, FONT_SM, FONT_XS, ICON_LG, ICON_MD, ICON_SM, ICON_XS, MODAL_FORM_WIDTH,
-    MODAL_WIDE_WIDTH, PaneResizer, PanelEmpty, PanelLoading, ROW_GRID, SPACE_2XL, SPACE_2XS,
-    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, STATUS_BAR_HEIGHT, TOOLBAR_HEIGHT,
-    ThemeTokens, hairline_v, null_pill, shortcuts::CloseModal, status_dot, tinted_badge,
-    type_chip, workspace_footer_bar,
+    AppState, CONTROL_SM, CellViewerRequest, ConfirmationPrompt, ErrorBanner, FONT_GRID, FONT_LG,
+    FONT_MD, FONT_SM, FONT_XS, ICON_LG, ICON_MD, ICON_SM, ICON_XS, MODAL_WIDE_WIDTH, PanelLoading,
+    ROW_GRID, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
+    TOOLBAR_HEIGHT, ThemeTokens, hairline_v, null_pill, shortcuts::CloseModal, status_dot,
+    tinted_badge, workspace_footer_bar,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -48,6 +46,27 @@ pub type PushdownChangeCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type PaneModeCallback = Rc<dyn Fn(ResultsPaneMode, &mut Window, &mut App)>;
 pub type ToggleRowCallback = Rc<dyn Fn(usize, bool, &mut Window, &mut App)>;
 pub type ToggleAllRowsCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Format one or more result rows using a column delimiter (`"\t"` for TSV, `"|"` for pipe-delimited).
+pub fn format_rows_delimited(rows: &[Vec<CellValue>], sep: &str) -> String {
+    rows.iter()
+        .map(|vals| {
+            vals.iter()
+                .map(|c| {
+                    if c.is_null() {
+                        "NULL".to_string()
+                    } else if sep == "|" {
+                        c.as_display_string().replace(['\r', '\n'], " ")
+                    } else {
+                        c.as_display_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(sep)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 pub const RESULT_FILTER_OPERATORS: &[(FilterOperator, &str, bool)] = &[
     (FilterOperator::Contains, "包含", true),
@@ -1134,17 +1153,8 @@ impl TableDelegate for SqlResultTableDelegate {
                         }
                     })
                     .unwrap_or_default();
-                let row_tsv = row_vals
-                    .iter()
-                    .map(|c| {
-                        if c.is_null() {
-                            "NULL".to_string()
-                        } else {
-                            c.as_display_string()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\t");
+                let row_tsv = format_rows_delimited(std::slice::from_ref(&row_vals), "\t");
+                let row_pipe = format_rows_delimited(std::slice::from_ref(&row_vals), "|");
                 let insert_sql = format_sql_inserts(
                     del.edit_table.as_deref().unwrap_or("query_result"),
                     &del.columns,
@@ -1182,28 +1192,14 @@ impl TableDelegate for SqlResultTableDelegate {
                                 .collect()
                         })
                         .collect();
-                    let sel_tsv = sel_rows_vals
-                        .iter()
-                        .map(|vals| {
-                            vals.iter()
-                                .map(|c| {
-                                    if c.is_null() {
-                                        "NULL".to_string()
-                                    } else {
-                                        c.as_display_string()
-                                    }
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\t")
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                    let sel_tsv = format_rows_delimited(&sel_rows_vals, "\t");
+                    let sel_pipe = format_rows_delimited(&sel_rows_vals, "|");
                     let sel_sql = format_sql_inserts(
                         del.edit_table.as_deref().unwrap_or("query_result"),
                         &del.columns,
                         &sel_rows_vals,
                     );
-                    Some((sel_tsv, sel_sql))
+                    Some((sel_tsv, sel_pipe, sel_sql))
                 } else {
                     None
                 };
@@ -1235,6 +1231,13 @@ impl TableDelegate for SqlResultTableDelegate {
                             }),
                     )
                     .item(
+                        PopupMenuItem::new("复制整行 (管道分隔 |)")
+                            .icon(IconName::Copy)
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(row_pipe.clone()));
+                            }),
+                    )
+                    .item(
                         PopupMenuItem::new("复制为 INSERT")
                             .icon(IconName::FileCode)
                             .on_click(move |_, _, cx| {
@@ -1244,7 +1247,7 @@ impl TableDelegate for SqlResultTableDelegate {
                             }),
                     );
 
-                if let Some((sel_tsv, sel_sql)) = sel_copy_payload {
+                if let Some((sel_tsv, sel_pipe, sel_sql)) = sel_copy_payload {
                     menu = menu
                         .separator()
                         .item(
@@ -1255,6 +1258,15 @@ impl TableDelegate for SqlResultTableDelegate {
                                         sel_tsv.clone(),
                                     ));
                                 }),
+                        )
+                        .item(
+                            PopupMenuItem::new(format!(
+                                "复制已选 {selected_count} 行 (管道分隔 |)"
+                            ))
+                            .icon(IconName::Copy)
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(sel_pipe.clone()));
+                            }),
                         )
                         .item(
                             PopupMenuItem::new(format!("复制已选 {selected_count} 行为 INSERT"))
@@ -1385,18 +1397,8 @@ pub struct ResultConflictState {
     pub latest: Option<HashMap<String, CellValue>>,
 }
 
-/// State for viewing long text / formatted JSON inside a result cell.
-pub struct ResultCellViewerState {
-    pub raw_row: usize,
-    pub col_label: String,
-    pub raw_text: String,
-    pub is_null: bool,
-    pub json_error: Option<String>,
-    pub editor: Entity<EditorState>,
-}
-
 /// Results pane supporting multi-result tabs, Script Log tab, virtualized `DataTable`,
-/// pushdown/local paging, per-column independent operator filters, cell JSON/long-text viewer,
+/// pushdown/local paging, per-column independent operator filters, top-level cell viewer trigger,
 /// inline cell editing & commit, stale-result Retry banner, and on-demand `ExplainInsightsView`.
 pub struct ResultGridView {
     engine: Arc<EngineHub>,
@@ -1408,13 +1410,6 @@ pub struct ResultGridView {
     draft_filter_col: usize,
     draft_filter_op: FilterOperator,
     draft_filter_val_input: Entity<InputState>,
-    // Collapsible right-side cell/row vertical inspector (Winc Side Inspector style)
-    inspector_open: bool,
-    inspector_width: f32,
-    resizing_inspector: bool,
-    // Long-text / JSON cell viewer modal state
-    cell_viewer: Option<ResultCellViewerState>,
-    cell_viewer_focus: FocusHandle,
     conflict_focus: FocusHandle,
     conflict_focused: bool,
     pub conflict_modal: Option<ResultConflictState>,
@@ -1612,11 +1607,6 @@ impl ResultGridView {
             draft_filter_col: 0,
             draft_filter_op: FilterOperator::Contains,
             draft_filter_val_input,
-            inspector_open: false,
-            inspector_width: 300.0,
-            resizing_inspector: false,
-            cell_viewer: None,
-            cell_viewer_focus: cx.focus_handle(),
             conflict_focus: cx.focus_handle(),
             conflict_focused: false,
             conflict_modal: None,
@@ -1746,28 +1736,33 @@ impl ResultGridView {
             return;
         }
         let count = rows.len();
-        let tsv = rows
-            .into_iter()
-            .map(|vals| {
-                vals.into_iter()
-                    .map(|c| {
-                        if c.is_null() {
-                            "NULL".to_string()
-                        } else {
-                            c.as_display_string()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\t")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let tsv = format_rows_delimited(&rows, "\t");
         cx.write_to_clipboard(ClipboardItem::new_string(tsv));
         self.app_state.update(cx, |s, cx| {
             s.set_status(
                 WorkspaceStatus {
                     kind: StatusKind::Info,
                     text: format!("已复制已选 {count} 行 (TSV)"),
+                    detail: None,
+                },
+                cx,
+            );
+        });
+    }
+
+    pub fn copy_selected_rows_pipe(&mut self, cx: &mut Context<Self>) {
+        let rows = self.selected_row_values(cx);
+        if rows.is_empty() {
+            return;
+        }
+        let count = rows.len();
+        let piped = format_rows_delimited(&rows, "|");
+        cx.write_to_clipboard(ClipboardItem::new_string(piped));
+        self.app_state.update(cx, |s, cx| {
+            s.set_status(
+                WorkspaceStatus {
+                    kind: StatusKind::Info,
+                    text: format!("已复制已选 {count} 行 (管道分隔 |)"),
                     detail: None,
                 },
                 cx,
@@ -1911,7 +1906,7 @@ impl ResultGridView {
         &mut self,
         raw_row: usize,
         data_col: usize,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let (col_label, val) = {
@@ -1929,33 +1924,17 @@ impl ResultGridView {
         } else {
             val.as_display_string()
         };
-        let trimmed = raw_text.trim();
-        let is_json = (trimmed.starts_with('{') && trimmed.ends_with('}'))
-            || (trimmed.starts_with('[') && trimmed.ends_with(']'));
-        let display_text = if is_json {
-            serde_json::from_str::<serde_json::Value>(trimmed)
-                .and_then(|v| serde_json::to_string_pretty(&v))
-                .unwrap_or_else(|_| raw_text.clone())
-        } else {
-            raw_text.clone()
-        };
-        let lang = if is_json { "json" } else { "text" };
-        let editor = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language(lang)
-                .line_number(true)
-                .soft_wrap(true)
-                .default_value(display_text)
+        self.app_state.update(cx, |s, cx| {
+            s.open_cell_viewer(
+                CellViewerRequest {
+                    row_num: raw_row + 1,
+                    col_label,
+                    raw_text,
+                    is_null,
+                },
+                cx,
+            );
         });
-        self.cell_viewer = Some(ResultCellViewerState {
-            raw_row,
-            col_label,
-            raw_text,
-            is_null,
-            json_error: None,
-            editor,
-        });
-        cx.notify();
     }
 
     pub fn begin_cell_edit(
@@ -2664,7 +2643,6 @@ impl Render for ResultGridView {
             selected_editable_cell,
             selected_any_cell,
             selected_row_count,
-            first_selected_raw_row,
             col_filters,
             col_filter_logic,
             col_labels,
@@ -2686,7 +2664,6 @@ impl Render for ResultGridView {
                 sel_edit,
                 sel_any,
                 ordered_sel.len(),
-                ordered_sel.first().copied(),
                 del.column_filters.clone(),
                 del.column_filter_logic,
                 del.columns
@@ -3031,26 +3008,29 @@ impl Render for ResultGridView {
                     .mr(px(SPACE_2XS))
                     .child(Input::new(&self.filter_input).small().cleanable(true)),
             );
-            let filter_badge = if col_filters.is_empty() {
+            let filter_tip = if col_filters.is_empty() {
                 "列筛选".to_string()
             } else {
-                format!("列筛选 ({})", col_filters.len())
+                format!("列筛选（已启用 {} 条规则）", col_filters.len())
             };
+            let filter_active = self.show_filter_builder || !col_filters.is_empty();
             right_tools = right_tools.child(
-                tool_button(
-                    "res-toggle-col-filters",
-                    IconName::ListFilter,
-                    Some(filter_badge.into()),
-                )
-                .bg(if self.show_filter_builder || !col_filters.is_empty() {
-                    ThemeTokens::color(tokens.surface_active)
-                } else {
-                    ThemeTokens::transparent()
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.show_filter_builder = !this.show_filter_builder;
-                    cx.notify();
-                })),
+                tool_button("res-toggle-col-filters", IconName::ListFilter, None)
+                    .tooltip(filter_tip)
+                    .bg(if filter_active {
+                        ThemeTokens::color(tokens.surface_active)
+                    } else {
+                        ThemeTokens::transparent()
+                    })
+                    .text_color(ThemeTokens::color(if !col_filters.is_empty() {
+                        tokens.primary
+                    } else {
+                        tokens.text_secondary
+                    }))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_filter_builder = !this.show_filter_builder;
+                        cx.notify();
+                    })),
             );
 
             if selected_row_count > 0 {
@@ -3059,19 +3039,21 @@ impl Render for ResultGridView {
                     Button::new("res-copy-selected-rows")
                         .ghost()
                         .small()
+                        .compact()
                         .h(px(CONTROL_SM))
-                        .px(px(SPACE_SM))
                         .bg(ThemeTokens::color(tokens.primary_soft))
                         .text_color(ThemeTokens::color(tokens.primary))
                         .icon(IconName::Copy)
-                        .label(format!("已选 {selected_row_count} 行"))
                         .dropdown_caret(true)
-                        .tooltip("复制或清空当前已选结果行 (⌘C 复制 / Esc 清空)")
+                        .tooltip(format!(
+                            "已选 {selected_row_count} 行：复制或清空 (⌘C 复制 / Esc 清空)"
+                        ))
                         .dropdown_menu(move |menu: PopupMenu, _, _| {
                             let g1 = grid_ent.clone();
+                            let g_pipe = grid_ent.clone();
                             let g2 = grid_ent.clone();
                             let g3 = grid_ent.clone();
-                            menu.min_w(px(200.0))
+                            menu.min_w(px(216.0))
                                 .item(
                                     PopupMenuItem::new(format!(
                                         "复制已选 {selected_row_count} 行 (TSV)"
@@ -3079,6 +3061,16 @@ impl Render for ResultGridView {
                                     .icon(IconName::Copy)
                                     .on_click(move |_, _, cx| {
                                         g1.update(cx, |this, cx| this.copy_selected_rows_tsv(cx));
+                                    }),
+                                )
+                                .item(
+                                    PopupMenuItem::new(format!(
+                                        "复制已选 {selected_row_count} 行 (管道分隔 |)"
+                                    ))
+                                    .icon(IconName::Copy)
+                                    .on_click(move |_, _, cx| {
+                                        g_pipe
+                                            .update(cx, |this, cx| this.copy_selected_rows_pipe(cx));
                                     }),
                                 )
                                 .item(
@@ -3106,14 +3098,11 @@ impl Render for ResultGridView {
                 && let Some((raw_row, data_col)) = selected_editable_cell
             {
                 right_tools = right_tools.child(
-                    tool_button(
-                        "res-inline-edit-btn",
-                        IconName::Pencil,
-                        Some("编辑行".into()),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.begin_row_edit(raw_row, data_col, window, cx);
-                    })),
+                    tool_button("res-inline-edit-btn", IconName::Pencil, None)
+                        .tooltip("编辑当前行")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.begin_row_edit(raw_row, data_col, window, cx);
+                        })),
                 );
             }
 
@@ -3123,7 +3112,9 @@ impl Render for ResultGridView {
                         Button::new("res-inline-discard")
                             .ghost()
                             .small()
-                            .label("放弃")
+                            .compact()
+                            .icon(IconName::Undo2)
+                            .tooltip(format!("放弃 {pending_edit_count} 处未提交修改"))
                             .disabled(self.committing)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.clear_row_edit_state(cx);
@@ -3138,44 +3129,24 @@ impl Render for ResultGridView {
                         Button::new("res-inline-commit")
                             .primary()
                             .small()
+                            .compact()
                             .icon(IconName::Save)
-                            .label(format!("提交 ({pending_edit_count})"))
+                            .tooltip(format!("提交 {pending_edit_count} 处行内修改"))
                             .disabled(self.committing || self.loading)
                             .on_click(cx.listener(|this, _, _, cx| this.commit_inline_edits(cx))),
                     );
             }
 
             let on_export = self.on_export.clone();
-            right_tools = right_tools
-                .child(
-                    tool_button(
-                        "res-toggle-inspector",
-                        IconName::PanelRight,
-                        Some("检视".into()),
-                    )
-                    .tooltip("切换右侧行/单元格垂直检视面板")
-                    .bg(if self.inspector_open {
-                        ThemeTokens::color(tokens.surface_active)
-                    } else {
-                        ThemeTokens::transparent()
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.inspector_open = !this.inspector_open;
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    tool_button(
-                        "res-export-btn",
-                        IconName::Download,
-                        Some("导出".into()),
-                    )
+            right_tools = right_tools.child(
+                tool_button("res-export-btn", IconName::Download, None)
+                    .tooltip("导出查询结果")
                     .on_click(move |_, window, cx| {
                         if let Some(ref cb) = on_export {
                             cb(window, cx);
                         }
                     }),
-                );
+            );
         }
 
         right_tools = right_tools.child(pane_mode_controls);
@@ -3301,14 +3272,15 @@ impl Render for ResultGridView {
             let right_pager = div()
                 .flex()
                 .items_center()
-                .gap(px(SPACE_SM))
+                .gap(px(SPACE_XS))
                 .flex_shrink_0()
                 .child(
                     Button::new("res-page-prev")
                         .ghost()
                         .small()
+                        .compact()
                         .icon(IconName::ChevronLeft)
-                        .label("上一页")
+                        .tooltip("上一页")
                         .disabled(disable_prev)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(cb) = this.on_page.clone() {
@@ -3319,6 +3291,7 @@ impl Render for ResultGridView {
                 )
                 .child(
                     div()
+                        .px(px(SPACE_XS))
                         .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(format!("第 {page_num} 页")),
@@ -3327,8 +3300,9 @@ impl Render for ResultGridView {
                     Button::new("res-page-next")
                         .ghost()
                         .small()
+                        .compact()
                         .icon(IconName::ChevronRight)
-                        .label("下一页")
+                        .tooltip("下一页")
                         .disabled(disable_next)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(cb) = this.on_page.clone() {
@@ -3643,402 +3617,7 @@ impl Render for ResultGridView {
                                         .scrollbar_visible(true, true),
                                 );
 
-                            if self.inspector_open {
-                                let inspect_target = selected_any_cell
-                                    .or_else(|| {
-                                        first_selected_raw_row.and_then(|rr| {
-                                            (!res.columns.is_empty()).then_some((rr, 0))
-                                        })
-                                    })
-                                    .or_else(|| {
-                                        (!res.rows.is_empty() && !res.columns.is_empty())
-                                            .then_some((0, 0))
-                                    });
-                                let inspector_body = if let Some((raw_row, data_col)) = inspect_target
-                                {
-                                    let del = self.table_state.read(cx).delegate();
-                                    let sel_col = res.columns.get(data_col);
-                                    let sel_val = del.effective_cell(raw_row, data_col);
-                                    let raw_str = if sel_val.is_null() {
-                                        "NULL".to_string()
-                                    } else {
-                                        sel_val.as_display_string()
-                                    };
-                                    let formatted_preview = serde_json::from_str::<serde_json::Value>(
-                                        raw_str.trim(),
-                                    )
-                                    .ok()
-                                    .and_then(|v| serde_json::to_string_pretty(&v).ok())
-                                    .unwrap_or_else(|| raw_str.clone());
-                                    let is_json = formatted_preview != raw_str;
-                                    let copy_val = formatted_preview.clone();
-
-                                    let mut kv_rows = div()
-                                        .p(px(SPACE_XS))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(SPACE_2XS));
-                                    for (c_ix, col) in res.columns.iter().enumerate() {
-                                        let cv = del.effective_cell(raw_row, c_ix);
-                                        let is_cur_col = c_ix == data_col;
-                                        let cv_copy = if cv.is_null() {
-                                            "NULL".to_string()
-                                        } else {
-                                            cv.as_display_string()
-                                        };
-                                        let hover_bg = ThemeTokens::color(tokens.surface_hover);
-                                        kv_rows = kv_rows.child(
-                                            div()
-                                                .id(("res-insp-kv", c_ix))
-                                                .px(px(SPACE_MD))
-                                                .py(px(SPACE_SM))
-                                                .rounded(ThemeTokens::radius_md())
-                                                .bg(if is_cur_col {
-                                                    ThemeTokens::color(tokens.surface_active)
-                                                } else {
-                                                    ThemeTokens::transparent()
-                                                })
-                                                .hover(move |s| s.bg(hover_bg))
-                                                .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    move |_, _, cx| {
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(
-                                                                cv_copy.clone(),
-                                                            ),
-                                                        );
-                                                    },
-                                                )
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(SPACE_2XS))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .gap(px(SPACE_SM))
-                                                        .child(
-                                                            div()
-                                                                .truncate()
-                                                                .text_size(px(FONT_SM))
-                                                                .font_weight(if is_cur_col {
-                                                                    gpui_kit::FontWeight::SEMIBOLD
-                                                                } else {
-                                                                    gpui_kit::FontWeight::MEDIUM
-                                                                })
-                                                                .text_color(ThemeTokens::color(
-                                                                    if is_cur_col {
-                                                                        tokens.text
-                                                                    } else {
-                                                                        tokens.text_secondary
-                                                                    },
-                                                                ))
-                                                                .child(col.label.clone()),
-                                                        )
-                                                        .children(col.type_name.clone().map(|t| {
-                                                            type_chip(t, &tokens)
-                                                        })),
-                                                )
-                                                .child(if cv.is_null() {
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .child(null_pill(false, &tokens))
-                                                } else if let CellValue::Bool(b) = cv {
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .child(render_bool_pill(
-                                                            b,
-                                                            false,
-                                                            mono_font.clone(),
-                                                            &tokens,
-                                                        ))
-                                                } else {
-                                                    let disp = cv.as_display_string();
-                                                    let is_num = matches!(
-                                                        cv,
-                                                        CellValue::Int(_) | CellValue::Float(_)
-                                                    );
-                                                    if !is_num && disp.is_empty() {
-                                                        div()
-                                                            .font_family(mono_font.clone())
-                                                            .text_size(px(FONT_XS))
-                                                            .text_color(ThemeTokens::color(
-                                                                tokens.text_disabled,
-                                                            ))
-                                                            .child("\"\"")
-                                                    } else {
-                                                        let val_color = if is_num {
-                                                            tokens.code_number
-                                                        } else {
-                                                            classify_string_cell_accent(
-                                                                &disp,
-                                                                col.type_name.as_deref(),
-                                                                &tokens,
-                                                            )
-                                                        };
-                                                        div()
-                                                            .font_family(mono_font.clone())
-                                                            .text_size(px(FONT_SM))
-                                                            .text_color(ThemeTokens::color(
-                                                                val_color,
-                                                            ))
-                                                            .truncate()
-                                                            .child(disp)
-                                                    }
-                                                }),
-                                        );
-                                    }
-
-                                    div()
-                                        .flex_1()
-                                        .min_h_0()
-                                        .flex()
-                                        .flex_col()
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .p(px(SPACE_LG))
-                                                .border_b_1()
-                                                .border_color(ThemeTokens::color(tokens.border))
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(SPACE_SM))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .gap(px(SPACE_SM))
-                                                        .child(
-                                                            div()
-                                                                .flex()
-                                                                .items_center()
-                                                                .gap(px(SPACE_XS))
-                                                                .min_w_0()
-                                                                .child(
-                                                                    div()
-                                                                        .truncate()
-                                                                        .text_size(px(FONT_SM))
-                                                                        .font_weight(
-                                                                            gpui_kit::FontWeight::SEMIBOLD,
-                                                                        )
-                                                                        .text_color(
-                                                                            ThemeTokens::color(
-                                                                                tokens.text,
-                                                                            ),
-                                                                        )
-                                                                        .child(
-                                                                            sel_col
-                                                                                .map(|c| {
-                                                                                    c.label.clone()
-                                                                                })
-                                                                                .unwrap_or_default(
-                                                                                ),
-                                                                        ),
-                                                                )
-                                                                .children(is_json.then(|| {
-                                                                    tinted_badge(
-                                                                        "JSON",
-                                                                        tokens.data_json,
-                                                                        &tokens,
-                                                                    )
-                                                                })),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .flex()
-                                                                .items_center()
-                                                                .gap(px(SPACE_2XS))
-                                                                .flex_shrink_0()
-                                                                .child(
-                                                                    Button::new("res-insp-copy")
-                                                                        .ghost()
-                                                                        .small()
-                                                                        .compact()
-                                                                        .icon(IconName::Copy)
-                                                                        .tooltip("复制当前单元格")
-                                                                        .on_click(move |_, _, cx| {
-                                                                            cx.write_to_clipboard(
-                                                                                ClipboardItem::new_string(
-                                                                                    copy_val.clone(),
-                                                                                ),
-                                                                            );
-                                                                        }),
-                                                                )
-                                                                .child(
-                                                                    Button::new("res-insp-expand")
-                                                                        .ghost()
-                                                                        .small()
-                                                                        .compact()
-                                                                        .icon(IconName::Maximize2)
-                                                                        .tooltip("弹窗完整查看")
-                                                                        .on_click(cx.listener(
-                                                                            move |this,
-                                                                                  _,
-                                                                                  window,
-                                                                                  cx| {
-                                                                                this.open_cell_viewer(
-                                                                                    raw_row,
-                                                                                    data_col,
-                                                                                    window,
-                                                                                    cx,
-                                                                                );
-                                                                            },
-                                                                        )),
-                                                                ),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id("res-insp-preview-box")
-                                                        .max_h(px(120.0))
-                                                        .p(px(SPACE_MD))
-                                                        .rounded(ThemeTokens::radius_md())
-                                                        .bg(ThemeTokens::color(
-                                                            tokens.surface_inset,
-                                                        ))
-                                                        .border_1()
-                                                        .border_color(ThemeTokens::color(
-                                                            tokens.border_subtle,
-                                                        ))
-                                                        .overflow_y_scrollbar()
-                                                        .child(
-                                                            div()
-                                                                .font_family(mono_font.clone())
-                                                                .text_size(px(FONT_SM))
-                                                                .text_color(ThemeTokens::color(
-                                                                    if sel_val.is_null() {
-                                                                        tokens.text_muted
-                                                                    } else if is_json {
-                                                                        tokens.data_json
-                                                                    } else if matches!(
-                                                                        sel_val,
-                                                                        CellValue::Int(_)
-                                                                            | CellValue::Float(_)
-                                                                    ) {
-                                                                        tokens.code_number
-                                                                    } else {
-                                                                        classify_string_cell_accent(
-                                                                            &raw_str,
-                                                                            sel_col.and_then(|c| {
-                                                                                c.type_name
-                                                                                    .as_deref()
-                                                                            }),
-                                                                            &tokens,
-                                                                        )
-                                                                    },
-                                                                ))
-                                                                .child(formatted_preview),
-                                                        ),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .h(px(STATUS_BAR_HEIGHT))
-                                                .flex_shrink_0()
-                                                .px(px(SPACE_LG))
-                                                .bg(ThemeTokens::color(tokens.surface))
-                                                .border_b_1()
-                                                .border_color(ThemeTokens::color(
-                                                    tokens.border_subtle,
-                                                ))
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .text_size(px(FONT_SM))
-                                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                                .child(format!(
-                                                    "第 {} 行 · {} 列",
-                                                    raw_row + 1,
-                                                    res.columns.len()
-                                                ))
-                                                .child("点击字段复制"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("res-insp-kv-scroll")
-                                                .flex_1()
-                                                .min_h_0()
-                                                .overflow_y_scrollbar()
-                                                .child(kv_rows),
-                                        )
-                                        .into_any_element()
-                                } else {
-                                    PanelEmpty::render(
-                                        IconName::Braces,
-                                        "点击任意单元格查看详情",
-                                        None,
-                                        &tokens,
-                                    )
-                                    .into_any_element()
-                                };
-
-                                let inspector_pane = div()
-                                    .w(px(self.inspector_width))
-                                    .h_full()
-                                    .flex_shrink_0()
-                                    .bg(ThemeTokens::color(tokens.surface))
-                                    .flex()
-                                    .flex_col()
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .h(px(BREADCRUMB_HEIGHT))
-                                            .flex_shrink_0()
-                                            .px(px(SPACE_LG))
-                                            .border_b_1()
-                                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .text_size(px(FONT_SM))
-                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                    .text_color(ThemeTokens::color(
-                                                        tokens.text_secondary,
-                                                    ))
-                                                    .child("行与单元格检视器"),
-                                            )
-                                            .child(
-                                                Button::new("res-insp-close")
-                                                    .ghost()
-                                                    .small()
-                                                    .compact()
-                                                    .icon(ComponentIconName::Close)
-                                                    .tooltip("关闭检视器")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.inspector_open = false;
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    )
-                                    .child(inspector_body);
-
-                                div()
-                                    .size_full()
-                                    .flex()
-                                    .flex_row()
-                                    .overflow_hidden()
-                                    .child(grid_pane)
-                                    .child(PaneResizer::vertical_state(
-                                        "res-inspector-resizer",
-                                        &tokens,
-                                        self.resizing_inspector,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.resizing_inspector = true;
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(inspector_pane)
-                                    .into_any_element()
-                            } else {
-                                grid_pane.into_any_element()
-                            }
+                            grid_pane.into_any_element()
                         }
                     } else if self.stale_error.is_some() {
                         div().size_full().into_any_element()
@@ -4574,200 +4153,6 @@ impl Render for ResultGridView {
             row
         });
 
-        // Cell long-text / JSON viewer modal
-        let cell_viewer_overlay = self.cell_viewer.as_ref().map(|viewer| {
-            let col_label = viewer.col_label.clone();
-            let row_num = viewer.raw_row + 1;
-            let raw_copy = viewer.raw_text.clone();
-            let json_err = viewer.json_error.clone();
-            let editor = viewer.editor.clone();
-            let editor_copy = viewer.editor.clone();
-            div()
-                .id("res-cell-viewer-backdrop")
-                .absolute()
-                .inset_0()
-                .track_focus(&self.cell_viewer_focus)
-                .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
-                    this.cell_viewer = None;
-                    cx.notify();
-                }))
-                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                    if ev.keystroke.key == "escape" {
-                        cx.stop_propagation();
-                        this.cell_viewer = None;
-                        cx.notify();
-                    }
-                }))
-                .bg(tokens.overlay_scrim())
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.cell_viewer = None;
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    div()
-                        .id("res-cell-viewer-card")
-                        .w(px(MODAL_FORM_WIDTH))
-                        .h(px(460.0))
-                        .rounded(ThemeTokens::radius_lg())
-                        .bg(ThemeTokens::color(tokens.surface_raised))
-                        .border_1()
-                        .border_color(ThemeTokens::color(tokens.border))
-                        .shadow(tokens.popover_shadow())
-                        .flex()
-                        .flex_col()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .px(px(SPACE_XL))
-                                .py(px(SPACE_LG))
-                                .border_b_1()
-                                .border_color(ThemeTokens::color(tokens.border_subtle))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_MD))
-                                        .child(
-                                            Icon::new(IconName::Braces)
-                                                .size(px(ICON_MD))
-                                                .text_color(ThemeTokens::color(tokens.primary)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(FONT_LG))
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .text_color(ThemeTokens::color(tokens.text))
-                                                .child(format!(
-                                                    "单元格详情 — {col_label} (第 {row_num} 行)"
-                                                )),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_SM))
-                                        .child(
-                                            Button::new("res-cv-fmt-json")
-                                                .ghost()
-                                                .small()
-                                                .icon(IconName::Sparkles)
-                                                .label("格式化 JSON")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    if let Some(ref mut v) = this.cell_viewer {
-                                                        let raw =
-                                                            v.editor.read(cx).value().to_string();
-                                                        match serde_json::from_str::<
-                                                            serde_json::Value,
-                                                        >(&raw)
-                                                        .and_then(|val| {
-                                                            serde_json::to_string_pretty(&val)
-                                                        }) {
-                                                            Ok(pretty) => {
-                                                                v.json_error = None;
-                                                                v.editor.update(cx, |st, cx| {
-                                                                    st.set_value(
-                                                                        pretty, window, cx,
-                                                                    );
-                                                                });
-                                                            }
-                                                            Err(e) => {
-                                                                v.json_error = Some(format!(
-                                                                    "非合法 JSON：{e}"
-                                                                ));
-                                                            }
-                                                        }
-                                                        cx.notify();
-                                                    }
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("res-cv-close")
-                                                .ghost()
-                                                .small()
-                                                .icon(ComponentIconName::Close)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cell_viewer = None;
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                ),
-                        )
-                        .children(json_err.map(|e| {
-                            div()
-                                .px(px(SPACE_XL))
-                                .py(px(SPACE_SM))
-                                .bg(ThemeTokens::color_alpha(tokens.danger, 0.08))
-                                .text_size(px(FONT_SM))
-                                .text_color(ThemeTokens::color(tokens.danger))
-                                .child(e)
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .p(px(SPACE_LG))
-                                .child(
-                                    Editor::new(&editor)
-                                        .h_full()
-                                        .bordered(true)
-                                        .readonly(true)
-                                        .gutter_style(
-                                            GutterStyle::default()
-                                                .with_line_number_color(ThemeTokens::color(
-                                                    tokens.text_disabled,
-                                                ))
-                                                .with_active_line_number_color(ThemeTokens::color(
-                                                    tokens.text_secondary,
-                                                )),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .px(px(SPACE_XL))
-                                .py(px(SPACE_MD))
-                                .border_t_1()
-                                .border_color(ThemeTokens::color(tokens.border_subtle))
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .gap(px(SPACE_MD))
-                                .child(
-                                    Button::new("res-cv-copy-raw")
-                                        .ghost()
-                                        .icon(IconName::Copy)
-                                        .label("复制原值")
-                                        .on_click(move |_, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                raw_copy.clone(),
-                                            ));
-                                        }),
-                                )
-                                .child(
-                                    Button::new("res-cv-copy-formatted")
-                                        .primary()
-                                        .icon(IconName::Copy)
-                                        .label("复制当前文本")
-                                        .on_click(move |_, _, cx| {
-                                            let txt = editor_copy.read(cx).value().to_string();
-                                            cx.write_to_clipboard(ClipboardItem::new_string(txt));
-                                        }),
-                                ),
-                        ),
-                )
-        });
-
-        let viewport_w: f32 = window.viewport_size().width.into();
         div()
             .id("res-grid-root")
             .relative()
@@ -4780,7 +4165,7 @@ impl Render for ResultGridView {
             .flex_col()
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if this.editing_row.is_none()
-                    || this.cell_viewer.is_some()
+                    || this.app_state.read(cx).cell_viewer.is_some()
                     || this.conflict_modal.is_some()
                 {
                     return;
@@ -4804,7 +4189,7 @@ impl Render for ResultGridView {
                         .read(cx)
                         .focus_handle(cx)
                         .is_focused(window)
-                    || this.cell_viewer.is_some()
+                    || this.app_state.read(cx).cell_viewer.is_some()
                     || this.conflict_modal.is_some();
                 if text_entry_focused || this.sub_tab != ResultSubTab::Grid {
                     return;
@@ -4873,30 +4258,12 @@ impl Render for ResultGridView {
                     this.clear_selected_rows(cx);
                 }
             }))
-            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                if this.resizing_inspector {
-                    let x: f32 = ev.position.x.into();
-                    let next_w = (viewport_w - x).clamp(220.0, 520.0);
-                    this.inspector_width = next_w;
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if this.resizing_inspector {
-                        this.resizing_inspector = false;
-                        cx.notify();
-                    }
-                }),
-            )
             .child(tab_row)
             .children(col_filter_strip)
             .children(edit_strip)
             .children(error_strip)
             .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(content))
             .children(pagination_bar)
-            .children(cell_viewer_overlay)
             .children(conflict_overlay)
     }
 }
@@ -4905,6 +4272,30 @@ impl Render for ResultGridView {
 mod multi_result_tests {
     use super::*;
     use zql_core::ExtraResultSet;
+
+    #[test]
+    fn format_rows_delimited_supports_tsv_and_pipe_with_null_and_newline_sanitization() {
+        let rows = vec![
+            vec![
+                CellValue::Int(1),
+                CellValue::String("hello\nworld".into()),
+                CellValue::Null,
+            ],
+            vec![
+                CellValue::Int(2),
+                CellValue::String("ok".into()),
+                CellValue::Bool(true),
+            ],
+        ];
+        assert_eq!(
+            format_rows_delimited(&rows, "|"),
+            "1|hello world|NULL\n2|ok|true"
+        );
+        assert_eq!(
+            format_rows_delimited(&rows, "\t"),
+            "1\thello\nworld\tNULL\n2\tok\ttrue"
+        );
+    }
 
     #[test]
     fn successful_inline_commit_rebases_only_the_sent_cells() {

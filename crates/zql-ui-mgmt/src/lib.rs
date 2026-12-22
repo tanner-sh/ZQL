@@ -23,7 +23,7 @@ pub use data_panels::{
     SchemaDiffPanelView, SchemaExportPanelView, SchemaSnapshotsPanelView,
 };
 pub use drawer::{
-    MANAGEMENT_NAV_GROUPS, ManagementDrawerView, NavEntrySpec, NavGroupSpec,
+    MANAGEMENT_NAV_GROUPS, ManagementDrawerView, NavEntrySpec, NavGroupSpec, WorkspaceToolView,
     nav_entry_for_section, section_label, section_requires_active_connection,
 };
 pub use governance_panels::{

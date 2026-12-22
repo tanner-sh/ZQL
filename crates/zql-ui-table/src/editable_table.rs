@@ -2139,10 +2139,22 @@ impl TableDelegate for EditableTableDelegate {
         cell.context_menu(move |mut menu: PopupMenu, _window, _cx| {
             let val_copy = format_cell_copy(&val_for_menu);
             let row_text = format_row_text(&row_vals);
+            let row_pipe = row_vals
+                .iter()
+                .map(|c| {
+                    if c.is_null() {
+                        "NULL".to_string()
+                    } else {
+                        c.as_display_string().replace(['\r', '\n'], " ")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("|");
             let row_insert =
                 format_row_insert_sql(schema_for_sql.as_deref(), &table_for_sql, &cols_for_sql, &row_vals);
             let p_copy = parent_menu.clone();
             let p_row_txt = parent_menu.clone();
+            let p_row_pipe = parent_menu.clone();
             let p_row_ins = parent_menu.clone();
             let p_null = parent_menu.clone();
             let p_empty = parent_menu.clone();
@@ -2169,6 +2181,18 @@ impl TableDelegate for EditableTableDelegate {
                             cx.write_to_clipboard(ClipboardItem::new_string(row_text.clone()));
                             let _ = p_row_txt.update(cx, |_, cx| {
                                 cx.emit(EditableTableEvent::StatusNotice("已复制整行文本".into()));
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("复制整行（管道分隔 |）")
+                        .icon(IconName::Copy)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(row_pipe.clone()));
+                            let _ = p_row_pipe.update(cx, |_, cx| {
+                                cx.emit(EditableTableEvent::StatusNotice(
+                                    "已复制整行 (管道分隔 |)".into(),
+                                ));
                             });
                         }),
                 )

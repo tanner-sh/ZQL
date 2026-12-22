@@ -150,6 +150,9 @@ pub struct SchemaObjectManagerView {
     tab_id: DocumentTabId,
     connection_id: i64,
     schema_name: Option<String>,
+    /// When opened for a specific object from the sidebar (`!initial_name.is_empty()`),
+    /// render a focused single-object workspace without the 6-kind switcher bar or sibling list.
+    single_object_mode: bool,
 
     capabilities: Option<CapabilityReport>,
     active_kind: SchemaObjectKind,
@@ -269,7 +272,14 @@ impl SchemaObjectManagerView {
                             window,
                             cx,
                         ),
-                        "so.refresh_list" => this.load_list(window, cx),
+                        "so.refresh_list" => {
+                            if this.single_object_mode && !this.selected_name.is_empty() {
+                                let name = this.selected_name.clone();
+                                this.load_detail(name, window, cx);
+                            } else {
+                                this.load_list(window, cx);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -277,6 +287,7 @@ impl SchemaObjectManagerView {
             },
         );
 
+        let single_object_mode = !initial_name.trim().is_empty();
         let mut view = Self {
             engine,
             app_state,
@@ -284,6 +295,7 @@ impl SchemaObjectManagerView {
             tab_id,
             connection_id,
             schema_name,
+            single_object_mode,
             capabilities: None,
             active_kind: initial_kind,
             status_filter: ObjectStatusFilter::All,
@@ -396,7 +408,7 @@ impl SchemaObjectManagerView {
             shortcut: None,
             primary: false,
             danger: false,
-            disabled: self.loading_list,
+            disabled: self.loading_list || self.loading_detail,
         });
 
         self.app_state.update(cx, |s, cx| {
@@ -418,13 +430,18 @@ impl SchemaObjectManagerView {
             let cap = run_on_tokio(async move { engine.capability_report(conn_id).await.ok() }).await;
             update_weak(&weak, cx, |this, window, cx| {
                 this.capabilities = cap;
-                let supported = supported_schema_object_kinds(this.capabilities.as_ref());
-                if !supported.contains(&this.active_kind)
-                    && let Some(&first) = supported.first()
-                {
-                    this.active_kind = first;
+                if this.single_object_mode {
+                    this.sync_header_dock(cx);
+                    cx.notify();
+                } else {
+                    let supported = supported_schema_object_kinds(this.capabilities.as_ref());
+                    if !supported.contains(&this.active_kind)
+                        && let Some(&first) = supported.first()
+                    {
+                        this.active_kind = first;
+                    }
+                    this.load_list(window, cx);
                 }
-                this.load_list(window, cx);
             });
         })
         .detach();
@@ -1511,6 +1528,16 @@ impl Render for SchemaObjectManagerView {
                                     .flex_shrink_0()
                                     .child(Input::new(&self.name_input).small()),
                             )
+                            .when(self.single_object_mode, |d| {
+                                d.when_some(db_type, |d, dt| d.child(db_type_badge(dt, &tokens)))
+                                    .child(tinted_badge(
+                                        self.schema_name
+                                            .clone()
+                                            .unwrap_or_else(|| "默认 Schema".into()),
+                                        tokens.text_secondary,
+                                        &tokens,
+                                    ))
+                            })
                             .when_some(status_pill_opt, |d, pill| d.child(pill))
                             .when(!is_docked && can_create, |d| {
                                 d.child(
@@ -1701,24 +1728,26 @@ impl Render for SchemaObjectManagerView {
             .flex()
             .flex_col()
             .bg(ThemeTokens::color(tokens.surface))
-            .child(
-                workspace_toolbar(&tokens)
-                    .child(kind_bar)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_XS))
-                            .when_some(db_type, |d, dt| d.child(db_type_badge(dt, &tokens)))
-                            .child(tinted_badge(
-                                self.schema_name
-                                    .clone()
-                                    .unwrap_or_else(|| "默认 Schema".into()),
-                                tokens.text_secondary,
-                                &tokens,
-                            )),
-                    ),
-            )
+            .when(!self.single_object_mode, |d| {
+                d.child(
+                    workspace_toolbar(&tokens)
+                        .child(kind_bar)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_XS))
+                                .when_some(db_type, |d, dt| d.child(db_type_badge(dt, &tokens)))
+                                .child(tinted_badge(
+                                    self.schema_name
+                                        .clone()
+                                        .unwrap_or_else(|| "默认 Schema".into()),
+                                    tokens.text_secondary,
+                                    &tokens,
+                                )),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -1726,7 +1755,7 @@ impl Render for SchemaObjectManagerView {
                     .min_h_0()
                     .overflow_hidden()
                     .flex()
-                    .child(object_list)
+                    .when(!self.single_object_mode, |d| d.child(object_list))
                     .child(right_pane),
             )
             .when_some(preview_modal, |d, m| d.child(m))

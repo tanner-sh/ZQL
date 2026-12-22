@@ -374,23 +374,6 @@ impl ResourceExplorerView {
             .gap(px(SPACE_2XS))
             .flex_shrink_0()
             .child(
-                icon_button("sidebar-new-sql", IconName::FilePlus, tokens)
-                    .tooltip(|window, cx| Tooltip::new("新建 SQL 查询 (⌥N)").build(window, cx))
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(cid) = active_conn_id {
-                            this.app_state.update(cx, |s, cx| {
-                                let sc = s.explorer_schema.clone();
-                                s.open_new_sql_tab(cid, sc, None, None, cx);
-                            });
-                        } else {
-                            this.app_state.update(cx, |s, cx| {
-                                s.open_management(ManagementSection::Connections, cx);
-                            });
-                        }
-                    })),
-            )
-            .child(
                 icon_button("sidebar-refresh", IconName::RefreshCw, tokens)
                     .tooltip(|window, cx| Tooltip::new("刷新元数据").build(window, cx))
                     .when(!has_conn, |b| b.opacity(0.4))
@@ -424,6 +407,10 @@ impl ResourceExplorerView {
                                 let st1 = state_for_more.clone();
                                 let st2 = state_for_more.clone();
                                 let st3 = state_for_more.clone();
+                                let st_cmp = state_for_more.clone();
+                                let st_exp = state_for_more.clone();
+                                let st_bkp = state_for_more.clone();
+                                let st_diag = state_for_more.clone();
                                 let st_mgmt = state_for_more.clone();
                                 let sc_new_tbl = sc_more.clone();
                                 let sc1 = sc_more.clone();
@@ -520,10 +507,60 @@ impl ResourceExplorerView {
                                                 }
                                             }),
                                     )
+                                    .item(
+                                        PopupMenuItem::new("对比与漂移")
+                                            .icon(IconName::Layers)
+                                            .on_click(move |_, _, cx| {
+                                                st_cmp.update(cx, |s, cx| {
+                                                    s.open_management(
+                                                        ManagementSection::SchemaDiff,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("导出与迁移")
+                                            .icon(IconName::Download)
+                                            .on_click(move |_, _, cx| {
+                                                st_exp.update(cx, |s, cx| {
+                                                    s.open_management(
+                                                        ManagementSection::SchemaExport,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("备份与恢复")
+                                            .icon(IconName::HardDrive)
+                                            .disabled(!has_conn)
+                                            .on_click(move |_, _, cx| {
+                                                st_bkp.update(cx, |s, cx| {
+                                                    s.open_management(
+                                                        ManagementSection::Backups,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("运行诊断")
+                                            .icon(IconName::Server)
+                                            .disabled(!has_conn)
+                                            .on_click(move |_, _, cx| {
+                                                st_diag.update(cx, |s, cx| {
+                                                    s.open_management(
+                                                        ManagementSection::Sessions,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    )
                                     .separator()
                                     .item(
                                         PopupMenuItem::new("管理数据库连接…")
-                                            .icon(IconName::Settings)
+                                            .icon(IconName::Database)
                                             .on_click(move |_, _, cx| {
                                                 st_mgmt.update(cx, |s, cx| {
                                                     s.open_management(

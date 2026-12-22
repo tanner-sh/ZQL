@@ -25,7 +25,6 @@ use gpui_kit::{
     div, px,
 };
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::sync::Arc;
 use zql_core::{AuditLogEntry, ConnectionPermission, Environment};
 use zql_ops::AppServices;
@@ -439,17 +438,20 @@ impl AuditLogPanelView {
     }
 
     fn export_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let default_dir = self.app_state.read(cx).default_export_dir();
+        let rx = cx.prompt_for_new_path(&default_dir, Some("zql-audit-log.csv"));
         let q = self.build_query(cx, Some(10_000));
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
+            let Ok(Ok(Some(path))) = rx.await else {
+                return;
+            };
             let res = run_on_tokio(async move {
                 let csv_text = services.store.export_audit_logs_csv(&q)?;
-                let dir = std::env::var("HOME")
-                    .map(|h| PathBuf::from(h).join("Downloads"))
-                    .unwrap_or_else(|_| std::env::temp_dir());
-                let _ = tokio::fs::create_dir_all(&dir).await;
-                let path = dir.join("zql-audit-log.csv");
+                if let Some(parent) = path.parent() {
+                    let _ = tokio::fs::create_dir_all(parent).await;
+                }
                 tokio::fs::write(&path, csv_text.as_bytes())
                     .await
                     .map_err(|e| zql_core::ZqlError::internal(e.to_string()))?;
@@ -459,10 +461,19 @@ impl AuditLogPanelView {
             update_weak(&weak, cx, |this, _, cx| {
                 match res {
                     Ok(p) => {
-                        this.status_msg = Some((
-                            true,
-                            format!("已导出审计 CSV（单次上限 10,000 行）→ {}", p.display()),
-                        ));
+                        let path_str = p.display().to_string();
+                        let msg = format!("已导出审计 CSV（单次上限 10,000 行）→ {path_str}");
+                        this.status_msg = Some((true, msg.clone()));
+                        this.app_state.update(cx, |s, cx| {
+                            s.remember_export_dir(&p, cx);
+                            s.push_notification(
+                                zql_ui_shell::NotificationKind::Success,
+                                "导出审计日志",
+                                msg,
+                                Some(path_str),
+                                cx,
+                            );
+                        });
                     }
                     Err(e) => this.status_msg = Some((false, e.message)),
                 }

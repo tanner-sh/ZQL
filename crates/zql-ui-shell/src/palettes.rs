@@ -573,8 +573,7 @@ impl CommandPaletteModal {
                     cx.emit(WorkbenchEvent::RestoreFocus);
                 }
                 "view.error_center" => {
-                    s.error_center_open = true;
-                    cx.notify();
+                    s.open_notification_center(crate::state::NotificationTab::Errors, cx);
                 }
                 "view.reopen_closed_tab" => {
                     s.reopen_closed_tab(0, cx);

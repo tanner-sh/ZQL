@@ -2,11 +2,12 @@ use crate::{
     primitives::{PanelEmpty, tinted_badge},
     shortcuts::CloseModal,
     state::{
-        AppState, ConfirmationPrompt, ConfirmationResult, PendingConfirmation, WorkbenchEvent,
+        AppState, CellViewerRequest, ConfirmationPrompt, ConfirmationResult, PendingConfirmation,
+        WorkbenchEvent,
     },
     theme::{
         BADGE_HEIGHT, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_MD, ICON_SM, MODAL_FORM_WIDTH,
-        SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
+        MODAL_WIDE_WIDTH, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
     },
 };
 use gpui_kit::{
@@ -17,7 +18,7 @@ use gpui_kit::{
     component::{
         Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::{Input, InputEvent, InputState},
+        input::{Editor, EditorState, GutterStyle, Input, InputEvent, InputState},
         scroll::ScrollableElement as _,
     },
     div,
@@ -923,6 +924,377 @@ impl Render for ErrorCenterModal {
     }
 }
 
+/// Top-level dynamic cell full-content / JSON viewer modal mounted at the workbench root
+/// (never clipped by split result panes; dynamically sizes to content and viewport).
+pub struct CellViewerModal {
+    app_state: Entity<AppState>,
+    focus_handle: FocusHandle,
+    active_req: Option<CellViewerRequest>,
+    editor: Option<Entity<EditorState>>,
+    soft_wrap: bool,
+    json_error: Option<String>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl CellViewerModal {
+    pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let obs = cx.observe(&app_state, |_, _, cx| cx.notify());
+        Self {
+            app_state,
+            focus_handle: cx.focus_handle(),
+            active_req: None,
+            editor: None,
+            soft_wrap: true,
+            json_error: None,
+            _subscriptions: vec![obs],
+        }
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.active_req = None;
+        self.editor = None;
+        self.json_error = None;
+        self.app_state.update(cx, |s, cx| s.close_cell_viewer(cx));
+    }
+
+    fn sync_request(
+        &mut self,
+        req: Option<CellViewerRequest>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_req == req {
+            return;
+        }
+        self.active_req = req.clone();
+        self.json_error = None;
+        if let Some(r) = req {
+            let trimmed = r.raw_text.trim();
+            let is_json = !r.is_null
+                && ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+                    || (trimmed.starts_with('[') && trimmed.ends_with(']')));
+            let display_text = if is_json {
+                serde_json::from_str::<serde_json::Value>(trimmed)
+                    .and_then(|v| serde_json::to_string_pretty(&v))
+                    .unwrap_or_else(|_| r.raw_text.clone())
+            } else {
+                r.raw_text.clone()
+            };
+            let lang = if is_json { "json" } else { "text" };
+            let wrap = self.soft_wrap;
+            let editor = cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .language(lang)
+                    .line_number(true)
+                    .soft_wrap(wrap)
+                    .default_value(display_text)
+            });
+            self.editor = Some(editor);
+            window.focus(&self.focus_handle, cx);
+        } else {
+            self.editor = None;
+        }
+    }
+}
+
+/// Compute responsive `(width, height)` for the cell viewer modal based on displayed text & viewport.
+pub fn compute_cell_viewer_dimensions(
+    text: &str,
+    soft_wrap: bool,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> (f32, f32) {
+    let max_w = (viewport_w - 64.0).clamp(360.0, MODAL_WIDE_WIDTH);
+    let min_w = 480.0_f32.min(max_w);
+    let mut max_line_cols = 0usize;
+    let mut raw_lines = 0usize;
+    for line in text.lines() {
+        raw_lines += 1;
+        let cols: usize = line.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+        if cols > max_line_cols {
+            max_line_cols = cols;
+        }
+    }
+    raw_lines = raw_lines.max(1);
+    let desired_w = (max_line_cols as f32 * 8.6 + 132.0).clamp(min_w, max_w);
+    let chars_per_row = (((desired_w - 110.0) / 8.4).floor() as usize).max(28);
+    let visual_lines: usize = if soft_wrap {
+        text.lines()
+            .map(|line| {
+                let cols: usize = line.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+                cols.div_ceil(chars_per_row).max(1)
+            })
+            .sum::<usize>()
+            .max(1)
+    } else {
+        raw_lines
+    };
+    let chrome_h = 136.0; // header + padding + footer
+    let max_h = (viewport_h * 0.80).clamp(240.0, 720.0);
+    let min_h = 220.0_f32.min(max_h);
+    let desired_h = (visual_lines as f32 * 22.0 + chrome_h + 24.0).clamp(min_h, max_h);
+    (desired_w, desired_h)
+}
+
+impl Render for CellViewerModal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (tokens, req) = {
+            let st = self.app_state.read(cx);
+            (st.tokens(), st.cell_viewer.clone())
+        };
+        self.sync_request(req, window, cx);
+        let (Some(req), Some(editor)) = (self.active_req.clone(), self.editor.clone()) else {
+            return div().into_any_element();
+        };
+
+        let displayed_text = editor.read(cx).value().to_string();
+        let vp = window.viewport_size();
+        let (card_w, card_h) = compute_cell_viewer_dimensions(
+            &displayed_text,
+            self.soft_wrap,
+            vp.width.into(),
+            vp.height.into(),
+        );
+        let char_count = req.raw_text.chars().count();
+        let line_count = displayed_text.lines().count().max(1);
+        let raw_copy = req.raw_text.clone();
+        let editor_copy = editor.clone();
+        let json_err = self.json_error.clone();
+        let soft_wrap = self.soft_wrap;
+
+        div()
+            .id("res-cell-viewer-backdrop")
+            .absolute()
+            .inset_0()
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &CloseModal, _, cx| this.close(cx)))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.close(cx);
+                }
+            }))
+            .bg(tokens.overlay_scrim())
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.close(cx)),
+            )
+            .child(
+                div()
+                    .id("res-cell-viewer-card")
+                    .w(px(card_w))
+                    .h(px(card_h))
+                    .rounded(ThemeTokens::radius_lg())
+                    .bg(ThemeTokens::color(tokens.surface_raised))
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.border))
+                    .shadow(tokens.popover_shadow())
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px(px(SPACE_XL))
+                            .py(px(SPACE_MD))
+                            .flex_shrink_0()
+                            .border_b_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SPACE_MD))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_MD))
+                                    .child(
+                                        Icon::new(IconName::Braces)
+                                            .size(px(ICON_MD))
+                                            .flex_shrink_0()
+                                            .text_color(ThemeTokens::color(tokens.primary)),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(FONT_LG))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child(format!(
+                                                "{} · 第 {} 行",
+                                                req.col_label, req.row_num
+                                            )),
+                                    )
+                                    .child(tinted_badge(
+                                        format!("{line_count} 行 · {char_count} 字符"),
+                                        tokens.text_secondary,
+                                        &tokens,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_XS))
+                                    .flex_shrink_0()
+                                    .child(
+                                        Button::new("res-cv-toggle-wrap")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::FileText)
+                                            .label("自动换行")
+                                            .tooltip(if soft_wrap {
+                                                "点击关闭自动换行"
+                                            } else {
+                                                "点击开启自动换行"
+                                            })
+                                            .bg(if soft_wrap {
+                                                ThemeTokens::color(tokens.surface_active)
+                                            } else {
+                                                ThemeTokens::transparent()
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.soft_wrap = !this.soft_wrap;
+                                                let wrap = this.soft_wrap;
+                                                if let Some(ref ed) = this.editor {
+                                                    let cur = ed.read(cx).value().to_string();
+                                                    let lang = if cur.trim().starts_with('{')
+                                                        || cur.trim().starts_with('[')
+                                                    {
+                                                        "json"
+                                                    } else {
+                                                        "text"
+                                                    };
+                                                    this.editor = Some(cx.new(|cx| {
+                                                        EditorState::new(window, cx)
+                                                            .language(lang)
+                                                            .line_number(true)
+                                                            .soft_wrap(wrap)
+                                                            .default_value(cur)
+                                                    }));
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("res-cv-fmt-json")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Sparkles)
+                                            .label("格式化 JSON")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                if let Some(ref ed) = this.editor {
+                                                    let raw = ed.read(cx).value().to_string();
+                                                    match serde_json::from_str::<serde_json::Value>(
+                                                        &raw,
+                                                    )
+                                                    .and_then(|val| {
+                                                        serde_json::to_string_pretty(&val)
+                                                    }) {
+                                                        Ok(pretty) => {
+                                                            this.json_error = None;
+                                                            ed.update(cx, |st, cx| {
+                                                                st.set_value(pretty, window, cx);
+                                                            });
+                                                        }
+                                                        Err(e) => {
+                                                            this.json_error = Some(format!(
+                                                                "非合法 JSON：{e}"
+                                                            ));
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("res-cv-close")
+                                            .ghost()
+                                            .small()
+                                            .compact()
+                                            .icon(ComponentIconName::Close)
+                                            .tooltip("关闭 (Esc)")
+                                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                                    ),
+                            ),
+                    )
+                    .children(json_err.map(|e| {
+                        div()
+                            .flex_shrink_0()
+                            .px(px(SPACE_XL))
+                            .py(px(SPACE_SM))
+                            .bg(ThemeTokens::color_alpha(tokens.danger, 0.08))
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.danger))
+                            .child(e)
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .p(px(SPACE_LG))
+                            .overflow_hidden()
+                            .child(
+                                Editor::new(&editor)
+                                    .h_full()
+                                    .bordered(true)
+                                    .readonly(true)
+                                    .gutter_style(
+                                        GutterStyle::default()
+                                            .with_line_number_color(ThemeTokens::color(
+                                                tokens.text_disabled,
+                                            ))
+                                            .with_active_line_number_color(ThemeTokens::color(
+                                                tokens.text_secondary,
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(SPACE_XL))
+                            .py(px(SPACE_MD))
+                            .flex_shrink_0()
+                            .border_t_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(SPACE_MD))
+                            .child(
+                                Button::new("res-cv-copy-raw")
+                                    .ghost()
+                                    .icon(IconName::Copy)
+                                    .label("复制原值")
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            raw_copy.clone(),
+                                        ));
+                                    }),
+                            )
+                            .child(
+                                Button::new("res-cv-copy-formatted")
+                                    .primary()
+                                    .icon(IconName::Copy)
+                                    .label("复制当前文本")
+                                    .on_click(move |_, _, cx| {
+                                        let txt = editor_copy.read(cx).value().to_string();
+                                        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                                    }),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
 /// Normalize typed confirmation text consistently with `can_confirm`.
 pub fn normalize_confirmation_input(raw: &str) -> String {
     raw.trim().to_string()
@@ -962,5 +1334,24 @@ mod tests {
         };
         assert!(TypedConfirmationModal::required_text(&prompt).is_none());
         assert!(confirmation_input_matches(&prompt, ""));
+    }
+
+    #[test]
+    fn cell_viewer_dimensions_scale_dynamically_with_content_and_viewport() {
+        let (short_w, short_h) = compute_cell_viewer_dimensions("hello", true, 1440.0, 900.0);
+        let long_json = (0..60)
+            .map(|i| format!("  \"field_{i}\": \"a relatively long value for testing dynamic sizing\""))
+            .collect::<Vec<_>>()
+            .join(",\n");
+        let (long_w, long_h) = compute_cell_viewer_dimensions(&long_json, true, 1440.0, 900.0);
+        assert!(long_w > short_w);
+        assert!(long_h > short_h);
+        assert!(long_w <= MODAL_WIDE_WIDTH);
+        assert!(long_h <= 720.0);
+
+        // Narrow window clamps cleanly inside viewport bounds
+        let (narrow_w, narrow_h) = compute_cell_viewer_dimensions(&long_json, true, 640.0, 480.0);
+        assert!(narrow_w <= 640.0 - 64.0);
+        assert!(narrow_h <= 480.0 * 0.80 + 1.0);
     }
 }

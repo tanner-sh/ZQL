@@ -23,7 +23,9 @@ pub use header::{
 };
 pub use zql_core;
 pub use zql_store;
-pub use modals::{ErrorCenterModal, TypedConfirmationModal};
+pub use modals::{
+    CellViewerModal, ErrorCenterModal, TypedConfirmationModal, compute_cell_viewer_dimensions,
+};
 pub use palettes::{
     CommandPaletteModal, ObjectSearchModal, SHORTCUT_GUIDE_ENTRIES, ShortcutGuideEntry,
     default_workbench_commands,
@@ -39,10 +41,11 @@ pub use primitives::{
 pub use shortcuts::register_keybindings;
 pub use state::{
     ActiveOperations, ActiveTxStatus, AppState, BackgroundTaskSummary, CatalogObjectItem,
-    ConfirmationPrompt, ConfirmationResult, DocumentTab, DocumentTabId, EditorCursorStatus,
-    ErrorLogEntry, ExplorerColumnItem, HeaderDockAction, HeaderDockState, PendingConfirmation,
-    SchemaCatalog, TableColumnCacheKey, TableColumnsEntry, WorkbenchEvent,
-    default_sql_delimiter_label, is_system_schema, management_tab_title,
+    CellViewerRequest, ConfirmationPrompt, ConfirmationResult, DocumentTab, DocumentTabId,
+    EditorCursorStatus, ErrorLogEntry, ExplorerColumnItem, HeaderDockAction, HeaderDockState,
+    NotificationEntry, NotificationKind, NotificationTab, PendingConfirmation, SchemaCatalog,
+    TableColumnCacheKey, TableColumnsEntry, WorkbenchEvent, WorkspaceToolKind,
+    default_sql_delimiter_label, is_settings_section, is_system_schema, management_tab_title,
     resolve_configured_default_schema, resolve_effective_default_schema,
 };
 pub use status_bar::{BackgroundTasksPopoverView, WorkspaceStatusBarView};
@@ -934,5 +937,38 @@ mod tests {
         // Execution connection follows active tab (t2 -> conn 2 PROD)
         assert_eq!(state.execution_connection().unwrap().id, 2);
         assert!(state.has_multiple_tab_connections());
+    }
+
+    #[test]
+    fn workspace_tool_and_settings_partition_keeps_connections_out_of_settings() {
+        use zql_core::ManagementSection;
+        assert_eq!(
+            WorkspaceToolKind::from_section(ManagementSection::Connections),
+            Some(WorkspaceToolKind::Connections)
+        );
+        assert!(!is_settings_section(ManagementSection::Connections));
+        assert!(!is_settings_section(ManagementSection::DataSearch));
+        assert!(!is_settings_section(ManagementSection::SchemaDiff));
+        assert!(!is_settings_section(ManagementSection::Backups));
+        assert!(is_settings_section(ManagementSection::Mcp));
+        assert!(is_settings_section(ManagementSection::Pool));
+        assert!(is_settings_section(ManagementSection::Audit));
+        assert!(!DocumentTabId::Tool(WorkspaceToolKind::Connections).is_connection_scoped());
+        assert!(!DocumentTabId::Management.is_connection_scoped());
+    }
+
+    #[test]
+    fn export_dir_preference_persists_across_reload() {
+        let dir = std::env::temp_dir().join(format!("zql-export-pref-{}", uuid::Uuid::new_v4()));
+        let export_dir = dir.join("chosen_exports");
+        std::fs::create_dir_all(&export_dir).unwrap();
+        let prefs_store = PreferencesStore::new(dir.join("preferences.json"));
+        let mut state = AppState::new(Some(prefs_store.clone()));
+        state.last_export_dir = Some(export_dir.clone());
+        state.persist_preferences();
+
+        let reloaded = AppState::new(Some(prefs_store));
+        assert_eq!(reloaded.default_export_dir(), export_dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

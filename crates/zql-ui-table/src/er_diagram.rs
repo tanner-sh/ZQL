@@ -16,12 +16,9 @@ use gpui_kit::{
     },
     div, point, px,
 };
-use zql_core::{
-    StatusKind, WorkspaceStatus,
-    er_layout::{
-        ErEdge, ErModel, ErNode, NODE_FOOTER_HEIGHT, NODE_HEADER_HEIGHT, NODE_ROW_HEIGHT,
-        NODE_WIDTH, build_er_model,
-    },
+use zql_core::er_layout::{
+    ErEdge, ErModel, ErNode, NODE_FOOTER_HEIGHT, NODE_HEADER_HEIGHT, NODE_ROW_HEIGHT, NODE_WIDTH,
+    build_er_model,
 };
 use zql_engine::EngineHub;
 use zql_ui_shell::{
@@ -31,7 +28,6 @@ use zql_ui_shell::{
     WorkbenchEvent, db_type_badge, hairline_v, tinted_badge, segmented_trough,
 };
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 pub const MIN_ZOOM: f32 = 0.25;
@@ -438,7 +434,7 @@ impl ErDiagramView {
                     match action_id.as_str() {
                         "er.back_sql" => this.return_to_sql_workbench(cx),
                         "er.fit" => this.fit_canvas(cx),
-                        "er.export_svg" => this.export_svg(cx),
+                        "er.export_svg" => this.export_svg(window, cx),
                         "er.refresh" => this.reload(window, cx),
                         _ => {}
                     }
@@ -653,38 +649,55 @@ impl ErDiagramView {
         self.app_state.update(cx, |s, cx| s.open_or_activate_tab(tab, cx));
     }
 
-    fn export_svg(&self, cx: &mut Context<Self>) {
+    fn export_svg(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ref model) = self.model else {
             return;
         };
         let tokens = self.app_state.read(cx).tokens();
         let svg = export_er_svg(model, &tokens, self.edge_style);
-        cx.write_to_clipboard(ClipboardItem::new_string(svg.clone()));
 
         let schema_tag = self
             .schema_name
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or("schema");
-        let dir = std::env::var("HOME")
-            .map(|h| PathBuf::from(h).join("Downloads"))
-            .unwrap_or_else(|_| std::env::temp_dir());
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join(format!("{schema_tag}-er-diagram.svg"));
-        let msg = match std::fs::write(&path, &svg) {
-            Ok(_) => format!("已导出 ER 图 SVG 至 {}（同时已复制到剪贴板）", path.display()),
-            Err(_) => "已复制 ER 图 SVG 代码到剪贴板".into(),
-        };
-        self.app_state.update(cx, |s, cx| {
-            s.set_status(
-                WorkspaceStatus {
-                    kind: StatusKind::Success,
-                    text: msg,
-                    detail: None,
-                },
-                cx,
-            );
-        });
+        let default_dir = self.app_state.read(cx).default_export_dir();
+        let suggested = format!("{schema_tag}-er-diagram.svg");
+        let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
+        let app_state = self.app_state.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            let Ok(Ok(Some(path))) = rx.await else {
+                return;
+            };
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let write_res = std::fs::write(&path, &svg);
+            let _ = cx.update(|_, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(svg));
+                match write_res {
+                    Ok(_) => {
+                        let path_str = path.display().to_string();
+                        app_state.update(cx, |s, cx| {
+                            s.remember_export_dir(&path, cx);
+                            s.push_notification(
+                                zql_ui_shell::NotificationKind::Success,
+                                "导出 ER 图",
+                                format!("已导出 ER 图 SVG 至 {path_str}（同时已复制到剪贴板）"),
+                                Some(path_str),
+                                cx,
+                            );
+                        });
+                    }
+                    Err(e) => {
+                        app_state.update(cx, |s, cx| {
+                            s.push_error("导出 ER 图", None, format!("写入 SVG 失败：{e}"), cx);
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// Paint adaptive CAD-like engineering dot matrix across the visible ER canvas viewport.
@@ -1008,7 +1021,9 @@ impl Render for ErDiagramView {
                                     .small()
                                     .icon(IconName::Download)
                                     .label("导出 SVG")
-                                    .on_click(cx.listener(|this, _, _, cx| this.export_svg(cx))),
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.export_svg(window, cx)
+                                    })),
                             )
                             .child(
                                 Button::new("er-refresh")

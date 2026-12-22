@@ -1494,25 +1494,51 @@ impl ConnectionsPanelView {
             cx.notify();
             return;
         }
-        let path = self.archive_path_input.read(cx).value().trim().to_string();
-        if path.is_empty() {
-            self.status_msg = Some((false, "请填写归档文件保存路径。".into()));
-            cx.notify();
-            return;
-        }
+        let cur_path = self.archive_path_input.read(cx).value().trim().to_string();
+        let (default_dir, suggested_name) = if !cur_path.is_empty() {
+            let pb = PathBuf::from(&cur_path);
+            let dir = pb
+                .parent()
+                .filter(|p| p.is_dir())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.app_state.read(cx).default_export_dir());
+            let name = pb
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("zql-connections-archive.json")
+                .to_string();
+            (dir, name)
+        } else {
+            (
+                self.app_state.read(cx).default_export_dir(),
+                "zql-connections-archive.json".to_string(),
+            )
+        };
+        let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested_name));
         let ids: Option<Vec<i64>> = if self.archive_selected_ids.is_empty() {
             None
         } else {
             Some(self.archive_selected_ids.iter().copied().collect())
         };
         let include_mcp = self.archive_include_mcp;
-        self.busy = true;
-        self.status_msg = None;
-        cx.notify();
 
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
+            let Ok(Ok(Some(chosen_path))) = rx.await else {
+                return;
+            };
+            let path = chosen_path.display().to_string();
+            update_weak(&weak, cx, |this, window, cx| {
+                this.archive_path_input
+                    .update(cx, |i, cx| i.set_value(path.clone(), window, cx));
+                this.app_state
+                    .update(cx, |s, cx| s.remember_export_dir(&chosen_path, cx));
+                this.busy = true;
+                this.status_msg = None;
+                cx.notify();
+            });
             let res = run_on_tokio(async move {
                 let opts = ConfigArchiveExportOptions {
                     connection_ids: ids,
@@ -1522,10 +1548,10 @@ impl ConnectionsPanelView {
                 let archive = services.export_config_archive_with_options(&pass, &opts)?;
                 let json = serde_json::to_vec_pretty(&archive)
                     .map_err(|e| zql_core::ZqlError::internal(e.to_string()))?;
-                if let Some(parent) = PathBuf::from(&path).parent() {
+                if let Some(parent) = chosen_path.parent() {
                     let _ = tokio::fs::create_dir_all(parent).await;
                 }
-                tokio::fs::write(&path, json)
+                tokio::fs::write(&chosen_path, json)
                     .await
                     .map_err(|e| zql_core::ZqlError::internal(format!("写入归档失败：{e}")))?;
                 Ok::<_, zql_core::ZqlError>((path, include_mcp))
@@ -1541,10 +1567,19 @@ impl ConnectionsPanelView {
                         } else {
                             ""
                         };
-                        this.status_msg = Some((
-                            true,
-                            format!("已导出加密配置归档（PBKDF2+AES-256-GCM）{suffix}至 {p}"),
-                        ));
+                        let msg = format!(
+                            "已导出加密配置归档（PBKDF2+AES-256-GCM）{suffix}至 {p}"
+                        );
+                        this.status_msg = Some((true, msg.clone()));
+                        this.app_state.update(cx, |s, cx| {
+                            s.push_notification(
+                                zql_ui_shell::NotificationKind::Success,
+                                "导出连接配置归档",
+                                msg,
+                                Some(p),
+                                cx,
+                            );
+                        });
                     }
                     Err(err) => {
                         this.status_msg = Some((false, err.message));

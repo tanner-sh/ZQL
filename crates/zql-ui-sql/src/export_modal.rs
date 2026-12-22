@@ -16,9 +16,9 @@ use zql_core::{
 };
 use zql_engine::{EngineHub, QueryExportRequest};
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, FONT_LG, FONT_SM, ICON_MD, MODAL_FORM_WIDTH, SPACE_LG, SPACE_MD,
-    SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, inline_feedback_banner, segmented_text_item,
-    segmented_trough, shortcuts::CloseModal, status_beacon,
+    AppState, ConfirmationPrompt, FONT_LG, FONT_SM, ICON_MD, MODAL_FORM_WIDTH, NotificationKind,
+    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, inline_feedback_banner,
+    shortcuts::CloseModal, status_beacon,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -146,8 +146,12 @@ impl SqlExportModal {
         cx.notify();
     }
 
-    fn export_to_file(&mut self, cx: &mut Context<Self>) {
+    fn export_to_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exporting {
+            return;
+        }
         let format = self.format;
+        let scope = self.scope;
         let csv_bom = self.csv_bom;
         let table_name = {
             let v = self.table_input.read(cx).value().trim().to_string();
@@ -157,18 +161,50 @@ impl SqlExportModal {
                 v
             }
         };
-        let exports_dir = self.engine.store.home().exports_dir();
-        let _ = std::fs::create_dir_all(&exports_dir);
+        let default_dir = self.app_state.read(cx).default_export_dir();
         let stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S");
         let ext = format_ext(format);
-        let file_path = exports_dir.join(format!("sql_export_{stamp}.{ext}"));
+        let stem = self
+            .loaded_result
+            .as_ref()
+            .and_then(|r| r.edit_table.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("sql_export");
+        let suggested = format!("{stem}_{stamp}.{ext}");
+        let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(file_path))) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.app_state
+                    .update(cx, |s, cx| s.remember_export_dir(&file_path, cx));
+                this.write_export_to_path(format, scope, csv_bom, table_name, file_path, cx);
+            });
+        })
+        .detach();
+    }
 
-        match self.scope {
+    fn write_export_to_path(
+        &mut self,
+        format: ExportFormat,
+        scope: SqlExportScope,
+        csv_bom: bool,
+        table_name: String,
+        file_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(parent) = file_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+
+        match scope {
             SqlExportScope::SelectedRows | SqlExportScope::LoadedBatch => {
                 let Some(ref res) = self.loaded_result else {
                     return;
                 };
-                let rows = if self.scope == SqlExportScope::SelectedRows
+                let rows = if scope == SqlExportScope::SelectedRows
                     && !self.selected_rows.is_empty()
                 {
                     &self.selected_rows
@@ -185,20 +221,19 @@ impl SqlExportModal {
                         if let Err(e) = std::fs::write(&file_path, &bytes) {
                             self.last_message = Some(format!("写入文件失败: {e}"));
                         } else {
+                            let path_str = file_path.display().to_string();
                             let msg = format!(
-                                "已导出 {} 行 ({} 字节) 到 {}",
+                                "已导出 {} 行 ({} 字节) 到 {path_str}",
                                 rows.len(),
-                                bytes.len(),
-                                file_path.display()
+                                bytes.len()
                             );
                             self.last_message = Some(msg.clone());
                             self.app_state.update(cx, |s, cx| {
-                                s.set_status(
-                                    WorkspaceStatus {
-                                        kind: StatusKind::Success,
-                                        text: msg,
-                                        detail: None,
-                                    },
+                                s.push_notification(
+                                    NotificationKind::Success,
+                                    "导出查询结果",
+                                    msg,
+                                    Some(path_str),
                                     cx,
                                 );
                             });
@@ -267,19 +302,18 @@ impl SqlExportModal {
                         } else if let Err(e) = std::fs::write(&file_path, &artifact.bytes) {
                             this.last_message = Some(format!("写入文件失败: {e}"));
                         } else {
+                            let path_str = file_path.display().to_string();
                             let msg = format!(
-                                "完整导出完成：{} 行 -> {}",
-                                artifact.row_count,
-                                file_path.display()
+                                "完整导出完成：{} 行 -> {path_str}",
+                                artifact.row_count
                             );
                             this.last_message = Some(msg.clone());
                             app_state.update(cx, |s, cx| {
-                                s.set_status(
-                                    WorkspaceStatus {
-                                        kind: StatusKind::Success,
-                                        text: msg,
-                                        detail: None,
-                                    },
+                                s.push_notification(
+                                    NotificationKind::Success,
+                                    "完整查询导出",
+                                    msg,
+                                    Some(path_str),
                                     cx,
                                 );
                             });
@@ -375,61 +409,96 @@ impl Render for SqlExportModal {
             });
 
         let selected_count = self.selected_rows.len();
-        let mut scope_control = segmented_trough(&tokens).w_full();
-        if selected_count > 0 {
-            scope_control = scope_control.child(
-                segmented_text_item(
-                    "exp-scope-selected",
-                    format!("已选行 ({selected_count})"),
-                    self.scope == SqlExportScope::SelectedRows,
-                    false,
-                    &tokens,
+        let current_scope = self.scope;
+        let current_scope_label = match current_scope {
+            SqlExportScope::SelectedRows => format!("已选行 ({selected_count})"),
+            SqlExportScope::LoadedBatch => "当前已加载批次".to_string(),
+            SqlExportScope::FullQuery => "重新执行完整查询（最多 10 万行）".to_string(),
+        };
+        let entity_scope = cx.entity().clone();
+        let scope_dropdown = Button::new("sql-exp-scope-select")
+            .outline()
+            .w_full()
+            .label(current_scope_label)
+            .dropdown_caret(true)
+            .disabled(self.exporting)
+            .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                menu = menu.min_w(px(280.0));
+                if selected_count > 0 {
+                    let e = entity_scope.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("已选行 ({selected_count})"))
+                            .checked(current_scope == SqlExportScope::SelectedRows)
+                            .on_click(move |_, _, cx| {
+                                e.update(cx, |this, cx| {
+                                    this.scope = SqlExportScope::SelectedRows;
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                let e_batch = entity_scope.clone();
+                let e_full = entity_scope.clone();
+                menu.item(
+                    PopupMenuItem::new("当前已加载批次")
+                        .checked(current_scope == SqlExportScope::LoadedBatch)
+                        .on_click(move |_, _, cx| {
+                            e_batch.update(cx, |this, cx| {
+                                this.scope = SqlExportScope::LoadedBatch;
+                                cx.notify();
+                            });
+                        }),
                 )
-                .flex_1()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.scope = SqlExportScope::SelectedRows;
-                        cx.notify();
-                    }),
-                ),
-            );
-        }
-        scope_control = scope_control
-            .child(
-                segmented_text_item(
-                    "exp-scope-batch",
-                    "当前已加载批次",
-                    self.scope == SqlExportScope::LoadedBatch,
-                    false,
-                    &tokens,
+                .item(
+                    PopupMenuItem::new("重新执行完整查询（最多 10 万行）")
+                        .checked(current_scope == SqlExportScope::FullQuery)
+                        .on_click(move |_, _, cx| {
+                            e_full.update(cx, |this, cx| {
+                                this.scope = SqlExportScope::FullQuery;
+                                cx.notify();
+                            });
+                        }),
                 )
-                .flex_1()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.scope = SqlExportScope::LoadedBatch;
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(
-                segmented_text_item(
-                    "exp-scope-full",
-                    "重新执行完整查询（最多 10 万行）",
-                    self.scope == SqlExportScope::FullQuery,
-                    false,
-                    &tokens,
-                )
-                .flex_1()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.scope = SqlExportScope::FullQuery;
-                        cx.notify();
-                    }),
-                ),
-            );
+            });
+
+        let current_bom = self.csv_bom;
+        let current_bom_label = if current_bom {
+            "UTF-8 + BOM（Excel 兼容）"
+        } else {
+            "纯 UTF-8（无 BOM）"
+        };
+        let entity_bom = cx.entity().clone();
+        let bom_dropdown = Button::new("sql-exp-bom-select")
+            .outline()
+            .w_full()
+            .label(current_bom_label)
+            .dropdown_caret(true)
+            .disabled(self.exporting)
+            .dropdown_menu(move |menu: PopupMenu, _, _| {
+                let e_on = entity_bom.clone();
+                let e_off = entity_bom.clone();
+                menu.min_w(px(260.0))
+                    .item(
+                        PopupMenuItem::new("UTF-8 + BOM（Excel 兼容）")
+                            .checked(current_bom)
+                            .on_click(move |_, _, cx| {
+                                e_on.update(cx, |this, cx| {
+                                    this.csv_bom = true;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("纯 UTF-8（无 BOM）")
+                            .checked(!current_bom)
+                            .on_click(move |_, _, cx| {
+                                e_off.update(cx, |this, cx| {
+                                    this.csv_bom = false;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+            });
 
         div()
             .id("sql-export-backdrop")
@@ -520,7 +589,7 @@ impl Render for SqlExportModal {
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .child("导出范围"),
                             )
-                            .child(scope_control),
+                            .child(scope_dropdown),
                     )
                     .children((self.format == ExportFormat::Csv).then(|| {
                         div()
@@ -533,44 +602,7 @@ impl Render for SqlExportModal {
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .child("字符编码"),
                             )
-                            .child(
-                                segmented_trough(&tokens)
-                                    .w_full()
-                                    .child(
-                                        segmented_text_item(
-                                            "exp-csv-bom-on",
-                                            "UTF-8 + BOM（Excel 兼容）",
-                                            self.csv_bom,
-                                            false,
-                                            &tokens,
-                                        )
-                                        .flex_1()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.csv_bom = true;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        segmented_text_item(
-                                            "exp-csv-bom-off",
-                                            "纯 UTF-8（无 BOM）",
-                                            !self.csv_bom,
-                                            false,
-                                            &tokens,
-                                        )
-                                        .flex_1()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.csv_bom = false;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    ),
-                            )
+                            .child(bom_dropdown)
                     }))
                     .children((self.format == ExportFormat::Sql).then(|| {
                         div()
@@ -628,10 +660,10 @@ impl Render for SqlExportModal {
                                 Button::new("exp-file")
                                     .primary()
                                     .icon(IconName::Download)
-                                    .label("导出到文件")
+                                    .label("选择路径并导出…")
                                     .loading(self.exporting)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.export_to_file(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.export_to_file(window, cx);
                                     })),
                             ),
                     ),

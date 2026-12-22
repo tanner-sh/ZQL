@@ -58,6 +58,8 @@ pub struct UserPreferences {
     pub recent_objects: Vec<ObjectRef>,
     #[serde(default)]
     pub recent_commands: Vec<String>,
+    #[serde(default)]
+    pub last_export_dir: Option<String>,
 }
 
 fn default_version() -> u32 {
@@ -89,6 +91,7 @@ impl Default for UserPreferences {
             favorite_objects: Vec::new(),
             recent_objects: Vec::new(),
             recent_commands: Vec::new(),
+            last_export_dir: None,
         }
     }
 }
