@@ -1,5 +1,4 @@
 pub mod blocking_chain;
-pub mod chart_model;
 pub mod codec;
 pub mod command_palette;
 pub mod cron_eval;

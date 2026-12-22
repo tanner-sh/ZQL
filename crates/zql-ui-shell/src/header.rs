@@ -498,6 +498,109 @@ impl Render for HeaderDockView {
     }
 }
 
+/// Callback invoked when a connection is picked from a connection dropdown menu.
+pub type ConnectionSelectCallback = std::rc::Rc<dyn Fn(i64, &mut Window, &mut App)>;
+
+/// Populate a grouped (收藏 / PROD / TEST / DEV) connection selection `PopupMenu`.
+pub fn populate_connection_menu(
+    mut menu: PopupMenu,
+    sorted_conns: &[zql_core::ConnectionProfile],
+    fav_conns: &std::collections::HashSet<i64>,
+    selected_conn_id: Option<i64>,
+    on_select: ConnectionSelectCallback,
+    manage_state: Option<Entity<AppState>>,
+) -> PopupMenu {
+    menu = menu.min_w(px(290.0)).max_h(px(380.0)).scrollable(true);
+    if sorted_conns.is_empty() {
+        menu = menu.item(PopupMenuItem::new("暂无连接 — 打开连接管理新建").disabled(true));
+    } else {
+        let append_group = |m: PopupMenu,
+                            heading: &str,
+                            items: &[&zql_core::ConnectionProfile],
+                            has_prev: bool|
+         -> PopupMenu {
+            if items.is_empty() {
+                return m;
+            }
+            let mut m = if has_prev { m.separator() } else { m };
+            m = m.label(heading.to_string());
+            for c in items {
+                let cid = c.id;
+                let selected = selected_conn_id == Some(cid);
+                let is_fav = fav_conns.contains(&cid);
+                let prefix = if is_fav { "★ " } else { "" };
+                let env_suffix = match c.environment {
+                    Environment::Prod => " [PROD]",
+                    Environment::Test => " [TEST]",
+                    Environment::Dev => "",
+                };
+                let ro_suffix = if c.readonly { " [只读]" } else { "" };
+                let label = format!(
+                    "{}{} · {}{}{}",
+                    prefix,
+                    c.name,
+                    c.db_type.label(),
+                    env_suffix,
+                    ro_suffix
+                );
+                let cb = on_select.clone();
+                m = m.item(
+                    PopupMenuItem::new(label)
+                        .checked(selected)
+                        .on_click(move |_, window, cx| cb(cid, window, cx)),
+                );
+            }
+            m
+        };
+
+        let fav_group: Vec<&zql_core::ConnectionProfile> = sorted_conns
+            .iter()
+            .filter(|c| fav_conns.contains(&c.id))
+            .collect();
+        let prod_group: Vec<&zql_core::ConnectionProfile> = sorted_conns
+            .iter()
+            .filter(|c| !fav_conns.contains(&c.id) && c.environment == Environment::Prod)
+            .collect();
+        let test_group: Vec<&zql_core::ConnectionProfile> = sorted_conns
+            .iter()
+            .filter(|c| !fav_conns.contains(&c.id) && c.environment == Environment::Test)
+            .collect();
+        let dev_group: Vec<&zql_core::ConnectionProfile> = sorted_conns
+            .iter()
+            .filter(|c| !fav_conns.contains(&c.id) && c.environment == Environment::Dev)
+            .collect();
+
+        let mut wrote = false;
+        if !fav_group.is_empty() {
+            menu = append_group(menu, "收藏连接", &fav_group, wrote);
+            wrote = true;
+        }
+        if !prod_group.is_empty() {
+            menu = append_group(menu, "生产环境 (PROD)", &prod_group, wrote);
+            wrote = true;
+        }
+        if !test_group.is_empty() {
+            menu = append_group(menu, "测试环境 (TEST)", &test_group, wrote);
+            wrote = true;
+        }
+        if !dev_group.is_empty() {
+            menu = append_group(menu, "开发环境 (DEV)", &dev_group, wrote);
+        }
+    }
+    if let Some(state_mgmt) = manage_state {
+        menu = menu.separator().item(
+            PopupMenuItem::new("管理数据库连接…")
+                .icon(IconName::Settings)
+                .on_click(move |_, _, cx| {
+                    state_mgmt.update(cx, |s, cx| {
+                        s.open_management(ManagementSection::Connections, cx);
+                    });
+                }),
+        );
+    }
+    menu
+}
+
 /// Sidebar connection switcher: Winc-style monogram avatar + connection name + caret, opening the
 /// grouped (收藏 / PROD / TEST / DEV) connection menu.
 pub fn connection_switcher(
@@ -548,6 +651,7 @@ pub fn connection_switcher(
         .items_center()
         .gap(px(SPACE_SM))
         .min_w_0()
+        .flex_1()
         .max_w_full()
         .overflow_hidden()
         .child(connection_avatar(
@@ -559,6 +663,7 @@ pub fn connection_switcher(
         .child(
             div()
                 .min_w_0()
+                .flex_1()
                 .overflow_hidden()
                 .truncate()
                 .text_size(px(FONT_MD))
@@ -583,101 +688,26 @@ pub fn connection_switcher(
         .ghost()
         .small()
         .compact()
+        .w_full()
         .max_w_full()
         .dropdown_caret(true)
         .tooltip(conn_tooltip)
         .child(trigger)
-            .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
-                menu = menu.min_w(px(290.0)).max_h(px(380.0)).scrollable(true);
-                if sorted_conns.is_empty() {
-                    menu = menu.item(PopupMenuItem::new("暂无连接 — 打开连接管理新建").disabled(true));
-                } else {
-                    let append_group = |m: PopupMenu,
-                                            heading: &str,
-                                            items: &[&zql_core::ConnectionProfile],
-                                            has_prev: bool|
-                     -> PopupMenu {
-                        if items.is_empty() {
-                            return m;
-                        }
-                        let mut m = if has_prev { m.separator() } else { m };
-                        m = m.label(heading.to_string());
-                        for c in items {
-                            let cid = c.id;
-                            let selected = active_conn_id == Some(cid);
-                            let is_fav = fav_conns.contains(&cid);
-                            let prefix = if is_fav { "★ " } else { "" };
-                            let env_suffix = match c.environment {
-                                Environment::Prod => " [PROD]",
-                                Environment::Test => " [TEST]",
-                                Environment::Dev => "",
-                            };
-                            let ro_suffix = if c.readonly { " [只读]" } else { "" };
-                            let label = format!(
-                                "{}{} · {}{}{}",
-                                prefix,
-                                c.name,
-                                c.db_type.label(),
-                                env_suffix,
-                                ro_suffix
-                            );
-                            let state = app_state_for_conn.clone();
-                            m = m.item(
-                                PopupMenuItem::new(label)
-                                    .checked(selected)
-                                    .on_click(move |_, _, cx| {
-                                        state.update(cx, |s, cx| s.select_connection(cid, cx));
-                                    }),
-                            );
-                        }
-                        m
-                    };
-
-                    let fav_group: Vec<&zql_core::ConnectionProfile> = sorted_conns
-                        .iter()
-                        .filter(|c| fav_conns.contains(&c.id))
-                        .collect();
-                    let prod_group: Vec<&zql_core::ConnectionProfile> = sorted_conns
-                        .iter()
-                        .filter(|c| !fav_conns.contains(&c.id) && c.environment == Environment::Prod)
-                        .collect();
-                    let test_group: Vec<&zql_core::ConnectionProfile> = sorted_conns
-                        .iter()
-                        .filter(|c| !fav_conns.contains(&c.id) && c.environment == Environment::Test)
-                        .collect();
-                    let dev_group: Vec<&zql_core::ConnectionProfile> = sorted_conns
-                        .iter()
-                        .filter(|c| !fav_conns.contains(&c.id) && c.environment == Environment::Dev)
-                        .collect();
-
-                    let mut wrote = false;
-                    if !fav_group.is_empty() {
-                        menu = append_group(menu, "收藏连接", &fav_group, wrote);
-                        wrote = true;
-                    }
-                    if !prod_group.is_empty() {
-                        menu = append_group(menu, "生产环境 (PROD)", &prod_group, wrote);
-                        wrote = true;
-                    }
-                    if !test_group.is_empty() {
-                        menu = append_group(menu, "测试环境 (TEST)", &test_group, wrote);
-                        wrote = true;
-                    }
-                    if !dev_group.is_empty() {
-                        menu = append_group(menu, "开发环境 (DEV)", &dev_group, wrote);
-                    }
-                }
-                let state_mgmt = app_state_for_conn.clone();
-                menu.separator().item(
-                    PopupMenuItem::new("管理数据库连接…")
-                        .icon(IconName::Settings)
-                        .on_click(move |_, _, cx| {
-                            state_mgmt.update(cx, |s, cx| {
-                                s.open_management(ManagementSection::Connections, cx);
-                            });
-                        }),
-                )
-            })
+        .dropdown_menu(move |menu: PopupMenu, _window, _cx| {
+            let st_sel = app_state_for_conn.clone();
+            let on_select: ConnectionSelectCallback =
+                std::rc::Rc::new(move |cid, _, cx| {
+                    st_sel.update(cx, |s, cx| s.select_connection(cid, cx));
+                });
+            populate_connection_menu(
+                menu,
+                &sorted_conns,
+                &fav_conns,
+                active_conn_id,
+                on_select,
+                Some(app_state_for_conn.clone()),
+            )
+        })
 }
 
 /// Map a background task kind to the management section it belongs to.

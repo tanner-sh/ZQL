@@ -246,6 +246,42 @@ impl SqlWorkspaceView {
                     }
                     cx.notify();
                 }
+                WorkbenchEvent::SelectTabConnection {
+                    tab_id,
+                    connection_id,
+                    schema,
+                } if tab_id == &tid_for_sub => {
+                    if this.active_tx.is_some() || this.running {
+                        let locked_cid = this.connection_id;
+                        let locked_sc = this.execution_schema.clone();
+                        let tid = this.tab_id.clone();
+                        this.app_state.update(cx, |s, cx| {
+                            if let Some(tab) = s.tabs.iter_mut().find(|t| t.id == tid) {
+                                tab.connection_id = locked_cid;
+                                tab.execution_schema = locked_sc;
+                            }
+                            s.set_status(
+                                WorkspaceStatus {
+                                    kind: StatusKind::Error,
+                                    text: "执行或手动事务进行中，暂时无法切换数据库连接"
+                                        .to_string(),
+                                    detail: None,
+                                },
+                                cx,
+                            );
+                        });
+                    } else {
+                        this.connection_id = *connection_id;
+                        this.execution_schema = schema.clone();
+                        let cid = *connection_id;
+                        let sc = schema.clone();
+                        this.editor
+                            .update(cx, |ed, cx| ed.set_connection(cid, sc, cx));
+                        this.sync_header_dock(cx);
+                        this.sync_status_bar_tx(cx);
+                    }
+                    cx.notify();
+                }
                 WorkbenchEvent::ActivateTab(id) if id == &tid_for_sub => {
                     this.sync_header_dock(cx);
                     this.sync_status_bar_tx(cx);
@@ -784,6 +820,12 @@ impl SqlWorkspaceView {
                     let _ = this.update(cx, |this, cx| {
                         this.results.update(cx, |r, cx| {
                             r.loading = false;
+                            r.explain_loading = false;
+                            if r.sub_tab == crate::ResultSubTab::Explain
+                                && !r.explain_view.read(cx).has_response()
+                            {
+                                r.sub_tab = crate::ResultSubTab::Grid;
+                            }
                             cx.notify();
                         });
                         app_state.update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
@@ -850,6 +892,7 @@ impl SqlWorkspaceView {
         let Some(request_id) = self.start_execution(cx) else {
             return;
         };
+        self.results.update(cx, |r, cx| r.begin_explain(cx));
         let engine = self.engine.clone();
         let app_state = self.app_state.clone();
         let conn_id = self.connection_id;
@@ -898,6 +941,12 @@ impl SqlWorkspaceView {
                     let _ = this.update(cx, |this, cx| {
                         this.results.update(cx, |r, cx| {
                             r.loading = false;
+                            r.explain_loading = false;
+                            if r.sub_tab == crate::ResultSubTab::Explain
+                                && !r.explain_view.read(cx).has_response()
+                            {
+                                r.sub_tab = crate::ResultSubTab::Grid;
+                            }
                             cx.notify();
                         });
                         app_state.update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
@@ -1002,6 +1051,12 @@ impl SqlWorkspaceView {
                     let _ = this.update(cx, |this, cx| {
                         this.results.update(cx, |r, cx| {
                             r.loading = false;
+                            r.explain_loading = false;
+                            if r.sub_tab == crate::ResultSubTab::Explain
+                                && !r.explain_view.read(cx).has_response()
+                            {
+                                r.sub_tab = crate::ResultSubTab::Grid;
+                            }
                             cx.notify();
                         });
                         app_state.update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
@@ -1045,6 +1100,9 @@ impl SqlWorkspaceView {
         if self.running || !self.results.update(cx, |r, cx| r.can_replace_results(cx)) {
             return None;
         }
+        if self.results_mode == ResultsPaneMode::Collapsed {
+            self.set_results_mode(ResultsPaneMode::Normal, cx);
+        }
         let request_id = self.execution.start();
         self.running = true;
         self.started_at = Some(Instant::now());
@@ -1065,6 +1123,7 @@ impl SqlWorkspaceView {
         self.started_at = None;
         self.results.update(cx, |r, cx| {
             r.loading = false;
+            r.explain_loading = false;
             cx.notify();
         });
         self.sync_header_dock(cx);
@@ -1346,7 +1405,7 @@ impl Render for SqlWorkspaceView {
                 .overflow_hidden()
                 .child(
                     tool_button("sql-tb-format", IconName::Sparkles, Some("格式化".into()))
-                        .tooltip("格式化 SQL (⌘⇧F)")
+                        .tooltip("格式化 SQL（选中时仅格式化选中片段）(⌘⇧F)")
                         .on_click(cx.listener(|this, _, window, cx| this.format_sql(window, cx))),
                 )
                 .child(

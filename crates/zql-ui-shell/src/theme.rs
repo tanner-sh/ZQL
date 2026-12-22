@@ -190,8 +190,6 @@ pub struct ThemeTokens {
     pub code_operator: u32,
     pub code_function: u32,
     pub code_type: u32,
-    /// Colorblind-safe 8-slot Result Chart palette (fixed order — do not reorder).
-    pub chart_series: [u32; 8],
 }
 
 impl ThemeTokens {
@@ -237,9 +235,6 @@ impl ThemeTokens {
             code_operator: 0x475569,
             code_function: 0x7c3aed,
             code_type: 0xa16207,
-            chart_series: [
-                0x2a78d6, 0xeb6834, 0x1baf7a, 0xeda100, 0xe87ba4, 0x008300, 0x4a3aa7, 0xe34948,
-            ],
         }
     }
 
@@ -285,9 +280,6 @@ impl ThemeTokens {
             code_operator: 0x89ddff,
             code_function: 0xbb9af7,
             code_type: 0xe0af68,
-            chart_series: [
-                0x3987e5, 0xd95926, 0x199e70, 0xc98500, 0xd55181, 0x008300, 0x9085e9, 0xe66767,
-            ],
         }
     }
 

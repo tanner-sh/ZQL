@@ -1,9 +1,8 @@
 //! GPUI SQL Workbench views: Tree-sitter SQL editor with metadata autocomplete & diagnostics,
 //! virtualized results grid with pushdown paging/sort/filter & inline edit,
-//! custom GPUI Canvas Bar/Line/Pie ResultChart, EXPLAIN insights, Command Console,
+//! EXPLAIN insights, Command Console,
 //! parameter & 6-format export modals, and History/Snippet/Large-File drawers.
 
-pub mod chart;
 pub mod command_console;
 pub mod drawers;
 pub mod editor;
@@ -14,17 +13,16 @@ pub mod result_grid;
 pub mod style;
 pub mod workspace;
 
-pub use chart::{ChartHoverTooltip, ResultChartView, hit_test_chart};
 pub use command_console::{CommandConsoleView, CommandOnError, ConsoleLogEntry};
 pub use drawers::{
     HistoryDrawerTab, InsertSqlCallback, LoadSqlCallback, SqlFileExecutionDrawer,
     SqlFileSubmitHook, SqlFileSubmitRequest, SqlHistoryDrawer, SqlSnippetDrawer,
 };
 pub use editor::{
-    CompletionItem, SqlEditorView, apply_completion_to_text, build_relation_knowledge,
-    byte_offset_to_lsp_position, compute_sql_completions, compute_sql_completions_rich,
-    dialect_sql_functions, extract_referenced_tables, identifier_at_cursor, statement_at_cursor,
-    trailing_identifier,
+    CompletionItem, FormatSqlTarget, SqlEditorView, apply_completion_to_text,
+    build_relation_knowledge, byte_offset_to_lsp_position, compute_sql_completions,
+    compute_sql_completions_rich, dialect_sql_functions, extract_referenced_tables,
+    format_sql_for_selection, identifier_at_cursor, statement_at_cursor, trailing_identifier,
 };
 pub use explain::ExplainInsightsView;
 pub use export_modal::{SqlExportModal, SqlExportScope};
@@ -357,37 +355,36 @@ mod tests {
     }
 
     #[test]
-    fn chart_hit_test_returns_exact_bar_and_pie_tooltips() {
-        use gpui_kit::{Bounds, point, px, size};
-        use zql_core::chart_model::{CHART_PALETTE_DARK, ChartModel, ChartSeries};
-        use zql_core::ChartType;
+    fn format_sql_for_selection_formats_only_selected_fragment_and_falls_back_to_whole() {
+        let doc = "select 1;\n\nselect id, name from users where active = 1;";
+        let second_start = doc.find("select id").unwrap();
+        let target = format_sql_for_selection(doc, second_start, doc.len(), zql_core::DbType::MySql);
+        match target {
+            FormatSqlTarget::Selection {
+                start,
+                end,
+                replacement,
+            } => {
+                assert_eq!(start, second_start);
+                assert_eq!(end, doc.len());
+                let mut patched = doc.to_string();
+                patched.replace_range(start..end, &replacement);
+                // First unselected statement must remain completely untouched
+                assert!(patched.starts_with("select 1;\n\n"));
+                assert!(patched.contains("SELECT"));
+                assert!(patched.contains("FROM users"));
+            }
+            FormatSqlTarget::Whole(_) => panic!("expected Selection formatting"),
+        }
 
-        let bar_model = ChartModel {
-            chart_type: ChartType::Bar,
-            categories: vec!["Q1".into(), "Q2".into()],
-            series: vec![ChartSeries {
-                key: "rev".into(),
-                label: "营收".into(),
-                slot: 0,
-                values: vec![Some(120.0), Some(250.0)],
-            }],
-            min: 0.0,
-            max: 250.0,
-            dropped_rows: 0,
-            notices: vec![],
-        };
-        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
-        let tip = hit_test_chart(bounds, point(px(300.0), px(100.0)), &bar_model, &CHART_PALETTE_DARK)
-            .expect("should hit Q2 bar");
-        assert_eq!(tip.category, "Q2");
-        assert_eq!(tip.value, 250.0);
-
-        let pie_model = ChartModel {
-            chart_type: ChartType::Pie,
-            ..bar_model
-        };
-        let pie_tip = hit_test_chart(bounds, point(px(210.0), px(80.0)), &pie_model, &CHART_PALETTE_DARK)
-            .expect("should hit pie slice");
-        assert!(pie_tip.percent.is_some());
+        // Empty or whitespace-only selection falls back to formatting the whole document
+        assert!(matches!(
+            format_sql_for_selection(doc, 0, 0, zql_core::DbType::MySql),
+            FormatSqlTarget::Whole(_)
+        ));
+        assert!(matches!(
+            format_sql_for_selection(doc, 9, 11, zql_core::DbType::MySql),
+            FormatSqlTarget::Whole(_)
+        ));
     }
 }

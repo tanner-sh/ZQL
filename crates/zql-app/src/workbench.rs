@@ -25,7 +25,8 @@ use zql_ui_shell::{
     HeaderDockState, HeaderDockView, ICON_LG, ICON_MD, ObjectSearchModal, ROW_LIST,
     ResourceExplorerView, SHELL_INSET, SPACE_2XL, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
     SchemaCatalog, TAB_STRIP_HEIGHT, ThemeTokens, TypedConfirmationModal, WorkbenchEvent,
-    WorkspaceStatusBarView, db_type_badge, env_badge, kbd_chip, readonly_badge, status_dot,
+    WorkspaceStatusBarView, db_type_badge, env_badge, is_system_schema, kbd_chip, readonly_badge,
+    resolve_effective_default_schema, status_dot,
     shortcuts::{
         ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
         ActivateTab7, ActivateTab8, ActivateTab9, CloseActiveTab, CloseModal, ExecuteScript,
@@ -239,10 +240,27 @@ impl WorkbenchRootView {
 
         crate::visual_script::spawn_from_env(app_state.clone(), cx);
 
-        // Initial metadata catalog load for active connection
+        // Initial metadata catalog load for active connection and any distinct restored tab connections
         if let Some(cid) = app_state.read(cx).active_connection_id {
             let schema = app_state.read(cx).explorer_schema.clone();
             view.refresh_catalog(cid, schema, cx);
+        }
+        let extra_tab_conns: Vec<i64> = {
+            let s = app_state.read(cx);
+            let active = s.active_connection_id;
+            let mut ids = Vec::new();
+            for tab in &s.tabs {
+                if tab.id.is_connection_scoped()
+                    && Some(tab.connection_id) != active
+                    && !ids.contains(&tab.connection_id)
+                {
+                    ids.push(tab.connection_id);
+                }
+            }
+            ids
+        };
+        for cid in extra_tab_conns {
+            view.ensure_connection_namespaces(cid, cx);
         }
 
         // Subscribe to real-time BackendEvent::OperationsChanged from OpsHub
@@ -412,6 +430,11 @@ impl WorkbenchRootView {
         let services = self.services.clone();
         let app_state = self.app_state.clone();
         let rt = self.tokio_rt.clone();
+        let conn_profile = self
+            .app_state
+            .read(cx)
+            .connection_by_id(connection_id)
+            .cloned();
 
         cx.spawn(async move |_, cx| {
             let kw_for_req = keyword.clone();
@@ -424,7 +447,27 @@ impl WorkbenchRootView {
                         .await
                         .unwrap_or_default();
                     let active_schema = requested_schema
+                        .as_deref()
+                        .map(str::trim)
                         .filter(|s| !s.is_empty())
+                        .map(|req| {
+                            schemas
+                                .iter()
+                                .find(|s| s.eq_ignore_ascii_case(req))
+                                .cloned()
+                                .unwrap_or_else(|| req.to_string())
+                        })
+                        .or_else(|| {
+                            conn_profile
+                                .as_ref()
+                                .and_then(|c| resolve_effective_default_schema(c, &schemas))
+                        })
+                        .or_else(|| {
+                            schemas
+                                .iter()
+                                .find(|s| !is_system_schema(s))
+                                .cloned()
+                        })
                         .or_else(|| schemas.first().cloned());
                     let kw_opt = (!kw_for_req.trim().is_empty()).then_some(kw_for_req.as_str());
                     let obj_page = services
@@ -784,27 +827,45 @@ impl WorkbenchRootView {
         .detach();
     }
 
-    fn load_sidebar_history(&mut self, connection_id: Option<i64>, cx: &mut Context<Self>) {
+    /// Lazily populate `catalogs[connection_id].schemas` for a connection used by an independent
+    /// SQL tab without disturbing the sidebar's active browsing connection or object tree.
+    fn ensure_connection_namespaces(&mut self, connection_id: i64, cx: &mut Context<Self>) {
+        let already_loaded = self
+            .app_state
+            .read(cx)
+            .catalogs
+            .get(&connection_id)
+            .is_some_and(|c| !c.schemas.is_empty() || c.loading);
+        if already_loaded {
+            return;
+        }
         let services = self.services.clone();
         let app_state = self.app_state.clone();
         let rt = self.tokio_rt.clone();
         cx.spawn(async move |_, cx| {
             let res = rt
-                .spawn_blocking(move || {
-                    services
-                        .store
-                        .list_sql_history(&zql_store::SqlHistoryQuery {
-                            connection_id,
-                            limit: Some(80),
-                            ..Default::default()
-                        })
-                        .map_err(|e| e.to_string())
-                })
+                .spawn(async move { services.engine.metadata.list_namespaces(connection_id).await })
                 .await;
-            app_state.update(cx, |s, cx| match res {
-                Ok(r) => s.set_sidebar_history(r, cx),
-                Err(e) => s.set_sidebar_history(Err(format!("加载历史失败: {e}")), cx),
-            });
+            if let Ok(Ok(schemas)) = res
+                && !schemas.is_empty()
+            {
+                app_state.update(cx, |state, cx| {
+                    let mut cat = state
+                        .catalogs
+                        .get(&connection_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    if cat.schemas.is_empty() {
+                        cat.schemas = schemas;
+                        if cat.active_schema.is_none() {
+                            cat.active_schema = state
+                                .connection_by_id(connection_id)
+                                .and_then(|c| resolve_effective_default_schema(c, &cat.schemas));
+                        }
+                        state.set_catalog(connection_id, cat, cx);
+                    }
+                });
+            }
         })
         .detach();
     }
@@ -1068,8 +1129,14 @@ impl WorkbenchRootView {
             } => {
                 self.refresh_catalog(*connection_id, schema.clone(), cx);
             }
+            WorkbenchEvent::SelectTabConnection { connection_id, .. } => {
+                self.ensure_connection_namespaces(*connection_id, cx);
+            }
             WorkbenchEvent::OpenTab(tab) => {
                 self.ensure_tab_view(tab, window, cx);
+                if tab.id.is_connection_scoped() {
+                    self.ensure_connection_namespaces(tab.connection_id, cx);
+                }
                 self.app_state.update(cx, |s, cx| {
                     if s.sync_management_sidebar() {
                         cx.notify();
@@ -1087,6 +1154,9 @@ impl WorkbenchRootView {
                     .cloned();
                 if let Some(tab) = tab_opt {
                     self.ensure_tab_view(&tab, window, cx);
+                    if tab.id.is_connection_scoped() {
+                        self.ensure_connection_namespaces(tab.connection_id, cx);
+                    }
                 }
                 self.app_state.update(cx, |s, cx| {
                     if s.sync_management_sidebar() {
@@ -1157,9 +1227,6 @@ impl WorkbenchRootView {
                 table,
             } => {
                 self.load_explorer_table_columns(*connection_id, schema.clone(), table.clone(), cx);
-            }
-            WorkbenchEvent::LoadSidebarHistory { connection_id } => {
-                self.load_sidebar_history(*connection_id, cx);
             }
             WorkbenchEvent::DuplicateSqlTab(src_id) => {
                 let src = self

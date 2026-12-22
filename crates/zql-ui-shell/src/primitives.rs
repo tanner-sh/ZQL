@@ -190,7 +190,7 @@ pub fn matched_text(
 
     let q = query.trim();
     if q.is_empty() {
-        return row.child(div().truncate().child(text.to_string()));
+        return row.child(div().min_w_0().max_w_full().truncate().child(text.to_string()));
     }
 
     let text_chars: Vec<(usize, char)> = text.char_indices().collect();
@@ -199,7 +199,7 @@ pub fn matched_text(
 
     if lower_q.is_empty() || lower_q.len() > lower_text.len() || lower_text.len() != text_chars.len()
     {
-        return row.child(div().truncate().child(text.to_string()));
+        return row.child(div().min_w_0().max_w_full().truncate().child(text.to_string()));
     }
 
     let mut match_pos: Option<usize> = None;
@@ -211,7 +211,7 @@ pub fn matched_text(
     }
 
     let Some(start_ci) = match_pos else {
-        return row.child(div().truncate().child(text.to_string()));
+        return row.child(div().min_w_0().max_w_full().truncate().child(text.to_string()));
     };
     let end_ci = start_ci + lower_q.len();
     let byte_start = text_chars[start_ci].0;

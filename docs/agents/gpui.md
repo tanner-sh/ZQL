@@ -16,7 +16,7 @@
 | 圆角与弹层宽度 | 5 档圆角：`radius_xs = 3px`（徽标）/ `radius_sm = 4px`（键帽、小按钮）/ `radius_md = 6px`（输入框、按钮、菜单项、胶囊选中行）/ `radius_lg = 8px`（浮层、弹窗、卡片）/ `radius_panel = 10px`（壳层浮层面板）；表单抽屉 `460px`、浏览抽屉 `680px`、标准弹窗 `600px`、宽弹窗 `860px` |
 | 字号层级 | `FONT_XS = 11`（**仅**徽标、键帽，不得用于可点击文字或正文）/ `FONT_SM = 13`（辅助信息、计数、元信息、行号）/ `FONT_MD = 14`（正文基线：树、菜单、表单、按钮、标签页）/ `FONT_LG = 15`（区块标题、空态主文案）/ `FONT_XL = 18`（管理页页头标题）；等宽 `FONT_MONO = 14`（SQL 编辑器、DDL、命令台，经 `theme.mono_font_size` 下发）；结果网格与表数据正文 `FONT_GRID = 13` |
 | gpui-kit rem 基准 | `Root` 每帧以 `Theme::font_size` 重置窗口 `rem_size`，而 gpui-kit 全部内置组件（`Button`/`Input`/`Select`/`Tab`…）以 rem 计尺寸，故 `theme.font_size` **必须保持 `REM_BASE = 16`**，正文字号由工作台根节点 `.text_size(px(FONT_MD))` 显式下发。历史上把 rem 设为 `13` 会让所有内置控件静默缩到 `0.8125` 倍（`xsmall` 按钮仅 `9.75px`），这是旧版「字太小」的根因。尺寸映射：`.small()` = `14px` 文字 / `24px` 高（`CONTROL_SM`）；默认尺寸 = `14px` / `32px`（`CONTROL_MD`）；**`xsmall` 档位已淘汰**（由 `zql-ui-shell` 源码守卫测试强制） |
-| 强调色与状态色 | 默认 `ThemeMode::Light`（Winc 浅灰底座 + 纯白浮层）+ 完整支持 `ThemeMode::Dark`（炭黑浮层）；主强调 `primary` 仅用于焦点环、主按钮、选中指示与链接；对象图标点缀色 `object_view`/`object_matview`/`object_routine`/`object_trigger`/`object_sequence`；语义色 `success` / `warning` / `danger`；图表严格沿用 `chart_series` 8 色色盲友好顺序，不得重排 |
+| 强调色与状态色 | 默认 `ThemeMode::Light`（Winc 浅灰底座 + 纯白浮层）+ 完整支持 `ThemeMode::Dark`（炭黑浮层）；主强调 `primary` 仅用于焦点环、主按钮、选中指示与链接；对象图标点缀色 `object_view`/`object_matview`/`object_routine`/`object_trigger`/`object_sequence`；语义色 `success` / `warning` / `danger` |
 | 宽屏停靠规则 | 视口 `>= 1200px` 时，SQL、表数据、对象详情、可编程对象与 ER 图工作区将主操作同步到 `AppState::header_dock`，由 `HeaderDockView` 渲染在主面板标签行右侧并**隐藏行内重复工具栏**；`< 1200px` 时回退显示 `TOOLBAR_HEIGHT = 36px` 单行行内工具栏 |
 | 按钮与危险操作 | 工具栏/Dock/行内/图标按钮与工具栏输入框统一 `.small()`（`24px`）；表单输入框、下拉框与表单按钮使用默认尺寸（`32px`）；一组操作至多一个 `.primary()`；破坏性操作使用 `.danger()` 并收进 `…` 菜单底部或二次确认，不与「复制」等常用操作紧邻常驻；提交生产/无 `WHERE` 变更时走带 `3px` 顶部危险警示带的 `TypedConfirmationModal` |
 
@@ -25,8 +25,8 @@
 | 改动对象 | 现有参照 | 可观察验收条件 |
 | --- | --- | --- |
 | 浮层双面板与红绿灯定位 | `crates/zql-app/src/workbench.rs`、`app.rs` | 无通栏标题栏与左侧图标轨；`app_bg` 底座配 `6px` 间距承托侧栏与主面板（`10px` 圆角、`panel_shadow`）；macOS 红绿灯直嵌侧栏首行（`TRAFFIC_LIGHT_X/Y`），侧栏收起后自动在主面板标签行左侧留出安全区与展开按钮；`PROD` 连接激活时主面板显式 `danger` 描边 + 顶部 `2px` 红线 |
-| 侧栏三段导航、资源树与结构区 | `crates/zql-ui-shell/src/explorer.rs`、`header.rs` | 侧栏首行 `40px` 拖拽区含侧栏开关 + 三段分段控件（对象树 / 连接 / 历史）；次行 `36px` 含环境色缩写头像连接切换器（名称优先占宽、超长截断）+ 至多 2 个常驻动作按钮 + `…` 溢出菜单；过滤框与 Schema 下拉同为 `CONTROL_SM` 高；对象树 `26px` 行高，「加载更多」作为分组内缩进子行且仅在分组展开时出现、`6px` 圆角胶囊选中、对象类型图标点缀色、系统 Schema 置灰；底部可折叠「结构」区展示当前表列与统计 |
-| 轻胶囊标签栏、极简空态与透明状态栏 | `tab_strip.rs`、`status_bar.rs`、`workbench.rs` | `40px` 主面板顶栏（标签胶囊高 `TAB_PILL_HEIGHT = 28px`、`FONT_MD`，管理页标签直接展示分区名不带「管理 · 」前缀）：轻胶囊标签（激活 `surface_active` 6px 圆角、`PROD` 左侧红条+红点）、常驻 `+` 与紧随其后的标签列表下拉 `⌄`、空白处可拖拽窗口、宽屏右侧承接无竖线按组留白的 `HeaderDockView`；空态居中 `360px` 单列命令 + 无边框键帽；底部 `28px` 透明无边线状态栏（左侧 `PROD`/`TEST`/`RO` + 光标 + 方言 + 事务胶囊，右侧只读执行 Schema 指示 + 🔔/⧉/⏱/⌨/⚙） |
+| 侧栏资源树与结构区 | `crates/zql-ui-shell/src/explorer.rs`、`header.rs` | 侧栏首行 `40px` 拖拽区含侧栏开关 + 右侧新建 SQL/刷新/`…` 快捷动作；次行 `36px` 为全宽环境色缩写头像连接切换器（切换连接时自动切到连接配置默认 Schema）；过滤框与 Schema 下拉同为 `CONTROL_SM` 高；对象树 `26px` 行高（按需顶部「★ 收藏」分组、对象名绝对优先于注释、悬浮式快捷操作栏常态零占位、整行 Tooltip 显示全称与注释），「加载更多」作为分组内缩进子行且仅在分组展开时出现、`6px` 圆角胶囊选中、对象类型图标点缀色、系统 Schema 置灰；底部可折叠「结构」区展示当前表列与统计 |
+| 轻胶囊标签栏、极简空态与透明状态栏 | `tab_strip.rs`、`status_bar.rs`、`workbench.rs` | `40px` 主面板顶栏（标签胶囊高 `TAB_PILL_HEIGHT = 28px`、`FONT_MD`，管理页标签直接展示分区名不带「管理 · 」前缀）：轻胶囊标签（激活 `surface_active` 6px 圆角、`PROD` 左侧红条+红点，各 SQL 标签独立维护连接与 Schema，与侧栏解耦）、常驻 `+` 与紧随其后的标签列表下拉 `⌄`、空白处可拖拽窗口、宽屏右侧承接无竖线按组留白的 `HeaderDockView`；空态居中 `360px` 单列命令 + 无边框键帽；底部 `28px` 透明无边线状态栏（左侧 `PROD`/`TEST`/`RO` + 光标 + 方言 + 事务胶囊，右侧只读执行 Schema 指示 + 🔔/⧉/⌨/⚙） |
 | 浮层、SQL 结果网格与原生管理工作区 | `palettes.rs`、`modals.rs`、`result_grid.rs`、`connections_panel.rs` | 命令面板/对象检索宽 `560px`、`radius_lg`、`popover_shadow`、中性胶囊选中；SQL 结果网格行高 `ROW_GRID = 28px`、行号与单元格垂直居中、无描边 `null_pill`、与面板同色 `32px` 底栏；管理工作区左导航 `184px` 胶囊选中、进入管理标签页时自动收起资源侧栏（离开时恢复，`⌘B` 可随时切换）、页头 `52px` 单行（标题 + 主操作）、表单内容限宽 `880px` 居中、连接管理 `>=1100px` 主从分栏 |
 
 ### 1.1 布局原则（所有页面强制）

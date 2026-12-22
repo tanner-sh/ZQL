@@ -2,7 +2,7 @@ use crate::theme::{ThemeMode, ThemeTokens, sync_gpui_theme};
 use chrono::Utc;
 use gpui_kit::{Context, EventEmitter};
 use zql_core::{
-    ConnectionProfile, ManagementSection, SchemaObjectKind, StatusKind, WorkspaceStatus,
+    ConnectionProfile, DbType, ManagementSection, SchemaObjectKind, StatusKind, WorkspaceStatus,
 };
 use zql_store::{
     MAX_RECENT_COMMANDS, MAX_RECENT_OBJECTS, ObjectRef, PreferencesStore, SqlSessionTab,
@@ -11,13 +11,113 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 
-/// Active panel displayed inside the collapsible left dock.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum LeftDockMode {
-    #[default]
-    Explorer,
-    Connections,
-    History,
+/// System catalogs rendered dimmed / grouped last and skipped when inferring a default schema.
+pub fn is_system_schema(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "pg_catalog"
+            | "information_schema"
+            | "pg_toast"
+            | "mysql"
+            | "performance_schema"
+            | "sys"
+            | "system"
+            | "ctxsys"
+            | "mdsys"
+            | "xdb"
+            | "outln"
+            | "sysdba"
+            | "sysaudit"
+            | "syssso"
+    ) || name.starts_with("pg_temp")
+        || name.starts_with("pg_toast_temp")
+}
+
+fn extract_database_from_url(jdbc_url: &str) -> Option<String> {
+    let raw = jdbc_url.trim().trim_start_matches("jdbc:");
+    let (_, after_scheme) = raw.split_once("://")?;
+    let after_auth = after_scheme
+        .rsplit_once('@')
+        .map(|(_, r)| r)
+        .unwrap_or(after_scheme);
+    let path_part = after_auth.split('?').next().unwrap_or(after_auth);
+    let (_, db_part) = path_part.split_once('/')?;
+    let db = db_part.trim().trim_matches('/');
+    if db.is_empty() {
+        None
+    } else {
+        Some(db.to_string())
+    }
+}
+
+/// Resolve the default schema explicitly configured on a connection profile:
+/// 1) Explicit `default_schema` field when non-empty.
+/// 2) For catalog-as-namespace dialects (MySQL / MariaDB / OceanBase-MySQL / ClickHouse),
+///    the database name embedded in `jdbc_url`.
+pub fn resolve_configured_default_schema(conn: &ConnectionProfile) -> Option<String> {
+    if let Some(explicit) = conn
+        .default_schema
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(explicit.to_string());
+    }
+    if matches!(
+        conn.db_type,
+        DbType::MySql | DbType::MariaDb | DbType::OceanBaseMySql | DbType::ClickHouse
+    ) {
+        return extract_database_from_url(&conn.jdbc_url);
+    }
+    None
+}
+
+/// Resolve the effective default schema for a connection given its discovered `schemas`:
+/// 1) Configured default schema (matched case-insensitively against `schemas` if available).
+/// 2) Dialect convention (e.g. `public` / `main` / `dbo` / Oracle username) when present in `schemas`.
+/// 3) First non-system schema in `schemas`.
+/// 4) Fallback to `schemas.first()`.
+pub fn resolve_effective_default_schema(
+    conn: &ConnectionProfile,
+    schemas: &[String],
+) -> Option<String> {
+    let find_ci = |target: &str| -> Option<String> {
+        schemas
+            .iter()
+            .find(|s| s.eq_ignore_ascii_case(target))
+            .cloned()
+    };
+
+    if let Some(configured) = resolve_configured_default_schema(conn) {
+        return find_ci(&configured).or(Some(configured));
+    }
+
+    if schemas.is_empty() {
+        return None;
+    }
+
+    let convention = match conn.db_type {
+        DbType::PostgreSql => Some("public"),
+        DbType::Sqlite => Some("main"),
+        DbType::SqlServer => Some("dbo"),
+        DbType::H2 => Some("PUBLIC"),
+        DbType::Oracle | DbType::Dameng | DbType::OceanBaseOracle => {
+            let u = conn.username.trim();
+            (!u.is_empty()).then_some(u)
+        }
+        _ => None,
+    };
+    if let Some(conv) = convention
+        && let Some(matched) = find_ci(conv)
+    {
+        return Some(matched);
+    }
+
+    schemas
+        .iter()
+        .find(|s| !is_system_schema(s))
+        .cloned()
+        .or_else(|| schemas.first().cloned())
 }
 
 /// Unique identifier for a flat multi-connection workbench document tab.
@@ -391,6 +491,11 @@ pub enum WorkbenchEvent {
         tab_id: DocumentTabId,
         schema: Option<String>,
     },
+    SelectTabConnection {
+        tab_id: DocumentTabId,
+        connection_id: i64,
+        schema: Option<String>,
+    },
     OpenTab(DocumentTab),
     RequestCloseTab(DocumentTabId),
     CloseTab(DocumentTabId),
@@ -455,10 +560,6 @@ pub enum WorkbenchEvent {
         schema: Option<String>,
         table: String,
     },
-    /// Load recent SQL history for the sidebar "历史" segment (`None` = all connections).
-    LoadSidebarHistory {
-        connection_id: Option<i64>,
-    },
     InsertTextIntoActiveSql(String),
     DuplicateSqlTab(DocumentTabId),
     RequestCloseOtherTabs(DocumentTabId),
@@ -475,7 +576,6 @@ pub struct AppState {
 
     pub explorer_collapsed: bool,
     pub explorer_width: f32,
-    pub left_dock_mode: LeftDockMode,
     pub explorer_schema: Option<String>,
     pub catalogs: HashMap<i64, SchemaCatalog>,
 
@@ -497,10 +597,6 @@ pub struct AppState {
     pub editor_cursor: Option<EditorCursorStatus>,
     pub active_tx_badge: Option<ActiveTxStatus>,
     pub explorer_table_columns: HashMap<TableColumnCacheKey, TableColumnsEntry>,
-    /// Recent SQL history shown in the sidebar "历史" segment (loaded on demand by `zql-app`).
-    pub sidebar_history: Vec<zql_store::SqlHistoryRecord>,
-    pub sidebar_history_loading: bool,
-    pub sidebar_history_error: Option<String>,
     pub error_logs: Vec<ErrorLogEntry>,
 
     pub management_open: bool,
@@ -579,8 +675,7 @@ impl AppState {
             active_connection_id: prefs.selected_connection_id,
             favorite_connection_ids,
             explorer_collapsed: prefs.explorer_collapsed,
-            explorer_width: prefs.explorer_width.clamp(200.0, 480.0),
-            left_dock_mode: LeftDockMode::Explorer,
+            explorer_width: prefs.explorer_width.clamp(200.0, 560.0),
             explorer_schema: None,
             catalogs: HashMap::new(),
             favorite_objects: prefs.favorite_objects,
@@ -603,9 +698,6 @@ impl AppState {
             editor_cursor: None,
             active_tx_badge: None,
             explorer_table_columns: HashMap::new(),
-            sidebar_history: Vec::new(),
-            sidebar_history_loading: false,
-            sidebar_history_error: None,
             error_logs: Vec::new(),
             management_open: false,
             management_section: ManagementSection::Connections,
@@ -688,6 +780,9 @@ impl AppState {
     pub fn apply_set_connections(&mut self, connections: Vec<ConnectionProfile>) -> Vec<WorkbenchEvent> {
         let mut events = Vec::new();
         let prev_active = self.active_connection_id;
+        let prev_configured_schema = self
+            .active_connection()
+            .and_then(resolve_configured_default_schema);
         self.connections = connections;
         let valid_ids: HashSet<i64> = self.connections.iter().map(|c| c.id).collect();
         if let Some(active) = self.active_connection_id
@@ -697,14 +792,27 @@ impl AppState {
         } else if self.active_connection_id.is_none() {
             self.active_connection_id = self.connections.first().map(|c| c.id);
         }
-        if self.active_connection_id != prev_active {
-            self.explorer_schema = self
-                .active_connection()
-                .and_then(|conn| conn.default_schema.clone());
+        let next_configured_schema = self
+            .active_connection()
+            .and_then(resolve_configured_default_schema);
+        if self.active_connection_id != prev_active || next_configured_schema != prev_configured_schema {
+            self.explorer_schema = self.active_connection().and_then(|conn| {
+                let schemas = self
+                    .catalogs
+                    .get(&conn.id)
+                    .map(|cat| cat.schemas.as_slice())
+                    .unwrap_or(&[]);
+                resolve_effective_default_schema(conn, schemas)
+            });
         } else if self.explorer_schema.is_none()
             && let Some(conn) = self.active_connection()
         {
-            self.explorer_schema = conn.default_schema.clone();
+            let schemas = self
+                .catalogs
+                .get(&conn.id)
+                .map(|cat| cat.schemas.as_slice())
+                .unwrap_or(&[]);
+            self.explorer_schema = resolve_effective_default_schema(conn, schemas);
         }
 
         // Remove ghost tabs whose connections have been deleted or no longer exist.
@@ -730,9 +838,6 @@ impl AppState {
             if active_removed {
                 if let Some(next) = self.tabs.first() {
                     self.active_tab_id = Some(next.id.clone());
-                    if next.id.is_connection_scoped() {
-                        self.active_connection_id = Some(next.connection_id);
-                    }
                     next_activated = Some(next.id.clone());
                 } else {
                     self.active_tab_id = None;
@@ -763,19 +868,16 @@ impl AppState {
 
     pub fn select_connection(&mut self, connection_id: i64, cx: &mut Context<Self>) {
         self.active_connection_id = Some(connection_id);
-        self.explorer_schema = self
-            .connection_by_id(connection_id)
-            .and_then(|c| c.default_schema.clone())
-            .or_else(|| {
-                self.catalogs
-                    .get(&connection_id)
-                    .and_then(|c| c.active_schema.clone())
-            });
+        self.explorer_schema = self.connection_by_id(connection_id).and_then(|c| {
+            let schemas = self
+                .catalogs
+                .get(&connection_id)
+                .map(|cat| cat.schemas.as_slice())
+                .unwrap_or(&[]);
+            resolve_effective_default_schema(c, schemas)
+        });
         self.persist_preferences();
         cx.emit(WorkbenchEvent::SelectConnection(connection_id));
-        if self.left_dock_mode == LeftDockMode::History && !self.explorer_collapsed {
-            self.request_sidebar_history(cx);
-        }
         cx.notify();
     }
 
@@ -805,23 +907,36 @@ impl AppState {
         connection_id: i64,
         catalog: SchemaCatalog,
     ) -> Vec<WorkbenchEvent> {
-        if self.active_connection_id == Some(connection_id) && self.explorer_schema.is_none() {
-            self.explorer_schema = catalog
-                .active_schema
-                .clone()
-                .or_else(|| catalog.schemas.first().cloned());
+        let resolved_default = self
+            .connection_by_id(connection_id)
+            .and_then(|c| resolve_effective_default_schema(c, &catalog.schemas));
+        if self.active_connection_id == Some(connection_id) {
+            if let Some(ref cur) = self.explorer_schema {
+                // Normalize case against discovered schemas if matched.
+                if let Some(matched) = catalog
+                    .schemas
+                    .iter()
+                    .find(|s| s.eq_ignore_ascii_case(cur))
+                {
+                    self.explorer_schema = Some(matched.clone());
+                }
+            } else {
+                self.explorer_schema = resolved_default
+                    .clone()
+                    .or_else(|| catalog.active_schema.clone())
+                    .or_else(|| catalog.schemas.first().cloned());
+            }
         }
-        let fallback_schema = if self.active_connection_id == Some(connection_id) {
-            self.explorer_schema
-                .clone()
-                .or_else(|| catalog.active_schema.clone())
-                .or_else(|| catalog.schemas.first().cloned())
-        } else {
-            catalog
-                .active_schema
-                .clone()
-                .or_else(|| catalog.schemas.first().cloned())
-        };
+        let fallback_schema = resolved_default
+            .or_else(|| catalog.active_schema.clone())
+            .or_else(|| {
+                catalog
+                    .schemas
+                    .iter()
+                    .find(|s| !is_system_schema(s))
+                    .cloned()
+            })
+            .or_else(|| catalog.schemas.first().cloned());
         let mut backfilled_tabs = Vec::new();
         if let Some(ref schema) = fallback_schema {
             for tab in &mut self.tabs {
@@ -894,62 +1009,8 @@ impl AppState {
         cx.notify();
     }
 
-    /// Switch left dock mode; clicking the currently visible mode collapses the dock.
-    pub fn select_left_dock_mode(&mut self, mode: LeftDockMode, cx: &mut Context<Self>) {
-        if !self.explorer_collapsed && self.left_dock_mode == mode {
-            self.explorer_collapsed = true;
-        } else {
-            self.left_dock_mode = mode;
-            self.explorer_collapsed = false;
-        }
-        self.persist_preferences();
-        cx.emit(WorkbenchEvent::ToggleExplorer);
-        cx.notify();
-    }
-
-    /// Switch the sidebar segment without collapsing (segmented control semantics).
-    pub fn set_left_dock_mode(&mut self, mode: LeftDockMode, cx: &mut Context<Self>) {
-        let changed = self.left_dock_mode != mode || self.explorer_collapsed;
-        self.left_dock_mode = mode;
-        self.explorer_collapsed = false;
-        if mode == LeftDockMode::History {
-            self.request_sidebar_history(cx);
-        }
-        if changed {
-            self.persist_preferences();
-            cx.emit(WorkbenchEvent::ToggleExplorer);
-        }
-        cx.notify();
-    }
-
-    /// Ask `zql-app` to (re)load the sidebar SQL history for the active connection.
-    pub fn request_sidebar_history(&mut self, cx: &mut Context<Self>) {
-        self.sidebar_history_loading = true;
-        self.sidebar_history_error = None;
-        cx.emit(WorkbenchEvent::LoadSidebarHistory {
-            connection_id: self.active_connection_id,
-        });
-        cx.notify();
-    }
-
-    pub fn set_sidebar_history(
-        &mut self,
-        result: Result<Vec<zql_store::SqlHistoryRecord>, String>,
-        cx: &mut Context<Self>,
-    ) {
-        self.sidebar_history_loading = false;
-        match result {
-            Ok(records) => {
-                self.sidebar_history = records;
-                self.sidebar_history_error = None;
-            }
-            Err(err) => self.sidebar_history_error = Some(err),
-        }
-        cx.notify();
-    }
-
     pub fn set_explorer_width(&mut self, width: f32, cx: &mut Context<Self>) {
-        self.explorer_width = width.clamp(200.0, 480.0);
+        self.explorer_width = width.clamp(200.0, 560.0);
         self.persist_preferences();
         cx.notify();
     }
@@ -966,18 +1027,12 @@ impl AppState {
         if let Some(existing) = self.tabs.iter_mut().find(|t| t.id == tab.id) {
             existing.title = tab.title.clone();
             self.active_tab_id = Some(existing.id.clone());
-            if existing.id.is_connection_scoped() {
-                self.active_connection_id = Some(existing.connection_id);
-            }
             cx.emit(WorkbenchEvent::ActivateTab(existing.id.clone()));
         } else {
             let id = tab.id.clone();
             if matches!(id, DocumentTabId::Sql(_)) {
                 self.saved_sql_baselines
                     .insert(id.clone(), tab.initial_sql.clone().unwrap_or_default());
-            }
-            if id.is_connection_scoped() {
-                self.active_connection_id = Some(tab.connection_id);
             }
             self.tabs.push(tab.clone());
             self.active_tab_id = Some(id);
@@ -999,11 +1054,27 @@ impl AppState {
         let seq = self.next_sql_tab_seq;
         self.next_sql_tab_seq += 1;
         let id = DocumentTabId::Sql(format!("sql-{seq}-{}", uuid::Uuid::new_v4().simple()));
+        let resolved_schema = schema
+            .or_else(|| {
+                (self.active_connection_id == Some(connection_id))
+                    .then(|| self.explorer_schema.clone())
+                    .flatten()
+            })
+            .or_else(|| {
+                self.connection_by_id(connection_id).and_then(|c| {
+                    let schemas = self
+                        .catalogs
+                        .get(&connection_id)
+                        .map(|cat| cat.schemas.as_slice())
+                        .unwrap_or(&[]);
+                    resolve_effective_default_schema(c, schemas)
+                })
+            });
         let tab = DocumentTab {
             id: id.clone(),
             title: title.unwrap_or_else(|| format!("查询 {seq}")),
             connection_id,
-            execution_schema: schema.or_else(|| self.explorer_schema.clone()),
+            execution_schema: resolved_schema,
             dirty: false,
             initial_sql,
         };
@@ -1014,9 +1085,7 @@ impl AppState {
     pub fn activate_tab(&mut self, id: &DocumentTabId, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.iter().find(|t| &t.id == id) {
             self.active_tab_id = Some(tab.id.clone());
-            if tab.id.is_connection_scoped() {
-                self.active_connection_id = Some(tab.connection_id);
-            } else {
+            if !tab.id.is_connection_scoped() {
                 self.header_dock = HeaderDockState::default();
             }
             if !matches!(tab.id, DocumentTabId::Sql(_)) {
@@ -1167,9 +1236,7 @@ impl AppState {
             };
             if let Some(next) = next_tab {
                 self.active_tab_id = Some(next.id.clone());
-                if next.id.is_connection_scoped() {
-                    self.active_connection_id = Some(next.connection_id);
-                } else {
+                if !next.id.is_connection_scoped() {
                     self.header_dock = HeaderDockState::default();
                 }
                 self.management_open = matches!(next.id, DocumentTabId::Management);
@@ -1312,10 +1379,52 @@ impl AppState {
     ) {
         if let Some(tab) = self.tabs.iter_mut().find(|t| &t.id == id) {
             tab.execution_schema = schema.clone();
+            self.persist_preferences();
             cx.emit(WorkbenchEvent::SelectTabSchema {
                 tab_id: id.clone(),
                 schema,
             });
+            cx.notify();
+        }
+    }
+
+    /// Pure tab connection update returning the emitted event when the tab exists.
+    pub fn apply_set_tab_connection(
+        &mut self,
+        id: &DocumentTabId,
+        connection_id: i64,
+        schema: Option<String>,
+    ) -> Option<WorkbenchEvent> {
+        let resolved_schema = schema.or_else(|| {
+            self.connection_by_id(connection_id).and_then(|c| {
+                let schemas = self
+                    .catalogs
+                    .get(&connection_id)
+                    .map(|cat| cat.schemas.as_slice())
+                    .unwrap_or(&[]);
+                resolve_effective_default_schema(c, schemas)
+            })
+        });
+        let tab = self.tabs.iter_mut().find(|t| &t.id == id)?;
+        tab.connection_id = connection_id;
+        tab.execution_schema = resolved_schema.clone();
+        self.persist_preferences();
+        Some(WorkbenchEvent::SelectTabConnection {
+            tab_id: id.clone(),
+            connection_id,
+            schema: resolved_schema,
+        })
+    }
+
+    pub fn set_tab_connection(
+        &mut self,
+        id: &DocumentTabId,
+        connection_id: i64,
+        schema: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ev) = self.apply_set_tab_connection(id, connection_id, schema) {
+            cx.emit(ev);
             cx.notify();
         }
     }

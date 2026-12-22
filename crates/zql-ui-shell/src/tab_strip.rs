@@ -176,7 +176,13 @@ impl Render for DocumentTabStripView {
                         Environment::Test => " [TEST]",
                         Environment::Dev => "",
                     };
-                    format!("{display_title} — {cname}{env_tag}")
+                    let schema_suffix = tab
+                        .execution_schema
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!(" / {s}"))
+                        .unwrap_or_default();
+                    format!("{display_title} — {cname}{schema_suffix}{env_tag}")
                 }
                 _ => display_title.clone(),
             };

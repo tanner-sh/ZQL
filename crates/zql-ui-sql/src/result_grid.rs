@@ -1,5 +1,4 @@
 use crate::{
-    chart::ResultChartView,
     explain::ExplainInsightsView,
     style::{guide_strip, tool_button},
     workspace::ResultsPaneMode,
@@ -125,7 +124,6 @@ pub fn cell_matches_filter_rule(cell: &CellValue, rule: &TableFilterRule) -> boo
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResultSubTab {
     Grid,
-    Chart,
     Explain,
     ScriptLog,
 }
@@ -1109,8 +1107,7 @@ pub struct ResultCellViewerState {
 
 /// Results pane supporting multi-result tabs, Script Log tab, virtualized `DataTable`,
 /// pushdown/local paging, per-column independent operator filters, cell JSON/long-text viewer,
-/// inline cell editing & commit, stale-result Retry banner,
-/// GPUI Canvas `ResultChartView`, and `ExplainInsightsView`.
+/// inline cell editing & commit, stale-result Retry banner, and on-demand `ExplainInsightsView`.
 pub struct ResultGridView {
     engine: Arc<EngineHub>,
     app_state: Entity<AppState>,
@@ -1134,8 +1131,8 @@ pub struct ResultGridView {
     pub conflict_modal: Option<ResultConflictState>,
     /// Currently open inline cell editor target in raw `(row_ix, data_col)` coordinates.
     pub editing_cell: Option<(usize, usize)>,
-    pub chart_view: Entity<ResultChartView>,
     pub explain_view: Entity<ExplainInsightsView>,
+    pub explain_loading: bool,
     pub sub_tab: ResultSubTab,
     pub results: Vec<SqlResult>,
     pub result_labels: Vec<Option<String>>,
@@ -1225,7 +1222,6 @@ impl ResultGridView {
                 .placeholder("输入筛选值后按 Enter 添加...")
                 .clean_on_escape()
         });
-        let chart_view = cx.new(|cx| ResultChartView::new(app_state.clone(), cx));
         let explain_view = cx.new(|cx| ExplainInsightsView::new(app_state.clone(), cx));
 
         let filter_sub =
@@ -1263,7 +1259,6 @@ impl ResultGridView {
                     TableEvent::SelectRow(row_ix) => {
                         st.update(cx, |st, _| {
                             let del = st.delegate_mut();
-                            del.select_single_visible_row(row_ix);
                             if !del.columns.is_empty()
                                 && del.active_cell.is_none_or(|(r, _)| r != row_ix)
                             {
@@ -1280,9 +1275,7 @@ impl ResultGridView {
                     }
                     TableEvent::ClearSelection => {
                         st.update(cx, |st, _| {
-                            let del = st.delegate_mut();
-                            del.clear_row_selection();
-                            del.active_cell = None;
+                            st.delegate_mut().active_cell = None;
                         });
                         cx.notify();
                     }
@@ -1349,8 +1342,8 @@ impl ResultGridView {
             conflict_focused: false,
             conflict_modal: None,
             editing_cell: None,
-            chart_view,
             explain_view,
+            explain_loading: false,
             sub_tab: ResultSubTab::Grid,
             results: Vec::new(),
             result_labels: Vec::new(),
@@ -1417,14 +1410,13 @@ impl ResultGridView {
         let table_focus = self.table_state.read(cx).focus_handle(cx);
         window.focus(&table_focus, cx);
         self.table_state.update(cx, |st, cx| {
-            st.clear_selection(cx);
             let del = st.delegate_mut();
             del.toggle_select_visible_row(visible_row_ix, range_extend);
             if !del.columns.is_empty() && del.is_visible_row_selected(visible_row_ix) {
                 let cur_col = del.active_cell.map(|(_, c)| c.max(1)).unwrap_or(1);
                 del.active_cell = Some((visible_row_ix, cur_col));
             }
-            cx.notify();
+            st.refresh(cx);
         });
         cx.notify();
     }
@@ -1433,18 +1425,17 @@ impl ResultGridView {
         let table_focus = self.table_state.read(cx).focus_handle(cx);
         window.focus(&table_focus, cx);
         self.table_state.update(cx, |st, cx| {
-            st.clear_selection(cx);
             st.delegate_mut().toggle_select_all_visible();
-            cx.notify();
+            st.refresh(cx);
         });
         cx.notify();
     }
 
     pub fn clear_selected_rows(&mut self, cx: &mut Context<Self>) {
         self.table_state.update(cx, |st, cx| {
-            st.clear_selection(cx);
             st.delegate_mut().clear_row_selection();
-            cx.notify();
+            st.clear_selection(cx);
+            st.refresh(cx);
         });
         cx.notify();
     }
@@ -1514,10 +1505,21 @@ impl ResultGridView {
     /// True once any query result, script log, EXPLAIN output, error, or active loading exists.
     pub fn has_output(&self, cx: &App) -> bool {
         self.loading
+            || self.explain_loading
             || !self.results.is_empty()
             || !self.script_log.is_empty()
             || self.stale_error.is_some()
             || self.explain_view.read(cx).has_response()
+    }
+
+    pub fn has_explain(&self, cx: &App) -> bool {
+        self.explain_loading || self.explain_view.read(cx).has_response()
+    }
+
+    pub fn begin_explain(&mut self, cx: &mut Context<Self>) {
+        self.explain_loading = true;
+        self.sub_tab = ResultSubTab::Explain;
+        cx.notify();
     }
 
     pub fn current_pushdown_query(&self, cx: &App) -> TableQuery {
@@ -1741,8 +1743,10 @@ impl ResultGridView {
         self.schema_name = schema_name;
         self.stale_error = None;
         self.loading = false;
+        self.explain_loading = false;
         self.editing_cell = None;
         self.script_log.clear();
+        self.explain_view.update(cx, |v, cx| v.set_response(None, cx));
         let (results, labels) = flatten_multi_sql_result(multi);
         self.results = results;
         self.result_labels = labels;
@@ -1789,7 +1793,9 @@ impl ResultGridView {
         self.schema_name = schema_name;
         self.stale_error = None;
         self.loading = false;
+        self.explain_loading = false;
         self.editing_cell = None;
+        self.explain_view.update(cx, |v, cx| v.set_response(None, cx));
         self.results = stmts.iter().filter_map(|s| s.result.clone()).collect();
         self.result_labels = vec![None; self.results.len()];
         self.script_log = stmts;
@@ -1808,6 +1814,7 @@ impl ResultGridView {
     pub fn set_explain(&mut self, resp: ExplainResponse, cx: &mut Context<Self>) {
         self.stale_error = None;
         self.loading = false;
+        self.explain_loading = false;
         self.explain_view.update(cx, |v, cx| v.set_response(Some(resp), cx));
         self.sub_tab = ResultSubTab::Explain;
         cx.notify();
@@ -1815,7 +1822,11 @@ impl ResultGridView {
 
     pub fn set_error(&mut self, msg: String, cx: &mut Context<Self>) {
         self.loading = false;
+        self.explain_loading = false;
         self.stale_error = Some(msg);
+        if self.sub_tab == ResultSubTab::Explain && !self.explain_view.read(cx).has_response() {
+            self.sub_tab = ResultSubTab::Grid;
+        }
         cx.notify();
     }
 
@@ -1829,8 +1840,6 @@ impl ResultGridView {
                 st.refresh(cx);
             });
         }
-        self.chart_view
-            .update(cx, |cv, cx| cv.set_result(active, cx));
     }
 
     fn commit_inline_edits(&mut self, cx: &mut Context<Self>) {
@@ -1966,7 +1975,6 @@ impl ResultGridView {
                             );
                             st.refresh(cx);
                         });
-                        this.chart_view.update(cx, |cv, cx| cv.set_result(Some(result.clone()), cx));
                         app_state.update(cx, |s, cx| {
                             s.set_status(
                                 WorkspaceStatus {
@@ -2358,29 +2366,21 @@ impl Render for ResultGridView {
                 }
             }
 
+            let has_explain = self.has_explain(cx);
             left_tabs = left_tabs
-                .child(make_sub_tab(
-                    SharedString::from("res-sub-chart"),
-                    "图表".to_string(),
-                    self.sub_tab == ResultSubTab::Chart,
-                    &tokens,
-                    Box::new(|this, _, cx| {
-                        this.sub_tab = ResultSubTab::Chart;
-                        cx.notify();
-                    }),
-                    cx,
-                ))
-                .child(make_sub_tab(
-                    SharedString::from("res-sub-explain"),
-                    "执行计划".to_string(),
-                    self.sub_tab == ResultSubTab::Explain,
-                    &tokens,
-                    Box::new(|this, _, cx| {
-                        this.sub_tab = ResultSubTab::Explain;
-                        cx.notify();
-                    }),
-                    cx,
-                ))
+                .children(has_explain.then(|| {
+                    make_sub_tab(
+                        SharedString::from("res-sub-explain"),
+                        "执行计划".to_string(),
+                        self.sub_tab == ResultSubTab::Explain,
+                        &tokens,
+                        Box::new(|this, _, cx| {
+                            this.sub_tab = ResultSubTab::Explain;
+                            cx.notify();
+                        }),
+                        cx,
+                    )
+                }))
                 .children((!self.script_log.is_empty()).then(|| {
                     make_sub_tab(
                         SharedString::from("res-sub-log"),
@@ -2836,8 +2836,9 @@ impl Render for ResultGridView {
             PanelLoading::render("正在执行查询...", &tokens).into_any_element()
         } else {
             match self.sub_tab {
-                ResultSubTab::Chart => self.chart_view.clone().into_any_element(),
-                ResultSubTab::Explain => self.explain_view.clone().into_any_element(),
+                ResultSubTab::Explain if self.has_explain(cx) => {
+                    self.explain_view.clone().into_any_element()
+                }
                 ResultSubTab::ScriptLog => div()
                     .id("script-log-scroll")
                     .size_full()
@@ -2900,7 +2901,7 @@ impl Render for ResultGridView {
                             })),
                     )
                     .into_any_element(),
-                ResultSubTab::Grid => {
+                ResultSubTab::Grid | ResultSubTab::Explain => {
                     if let Some(ref res) = active_res {
                         if res.columns.is_empty() {
                             PanelEmpty::render(
@@ -3995,7 +3996,7 @@ impl Render for ResultGridView {
                     window.prevent_default();
                     this.table_state.update(cx, |st, cx| {
                         st.delegate_mut().select_all_visible();
-                        cx.notify();
+                        st.refresh(cx);
                     });
                     cx.notify();
                 } else if modifier && key.eq_ignore_ascii_case("c") && !ev.keystroke.modifiers.shift {

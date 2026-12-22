@@ -3,7 +3,7 @@ name = "zql-ui-sql"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "GPUI SQL editor, result grid, GPUI canvas charts, EXPLAIN insights, command console, and drawers"
+description = "GPUI SQL editor, result grid, EXPLAIN insights, command console, and drawers"
 
 [dependencies]
 zql-core.workspace = true

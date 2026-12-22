@@ -2,7 +2,7 @@ use crate::{
     header::management_section_for_task_kind,
     primitives::{PanelEmpty, icon_button, status_dot},
     shortcuts::CloseModal,
-    state::{AppState, DocumentTabId, LeftDockMode, WorkbenchEvent},
+    state::{AppState, DocumentTabId, WorkbenchEvent},
     theme::{
         BADGE_HEIGHT, CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_MD, ICON_SM, SHELL_INSET,
         SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, STATUS_BAR_HEIGHT, ThemeTokens,
@@ -26,7 +26,7 @@ use zql_core::{Environment, ManagementSection, StatusKind};
 
 /// Winc transparent bottom status bar (`STATUS_BAR_HEIGHT`, sits directly on `app_bg`, no top border):
 /// - Left: high-contrast `PROD`/`TEST` + `RO` anchor pills, cursor position, dialect, active tx pill, concise status
-/// - Right: read-only `Schema` indicator, Notifications (tasks/errors/MCP), Object Search (`⌘P`), History, Command Window, Settings & Theme
+/// - Right: read-only `Schema` indicator, Notifications (tasks/errors/MCP), Object Search (`⌘P`), Command Window, Settings & Theme
 pub struct WorkspaceStatusBarView {
     app_state: Entity<AppState>,
     _subscriptions: Vec<Subscription>,
@@ -434,13 +434,6 @@ impl Render for WorkspaceStatusBarView {
                 this.app_state.update(cx, |s, cx| s.toggle_object_search(cx));
             }));
 
-        let history_btn = icon_button("status-history", IconName::Clock, &tokens)
-            .tooltip(|window, cx| Tooltip::new("查询历史").build(window, cx))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.app_state
-                    .update(cx, |s, cx| s.set_left_dock_mode(LeftDockMode::History, cx));
-            }));
-
         let cmd_window_btn = icon_button("status-cmd-window", IconName::Terminal, &tokens)
             .tooltip(|window, cx| Tooltip::new("新建命令窗口").build(window, cx))
             .on_click(cx.listener(|this, _, _, cx| {
@@ -543,7 +536,6 @@ impl Render for WorkspaceStatusBarView {
         right = right
             .child(bell_btn)
             .child(obj_search_btn)
-            .child(history_btn)
             .child(cmd_window_btn)
             .child(settings_btn);
 

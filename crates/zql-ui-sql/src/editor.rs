@@ -26,7 +26,7 @@ use gpui_kit::{
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use zql_core::{
-    DbType, SchemaObjectKind,
+    DbType, Environment, SchemaObjectKind,
     join_inference::{
         JoinColumn, JoinTable, RelationKnowledge, canonical_relation_key, infer_join_conditions,
         join_condition_text,
@@ -42,7 +42,8 @@ use zql_engine::{EngineHub, TableRelationsView};
 use zql_ui_shell::{
     AppState, BREADCRUMB_HEIGHT, CONTROL_SM, CatalogObjectItem, DocumentTab, DocumentTabId,
     EditorCursorStatus, FONT_SM, FONT_XS, ICON_SM, ICON_XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
-    SchemaCatalog, ThemeTokens, WorkbenchEvent,
+    SchemaCatalog, ThemeTokens, WorkbenchEvent, ConnectionSelectCallback, connection_avatar,
+    populate_connection_menu,
     shortcuts::{ExecuteScript, ExecuteSql, GoToDefinition, TriggerCompletion},
 };
 
@@ -953,6 +954,46 @@ fn completion_edit<'a>(
     (range, insert, caret)
 }
 
+/// Result of deciding whether to format the selected SQL fragment or the full tab text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FormatSqlTarget {
+    Selection {
+        start: usize,
+        end: usize,
+        replacement: String,
+    },
+    Whole(String),
+}
+
+/// Format only the selected SQL fragment when the selection contains non-whitespace characters,
+/// preserving leading/trailing whitespace around the selection; otherwise format the whole tab.
+pub fn format_sql_for_selection(
+    full_text: &str,
+    sel_start: usize,
+    sel_end: usize,
+    db_type: DbType,
+) -> FormatSqlTarget {
+    let lo = full_text.floor_char_boundary(sel_start.min(sel_end).min(full_text.len()));
+    let hi = full_text.floor_char_boundary(sel_start.max(sel_end).min(full_text.len()));
+    if lo < hi {
+        let selected = &full_text[lo..hi];
+        let trimmed = selected.trim();
+        if !trimmed.is_empty() {
+            let leading_len = selected.len() - selected.trim_start().len();
+            let trailing_start = selected.trim_end().len();
+            let leading_ws = &selected[..leading_len];
+            let trailing_ws = &selected[trailing_start..];
+            let formatted_core = SqlFormatter::format(trimmed, db_type);
+            return FormatSqlTarget::Selection {
+                start: lo,
+                end: hi,
+                replacement: format!("{leading_ws}{formatted_core}{trailing_ws}"),
+            };
+        }
+    }
+    FormatSqlTarget::Whole(SqlFormatter::format(full_text, db_type))
+}
+
 pub fn apply_completion_to_text(
     text: &str,
     cursor: usize,
@@ -1157,13 +1198,12 @@ impl SqlEditorView {
             this.recompute_intelligence(false, cx);
             cx.notify();
         });
-        let cid_for_sub = connection_id;
         let app_ev_sub = cx.subscribe_in(
             &app_state,
             window,
             move |this, _, ev: &WorkbenchEvent, _, cx| {
                 if let WorkbenchEvent::TableRelationsChanged { connection_id } = ev
-                    && *connection_id == cid_for_sub
+                    && *connection_id == this.connection_id
                 {
                     this.reload_table_relations(cx);
                 }
@@ -1171,7 +1211,7 @@ impl SqlEditorView {
                     connection_id,
                     schema,
                 } = ev
-                    && *connection_id == cid_for_sub
+                    && *connection_id == this.connection_id
                     && schema.as_ref().is_none_or(|s| {
                         this.metadata_schema
                             .as_ref()
@@ -1249,6 +1289,26 @@ impl SqlEditorView {
             self.dismiss_completions(cx);
         }
         self.recompute_intelligence(false, cx);
+        cx.notify();
+    }
+
+    pub fn set_connection(
+        &mut self,
+        connection_id: i64,
+        schema: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self.connection_id != connection_id || self.execution_schema != schema;
+        self.connection_id = connection_id;
+        self.execution_schema = schema;
+        if changed {
+            self.dismiss_completions(cx);
+            self.metadata_schema = None;
+            self.relations_view_cache = None;
+            self.invalidate_metadata();
+            self.reload_table_relations(cx);
+            self.sync_cursor_to_status_bar(cx);
+        }
         cx.notify();
     }
 
@@ -1371,12 +1431,35 @@ impl SqlEditorView {
     }
 
     pub fn format_sql(&mut self, db_type: DbType, window: &mut Window, cx: &mut Context<Self>) {
-        let raw = self.sql_text(cx);
-        if raw.trim().is_empty() {
+        let (full, sel_range) = {
+            let st = self.editor_state.read(cx);
+            (st.value().to_string(), st.selected_range())
+        };
+        if full.trim().is_empty() {
             return;
         }
-        let formatted = SqlFormatter::format(&raw, db_type);
-        self.set_sql(formatted, window, cx);
+        match format_sql_for_selection(&full, sel_range.start, sel_range.end, db_type) {
+            FormatSqlTarget::Selection {
+                start,
+                end,
+                replacement,
+            } => {
+                self.dismiss_completions(cx);
+                let next_end = start + replacement.len();
+                self.editor_state.update(cx, |st, cx| {
+                    st.set_selected_range(start..end, cx);
+                    st.replace(replacement, window, cx);
+                    st.set_selected_range(start..next_end, cx);
+                    st.focus(window, cx);
+                });
+                self.recompute_intelligence(false, cx);
+                self.sync_cursor_to_status_bar(cx);
+                cx.notify();
+            }
+            FormatSqlTarget::Whole(formatted) => {
+                self.set_sql(formatted, window, cx);
+            }
+        }
     }
 
     /// Jump cursor & select the next unknown object diagnostic inside the editor.
@@ -1999,9 +2082,15 @@ impl SqlEditorView {
 
 impl Render for SqlEditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, conn_name, db_label, schemas, active_tab_id) = {
+        let (tokens, conn_opt, sorted_conns, fav_conns, schemas, active_tab_id) = {
             let s = self.app_state.read(cx);
-            let conn = s.connection_by_id(self.connection_id);
+            let conn = s.connection_by_id(self.connection_id).cloned();
+            let sorted_conns = s
+                .sorted_connections()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>();
+            let fav_conns = s.favorite_connection_ids.clone();
             let schemas = s
                 .catalogs
                 .get(&self.connection_id)
@@ -2009,18 +2098,117 @@ impl Render for SqlEditorView {
                 .unwrap_or_default();
             (
                 s.tokens(),
-                conn.map(|c| c.name.clone())
-                    .unwrap_or_else(|| "SQL".to_string()),
-                conn.map(|c| c.db_type.label()).unwrap_or(""),
+                conn,
+                sorted_conns,
+                fav_conns,
                 schemas,
                 s.active_tab_id.clone(),
             )
         };
+        let conn_name = conn_opt
+            .as_ref()
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "SQL".to_string());
+        let db_label = conn_opt
+            .as_ref()
+            .map(|c| c.db_type.label())
+            .unwrap_or("");
         let schema_crumb = self
             .execution_schema
             .clone()
             .unwrap_or_else(|| "default".to_string());
         let sql_snapshot = self.editor_state.read(cx).value().to_string();
+
+        // Interactive connection switcher for this SQL tab (independent per tab).
+        let conn_crumb_el: gpui_kit::AnyElement = if !sorted_conns.is_empty()
+            && let Some(tid_conn) = active_tab_id.clone()
+        {
+            let st_conn = self.app_state.clone();
+            let cur_cid = self.connection_id;
+            let conn_tip = match conn_opt.as_ref() {
+                Some(c) => {
+                    let env_tag = match c.environment {
+                        Environment::Prod => " · PROD",
+                        Environment::Test => " · TEST",
+                        Environment::Dev => "",
+                    };
+                    let ro_tag = if c.readonly { " · 只读" } else { "" };
+                    format!(
+                        "{}（{}{}{}）— 点击切换当前标签页连接",
+                        c.name,
+                        c.db_type.label(),
+                        env_tag,
+                        ro_tag
+                    )
+                }
+                None => "切换当前标签页数据库连接".to_string(),
+            };
+            let mut trigger = div()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_XS))
+                .min_w_0()
+                .child(connection_avatar(
+                    conn_opt.as_ref().map(|c| c.db_type),
+                    conn_opt.as_ref().map(|c| c.environment),
+                    16.0,
+                    &tokens,
+                ))
+                .child(
+                    div()
+                        .max_w(px(180.0))
+                        .truncate()
+                        .text_size(px(FONT_SM))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text))
+                        .child(conn_name.clone()),
+                );
+            if conn_opt.as_ref().is_some_and(|c| c.readonly) {
+                trigger = trigger.child(
+                    Icon::new(IconName::Lock)
+                        .size(px(ICON_XS))
+                        .flex_shrink_0()
+                        .text_color(ThemeTokens::color(tokens.warning)),
+                );
+            }
+            Button::new("sql-ed-crumb-conn")
+                .ghost()
+                .small()
+                .h(px(CONTROL_SM))
+                .px(px(SPACE_SM))
+                .bg(ThemeTokens::color(tokens.surface_subtle))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border))
+                .dropdown_caret(true)
+                .tooltip(conn_tip)
+                .child(trigger)
+                .dropdown_menu(move |menu: PopupMenu, _window, _cx| {
+                    let st_sel = st_conn.clone();
+                    let t_sel = tid_conn.clone();
+                    let on_select: ConnectionSelectCallback =
+                        std::rc::Rc::new(move |cid, _, cx| {
+                            st_sel.update(cx, |s, cx| {
+                                s.set_tab_connection(&t_sel, cid, None, cx);
+                            });
+                        });
+                    populate_connection_menu(
+                        menu,
+                        &sorted_conns,
+                        &fav_conns,
+                        Some(cur_cid),
+                        on_select,
+                        None,
+                    )
+                })
+                .into_any_element()
+        } else {
+            div()
+                .truncate()
+                .max_w(px(180.0))
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child(conn_name)
+                .into_any_element()
+        };
 
         // Crisp Winc-style interactive breadcrumb & context bar: sole editable Execution Schema entry
         let schema_crumb_el: gpui_kit::AnyElement = if !schemas.is_empty()
@@ -2112,13 +2300,7 @@ impl Render for SqlEditorView {
             .min_w_0()
             .overflow_hidden()
             .text_size(px(FONT_SM))
-            .child(
-                div()
-                    .truncate()
-                    .max_w(px(180.0))
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(conn_name),
-            )
+            .child(conn_crumb_el)
             .child(
                 div()
                     .text_color(ThemeTokens::color(tokens.text_disabled))

@@ -18,7 +18,9 @@ pub mod theme;
 pub use brand::{ZQL_BRAND_GLYPH_SVG, ZQL_BRAND_MARK_PNG, zql_brand_glyph, zql_brand_icon};
 pub use explorer::{ExplorerFilterTab, ExplorerObjectKind, ResourceExplorerView};
 pub use gpui_kit;
-pub use header::{HeaderDockView, connection_switcher};
+pub use header::{
+    ConnectionSelectCallback, HeaderDockView, connection_switcher, populate_connection_menu,
+};
 pub use zql_core;
 pub use zql_store;
 pub use modals::{ErrorCenterModal, TypedConfirmationModal};
@@ -36,9 +38,9 @@ pub use shortcuts::register_keybindings;
 pub use state::{
     ActiveOperations, ActiveTxStatus, AppState, BackgroundTaskSummary, CatalogObjectItem,
     ConfirmationPrompt, ConfirmationResult, DocumentTab, DocumentTabId, EditorCursorStatus,
-    ErrorLogEntry, ExplorerColumnItem, HeaderDockAction, HeaderDockState, LeftDockMode,
-    PendingConfirmation, SchemaCatalog, TableColumnCacheKey, TableColumnsEntry, WorkbenchEvent,
-    management_tab_title,
+    ErrorLogEntry, ExplorerColumnItem, HeaderDockAction, HeaderDockState, PendingConfirmation,
+    SchemaCatalog, TableColumnCacheKey, TableColumnsEntry, WorkbenchEvent, is_system_schema,
+    management_tab_title, resolve_configured_default_schema, resolve_effective_default_schema,
 };
 pub use status_bar::{BackgroundTasksPopoverView, WorkspaceStatusBarView};
 pub use tab_strip::DocumentTabStripView;
@@ -103,17 +105,13 @@ mod tests {
     }
 
     #[test]
-    fn theme_tokens_match_precision_monochrome_and_8_slot_palette() {
+    fn theme_tokens_match_precision_monochrome_palette() {
         let light = ThemeTokens::light();
         assert_eq!(light.app_bg, 0xe9eaed);
         assert_eq!(light.surface, 0xfafafc);
         assert_eq!(light.panel, light.surface);
         assert_eq!(light.primary, 0x2563eb);
         assert_eq!(light.danger, 0xdc2626);
-        assert_eq!(
-            light.chart_series,
-            [0x2a78d6, 0xeb6834, 0x1baf7a, 0xeda100, 0xe87ba4, 0x008300, 0x4a3aa7, 0xe34948]
-        );
 
         let dark = ThemeTokens::dark();
         assert_eq!(dark.app_bg, 0x111113);
@@ -121,10 +119,6 @@ mod tests {
         assert_eq!(dark.panel, dark.surface);
         assert_eq!(dark.primary, 0x5b9bf8);
         assert_eq!(dark.danger, 0xe85d68);
-        assert_eq!(
-            dark.chart_series,
-            [0x3987e5, 0xd95926, 0x199e70, 0xc98500, 0xd55181, 0x008300, 0x9085e9, 0xe66767]
-        );
         assert_eq!(ThemeMode::default(), ThemeMode::Light);
         assert_eq!(ThemeMode::from_pref("unknown"), ThemeMode::Light);
         assert_eq!(ThemeMode::from_pref("dark"), ThemeMode::Dark);
@@ -297,7 +291,8 @@ mod tests {
 
         let events = state.apply_close_tab(&t1);
         assert_eq!(state.active_tab_id.as_ref(), Some(&t2));
-        assert_eq!(state.active_connection_id, Some(20));
+        // Closing/switching tabs keeps the sidebar connection independent (decoupled browsing context).
+        assert_eq!(state.active_connection_id, Some(10));
         assert!(events.iter().any(|e| matches!(e, WorkbenchEvent::CloseTab(id) if id == &t1)));
         assert!(events.iter().any(|e| matches!(e, WorkbenchEvent::ActivateTab(id) if id == &t2)));
 
@@ -782,5 +777,108 @@ mod tests {
             }
         }
         assert!(offenders.is_empty(), "retired control size found:\n{}", offenders.join("\n"));
+    }
+
+    #[test]
+    fn default_schema_resolution_prefers_explicit_then_url_db_then_dialect_and_skips_system() {
+        // 1. Explicit default_schema wins and normalizes case against discovered schemas
+        let mut pg = sample_profile(1, "pg-dev", Environment::Dev);
+        pg.db_type = DbType::PostgreSql;
+        pg.default_schema = Some("Analytics".into());
+        assert_eq!(
+            resolve_effective_default_schema(&pg, &["pg_catalog".into(), "analytics".into(), "public".into()]),
+            Some("analytics".into())
+        );
+
+        // 2. MySQL with empty default_schema extracts database name from JDBC URL instead of picking first alphabetical DB ("AAA")
+        let mut mysql = sample_profile(2, "bip5", Environment::Dev);
+        mysql.db_type = DbType::MySql;
+        mysql.default_schema = None;
+        mysql.jdbc_url = "jdbc:mysql://127.0.0.1:3306/i_fi_fi_qsjk_db?useUnicode=true".into();
+        assert_eq!(
+            resolve_configured_default_schema(&mysql).as_deref(),
+            Some("i_fi_fi_qsjk_db")
+        );
+        assert_eq!(
+            resolve_effective_default_schema(
+                &mysql,
+                &["AAA".into(), "information_schema".into(), "i_fi_fi_qsjk_db".into()]
+            ),
+            Some("i_fi_fi_qsjk_db".into())
+        );
+
+        // 3. MySQL with neither default_schema nor URL db skips system schemas
+        mysql.jdbc_url = "jdbc:mysql://127.0.0.1:3306/".into();
+        assert_eq!(
+            resolve_effective_default_schema(
+                &mysql,
+                &["information_schema".into(), "mysql".into(), "app_db".into()]
+            ),
+            Some("app_db".into())
+        );
+
+        // 4. PostgreSQL without default_schema defaults to `public` if present
+        pg.default_schema = None;
+        assert_eq!(
+            resolve_effective_default_schema(&pg, &["aaa".into(), "pg_catalog".into(), "public".into()]),
+            Some("public".into())
+        );
+    }
+
+    #[test]
+    fn tab_connection_switch_is_independent_per_tab_and_leaves_sidebar_untouched() {
+        let mut state = AppState::new(None);
+        let mut c1 = sample_profile(1, "conn-a", Environment::Dev);
+        c1.default_schema = Some("schema_a".into());
+        let mut c2 = sample_profile(2, "conn-b", Environment::Prod);
+        c2.db_type = DbType::MySql;
+        c2.default_schema = None;
+        c2.jdbc_url = "jdbc:mysql://127.0.0.1:3306/db_b".into();
+        state.connections = vec![c1, c2];
+        state.active_connection_id = Some(1);
+        state.explorer_schema = Some("schema_a".into());
+
+        let t1 = DocumentTabId::Sql("sql-1".into());
+        let t2 = DocumentTabId::Sql("sql-2".into());
+        state.tabs.push(DocumentTab {
+            id: t1.clone(),
+            title: "查询 1".into(),
+            connection_id: 1,
+            execution_schema: Some("schema_a".into()),
+            dirty: false,
+            initial_sql: None,
+        });
+        state.tabs.push(DocumentTab {
+            id: t2.clone(),
+            title: "查询 2".into(),
+            connection_id: 1,
+            execution_schema: Some("schema_a".into()),
+            dirty: false,
+            initial_sql: None,
+        });
+        state.active_tab_id = Some(t2.clone());
+
+        // Switching t2 to connection 2 updates only t2 to conn 2 + its default schema `db_b`
+        let ev = state
+            .apply_set_tab_connection(&t2, 2, None)
+            .expect("should emit SelectTabConnection");
+        assert!(matches!(
+            ev,
+            WorkbenchEvent::SelectTabConnection {
+                ref tab_id,
+                connection_id: 2,
+                ref schema,
+            } if tab_id == &t2 && schema.as_deref() == Some("db_b")
+        ));
+        assert_eq!(state.tabs[0].connection_id, 1);
+        assert_eq!(state.tabs[0].execution_schema.as_deref(), Some("schema_a"));
+        assert_eq!(state.tabs[1].connection_id, 2);
+        assert_eq!(state.tabs[1].execution_schema.as_deref(), Some("db_b"));
+        // Sidebar browsing context remains completely decoupled
+        assert_eq!(state.active_connection_id, Some(1));
+        assert_eq!(state.explorer_schema.as_deref(), Some("schema_a"));
+        // Execution connection follows active tab (t2 -> conn 2 PROD)
+        assert_eq!(state.execution_connection().unwrap().id, 2);
+        assert!(state.has_multiple_tab_connections());
     }
 }
