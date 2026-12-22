@@ -6,8 +6,6 @@
 
 ## 待实现
 
-- [ ] **工作台性能优化**。按[实测优先级](docs/reviews/2026-12-22-workbench-performance.md)减少对象诊断重复扫描和后台 SQL 标签重算，按需读取表格菜单数据，避免渲染时克隆整页结果。用多标签长脚本、宽窄表和批量暂存场景复测，并校验对象跳转、复制行身份与撤销边界。
-- [ ] **驱动概览刷新**。减少系统信息接口重复探测外部程序的开销，复核驱动变更后的缓存失效与首次并发访问。[驱动探测对照](docs/reviews/2026-12-22-workbench-performance.md#驱动探测值得单独优化)
 - [ ] **CI 自动化工作流建设**。建立 `.github/workflows/ci.yml`，覆盖 `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 及跨平台构建基线；落地后在 [验证矩阵](docs/agents/verification.md) 补充 CI 排查章节。
 - [ ] **Tier 2/3 专有数据库真库联调与原生升级评估**。分层驱动路由、进程外 JSON-RPC 2.0 `AgentSession`、独立通用 JDBC Agent（`agents/jdbc-agent/`）及嵌入式 H2 端到端测试已落地；后续需在真实 Oracle、OceanBase-Oracle、达梦 DM8 实例上完成实库联调，并评估 Oracle 官方纯 Rust `oracledb` 或独立原生二进制 Agent（`zql-agent-oracle`）平滑升入 Tier 1/2。[ADR-0004](docs/adr/0004-tiered-driver-and-agent-architecture.md)
 - [ ] **Agent 组件源生产化**。已支持桌面按库下载安装、取消和重试、按驱动类导入 JAR、Maven Central 固定版本与内置 SHA-256 校验、原子安装和 Adoptium Java 17 JRE 自动准备。待接入 ZQL 签名清单、正式组件镜像、许可证确认和 Oracle/达梦厂商授权源，并完成跨平台真实下载回归。

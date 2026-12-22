@@ -191,6 +191,7 @@
 - `sql script submit --wait` 和 `sql script status --wait` 对 `PARTIAL_SUCCESS`、`FAILED` 和 `CANCELLED` 返回退出码 1，并保留任务明细。
 - 计划执行和重试请求分别传 `sourceProductionConfirmation` 和 `targetProductionConfirmation`。直迁请求的 `options` 使用 `sourceProductionConfirmation` 和原有的 `productionConfirmation`（目标）。
 - `zql-server` 提供 `/api/system/info`、`/api/system/drivers`、`/api/auth/*`、`/api/tokens*`、`/api/connections*`、`/api/sql/*`、`/api/sql-file-executions/*`、`/api/metadata/*`、`/api/data/table/export` 等 REST 端点。
+- `/api/system/info` 的 `driverRuntime` 只返回 JDBC 代理就绪状态、JDBC JAR 数和外部代理数。每个 `EngineHub` 对相同目录和配置复用摘要 5 秒，并发请求共用一次探测。进程内组件安装或导入成功后，下次请求立即重新探测。手动修改目录中的文件可能在下一次过期刷新后才反映到摘要。驱动详情接口和实际连接仍实时检查。
 - `zql` CLI（`crates/zql-cli/src/cli.rs`）提供 10 个顶层子命令：`repl`、`status`、`login`、`logout`、`profile`、`conn`、`sql`、`meta`、`export`、`api`。当显式传入 `--server` / `ZQL_SERVER` 时，仅可搭配 `ZQL_TOKEN`，**绝不继承命名 Profile 的保存凭据**。
 
 ---
@@ -204,5 +205,7 @@
 - **单一状态总线**：`zql-ui-shell` 维护共享 `Entity<AppState>`（含当前连接、标签页列表、`HeaderDockState`、抽屉状态、后台任务摘要、主题模式）并通过 `WorkbenchEvent` 在视图间广播事件。
 - **7 类文档标签**：`Sql`、`CommandWindow`、`TableData`、`ObjectDetail`、`SchemaObject`、`ErDiagram`、`Management`（原生管理工作区标签，不绑定单一数据库连接），其中 `Sql` 标签各自维护独立的连接（`connection_id`）与 `execution_schema`，新建时继承侧栏连接与 Schema 并支持在标签内修改，与侧栏浏览上下文完全解耦。
 - SQL 补全通过 `zql-dialects::SqlSplitter::completion_context` 读取光标所在语句和相对字节偏移，屏蔽注释与字符串，允许引用光标后的表别名。`SqlEditorView` 按查询标签的执行 Schema 选择元数据。当侧栏目录被分页或过滤时，编辑器从引擎获取完整目录。切换 Schema 或元数据失效后，先前发出的目录和字段请求不能覆盖新结果。
+- `AppState::apply_set_catalog` 按连接递增目录版本。对象有替换时需通过该方法发布，即使对象总数未变。编辑器在共享状态通知时只比较本连接的方言、目录版本和完整性。输入、激活标签、分隔符变化和元数据失效仍有各自的更新入口。
+- 表数据右键菜单通过页版本和行标识读取当前暂存值。换页、提交确认或冲突重定位后旧目标失效。单格编辑的撤销记录保留该列先前的暂存状态，结构和批量操作仍按快照撤销，提交确认使用独立快照。
 - **桌面组合（`zql-app`）**：`WorkbenchRootView` 在 `app_bg` 底座上以 `SHELL_INSET = 6px` 间距承托两张圆角浮层面板——左侧资源侧栏（首行 `40px` 内嵌 macOS 红绿灯 + 收起按钮 + 快捷操作，次行 `36px` 全宽连接切换器，可 `⌘B` 收起，进入管理标签页时自动临时收起）与右侧主面板（`40px` 轻胶囊标签栏，宽屏 `>=1200px` 时右侧承接 `HeaderDockView` 工作区主操作），底部为 `28px` 透明状态栏，命令面板/确认弹窗为浮层；不存在通栏标题栏与左侧图标轨。视觉刻度以 `crates/zql-ui-shell/src/theme.rs` 为唯一事实源，gpui-kit rem 基准固定为 `REM_BASE = 16`。启动前先注册 `rustls::crypto::ring::default_provider()`，每 `ZQL_HOME` 持有独立单实例锁并运行 30 秒周期的 Cron 定时导出检查。
 - 详细的 GPUI API 用法、布局避坑与视觉变量见 [GPUI 开发与视觉验收规范](agents/gpui.md)。
