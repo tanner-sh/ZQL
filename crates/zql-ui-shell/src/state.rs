@@ -331,6 +331,8 @@ pub struct CatalogObjectItem {
 
 #[derive(Clone, Debug, Default)]
 pub struct SchemaCatalog {
+    /// 由 apply_set_catalog 在发布时递增，供编辑器识别同一连接下的等量对象替换。
+    pub revision: u64,
     pub active_schema: Option<String>,
     pub schemas: Vec<String>,
     pub tables: Vec<CatalogObjectItem>,
@@ -1109,6 +1111,11 @@ impl AppState {
                 }
             }
         }
+        let mut catalog = catalog;
+        catalog.revision = self
+            .catalogs
+            .get(&connection_id)
+            .map_or(1, |old| old.revision.wrapping_add(1));
         self.catalogs.insert(connection_id, catalog);
         let mut events = Vec::new();
         if let Some(schema) = fallback_schema {

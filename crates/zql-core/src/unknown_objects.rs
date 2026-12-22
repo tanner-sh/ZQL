@@ -59,7 +59,7 @@ struct TableRef {
     source_keyword: String,
     schema_name: Option<String>,
     table_part: Token,
-    start: usize,
+    followed_by_paren: bool,
 }
 
 /// Find unknown table references in SQL with strict "never false-positive" guards:
@@ -87,12 +87,6 @@ pub fn find_unknown_objects(sql: &str, known: &KnownSchemaObjects) -> Vec<Unknow
         if cte_names.contains(&folded) {
             continue;
         }
-        if r.source_keyword == "INTO" && !is_insert_target(&tokens, r.start) {
-            continue;
-        }
-        if r.source_keyword == "UPDATE" && !is_update_target(&tokens, r.start) {
-            continue;
-        }
         if is_temporary(&part.value) {
             continue;
         }
@@ -103,7 +97,7 @@ pub fn find_unknown_objects(sql: &str, known: &KnownSchemaObjects) -> Vec<Unknow
             && fold(s) != active_schema {
                 continue;
             }
-        if is_function_call(&tokens, part.end) {
+        if r.followed_by_paren {
             continue;
         }
         if known_names.contains(&folded) {
@@ -171,12 +165,6 @@ pub fn find_sql_object_ref_at_offset(sql: &str, offset: usize) -> Option<SqlObje
         if r.schema_name.is_none() && cte_names.contains(&folded) {
             return None;
         }
-        if r.source_keyword == "INTO" && !is_insert_target(tokens, r.start) {
-            return None;
-        }
-        if r.source_keyword == "UPDATE" && !is_update_target(tokens, r.start) {
-            return None;
-        }
         if is_temporary(&part.value) {
             return None;
         }
@@ -185,7 +173,7 @@ pub fn find_sql_object_ref_at_offset(sql: &str, offset: usize) -> Option<SqlObje
         }
         let allow_paren_after =
             matches!(r.source_keyword.as_str(), "INTO" | "CALL" | "EXEC" | "EXECUTE");
-        if !allow_paren_after && is_function_call(tokens, part.end) {
+        if !allow_paren_after && r.followed_by_paren {
             return None;
         }
         return Some(SqlObjectRef {
@@ -419,33 +407,22 @@ fn parse_qualified_table_at(
     if first.kind == TokenKind::Word && is_non_table_keyword(&first.text) {
         return None;
     }
-    if j + 2 < tokens.len() && tokens[j + 1].text == "." && is_ident(&tokens[j + 2]) {
-        let mut k = j + 2;
-        let mut schema = first.value.clone();
-        while k + 2 < tokens.len() && tokens[k + 1].text == "." && is_ident(&tokens[k + 2]) {
-            schema = tokens[k].value.clone();
-            k += 2;
-        }
-        Some((
-            TableRef {
-                source_keyword: source_keyword.to_string(),
-                schema_name: Some(schema),
-                table_part: tokens[k].clone(),
-                start: first.start,
-            },
-            k + 1,
-        ))
-    } else {
-        Some((
-            TableRef {
-                source_keyword: source_keyword.to_string(),
-                schema_name: None,
-                table_part: first.clone(),
-                start: first.start,
-            },
-            j + 1,
-        ))
+    let mut schema_name = None;
+    while j + 2 < tokens.len() && tokens[j + 1].text == "." && is_ident(&tokens[j + 2]) {
+        schema_name = Some(tokens[j].value.clone());
+        j += 2;
     }
+    // 分词已经略过空白与注释，限定名后的首个记号即可判断是否紧跟括号。
+    let next = j + 1;
+    Some((
+        TableRef {
+            source_keyword: source_keyword.to_string(),
+            schema_name,
+            table_part: tokens[j].clone(),
+            followed_by_paren: tokens.get(next).is_some_and(|t| t.text == "("),
+        },
+        next,
+    ))
 }
 
 fn is_from_clause_boundary(word: &str) -> bool {
@@ -514,7 +491,24 @@ fn extract_table_refs(tokens: &[Token], include_ddl_and_calls: bool) -> Vec<Tabl
             let kw = upper;
             let mut next_idx = i + 1;
             if let Some((tref, after_ref)) = parse_qualified_table_at(tokens, i + 1, &kw) {
-                refs.push(tref);
+                // 直接检查关键字的前一个记号，避免逐个对象从语句开头回扫。
+                let is_target = match kw.as_str() {
+                    "INTO" | "UPDATE" => {
+                        let prev = i
+                            .checked_sub(1)
+                            .map(|idx| tokens[idx].text.to_ascii_uppercase())
+                            .unwrap_or_default();
+                        if kw == "INTO" {
+                            matches!(prev.as_str(), "INSERT" | "MERGE" | "REPLACE")
+                        } else {
+                            !matches!(prev.as_str(), "THEN" | "FOR")
+                        }
+                    }
+                    _ => true,
+                };
+                if is_target {
+                    refs.push(tref);
+                }
                 next_idx = after_ref;
             }
 
@@ -572,38 +566,6 @@ fn is_non_table_keyword(word: &str) -> bool {
     )
 }
 
-fn token_before_keyword(tokens: &[Token], ref_start: usize, keyword: &str) -> String {
-    let mut kw_idx: Option<usize> = None;
-    for (idx, t) in tokens.iter().enumerate() {
-        if t.end > ref_start {
-            break;
-        }
-        if t.kind == TokenKind::Word && t.text.eq_ignore_ascii_case(keyword) {
-            kw_idx = Some(idx);
-        }
-    }
-    match kw_idx {
-        Some(idx) if idx > 0 => tokens[idx - 1].text.to_ascii_uppercase(),
-        _ => String::new(),
-    }
-}
-
-fn is_insert_target(tokens: &[Token], ref_start: usize) -> bool {
-    let prev = token_before_keyword(tokens, ref_start, "INTO");
-    prev == "INSERT" || prev == "MERGE" || prev == "REPLACE"
-}
-
-fn is_update_target(tokens: &[Token], ref_start: usize) -> bool {
-    let prev = token_before_keyword(tokens, ref_start, "UPDATE");
-    prev != "THEN" && prev != "FOR"
-}
-
-fn is_function_call(tokens: &[Token], part_end: usize) -> bool {
-    tokens
-        .iter()
-        .any(|t| t.start >= part_end && (t.start == part_end || tokens.iter().find(|x| x.start >= part_end).is_some_and(|first| first.text == "(" && first.start == t.start)) && t.text == "(")
-}
-
 fn is_temporary(name: &str) -> bool {
     name.starts_with('#') || name.starts_with('@') || name.starts_with(':')
 }
@@ -638,6 +600,33 @@ mod tests {
         assert_eq!(marks.len(), 1);
         assert_eq!(marks[0].name, "ghost_table");
         assert_eq!(&sql[marks[0].start..marks[0].end], "ghost_table");
+    }
+
+    #[test]
+    fn qualified_function_uses_only_the_next_token() {
+        let sql = r#"SELECT * FROM db.public."函数" /* 参数 */ (1), "缺表" a WHERE (a.id > 0);
+                     SELECT * FROM last_table"#;
+        let marks = find_unknown_objects(sql, &known(&["orders"]));
+        assert_eq!(marks.len(), 2);
+        assert_eq!(marks[0].name, "缺表");
+        assert_eq!(marks[1].name, "last_table");
+        assert!(find_sql_object_ref_at_offset(sql, sql.find("函数").unwrap()).is_none());
+        let table = find_sql_object_ref_at_offset(sql, sql.find("缺表").unwrap()).unwrap();
+        assert_eq!((table.start, table.end), (marks[0].start, marks[0].end));
+        assert_eq!(&sql[table.start..table.end], r#""缺表""#);
+        let call = "CALL public.proc /* 参数 */ (1)";
+        let routine = find_sql_object_ref_at_offset(call, call.find("proc").unwrap()).unwrap();
+        assert_eq!(routine.name, "proc");
+    }
+
+    #[test]
+    fn target_checks_use_the_local_keyword_context() {
+        let sql = "SELECT x INTO v FROM orders FOR UPDATE NOWAIT; UPDATE changed SET x=0;
+                   INSERT INTO inserted SELECT 1; MERGE INTO merged USING orders ON true
+                   WHEN MATCHED THEN UPDATE SET x=1";
+        let marks = find_unknown_objects(sql, &known(&["orders"]));
+        let names: Vec<_> = marks.iter().map(|mark| mark.name.as_str()).collect();
+        assert_eq!(names, ["changed", "inserted", "merged"]);
     }
 
     #[test]

@@ -1057,6 +1057,13 @@ fn full_catalog(
 pub type SaveSnippetCallback =
     std::rc::Rc<dyn Fn(String, &mut Window, &mut gpui_kit::App)>;
 
+/// 只有这些共享状态参与补全和诊断。加载开始可能直接修改目录的完整性。
+#[derive(PartialEq, Eq)]
+struct AnalysisInputs {
+    dialect: DbType,
+    catalog: Option<(u64, bool)>,
+}
+
 /// GPUI SQL Editor wrapping `gpui-kit`'s Tree-sitter SQL `Editor` with interactive autocomplete popup,
 /// real in-editor squiggly unknown-object diagnostics, relation-backed JOIN inference,
 /// cursor-aware Go-to-Definition, statement-at-cursor extraction, delimiter picker, and formatter.
@@ -1090,6 +1097,7 @@ pub struct SqlEditorView {
     tab_schema_catalog: Option<SchemaCatalog>,
     metadata_schema: Option<String>,
     metadata_generation: u64,
+    last_analysis_inputs: Option<AnalysisInputs>,
     catalog_fetch_failed: bool,
     tab_schema_catalog_loading: bool,
     def_link_decorations: TextDecorationCollection,
@@ -1179,8 +1187,11 @@ impl SqlEditorView {
             }
         });
         let app_obs = cx.observe(&app_state, |this, _, cx| {
-            this.recompute_intelligence(false, cx);
-            cx.notify();
+            // 光标、运行计时和其他标签页的变化不需要重新分析当前缓冲区。
+            if this.last_analysis_inputs.as_ref() != Some(&this.analysis_inputs(cx)) {
+                this.recompute_intelligence(false, cx);
+                cx.notify();
+            }
         });
         let app_ev_sub = cx.subscribe_in(
             &app_state,
@@ -1233,6 +1244,7 @@ impl SqlEditorView {
             tab_schema_catalog: None,
             metadata_schema: None,
             metadata_generation: 0,
+            last_analysis_inputs: None,
             catalog_fetch_failed: false,
             tab_schema_catalog_loading: false,
             def_link_decorations,
@@ -1251,9 +1263,25 @@ impl SqlEditorView {
             .unwrap_or(DbType::PostgreSql)
     }
 
+    fn analysis_inputs(&self, cx: &gpui_kit::App) -> AnalysisInputs {
+        AnalysisInputs {
+            dialect: self.db_type(cx),
+            catalog: self
+                .app_state
+                .read(cx)
+                .catalogs
+                .get(&self.connection_id)
+                .map(|cat| (cat.revision, complete_catalog(cat))),
+        }
+    }
+
     pub fn set_delimiter(&mut self, delimiter: Option<String>, cx: &mut Context<Self>) {
-        self.delimiter = delimiter;
-        cx.notify();
+        if self.delimiter != delimiter {
+            self.delimiter = delimiter;
+            self.recompute_intelligence(false, cx);
+            self.sync_cursor_to_status_bar(cx);
+            cx.notify();
+        }
     }
 
     pub fn set_runtime_state(
@@ -1504,7 +1532,9 @@ impl SqlEditorView {
             let st = self.editor_state.read(cx);
             (st.value().to_string(), st.cursor())
         };
-        let db_type = self.db_type(cx);
+        let inputs = self.analysis_inputs(cx);
+        let db_type = inputs.dialect;
+        self.last_analysis_inputs = Some(inputs);
         let schema = self.execution_schema.clone().or_else(|| {
             self.app_state
                 .read(cx)
@@ -2101,7 +2131,6 @@ impl Render for SqlEditorView {
             .execution_schema
             .clone()
             .unwrap_or_else(|| "default".to_string());
-        let sql_snapshot = self.editor_state.read(cx).value().to_string();
 
         // Interactive connection switcher for this SQL tab (independent per tab).
         let conn_crumb_el: gpui_kit::AnyElement = if !sorted_conns.is_empty()
@@ -2349,6 +2378,7 @@ impl Render for SqlEditorView {
             );
         }
         if let Some(first) = self.diagnostics.first() {
+            let sql_snapshot = self.editor_state.read(cx).value();
             let line_num = byte_offset_to_lsp_position(&sql_snapshot, first.start).line + 1;
             let (diag_fg, diag_bg, diag_border) = tokens.badge_tint(tokens.warning);
             let hover_bg = ThemeTokens::color_alpha(tokens.warning, 0.22);

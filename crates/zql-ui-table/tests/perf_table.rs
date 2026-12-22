@@ -71,10 +71,10 @@ fn perf_table_viewport() {
                     .collect::<Vec<_>>()
             },
         );
-        // 单独量化 EditableTableDelegate::render_td 构造菜单闭包时持有的两份数据。
+        // 保留优化前逐格构造菜单时的复制开销作为对照，现行渲染路径不再执行这些复制。
         // 固定 192 个数据格，保留这些副本到采样结束，并不测量菜单打开后的 SQL 格式化。
         measure(
-            &format!("{label}，24 × 8 格逐格复制整行和列定义"),
+            &format!("{label}，旧实现对照：24 × 8 格逐格复制整行和列定义"),
             || &store,
             |s| {
                 (0..192)

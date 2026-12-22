@@ -33,7 +33,9 @@ use zql_ui_shell::{
     TOOLBAR_HEIGHT, ThemeTokens, hairline_v, null_pill, shortcuts::CloseModal, status_dot,
     tinted_badge, workspace_footer_bar,
 };
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -557,54 +559,64 @@ impl SqlResultTableDelegate {
 
     pub fn rebuild_visible(&mut self) {
         let kw = self.filter_text.trim().to_ascii_lowercase();
-        let col_idx_by_label: HashMap<String, usize> = self
-            .columns
+        // 重名列沿用原映射的最后一列，未知列仍视为匹配。
+        let filters: Vec<_> = self
+            .column_filters
             .iter()
-            .enumerate()
-            .map(|(i, c)| (c.label.to_ascii_lowercase(), i))
-            .collect();
-
-        let mut indices: Vec<usize> = (0..self.all_rows.len())
-            .filter(|&rix| {
-                let row = &self.all_rows[rix];
-                if !kw.is_empty()
-                    && !row
-                        .iter()
-                        .any(|c| c.as_display_string().to_ascii_lowercase().contains(&kw))
-                {
-                    return false;
-                }
-                if !self.column_filters.is_empty() {
-                    let mut eval_rule = |rule: &TableFilterRule| {
-                        let Some(&ci) = col_idx_by_label.get(&rule.column.to_ascii_lowercase())
-                        else {
-                            return true;
-                        };
-                        let cell = row.get(ci).unwrap_or(&CellValue::Null);
-                        cell_matches_filter_rule(cell, rule)
-                    };
-                    let ok = match self.column_filter_logic {
-                        FilterLogic::And => self.column_filters.iter().all(&mut eval_rule),
-                        FilterLogic::Or => self.column_filters.iter().any(&mut eval_rule),
-                    };
-                    if !ok {
-                        return false;
-                    }
-                }
-                true
+            .map(|rule| {
+                let index = self
+                    .columns
+                    .iter()
+                    .rposition(|c| c.label.eq_ignore_ascii_case(&rule.column));
+                (index, rule)
             })
             .collect();
 
+        let indices = &mut self.visible_indices;
+        indices.clear();
+        indices.extend(0..self.all_rows.len());
+        if !kw.is_empty() || !filters.is_empty() {
+            let mut scratch = String::new();
+            indices.retain(|&rix| {
+                let row = &self.all_rows[rix];
+                if !kw.is_empty()
+                    && !row.iter().any(|cell| {
+                        match cell {
+                            CellValue::Null => return false,
+                            CellValue::String(value) => scratch.clone_from(value),
+                            _ => {
+                                scratch.clear();
+                                write!(scratch, "{cell}").expect("写入 String 不会失败");
+                            }
+                        }
+                        scratch.make_ascii_lowercase();
+                        scratch.contains(&kw)
+                    })
+                {
+                    return false;
+                }
+                let eval_rule = |(index, rule): &(Option<usize>, &TableFilterRule)| {
+                    index.is_none_or(|ci| {
+                        cell_matches_filter_rule(row.get(ci).unwrap_or(&CellValue::Null), rule)
+                    })
+                };
+                filters.is_empty()
+                    || match self.column_filter_logic {
+                        FilterLogic::And => filters.iter().all(eval_rule),
+                        FilterLogic::Or => filters.iter().any(eval_rule),
+                    }
+            });
+        }
+
         if let Some((col_ix, dir)) = self.sort_col {
+            let sort_text = |row_ix: usize| match self.all_rows[row_ix].get(col_ix) {
+                Some(CellValue::String(value)) => Cow::Borrowed(value.as_str()),
+                Some(cell) => Cow::Owned(cell.as_display_string()),
+                None => Cow::Borrowed(""),
+            };
             indices.sort_by(|&a, &b| {
-                let va = self.all_rows[a]
-                    .get(col_ix)
-                    .map(CellValue::as_display_string)
-                    .unwrap_or_default();
-                let vb = self.all_rows[b]
-                    .get(col_ix)
-                    .map(CellValue::as_display_string)
-                    .unwrap_or_default();
+                let va = sort_text(a);
+                let vb = sort_text(b);
                 let ord = va.cmp(&vb);
                 match dir {
                     SortDirection::Asc => ord,
@@ -612,7 +624,6 @@ impl SqlResultTableDelegate {
                 }
             });
         }
-        self.visible_indices = indices;
         self.prune_hidden_selected_rows();
     }
 
@@ -2338,8 +2349,7 @@ impl ResultGridView {
 
     fn sync_active_result_to_views(&mut self, preserve_query: bool, cx: &mut Context<Self>) {
         let tokens = self.app_state.read(cx).tokens();
-        let active = self.results.get(self.active_result_idx).cloned();
-        if let Some(ref res) = active {
+        if let Some(res) = self.active_result() {
             self.table_state.update(cx, |st, cx| {
                 st.delegate_mut()
                     .load_with_options(res, tokens, preserve_query);
@@ -2360,7 +2370,7 @@ impl ResultGridView {
         if self.committing || self.loading {
             return;
         }
-        let Some(res) = self.active_result().cloned() else {
+        let Some(res) = self.active_result() else {
             return;
         };
         let Some(table_name) = res.edit_table.clone() else {
@@ -2442,7 +2452,7 @@ impl ResultGridView {
                 }
             })
             .collect();
-        let edit_schema = res.edit_schema.or_else(|| self.schema_name.clone());
+        let edit_schema = res.edit_schema.clone().or_else(|| self.schema_name.clone());
         let batch = DataChangeBatch {
             connection_id: conn_id,
             schema_name: edit_schema.clone(),
@@ -2636,7 +2646,7 @@ impl Render for ResultGridView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
         let mono_font = cx.theme().mono_font_family.clone();
-        let active_res = self.active_result().cloned();
+        let active_res = self.active_result();
         let (
             can_pushdown,
             pending_edit_count,
@@ -2657,19 +2667,22 @@ impl Render for ResultGridView {
                 (data_col < del.columns.len()).then_some((raw_row, data_col))
             });
             let sel_edit = sel_any.filter(|&(rr, dc)| del.can_edit_cell(rr, dc));
-            let ordered_sel = del.ordered_selected_raw_rows();
             (
                 del.can_pushdown(),
                 del.pending_edits.len(),
                 sel_edit,
                 sel_any,
-                ordered_sel.len(),
+                del.selected_raw_rows.len(),
                 del.column_filters.clone(),
                 del.column_filter_logic,
-                del.columns
-                    .iter()
-                    .map(|c| c.label.clone())
-                    .collect::<Vec<_>>(),
+                if self.show_filter_builder && self.sub_tab == ResultSubTab::Grid {
+                    del.columns
+                        .iter()
+                        .map(|c| c.label.clone())
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                },
             )
         };
         let is_local_fallback = active_res.is_some() && !can_pushdown;
@@ -2945,7 +2958,7 @@ impl Render for ResultGridView {
                     )
                 }));
 
-            if let Some(ref res) = active_res
+            if let Some(res) = active_res
                 && self.sub_tab == ResultSubTab::Grid
             {
                 let speed_hex = if res.elapsed_ms >= 1000 {
@@ -2998,7 +3011,7 @@ impl Render for ResultGridView {
             .gap(px(SPACE_XS))
             .flex_shrink_0();
 
-        if let Some(ref res) = active_res
+        if let Some(res) = active_res
             && self.sub_tab == ResultSubTab::Grid
             && !res.columns.is_empty()
         {
@@ -3153,7 +3166,7 @@ impl Render for ResultGridView {
         tab_row = tab_row.child(left_tabs).child(right_tools);
 
         // Dedicated 34px bottom `.result-grid-pagination` bar when a tabular result is active
-        let pagination_bar = active_res.as_ref().and_then(|res| {
+        let pagination_bar = active_res.and_then(|res| {
             if self.sub_tab != ResultSubTab::Grid || res.columns.is_empty() {
                 return None;
             }
@@ -3544,7 +3557,7 @@ impl Render for ResultGridView {
                     )
                     .into_any_element(),
                 ResultSubTab::Grid | ResultSubTab::Explain => {
-                    if let Some(ref res) = active_res {
+                    if let Some(res) = active_res {
                         if res.columns.is_empty() {
                             let (ok_fg, ok_bg, ok_border) = tokens.badge_tint(tokens.success);
                             div()
@@ -3982,7 +3995,7 @@ impl Render for ResultGridView {
                 .unwrap_or_else(|| "选择列".into());
             let sel_op = self.draft_filter_op;
             let takes_val = filter_operator_takes_value(sel_op);
-            let cols_for_menu = col_labels.clone();
+            let cols_for_menu = col_labels;
             let this_ent_col = cx.entity().clone();
             let this_ent_op = cx.entity().clone();
 
@@ -4386,6 +4399,66 @@ mod multi_result_tests {
         assert_eq!(results[1].elapsed_ms, 42);
         assert!(!results[1].pageable);
         assert_eq!(results[2].affected_rows, 3);
+    }
+
+    #[test]
+    fn local_sort_and_quick_filter_preserve_display_order_and_null_semantics() {
+        let mut del = SqlResultTableDelegate::empty(ThemeTokens::light());
+        del.all_rows = vec![
+            vec![CellValue::Int(2)],
+            vec![CellValue::Null],
+            vec![CellValue::String("2".into())],
+            vec![CellValue::Int(10)],
+            vec![],
+            vec![CellValue::String("项目AbC".into())],
+            vec![CellValue::Bool(true)],
+        ];
+        del.sort_col = Some((0, SortDirection::Asc));
+        del.rebuild_visible();
+        assert_eq!(del.visible_indices, vec![1, 4, 3, 0, 2, 6, 5]);
+        del.filter_text = " 目aB ".into();
+        del.rebuild_visible();
+        assert_eq!(del.visible_indices, vec![5]);
+        del.filter_text = "NULL".into();
+        del.rebuild_visible();
+        assert!(del.visible_indices.is_empty());
+        del.filter_text = "2".into();
+        del.rebuild_visible();
+        assert_eq!(del.visible_indices, vec![0, 2]);
+    }
+
+    #[test]
+    fn local_filters_resolve_duplicate_and_missing_column_labels() {
+        let mut del = SqlResultTableDelegate::empty(ThemeTokens::light());
+        let column = |name: &str| ResultColumn {
+            key: name.into(),
+            label: name.into(),
+            type_name: None,
+            nullable: true,
+            source_table: None,
+            source_column: None,
+            editable: false,
+        };
+        del.columns = vec![column("code"), column("CODE")];
+        del.all_rows = vec![
+            vec![CellValue::Int(2), CellValue::Int(1)],
+            vec![CellValue::Int(1), CellValue::Int(2)],
+            vec![CellValue::Int(2)],
+        ];
+        let rule = |name: &str| TableFilterRule {
+            column: name.into(),
+            operator: FilterOperator::Eq,
+            value: Some("2".into()),
+            second_value: None,
+            values: Vec::new(),
+        };
+        del.column_filters = vec![rule("Code"), rule("missing")];
+        del.column_filter_logic = FilterLogic::And;
+        del.rebuild_visible();
+        assert_eq!(del.visible_indices, vec![1]);
+        del.column_filter_logic = FilterLogic::Or;
+        del.rebuild_visible();
+        assert_eq!(del.visible_indices, vec![0, 1, 2]);
     }
 
     #[test]

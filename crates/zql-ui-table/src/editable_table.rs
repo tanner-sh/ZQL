@@ -54,6 +54,63 @@ pub(crate) struct StagedSnapshot {
     deletes: HashSet<usize>,
 }
 
+#[derive(Clone, Debug)]
+enum EditHistory {
+    Snapshot(StagedSnapshot),
+    // 结构操作在同一个栈中先还原行顺序。None 表示此列原本没有暂存值，区别于显式 NULL。
+    Cell {
+        visual_row: usize,
+        name: String,
+        value: Option<CellValue>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct MenuRow {
+    page_version: u64,
+    key: RowKey,
+}
+
+struct MenuSnapshot {
+    cell: CellValue,
+    row_text: String,
+    row_pipe: String,
+    row_insert: String,
+}
+
+impl MenuRow {
+    // 打开菜单时读取一次，保证复制的内容对应同一行、同一时刻的暂存值。
+    fn snapshot(&self, store: &StagedEditStore, column: usize) -> Option<MenuSnapshot> {
+        let values = store.row_values(self.resolve(store)?);
+        Some(MenuSnapshot {
+            cell: values.get(column)?.clone(),
+            row_text: format_row_text(&values),
+            row_pipe: values
+                .iter()
+                .map(|cell| format_cell_copy(cell).replace(['\r', '\n'], " "))
+                .collect::<Vec<_>>()
+                .join("|"),
+            row_insert: format_row_insert_sql(
+                store.schema_name.as_deref(),
+                &store.table_name,
+                &store.columns,
+                &values,
+            ),
+        })
+    }
+
+    fn resolve(&self, store: &StagedEditStore) -> Option<usize> {
+        if self.page_version != store.page_version {
+            return None;
+        }
+        match &self.key {
+            RowKey::Existing(i) if *i < store.rows.len() => Some(store.inserts.len() + i),
+            RowKey::Existing(_) => None,
+            RowKey::Inserted(id) => store.inserts.iter().position(|row| &row.client_id == id),
+        }
+    }
+}
+
 /// Pure, unit-testable state store for editable table staging, Undo/Redo, multi-row selection,
 /// batch edits, conflict rebasing, and clipboard/SQL formatting.
 #[derive(Clone, Debug)]
@@ -76,8 +133,9 @@ pub struct StagedEditStore {
     /// Client-side type / NOT NULL validation errors keyed by visual `(row_ix, col_idx)`.
     pub validation_errors: HashMap<(usize, usize), String>,
 
-    undo_stack: Vec<StagedSnapshot>,
-    redo_stack: Vec<StagedSnapshot>,
+    page_version: u64,
+    undo_stack: Vec<EditHistory>,
+    redo_stack: Vec<EditHistory>,
 }
 
 impl Default for StagedEditStore {
@@ -98,6 +156,7 @@ impl Default for StagedEditStore {
             deletes: HashSet::new(),
             selected_rows: HashSet::new(),
             validation_errors: HashMap::new(),
+            page_version: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -111,6 +170,7 @@ impl StagedEditStore {
         page: TablePage,
         foreign_keys: Vec<ForeignKeyInfo>,
     ) {
+        self.page_version = self.page_version.wrapping_add(1);
         self.db_type = db_type;
         self.schema_name = page.schema_name;
         self.table_name = page.table_name;
@@ -151,6 +211,13 @@ impl StagedEditStore {
         }
     }
 
+    fn menu_row(&self, visual_row: usize) -> Option<MenuRow> {
+        Some(MenuRow {
+            page_version: self.page_version,
+            key: self.row_key_at(visual_row)?,
+        })
+    }
+
     pub fn has_pending_changes(&self) -> bool {
         !self.inserts.is_empty() || !self.updates.is_empty() || !self.deletes.is_empty()
     }
@@ -186,6 +253,7 @@ impl StagedEditStore {
 
     /// 仅确认已写入的批次，刷新失败或迟到均不能恢复已提交的新增行。
     pub(crate) fn acknowledge_commit(&mut self, sent: &StagedSnapshot) {
+        self.page_version = self.page_version.wrapping_add(1);
         let inserted: HashSet<_> = sent.inserts.iter().map(|r| &r.client_id).collect();
         self.inserts.retain(|r| !inserted.contains(&r.client_id));
         for (idx, changes) in &sent.updates {
@@ -214,22 +282,42 @@ impl StagedEditStore {
     }
 
     fn push_undo(&mut self) {
-        self.undo_stack.push(self.snapshot());
+        self.record(EditHistory::Snapshot(self.snapshot()));
+    }
+
+    fn record(&mut self, change: EditHistory) {
+        self.undo_stack.push(change);
         if self.undo_stack.len() > 100 {
             self.undo_stack.remove(0);
         }
         self.redo_stack.clear();
     }
 
+    fn swap_history(&mut self, mut change: EditHistory) -> EditHistory {
+        match &mut change {
+            EditHistory::Snapshot(snapshot) => {
+                std::mem::swap(&mut self.inserts, &mut snapshot.inserts);
+                std::mem::swap(&mut self.updates, &mut snapshot.updates);
+                std::mem::swap(&mut self.deletes, &mut snapshot.deletes);
+                self.prune_selection();
+            }
+            EditHistory::Cell {
+                visual_row,
+                name,
+                value,
+            } => {
+                *value = self.replace_staged_value(*visual_row, name, value.take());
+            }
+        }
+        change
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(prev) = self.undo_stack.pop() else {
             return false;
         };
-        self.redo_stack.push(self.snapshot());
-        self.inserts = prev.inserts;
-        self.updates = prev.updates;
-        self.deletes = prev.deletes;
-        self.prune_selection();
+        let next = self.swap_history(prev);
+        self.redo_stack.push(next);
         true
     }
 
@@ -237,11 +325,8 @@ impl StagedEditStore {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
-        self.undo_stack.push(self.snapshot());
-        self.inserts = next.inserts;
-        self.updates = next.updates;
-        self.deletes = next.deletes;
-        self.prune_selection();
+        let prev = self.swap_history(next);
+        self.undo_stack.push(prev);
         true
     }
 
@@ -319,40 +404,55 @@ impl StagedEditStore {
             .collect()
     }
 
+    fn replace_staged_value(
+        &mut self,
+        visual_row: usize,
+        name: &str,
+        value: Option<CellValue>,
+    ) -> Option<CellValue> {
+        if let Some(row) = self.inserts.get_mut(visual_row) {
+            return match value {
+                Some(value) => row.values.insert(name.to_owned(), value),
+                None => row.values.remove(name),
+            };
+        }
+        let idx = visual_row - self.inserts.len();
+        if let Some(value) = value {
+            return self
+                .updates
+                .entry(idx)
+                .or_default()
+                .insert(name.to_owned(), value);
+        }
+        let row = self.updates.get_mut(&idx)?;
+        let previous = row.remove(name);
+        if row.is_empty() {
+            self.updates.remove(&idx);
+        }
+        previous
+    }
+
     /// Stage a cell edit (preserving `CellValue::Null` vs `CellValue::String("")`).
     pub fn set_cell(&mut self, visual_row: usize, col_idx: usize, new_val: CellValue) -> bool {
-        if !self.editable {
+        if !self.editable || visual_row >= self.total_visual_rows() {
             return false;
         }
-        let Some(col) = self.columns.get(col_idx).cloned() else {
+        let Some(col) = self.columns.get(col_idx) else {
             return false;
         };
-        let current = self.cell_value(visual_row, col_idx);
-        if current == new_val {
+        if self.cell_value(visual_row, col_idx) == new_val {
             return false;
         }
-        self.push_undo();
-        if visual_row < self.inserts.len() {
-            self.inserts[visual_row].values.insert(col.name, new_val);
-            return true;
-        }
-        let existing_idx = visual_row - self.inserts.len();
-        if existing_idx >= self.rows.len() {
-            return false;
-        }
-        let orig = self.rows[existing_idx]
-            .get(col_idx)
-            .cloned()
-            .unwrap_or(CellValue::Null);
-        let entry = self.updates.entry(existing_idx).or_default();
-        if orig == new_val {
-            entry.remove(&col.name);
-            if entry.is_empty() {
-                self.updates.remove(&existing_idx);
-            }
-        } else {
-            entry.insert(col.name, new_val);
-        }
+        let name = col.name.clone();
+        let restored = visual_row
+            .checked_sub(self.inserts.len())
+            .is_some_and(|idx| self.rows[idx].get(col_idx).unwrap_or(&CellValue::Null) == &new_val);
+        let value = self.replace_staged_value(visual_row, &name, (!restored).then_some(new_val));
+        self.record(EditHistory::Cell {
+            visual_row,
+            name,
+            value,
+        });
         true
     }
 
@@ -462,33 +562,40 @@ impl StagedEditStore {
         let canonical = self.columns[col_idx].name.clone();
         self.push_undo();
 
-        let keys: Vec<RowKey> = self.selected_rows.iter().cloned().collect();
-        let mut changed = 0usize;
-        for key in keys {
+        let mut selected_inserts = HashSet::new();
+        let mut changed = 0;
+        for key in &self.selected_rows {
             match key {
                 RowKey::Inserted(id) => {
-                    if let Some(ins) = self.inserts.iter_mut().find(|r| r.client_id == id) {
-                        ins.values.insert(canonical.clone(), value.clone());
-                        changed += 1;
-                    }
+                    selected_inserts.insert(id.as_str());
                 }
                 RowKey::Existing(idx) => {
-                    if idx < self.rows.len() {
-                        let orig = self.rows[idx]
-                            .get(col_idx)
-                            .cloned()
-                            .unwrap_or(CellValue::Null);
-                        let entry = self.updates.entry(idx).or_default();
-                        if orig == value {
+                    let idx = *idx;
+                    let Some(row) = self.rows.get(idx) else {
+                        continue;
+                    };
+                    if row.get(col_idx).unwrap_or(&CellValue::Null) == &value {
+                        if let Some(entry) = self.updates.get_mut(&idx) {
                             entry.remove(&canonical);
                             if entry.is_empty() {
                                 self.updates.remove(&idx);
                             }
-                        } else {
-                            entry.insert(canonical.clone(), value.clone());
                         }
-                        changed += 1;
+                    } else {
+                        self.updates
+                            .entry(idx)
+                            .or_default()
+                            .insert(canonical.clone(), value.clone());
                     }
+                    changed += 1;
+                }
+            }
+        }
+        if !selected_inserts.is_empty() {
+            for row in &mut self.inserts {
+                if selected_inserts.contains(row.client_id.as_str()) {
+                    row.values.insert(canonical.clone(), value.clone());
+                    changed += 1;
                 }
             }
         }
@@ -783,6 +890,7 @@ impl StagedEditStore {
         latest: Option<&HashMap<String, CellValue>>,
         keep_mine: bool,
     ) {
+        self.page_version = self.page_version.wrapping_add(1);
         self.push_undo();
         if let Some(latest_map) = latest {
             if let Some(row) = self.rows.get_mut(row_idx) {
@@ -1943,9 +2051,8 @@ impl TableDelegate for EditableTableDelegate {
         let invalid_err = self.store.validation_errors.get(&(row_ix, data_idx)).cloned();
         let editable = self.store.editable && !is_deleted;
         let oracle_hint = self.store.is_oracle_empty_string_hint();
-        let col_info = self.store.columns.get(data_idx).cloned();
+        let col_info = self.store.columns.get(data_idx);
         let fk_info = col_info
-            .as_ref()
             .and_then(|c| find_foreign_key_for_column(&self.store.foreign_keys, &c.name).cloned());
 
         // Row-level insert/delete tints are painted seamlessly on `render_tr`; cell-level tints
@@ -1960,7 +2067,7 @@ impl TableDelegate for EditableTableDelegate {
             None
         };
 
-        let col_type_str = col_info.as_ref().map(|c| c.type_name.as_str());
+        let col_type_str = col_info.map(|c| c.type_name.as_str());
         let value_node = match &val {
             CellValue::Null => null_pill(dirty, &tokens).into_any_element(),
             CellValue::String(s) if s.is_empty() => div()
@@ -2028,14 +2135,9 @@ impl TableDelegate for EditableTableDelegate {
         };
 
         let parent_menu = self.parent.clone();
-        let col_name = col_info.as_ref().map(|c| c.name.clone()).unwrap_or_default();
-        let col_nullable = col_info.as_ref().map(|c| c.nullable).unwrap_or(true);
-        let val_for_menu = val.clone();
-        let row_vals = self.store.row_values(row_ix);
-        let schema_for_sql = self.store.schema_name.clone();
-        let table_for_sql = self.store.table_name.clone();
-        let cols_for_sql = self.store.columns.clone();
-
+        let target = self.store.menu_row(row_ix);
+        let col_name = col_info.map(|c| c.name.clone()).unwrap_or_default();
+        let col_nullable = col_info.map(|c| c.nullable).unwrap_or(true);
         let mut cell = div()
             .id(("et-cell", row_ix * 1024 + data_idx))
             .relative()
@@ -2136,22 +2238,23 @@ impl TableDelegate for EditableTableDelegate {
             );
         }
 
-        cell.context_menu(move |mut menu: PopupMenu, _window, _cx| {
+        cell.context_menu(move |mut menu: PopupMenu, _window, cx| {
+            let Some(target) = target.as_ref() else {
+                return menu;
+            };
+            let Some(MenuSnapshot {
+                cell: val_for_menu,
+                row_text,
+                row_pipe,
+                row_insert,
+            }) = parent_menu.upgrade().and_then(|view| {
+                view.read(cx)
+                    .with_store(cx, |s| target.snapshot(s, data_idx))
+            })
+            else {
+                return menu;
+            };
             let val_copy = format_cell_copy(&val_for_menu);
-            let row_text = format_row_text(&row_vals);
-            let row_pipe = row_vals
-                .iter()
-                .map(|c| {
-                    if c.is_null() {
-                        "NULL".to_string()
-                    } else {
-                        c.as_display_string().replace(['\r', '\n'], " ")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("|");
-            let row_insert =
-                format_row_insert_sql(schema_for_sql.as_deref(), &table_for_sql, &cols_for_sql, &row_vals);
             let p_copy = parent_menu.clone();
             let p_row_txt = parent_menu.clone();
             let p_row_pipe = parent_menu.clone();
@@ -2160,6 +2263,9 @@ impl TableDelegate for EditableTableDelegate {
             let p_empty = parent_menu.clone();
             let p_filter = parent_menu.clone();
             let p_modal = parent_menu.clone();
+            let target_null = target.clone();
+            let target_empty = target.clone();
+            let target_modal = target.clone();
             let col_filter = col_name.clone();
             let val_filter = val_for_menu.clone();
 
@@ -2212,7 +2318,9 @@ impl TableDelegate for EditableTableDelegate {
                         .disabled(!editable || !col_nullable)
                         .on_click(move |_, _, cx| {
                             let _ = p_null.update(cx, |view, cx| {
-                                view.set_cell_value(row_ix, data_idx, CellValue::Null, cx);
+                                if let Some(row) = view.with_store(cx, |s| target_null.resolve(s)) {
+                                    view.set_cell_value(row, data_idx, CellValue::Null, cx);
+                                }
                             });
                         }),
                 )
@@ -2225,12 +2333,14 @@ impl TableDelegate for EditableTableDelegate {
                     .disabled(!editable)
                     .on_click(move |_, _, cx| {
                         let _ = p_empty.update(cx, |view, cx| {
-                            view.set_cell_value(
-                                row_ix,
-                                data_idx,
-                                CellValue::String(String::new()),
-                                cx,
-                            );
+                            if let Some(row) = view.with_store(cx, |s| target_empty.resolve(s)) {
+                                view.set_cell_value(
+                                    row,
+                                    data_idx,
+                                    CellValue::String(String::new()),
+                                    cx,
+                                );
+                            }
                         });
                     }),
                 )
@@ -2252,7 +2362,10 @@ impl TableDelegate for EditableTableDelegate {
                         .icon(IconName::Braces)
                         .on_click(move |_, window, cx| {
                             let _ = p_modal.update(cx, |view, cx| {
-                                view.open_cell_editor_modal(row_ix, data_idx, window, cx);
+                                if let Some(row) = view.with_store(cx, |s| target_modal.resolve(s))
+                                {
+                                    view.open_cell_editor_modal(row, data_idx, window, cx);
+                                }
                             });
                         }),
                 );
@@ -2294,6 +2407,9 @@ impl TableDelegate for EditableTableDelegate {
         _cx: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
         let editable = self.store.editable;
+        let Some(target) = self.store.menu_row(row_ix) else {
+            return menu;
+        };
         let is_deleted = self.store.is_row_deleted(row_ix);
         let parent_del = self.parent.clone();
         menu.item(
@@ -2306,7 +2422,11 @@ impl TableDelegate for EditableTableDelegate {
             .danger()
             .disabled(!editable)
             .on_click(move |_, _, cx| {
-                let _ = parent_del.update(cx, |view, cx| view.toggle_delete_row(row_ix, cx));
+                let _ = parent_del.update(cx, |view, cx| {
+                    if let Some(row) = view.with_store(cx, |s| target.resolve(s)) {
+                        view.toggle_delete_row(row, cx);
+                    }
+                });
             }),
         )
     }
@@ -3711,6 +3831,82 @@ mod tests {
         // Redo back to NULL
         assert!(store.redo());
         assert!(store.cell_value(0, 2).is_null());
+    }
+
+    #[test]
+    fn cell_history_supports_interleaved_undo_redo_without_full_snapshots() {
+        let mut store = StagedEditStore::default();
+        store.load_page(DbType::PostgreSql, sample_page(), vec![]);
+        assert!(store.set_cell(0, 2, CellValue::String("one".into())));
+        assert!(store.set_cell(0, 1, CellValue::Int(11)));
+        assert!(store.undo());
+        assert_eq!(store.cell_value(0, 1), CellValue::Int(10));
+        assert_eq!(store.cell_value(0, 2), CellValue::String("one".into()));
+        assert!(store.undo());
+        assert_eq!(store.cell_value(0, 2), CellValue::String("a".into()));
+        assert!(store.redo());
+        assert_eq!(store.cell_value(0, 2), CellValue::String("one".into()));
+        assert!(store.redo());
+        assert_eq!(store.cell_value(0, 1), CellValue::Int(11));
+    }
+
+    #[test]
+    fn menu_tracks_insertions_but_never_reuses_a_row_from_another_page() {
+        let mut store = StagedEditStore::default();
+        store.load_page(DbType::PostgreSql, sample_page(), vec![]);
+        let original = store.menu_row(0).unwrap();
+        store.insert_blank_row().unwrap();
+        let added = store.menu_row(0).unwrap();
+        assert!(store.set_cell(0, 2, CellValue::String("x'y\nz".into())));
+        store.insert_blank_row().unwrap();
+        let copy = added.snapshot(&store, 2).unwrap();
+        assert_eq!(copy.cell, CellValue::String("x'y\nz".into()));
+        assert!(copy.row_pipe.ends_with("|x'y z"));
+        assert!(copy.row_insert.contains("'x''y\nz'"));
+        assert_eq!(original.resolve(&store), Some(2));
+        assert_eq!(
+            original.snapshot(&store, 2).unwrap().cell,
+            CellValue::String("a".into())
+        );
+        assert!(store.toggle_delete_row(1));
+        assert!(added.snapshot(&store, 2).is_none());
+        assert!(store.undo());
+        assert_eq!(added.resolve(&store), Some(1));
+        store.load_page(DbType::PostgreSql, sample_page(), vec![]);
+        assert!(original.snapshot(&store, 2).is_none());
+        assert!(added.resolve(&store).is_none());
+    }
+
+    #[test]
+    fn cell_history_preserves_missing_values_and_structural_changes() {
+        let mut store = StagedEditStore::default();
+        store.load_page(DbType::PostgreSql, sample_page(), vec![]);
+        let original = store.snapshot();
+        assert!(store.set_cell(0, 2, CellValue::Null));
+        let updated = store.snapshot();
+        assert_eq!(store.stage_import_rows(vec![HashMap::new()]), 1);
+        let imported = store.snapshot();
+        assert!(store.set_cell(0, 2, CellValue::String(String::new())));
+        let edited = store.snapshot();
+        store.toggle_select_row(0);
+        store.toggle_select_row(1);
+        assert_eq!(
+            store.batch_update_column("note", CellValue::String("a".into())),
+            2
+        );
+        let batch = store.snapshot();
+        assert!(store.updates.is_empty());
+        for expected in [&edited, &imported, &updated, &original] {
+            assert!(store.undo());
+            assert_eq!(&store.snapshot(), expected);
+        }
+        for expected in [&updated, &imported, &edited, &batch] {
+            assert!(store.redo());
+            assert_eq!(&store.snapshot(), expected);
+        }
+        store.acknowledge_commit(&batch);
+        assert!(!store.undo());
+        assert!(!store.redo());
     }
 
     #[test]

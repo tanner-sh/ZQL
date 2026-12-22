@@ -408,3 +408,35 @@ fn cmd_hover_and_cmd_click_jump_to_table_definition_and_goto_icon_is_removed(
         ));
     });
 }
+
+#[gpui_kit::test]
+fn editor_ignores_unrelated_updates_and_rechecks_replaced_catalog(cx: &mut TestAppContext) {
+    use std::{cell::Cell, rc::Rc};
+
+    let editor = EditorWindow::open(cx);
+    editor.input(cx, "SELECT * FROM example_a;");
+    let changes = Rc::new(Cell::new(0));
+    let state = cx.update(|cx| {
+        let view = editor.view.read(cx);
+        assert!(view.diagnostics.is_empty());
+        view.app_state.clone()
+    });
+    let observed = changes.clone();
+    let _subscription =
+        cx.update(|cx| cx.observe(&editor.view, move |_, _| observed.set(observed.get() + 1)));
+    editor.dispatch(cx, |_, cx| {
+        state.update(cx, |state, cx| {
+            state.set_catalog(2, sample_catalog("main", &["other"]), cx);
+        });
+    });
+    assert_eq!(changes.get(), 0);
+    for (table, expected) in [("renamed", 1), ("example_a", 0)] {
+        editor.dispatch(cx, |_, cx| {
+            state.update(cx, |state, cx| {
+                state.set_catalog(1, sample_catalog("main", &[table, "example_b"]), cx);
+            });
+        });
+        cx.update(|cx| assert_eq!(editor.view.read(cx).diagnostics.len(), expected));
+    }
+    assert!(changes.get() >= 2);
+}
