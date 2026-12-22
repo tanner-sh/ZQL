@@ -6,7 +6,8 @@ use crate::{
     },
     shortcuts::CloseModal,
     state::{
-        AppState, DocumentTabId, NotificationKind, NotificationTab, WorkbenchEvent,
+        AppState, DocumentTabId, EditorCursorModel, NotificationKind, NotificationTab,
+        WorkbenchEvent,
     },
     theme::{
         BADGE_HEIGHT, CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_SM, SHELL_INSET,
@@ -39,15 +40,19 @@ use zql_core::{Environment, ManagementSection, StatusKind};
 ///   Object Search (`⌘P`), Command Window, Settings & Theme
 pub struct WorkspaceStatusBarView {
     app_state: Entity<AppState>,
+    cursor_model: Entity<EditorCursorModel>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl WorkspaceStatusBarView {
     pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let cursor_model = app_state.update(cx, |s, cx| s.ensure_editor_cursor_entity(cx));
         let obs = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let cursor_obs = cx.observe(&cursor_model, |_, _, cx| cx.notify());
         Self {
             app_state,
-            _subscriptions: vec![obs],
+            cursor_model,
+            _subscriptions: vec![obs, cursor_obs],
         }
     }
 }
@@ -103,7 +108,7 @@ impl Render for WorkspaceStatusBarView {
                 state.error_logs.len(),
                 state.unread_notifications,
                 state.bg_tasks_open,
-                state.editor_cursor.clone(),
+                self.cursor_model.read(cx).0.clone(),
                 state.active_tx_badge.clone().filter(|tx| {
                     matches!(state.active_tab_id, Some(DocumentTabId::Sql(_)))
                         && connection.is_some_and(|c| c.id == tx.connection_id)

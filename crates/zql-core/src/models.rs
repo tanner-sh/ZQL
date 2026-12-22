@@ -225,6 +225,9 @@ pub struct SqlResult {
     pub columns: Vec<ResultColumn>,
     pub rows: Vec<Vec<CellValue>>,
     pub row_locators: Vec<Option<String>>,
+    /// 主键列在 `columns` 中的名称与列下标；桌面端启用按需定位时用于仅对被编辑行即时签发 `RowLocator`。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edit_pk_columns: Vec<(String, usize)>,
     pub affected_rows: i64,
     pub elapsed_ms: u64,
     pub has_more: bool,
@@ -725,6 +728,7 @@ mod tests {
             }],
             rows: vec![vec![CellValue::Int(1)]],
             row_locators: vec![None],
+            edit_pk_columns: Vec::new(),
             affected_rows: 0,
             elapsed_ms: 5,
             has_more: false,

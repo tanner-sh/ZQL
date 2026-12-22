@@ -21,10 +21,96 @@ use tracing_subscriber::{EnvFilter, fmt};
 const DEFAULT_DESKTOP_PORT: u16 = 15173;
 const CRON_SWEEP_INTERVAL_SECS: u64 = 30;
 const STAGING_CLEANUP_INTERVAL_SECS: i64 = 3600;
+const MAX_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_ROTATED_LOG_FILES: usize = 3;
 
 static LOGGING_INIT: OnceLock<()> = OnceLock::new();
 
-/// Initialize `tracing_subscriber` logging to `<home>/logs/zql.log` and `stderr`.
+/// Size-bounded rotating log file writer (`zql.log` -> `zql.log.1` .. `zql.log.3`).
+struct RotatingLogFile {
+    path: PathBuf,
+    file: Option<File>,
+    current_bytes: u64,
+    max_bytes: u64,
+    max_backups: usize,
+}
+
+impl RotatingLogFile {
+    fn open(path: PathBuf, max_bytes: u64, max_backups: usize) -> std::io::Result<Self> {
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let current_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Self {
+            path,
+            file: Some(file),
+            current_bytes,
+            max_bytes: max_bytes.max(1024),
+            max_backups,
+        })
+    }
+
+    fn rotate(&mut self) -> std::io::Result<()> {
+        if let Some(mut f) = self.file.take() {
+            let _ = f.flush();
+        }
+        if self.max_backups == 0 {
+            let _ = std::fs::remove_file(&self.path);
+        } else {
+            for idx in (1..=self.max_backups).rev() {
+                let dst = Self::backup_path(&self.path, idx);
+                if idx == self.max_backups {
+                    let _ = std::fs::remove_file(&dst);
+                }
+                let src = if idx == 1 {
+                    self.path.clone()
+                } else {
+                    Self::backup_path(&self.path, idx - 1)
+                };
+                if src.exists() {
+                    let _ = std::fs::rename(&src, &dst);
+                }
+            }
+        }
+        let fresh = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&self.path)?;
+        self.file = Some(fresh);
+        self.current_bytes = 0;
+        Ok(())
+    }
+
+    fn backup_path(base: &std::path::Path, index: usize) -> PathBuf {
+        let mut os = base.as_os_str().to_os_string();
+        os.push(format!(".{index}"));
+        PathBuf::from(os)
+    }
+}
+
+impl Write for RotatingLogFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.current_bytes > 0
+            && self.current_bytes.saturating_add(buf.len() as u64) > self.max_bytes
+        {
+            let _ = self.rotate();
+        }
+        let Some(ref mut f) = self.file else {
+            return Ok(buf.len());
+        };
+        let written = f.write(buf)?;
+        self.current_bytes = self.current_bytes.saturating_add(written as u64);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(ref mut f) = self.file {
+            f.flush()?;
+        }
+        Ok(())
+    }
+}
+
+/// Initialize `tracing_subscriber` logging to `<home>/logs/zql.log` (size-rotated) and `stderr`.
 pub fn init_logging(home: &AppHome) {
     LOGGING_INIT.get_or_init(|| {
         let _ = home.ensure_dirs();
@@ -35,12 +121,10 @@ pub fn init_logging(home: &AppHome) {
             });
 
         let log_path = home.log_path();
-        let file_writer = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .ok()
-            .map(Mutex::new);
+        let file_writer =
+            RotatingLogFile::open(log_path, MAX_LOG_FILE_BYTES, MAX_ROTATED_LOG_FILES)
+                .ok()
+                .map(Mutex::new);
 
         let stderr_layer = fmt::layer()
             .with_target(true)
@@ -172,8 +256,13 @@ impl DesktopRuntime {
 
         let instance_lock = InstanceLock::acquire(&home)?;
 
+        let worker_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(4);
         let tokio_rt = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(worker_threads)
+                .max_blocking_threads(16)
                 .enable_all()
                 .thread_name("zql-desktop-rt")
                 .build()
@@ -268,6 +357,7 @@ impl DesktopRuntime {
     pub fn shutdown_handle(&self) -> DesktopShutdownHandle {
         DesktopShutdownHandle {
             tokio_rt: self.tokio_rt.clone(),
+            services: self.services.clone(),
             server_handle: self.server_handle.clone(),
             cron_cancel: self.cron_cancel.clone(),
             instance_lock: self.instance_lock.clone(),
@@ -290,6 +380,7 @@ impl Drop for DesktopRuntime {
 #[derive(Clone)]
 pub struct DesktopShutdownHandle {
     tokio_rt: Arc<Runtime>,
+    services: Arc<AppServices>,
     server_handle: Arc<Mutex<Option<ServerHandle>>>,
     cron_cancel: CancellationToken,
     instance_lock: Arc<Mutex<Option<InstanceLock>>>,
@@ -306,15 +397,21 @@ impl DesktopShutdownHandle {
         if let Some(handle) = handle {
             tracing::info!(target: "zql_app", port = handle.port(), "Shutting down embedded HTTP/MCP server");
             let rt = self.tokio_rt.clone();
+            let svc = self.services.clone();
             // Avoid block_on panic if called inside entered Tokio context by running shutdown
-            // synchronously on a scoped OS thread if needed, ensuring cli-endpoint.json is removed.
+            // synchronously on a scoped OS thread if needed, ensuring cli-endpoint.json is removed
+            // and external driver agent child processes / SSH tunnels are terminated cleanly.
+            let shutdown_fut = async move {
+                handle.shutdown().await;
+                svc.engine.shutdown_all_resources().await;
+            };
             if tokio::runtime::Handle::try_current().is_ok() {
                 let _ = std::thread::spawn(move || {
-                    rt.block_on(handle.shutdown());
+                    rt.block_on(shutdown_fut);
                 })
                 .join();
             } else {
-                rt.block_on(handle.shutdown());
+                rt.block_on(shutdown_fut);
             }
         }
         // Explicitly release single-instance lock before OS-level process termination (`cx.quit()`)
@@ -396,6 +493,7 @@ pub fn is_cron_due(
 struct ScheduleSweep {
     active: HashMap<(&'static str, i64), tokio::task::JoinHandle<()>>,
     fired: HashMap<(&'static str, i64), DateTime<Utc>>,
+    empty_schedule_revision: Option<u64>,
     last_staging_cleanup_at: Option<DateTime<Utc>>,
     staging_cleanup_worker: Option<tokio::task::JoinHandle<()>>,
 }
@@ -523,6 +621,23 @@ async fn sweep_due_schedules(
     now: DateTime<Utc>,
 ) {
     sweep.active.retain(|_, worker| !worker.is_finished());
+    let current_rev = services.store.schedule_revision();
+    if sweep.active.is_empty() && sweep.empty_schedule_revision == Some(current_rev) {
+        return;
+    }
+    match services.store.has_any_enabled_schedules() {
+        Ok(false) => {
+            sweep.empty_schedule_revision = Some(current_rev);
+            sweep.fired.clear();
+            return;
+        }
+        Ok(true) => {
+            sweep.empty_schedule_revision = None;
+        }
+        Err(_) => {
+            sweep.empty_schedule_revision = None;
+        }
+    }
     let mut known = std::collections::HashSet::new();
     // 1. Scheduled backup tasks
     if let Ok(tasks) = services.ops.backup.list_tasks(None) {
@@ -882,6 +997,93 @@ mod schedule_tests {
             worker.await.unwrap();
         }
 
+        drop(services);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rotating_log_writer_caps_file_size_and_retains_bounded_backups() {
+        let dir = std::env::temp_dir().join(format!("zql-log-rot-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("zql.log");
+        let mut writer = RotatingLogFile::open(log_path.clone(), 1024, 2).unwrap();
+        let line = vec![b'x'; 600];
+        // Write 5 chunks of 600 bytes -> triggers rotations while keeping at most .1 and .2
+        for _ in 0..5 {
+            writer.write_all(&line).unwrap();
+        }
+        writer.flush().unwrap();
+        assert!(log_path.exists());
+        assert!(std::fs::metadata(&log_path).unwrap().len() <= 1024);
+        assert!(dir.join("zql.log.1").exists());
+        assert!(dir.join("zql.log.2").exists());
+        assert!(!dir.join("zql.log.3").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sweep_caches_empty_schedule_revision_and_wakes_on_task_creation() {
+        let dir = std::env::temp_dir().join(format!("zql-idle-cron-{}", uuid::Uuid::new_v4()));
+        let services = AppServices::from_store(Arc::new(
+            Store::open_with_crypto(
+                AppHome::new(dir.clone()),
+                Arc::new(CryptoService::new("idle-cron-test-key")),
+            )
+            .unwrap(),
+        ));
+        let mut sweep = ScheduleSweep::default();
+        sweep_due_schedules(&services, &mut sweep, Utc::now()).await;
+        assert_eq!(
+            sweep.empty_schedule_revision,
+            Some(services.store.schedule_revision()),
+            "zero-schedule desktop should cache schedule_revision and skip future DB scans"
+        );
+
+        // Creating an enabled scheduled query bumps schedule_revision and wakes the next sweep
+        let db = services
+            .store
+            .create_connection(&ConnectionRequest {
+                name: "wake-db".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: format!("jdbc:sqlite:{}", dir.join("wake.sqlite").display()),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+        let _task = services
+            .ops
+            .scheduled_query
+            .create(&zql_ops::ScheduledQueryCreateRequest {
+                connection_id: db.id,
+                name: "wake-export".into(),
+                sql_text: "SELECT 1".into(),
+                export_format: ExportFormat::Csv,
+                cron: "0 * * * * *".into(),
+                schedule_zone: Some("UTC".into()),
+                enabled: true,
+                production_confirmation: None,
+                actor: None,
+            })
+            .unwrap();
+        assert_ne!(
+            sweep.empty_schedule_revision,
+            Some(services.store.schedule_revision()),
+            "creating a schedule must invalidate cached empty revision"
+        );
+        sweep_due_schedules(&services, &mut sweep, Utc::now()).await;
+        assert!(sweep.empty_schedule_revision.is_none());
+        for (_, worker) in sweep.active.drain() {
+            let _ = worker.await;
+        }
         drop(services);
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -33,6 +33,42 @@ use uuid::Uuid;
 
 /// Maximum local file size (10 MiB) staged directly as pending inserts for CSV/JSON import.
 pub const SMALL_IMPORT_STAGE_LIMIT_BYTES: usize = 10 * 1024 * 1024;
+const MAX_UNDO_STEPS: usize = 100;
+const MAX_UNDO_BYTES: usize = 16 * 1024 * 1024;
+
+fn cell_heap_bytes(val: &CellValue) -> usize {
+    match val {
+        CellValue::String(s) => s.capacity(),
+        _ => 0,
+    }
+}
+
+fn history_estimated_bytes(entry: &EditHistory) -> usize {
+    match entry {
+        EditHistory::Cell { name, value, .. } => {
+            std::mem::size_of::<EditHistory>()
+                + name.capacity()
+                + value.as_ref().map_or(0, cell_heap_bytes)
+        }
+        EditHistory::Snapshot(snap) => {
+            let mut total = std::mem::size_of::<EditHistory>()
+                + snap.inserts.capacity() * std::mem::size_of::<PendingInsertRow>()
+                + snap.deletes.capacity() * std::mem::size_of::<usize>();
+            for ins in &snap.inserts {
+                total += ins.client_id.capacity();
+                for (k, v) in &ins.values {
+                    total += k.capacity() + std::mem::size_of::<CellValue>() + cell_heap_bytes(v);
+                }
+            }
+            for cols in snap.updates.values() {
+                for (k, v) in cols {
+                    total += k.capacity() + std::mem::size_of::<CellValue>() + cell_heap_bytes(v);
+                }
+            }
+            total
+        }
+    }
+}
 
 /// Stable key identifying a row in the editable grid (either existing DB row or staged insert).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -136,6 +172,7 @@ pub struct StagedEditStore {
     page_version: u64,
     undo_stack: Vec<EditHistory>,
     redo_stack: Vec<EditHistory>,
+    undo_bytes: usize,
 }
 
 impl Default for StagedEditStore {
@@ -159,6 +196,7 @@ impl Default for StagedEditStore {
             page_version: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            undo_bytes: 0,
         }
     }
 }
@@ -188,6 +226,7 @@ impl StagedEditStore {
         self.validation_errors.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.undo_bytes = 0;
     }
 
     pub fn is_oracle_empty_string_hint(&self) -> bool {
@@ -278,6 +317,7 @@ impl StagedEditStore {
         self.validation_errors.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.undo_bytes = 0;
         self.prune_selection();
     }
 
@@ -286,11 +326,67 @@ impl StagedEditStore {
     }
 
     fn record(&mut self, change: EditHistory) {
+        let entry_bytes = history_estimated_bytes(&change);
+        self.undo_bytes = self.undo_bytes.saturating_add(entry_bytes);
         self.undo_stack.push(change);
-        if self.undo_stack.len() > 100 {
-            self.undo_stack.remove(0);
+        while self.undo_stack.len() > MAX_UNDO_STEPS
+            || (self.undo_bytes > MAX_UNDO_BYTES && self.undo_stack.len() > 1)
+        {
+            let evicted = self.undo_stack.remove(0);
+            self.undo_bytes = self
+                .undo_bytes
+                .saturating_sub(history_estimated_bytes(&evicted));
         }
         self.redo_stack.clear();
+    }
+
+    /// 按需为即将提交的修改/删除行补齐缺失的 HMAC `RowLocator`（配合 `browse_table_lazy` 消除全页预编码）。
+    pub fn materialize_missing_locators(
+        &mut self,
+        connection_id: i64,
+        mut encode: impl FnMut(i64, Option<&str>, &str, &[CellValue], &[(String, usize)]) -> Option<String>,
+    ) {
+        if !self.editable || self.primary_keys.is_empty() {
+            return;
+        }
+        let pk_indices: Vec<(String, usize)> = self
+            .primary_keys
+            .iter()
+            .filter_map(|pk| {
+                self.columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(pk))
+                    .map(|idx| (pk.clone(), idx))
+            })
+            .collect();
+        if pk_indices.len() != self.primary_keys.len() {
+            return;
+        }
+        if self.row_locators.len() < self.rows.len() {
+            self.row_locators.resize(self.rows.len(), None);
+        }
+        let mut target_indices: Vec<usize> = self
+            .updates
+            .keys()
+            .chain(self.deletes.iter())
+            .copied()
+            .collect();
+        target_indices.sort_unstable();
+        target_indices.dedup();
+        for idx in target_indices {
+            if self.row_locators.get(idx).and_then(|l| l.as_ref()).is_none()
+                && let Some(row) = self.rows.get(idx)
+                && let Some(loc) = encode(
+                    connection_id,
+                    self.schema_name.as_deref(),
+                    &self.table_name,
+                    row,
+                    &pk_indices,
+                )
+            {
+                self.row_locators[idx] = Some(loc);
+            }
+        }
     }
 
     fn swap_history(&mut self, mut change: EditHistory) -> EditHistory {
@@ -316,6 +412,9 @@ impl StagedEditStore {
         let Some(prev) = self.undo_stack.pop() else {
             return false;
         };
+        self.undo_bytes = self
+            .undo_bytes
+            .saturating_sub(history_estimated_bytes(&prev));
         let next = self.swap_history(prev);
         self.redo_stack.push(next);
         true
@@ -326,6 +425,9 @@ impl StagedEditStore {
             return false;
         };
         let prev = self.swap_history(next);
+        self.undo_bytes = self
+            .undo_bytes
+            .saturating_add(history_estimated_bytes(&prev));
         self.undo_stack.push(prev);
         true
     }

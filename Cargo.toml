@@ -43,7 +43,7 @@ zql-ui-mgmt = { path = "crates/zql-ui-mgmt" }
 gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component", "assets", "tree-sitter-sql"] }
 
 # Async runtime & networking
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "time", "sync", "fs", "process", "signal"] }
 tokio-util = { version = "0.7", features = ["compat", "codec", "io"] }
 futures = "0.3"
 async-trait = "0.1"
@@ -105,7 +105,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 base64 = "0.22"
 rand = "0.9"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 # 分层发行配置：全局优先压缩包体与冷启动耗时，核心热路径保持 opt-level = 3 峰值吞吐
 [profile.release]

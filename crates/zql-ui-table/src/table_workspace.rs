@@ -737,7 +737,7 @@ impl TableWorkspaceView {
             let res = run_on_tokio(async move {
                 let page = engine
                     .data_edit
-                    .browse_table(&TableDataRequest {
+                    .browse_table_lazy(&TableDataRequest {
                         connection_id: conn_id,
                         schema_name: schema.clone(),
                         table_name: table.clone(),
@@ -934,9 +934,19 @@ impl TableWorkspaceView {
         if self.loading || self.commit_modal.is_some() {
             return;
         }
+        let conn_id_loc = self.connection_id;
+        let eng_loc = self.engine.clone();
         let mut validation_violations = Vec::new();
         self.editable_table.update(cx, |et, cx| {
             et.update_store(cx, |s| {
+                s.materialize_missing_locators(
+                    conn_id_loc,
+                    |cid, sc, tbl, row, pks| {
+                        eng_loc
+                            .data_edit
+                            .encode_row_locator(cid, sc, tbl, row, pks)
+                    },
+                );
                 validation_violations = s.validate_staged();
             });
         });
@@ -1372,31 +1382,29 @@ impl TableWorkspaceView {
             };
 
             let res = run_on_tokio(async move {
-                let artifact = engine
+                let summary = engine
                     .data_edit
-                    .export_table(&TableExportRequest {
-                        connection_id: conn_id,
-                        schema_name: schema,
-                        table_name: table,
-                        format,
-                        query,
-                        csv_bom,
-                        max_rows,
-                        production_confirmation: prod_confirm,
-                        actor: Some("desktop".into()),
-                    })
+                    .export_table_to_file(
+                        &TableExportRequest {
+                            connection_id: conn_id,
+                            schema_name: schema,
+                            table_name: table,
+                            format,
+                            query,
+                            csv_bom,
+                            max_rows,
+                            production_confirmation: prod_confirm,
+                            actor: Some("desktop".into()),
+                        },
+                        &output_path,
+                    )
                     .await?;
-                if let Some(parent) = output_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                std::fs::write(&output_path, &artifact.bytes)
-                    .map_err(|e| zql_core::ZqlError::internal(format!("写入导出文件失败：{e}")))?;
                 Ok::<_, zql_core::ZqlError>((
-                    artifact.row_count,
-                    artifact.bytes.len(),
+                    summary.row_count,
+                    summary.byte_len as usize,
                     output_path.display().to_string(),
-                    artifact.truncated,
-                    artifact.row_limit,
+                    summary.truncated,
+                    summary.row_limit,
                 ))
             })
             .await;

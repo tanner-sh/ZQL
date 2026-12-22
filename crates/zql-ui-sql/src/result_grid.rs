@@ -325,19 +325,20 @@ pub fn normalize_result_set_label(name: Option<String>) -> Option<String> {
 
 /// Flatten a `MultiSqlResult` (primary result + any `extra_result_sets`) into independent
 /// `SqlResult` tabs along with optional display names (e.g., cursor/named result set labels).
-pub fn flatten_multi_sql_result(multi: MultiSqlResult) -> (Vec<SqlResult>, Vec<Option<String>>) {
+pub fn flatten_multi_sql_result(multi: MultiSqlResult) -> (Vec<Arc<SqlResult>>, Vec<Option<String>>) {
     let elapsed_ms = multi.primary.elapsed_ms;
     let mut results = Vec::with_capacity(1 + multi.extra_result_sets.len());
     let mut labels = Vec::with_capacity(1 + multi.extra_result_sets.len());
-    results.push(multi.primary);
+    results.push(Arc::new(multi.primary));
     labels.push(None);
     for extra in multi.extra_result_sets {
         let row_count = extra.rows.len();
         labels.push(normalize_result_set_label(extra.name));
-        results.push(SqlResult {
+        results.push(Arc::new(SqlResult {
             columns: extra.columns,
             rows: extra.rows,
             row_locators: Vec::new(),
+            edit_pk_columns: Vec::new(),
             affected_rows: extra.affected_rows,
             elapsed_ms,
             has_more: extra.has_more,
@@ -349,7 +350,7 @@ pub fn flatten_multi_sql_result(multi: MultiSqlResult) -> (Vec<SqlResult>, Vec<O
             edit_table: None,
             warnings: Vec::new(),
             compilation_errors: Vec::new(),
-        });
+        }));
     }
     (results, labels)
 }
@@ -377,13 +378,25 @@ pub fn parse_edited_cell_value(raw: &str, original: Option<&CellValue>) -> CellV
     }
 }
 
+/// Lightweight statement execution summary retained for the Script Log tab so full result rows
+/// are never duplicated between `ResultGridView.results` and `script_log`.
+#[derive(Clone, Debug)]
+pub struct ScriptLogEntry {
+    pub index: usize,
+    pub sql: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub status: String,
+    pub elapsed_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
 /// Virtualized GPUI `TableDelegate` for SQL result batches with row numbers, typed `NULL` badges,
 /// pushdown/local filter & sort support, pending inline edits, and cell-aware right-click menus.
 pub struct SqlResultTableDelegate {
     pub columns: Vec<ResultColumn>,
-    pub all_rows: Vec<Vec<CellValue>>,
+    pub backing: Option<Arc<SqlResult>>,
     pub visible_indices: Vec<usize>,
-    pub row_locators: Vec<Option<String>>,
     pub edit_table: Option<String>,
     pub pageable: bool,
     pub editable: bool,
@@ -397,7 +410,7 @@ pub struct SqlResultTableDelegate {
     pub sort_col: Option<(usize, SortDirection)>,
     /// Last interacted cell in table coordinates `(visible_row_ix, table_col_ix)` where `table_col_ix >= 1` is a data column.
     pub active_cell: Option<(usize, usize)>,
-    /// Multi-row selection keyed by raw row index (`0..all_rows.len()`), plus anchor raw row index for Shift-click range selection.
+    /// Multi-row selection keyed by raw row index (`0..rows().len()`), plus anchor raw row index for Shift-click range selection.
     pub selected_raw_rows: HashSet<usize>,
     pub selection_anchor: Option<usize>,
     pub on_request_edit_cell: Option<EditCellCallback>,
@@ -410,9 +423,8 @@ pub struct SqlResultTableDelegate {
 
 type InlineEdits = HashMap<(usize, usize), CellValue>;
 
-fn acknowledge_inline(
+fn acknowledge_inline_rows(
     baseline: &mut [Vec<CellValue>],
-    visible: &mut [Vec<CellValue>],
     pending: &mut InlineEdits,
     submitted: InlineEdits,
 ) {
@@ -420,10 +432,8 @@ fn acknowledge_inline(
         if pending.get(&(row, col)) == Some(&value) {
             pending.remove(&(row, col));
         }
-        for rows in [&mut *baseline, &mut *visible] {
-            if let Some(cell) = rows.get_mut(row).and_then(|r| r.get_mut(col)) {
-                *cell = value.clone();
-            }
+        if let Some(cell) = baseline.get_mut(row).and_then(|r| r.get_mut(col)) {
+            *cell = value;
         }
     }
 }
@@ -432,9 +442,8 @@ impl SqlResultTableDelegate {
     pub fn empty(tokens: ThemeTokens) -> Self {
         Self {
             columns: Vec::new(),
-            all_rows: Vec::new(),
+            backing: None,
             visible_indices: Vec::new(),
-            row_locators: Vec::new(),
             edit_table: None,
             pageable: false,
             editable: false,
@@ -457,22 +466,52 @@ impl SqlResultTableDelegate {
         }
     }
 
-    pub fn load(&mut self, result: &SqlResult, tokens: ThemeTokens) {
-        self.load_with_options(result, tokens, false);
+    #[inline]
+    pub fn rows(&self) -> &[Vec<CellValue>] {
+        self.backing
+            .as_deref()
+            .map(|r| r.rows.as_slice())
+            .unwrap_or(&[])
     }
 
-    pub fn load_with_options(
+    fn row_has_locator(&self, raw_row: usize) -> bool {
+        let Some(res) = self.backing.as_deref() else {
+            return false;
+        };
+        if !res.row_locators.is_empty() {
+            return res
+                .row_locators
+                .get(raw_row)
+                .and_then(|l| l.as_ref())
+                .is_some();
+        }
+        if !res.edit_pk_columns.is_empty()
+            && let Some(row) = res.rows.get(raw_row)
+        {
+            return res
+                .edit_pk_columns
+                .iter()
+                .all(|(_, ci)| row.get(*ci).is_some_and(|v| !v.is_null()));
+        }
+        false
+    }
+
+    pub fn load(&mut self, result: &SqlResult, tokens: ThemeTokens) {
+        self.load_shared(Arc::new(result.clone()), tokens, false);
+    }
+
+    pub fn load_shared(
         &mut self,
-        result: &SqlResult,
+        result: Arc<SqlResult>,
         tokens: ThemeTokens,
         preserve_query: bool,
     ) {
         self.columns = result.columns.clone();
-        self.all_rows = result.rows.clone();
-        self.row_locators = result.row_locators.clone();
         self.edit_table = result.edit_table.clone();
         self.pageable = result.pageable;
         self.editable = result.editable && result.edit_table.is_some();
+        let row_len = result.rows.len();
+        self.backing = Some(result);
         self.pending_edits.clear();
         self.editing_row = None;
         self.row_edit_inputs.clear();
@@ -487,7 +526,7 @@ impl SqlResultTableDelegate {
         }
         if preserve_query && self.can_pushdown() {
             // Rows are already filtered/sorted on the server by `query_page`.
-            self.visible_indices = (0..self.all_rows.len()).collect();
+            self.visible_indices = (0..row_len).collect();
         } else {
             self.rebuild_visible();
         }
@@ -539,21 +578,13 @@ impl SqlResultTableDelegate {
 
     pub fn can_edit_cell(&self, raw_row: usize, data_col: usize) -> bool {
         self.editable
-            && self
-                .row_locators
-                .get(raw_row)
-                .and_then(|l| l.as_ref())
-                .is_some()
+            && self.row_has_locator(raw_row)
             && self.columns.get(data_col).is_some_and(|c| c.editable)
     }
 
     pub fn can_edit_row(&self, raw_row: usize) -> bool {
         self.editable
-            && self
-                .row_locators
-                .get(raw_row)
-                .and_then(|l| l.as_ref())
-                .is_some()
+            && self.row_has_locator(raw_row)
             && self.columns.iter().any(|c| c.editable)
     }
 
@@ -572,13 +603,18 @@ impl SqlResultTableDelegate {
             })
             .collect();
 
+        let all_rows = self
+            .backing
+            .as_deref()
+            .map(|r| r.rows.as_slice())
+            .unwrap_or(&[]);
         let indices = &mut self.visible_indices;
         indices.clear();
-        indices.extend(0..self.all_rows.len());
+        indices.extend(0..all_rows.len());
         if !kw.is_empty() || !filters.is_empty() {
             let mut scratch = String::new();
             indices.retain(|&rix| {
-                let row = &self.all_rows[rix];
+                let row = &all_rows[rix];
                 if !kw.is_empty()
                     && !row.iter().any(|cell| {
                         match cell {
@@ -609,7 +645,7 @@ impl SqlResultTableDelegate {
         }
 
         if let Some((col_ix, dir)) = self.sort_col {
-            let sort_text = |row_ix: usize| match self.all_rows[row_ix].get(col_ix) {
+            let sort_text = |row_ix: usize| match all_rows[row_ix].get(col_ix) {
                 Some(CellValue::String(value)) => Cow::Borrowed(value.as_str()),
                 Some(cell) => Cow::Owned(cell.as_display_string()),
                 None => Cow::Borrowed(""),
@@ -715,7 +751,7 @@ impl SqlResultTableDelegate {
         if let Some(edited) = self.pending_edits.get(&(raw_row, col_ix)) {
             return edited.clone();
         }
-        self.all_rows
+        self.rows()
             .get(raw_row)
             .and_then(|r| r.get(col_ix))
             .cloned()
@@ -1164,27 +1200,6 @@ impl TableDelegate for SqlResultTableDelegate {
                         }
                     })
                     .unwrap_or_default();
-                let row_tsv = format_rows_delimited(std::slice::from_ref(&row_vals), "\t");
-                let row_pipe = format_rows_delimited(std::slice::from_ref(&row_vals), "|");
-                let insert_sql = format_sql_inserts(
-                    del.edit_table.as_deref().unwrap_or("query_result"),
-                    &del.columns,
-                    std::slice::from_ref(&row_vals),
-                );
-                let col_values = del
-                    .visible_indices
-                    .iter()
-                    .map(|&r| {
-                        let c = del.effective_cell(r, data_col);
-                        if c.is_null() {
-                            "NULL".to_string()
-                        } else {
-                            c.as_display_string()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-
                 let selected_raw = del.ordered_selected_raw_rows();
                 let selected_count = selected_raw.len();
                 let on_view = del.on_request_view_cell.clone();
@@ -1193,27 +1208,18 @@ impl TableDelegate for SqlResultTableDelegate {
                 let can_edit_cell = del.can_edit_cell(raw_row, data_col);
                 let has_pending_cell = del.pending_edits.contains_key(&(raw_row, data_col));
                 let row_in_selection = del.selected_raw_rows.contains(&raw_row);
+                let edit_tbl_name = del
+                    .edit_table
+                    .clone()
+                    .unwrap_or_else(|| "query_result".to_string());
+                let cols_for_menu = del.columns.clone();
 
-                let sel_copy_payload = if selected_count > 0 {
-                    let sel_rows_vals: Vec<Vec<CellValue>> = selected_raw
-                        .iter()
-                        .map(|&r| {
-                            (0..del.columns.len())
-                                .map(|ci| del.effective_cell(r, ci))
-                                .collect()
-                        })
-                        .collect();
-                    let sel_tsv = format_rows_delimited(&sel_rows_vals, "\t");
-                    let sel_pipe = format_rows_delimited(&sel_rows_vals, "|");
-                    let sel_sql = format_sql_inserts(
-                        del.edit_table.as_deref().unwrap_or("query_result"),
-                        &del.columns,
-                        &sel_rows_vals,
-                    );
-                    Some((sel_tsv, sel_pipe, sel_sql))
-                } else {
-                    None
-                };
+                let t_row_tsv = row_vals.clone();
+                let t_row_pipe = row_vals.clone();
+                let t_row_ins = row_vals;
+                let cols_row_ins = cols_for_menu.clone();
+                let tbl_row_ins = edit_tbl_name.clone();
+                let t_col_copy = table_ent.clone();
 
                 let mut menu = menu
                     .item(
@@ -1238,35 +1244,59 @@ impl TableDelegate for SqlResultTableDelegate {
                         PopupMenuItem::new("复制整行 (TSV)")
                             .icon(IconName::Copy)
                             .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(row_tsv.clone()));
+                                let tsv =
+                                    format_rows_delimited(std::slice::from_ref(&t_row_tsv), "\t");
+                                cx.write_to_clipboard(ClipboardItem::new_string(tsv));
                             }),
                     )
                     .item(
                         PopupMenuItem::new("复制整行 (管道分隔 |)")
                             .icon(IconName::Copy)
                             .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(row_pipe.clone()));
+                                let pipe =
+                                    format_rows_delimited(std::slice::from_ref(&t_row_pipe), "|");
+                                cx.write_to_clipboard(ClipboardItem::new_string(pipe));
                             }),
                     )
                     .item(
                         PopupMenuItem::new("复制为 INSERT")
                             .icon(IconName::FileCode)
                             .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    insert_sql.clone(),
-                                ));
+                                let sql = format_sql_inserts(
+                                    &tbl_row_ins,
+                                    &cols_row_ins,
+                                    std::slice::from_ref(&t_row_ins),
+                                );
+                                cx.write_to_clipboard(ClipboardItem::new_string(sql));
                             }),
                     );
 
-                if let Some((sel_tsv, sel_pipe, sel_sql)) = sel_copy_payload {
+                if selected_count > 0 {
+                    let t_sel_tsv = table_ent.clone();
+                    let sel_rows_1 = selected_raw.clone();
+                    let t_sel_pipe = table_ent.clone();
+                    let sel_rows_2 = selected_raw.clone();
+                    let t_sel_sql = table_ent.clone();
+                    let sel_rows_3 = selected_raw.clone();
+                    let tbl_sel_ins = edit_tbl_name;
+                    let cols_sel_ins = cols_for_menu;
                     menu = menu
                         .separator()
                         .item(
                             PopupMenuItem::new(format!("复制已选 {selected_count} 行 (TSV)"))
                                 .icon(IconName::Copy)
                                 .on_click(move |_, _, cx| {
+                                    let del = t_sel_tsv.read(cx).delegate();
+                                    let vals: Vec<Vec<CellValue>> = sel_rows_1
+                                        .iter()
+                                        .map(|&r| {
+                                            (0..del.columns.len())
+                                                .map(|ci| del.effective_cell(r, ci))
+                                                .collect()
+                                        })
+                                        .collect();
                                     cx.write_to_clipboard(ClipboardItem::new_string(
-                                        sel_tsv.clone(),
+                                        format_rows_delimited(&vals, "\t"),
                                     ));
                                 }),
                         )
@@ -1276,15 +1306,35 @@ impl TableDelegate for SqlResultTableDelegate {
                             ))
                             .icon(IconName::Copy)
                             .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(sel_pipe.clone()));
+                                let del = t_sel_pipe.read(cx).delegate();
+                                let vals: Vec<Vec<CellValue>> = sel_rows_2
+                                    .iter()
+                                    .map(|&r| {
+                                        (0..del.columns.len())
+                                            .map(|ci| del.effective_cell(r, ci))
+                                            .collect()
+                                    })
+                                    .collect();
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    format_rows_delimited(&vals, "|"),
+                                ));
                             }),
                         )
                         .item(
                             PopupMenuItem::new(format!("复制已选 {selected_count} 行为 INSERT"))
                                 .icon(IconName::FileCode)
                                 .on_click(move |_, _, cx| {
+                                    let del = t_sel_sql.read(cx).delegate();
+                                    let vals: Vec<Vec<CellValue>> = sel_rows_3
+                                        .iter()
+                                        .map(|&r| {
+                                            (0..del.columns.len())
+                                                .map(|ci| del.effective_cell(r, ci))
+                                                .collect()
+                                        })
+                                        .collect();
                                     cx.write_to_clipboard(ClipboardItem::new_string(
-                                        sel_sql.clone(),
+                                        format_sql_inserts(&tbl_sel_ins, &cols_sel_ins, &vals),
                                     ));
                                 }),
                         );
@@ -1294,7 +1344,21 @@ impl TableDelegate for SqlResultTableDelegate {
                     PopupMenuItem::new(format!("复制列「{col_label}」全部值"))
                         .icon(IconName::Copy)
                         .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(col_values.clone()));
+                            let del = t_col_copy.read(cx).delegate();
+                            let col_values = del
+                                .visible_indices
+                                .iter()
+                                .map(|&r| {
+                                    let c = del.effective_cell(r, data_col);
+                                    if c.is_null() {
+                                        "NULL".to_string()
+                                    } else {
+                                        c.as_display_string()
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            cx.write_to_clipboard(ClipboardItem::new_string(col_values));
                         }),
                 );
 
@@ -1434,13 +1498,13 @@ pub struct ResultGridView {
     pub explain_view: Entity<ExplainInsightsView>,
     pub explain_loading: bool,
     pub sub_tab: ResultSubTab,
-    pub results: Vec<SqlResult>,
+    pub results: Vec<Arc<SqlResult>>,
     pub result_labels: Vec<Option<String>>,
     pub result_sqls: Vec<Option<String>>,
     pub result_shared_elapsed: Vec<bool>,
     pub active_result_idx: usize,
     pub committing: bool,
-    pub script_log: Vec<SqlStatementResult>,
+    pub script_log: Vec<ScriptLogEntry>,
     pub stale_error: Option<String>,
     pub loading: bool,
     pub connection_id: i64,
@@ -1671,7 +1735,11 @@ impl ResultGridView {
     }
 
     pub fn active_result(&self) -> Option<&SqlResult> {
-        self.results.get(self.active_result_idx)
+        self.results.get(self.active_result_idx).map(Arc::as_ref)
+    }
+
+    pub fn active_result_arc(&self) -> Option<Arc<SqlResult>> {
+        self.results.get(self.active_result_idx).cloned()
     }
 
     pub fn active_result_sql(&self) -> Option<&str> {
@@ -2123,7 +2191,7 @@ impl ResultGridView {
                 .table_state
                 .read(cx)
                 .delegate()
-                .all_rows
+                .rows()
                 .get(raw_row)
                 .and_then(|r| r.get(col_ix))
                 .cloned();
@@ -2136,7 +2204,7 @@ impl ResultGridView {
                 let del = st.delegate_mut();
                 for (col_ix, parsed) in staged {
                     let orig = del
-                        .all_rows
+                        .rows()
                         .get(raw_row)
                         .and_then(|r| r.get(col_ix));
                     if orig == Some(&parsed) {
@@ -2271,6 +2339,7 @@ impl ResultGridView {
         self.stale_error = None;
         self.loading = false;
         self.clear_row_edit_state(cx);
+        let result = Arc::new(result);
         if let Some(slot) = self.results.get_mut(self.active_result_idx) {
             *slot = result;
             if let Some(shared) = self.result_shared_elapsed.get_mut(self.active_result_idx) {
@@ -2304,18 +2373,29 @@ impl ResultGridView {
         self.explain_view.update(cx, |v, cx| v.set_response(None, cx));
         let mut results = Vec::new();
         let mut sqls = Vec::new();
-        for stmt in &stmts {
-            if let Some(res) = stmt.result.clone() {
-                results.push(res);
+        let mut log_entries = Vec::with_capacity(stmts.len());
+        for stmt in stmts {
+            let elapsed_ms = stmt.result.as_ref().map(|r| r.elapsed_ms);
+            if let Some(res) = stmt.result {
+                results.push(Arc::new(res));
                 sqls.push(Some(stmt.sql.clone()));
             }
+            log_entries.push(ScriptLogEntry {
+                index: stmt.index,
+                sql: stmt.sql,
+                start_line: stmt.start_line,
+                end_line: stmt.end_line,
+                status: stmt.status,
+                elapsed_ms,
+                error: stmt.error,
+            });
         }
         let len = results.len();
         self.results = results;
         self.result_labels = vec![None; len];
         self.result_sqls = sqls;
         self.result_shared_elapsed = vec![false; len];
-        self.script_log = stmts;
+        self.script_log = log_entries;
         self.active_result_idx = 0;
         self.sub_tab = if self.results.is_empty()
             || self.script_log.iter().any(|s| s.status != "SUCCESS")
@@ -2349,10 +2429,10 @@ impl ResultGridView {
 
     fn sync_active_result_to_views(&mut self, preserve_query: bool, cx: &mut Context<Self>) {
         let tokens = self.app_state.read(cx).tokens();
-        if let Some(res) = self.active_result() {
+        if let Some(res) = self.active_result_arc() {
             self.table_state.update(cx, |st, cx| {
                 st.delegate_mut()
-                    .load_with_options(res, tokens, preserve_query);
+                    .load_shared(res, tokens, preserve_query);
                 st.refresh(cx);
             });
         }
@@ -2370,16 +2450,31 @@ impl ResultGridView {
         if self.committing || self.loading {
             return;
         }
-        let Some(res) = self.active_result() else {
+        let Some(res) = self.active_result_arc() else {
             return;
         };
         let Some(table_name) = res.edit_table.clone() else {
             return;
         };
+        let edit_schema = res.edit_schema.clone().or_else(|| self.schema_name.clone());
+        let conn_id = self.connection_id;
         let pending = self.table_state.read(cx).delegate().pending_edits.clone();
         if pending.is_empty() {
             return;
         }
+        let resolve_locator = |rix: usize| -> Option<String> {
+            if let Some(Some(loc)) = res.row_locators.get(rix) {
+                return Some(loc.clone());
+            }
+            let row = res.rows.get(rix)?;
+            self.engine.data_edit.encode_row_locator(
+                conn_id,
+                edit_schema.as_deref(),
+                &table_name,
+                row,
+                &res.edit_pk_columns,
+            )
+        };
         let mut by_row: HashMap<usize, HashMap<String, CellValue>> = HashMap::new();
         for (&(row_ix, col_ix), val) in &pending {
             let Some(name) = res.columns.get(col_ix)
@@ -2389,7 +2484,7 @@ impl ResultGridView {
                 self.set_error("列来源不明确，无法提交修改".into(), cx);
                 return;
             };
-            if !matches!(res.row_locators.get(row_ix), Some(Some(_))) {
+            if resolve_locator(row_ix).is_none() {
                 self.set_error("缺少行定位信息，无法提交修改".into(), cx);
                 return;
             }
@@ -2398,7 +2493,7 @@ impl ResultGridView {
         let updates: Vec<RowUpdateChange> = by_row
             .into_iter()
             .filter_map(|(rix, updates)| {
-                let locator = res.row_locators.get(rix).and_then(|l| l.clone())?;
+                let locator = resolve_locator(rix)?;
                 let mut original_values = HashMap::new();
                 if let Some(orig_row) = res.rows.get(rix) {
                     for (ci, col) in res.columns.iter().enumerate() {
@@ -2420,7 +2515,6 @@ impl ResultGridView {
             return;
         }
 
-        let conn_id = self.connection_id;
         let conn_name = self
             .app_state
             .read(cx)
@@ -2452,7 +2546,6 @@ impl ResultGridView {
                 }
             })
             .collect();
-        let edit_schema = res.edit_schema.clone().or_else(|| self.schema_name.clone());
         let batch = DataChangeBatch {
             connection_id: conn_id,
             schema_name: edit_schema.clone(),
@@ -2480,15 +2573,18 @@ impl ResultGridView {
                 Ok(Ok(resp)) => {
                     let _ = this.update(cx, |this, cx| {
                         this.conflict_modal = None;
-                        let result = &mut this.results[this.active_result_idx];
+                        let result_slot = &mut this.results[this.active_result_idx];
                         this.table_state.update(cx, |st, cx| {
                             let delegate = st.delegate_mut();
-                            acknowledge_inline(
-                                &mut result.rows,
-                                &mut delegate.all_rows,
+                            // 释放委托持有的共享引用，使 Arc::make_mut 在唯一持有时原地更新零拷贝。
+                            delegate.backing = None;
+                            let result_mut = Arc::make_mut(result_slot);
+                            acknowledge_inline_rows(
+                                &mut result_mut.rows,
                                 &mut delegate.pending_edits,
                                 pending,
                             );
+                            delegate.backing = Some(Arc::clone(result_slot));
                             st.refresh(cx);
                         });
                         app_state.update(cx, |s, cx| {
@@ -3483,10 +3579,10 @@ impl Render for ResultGridView {
                                                             )),
                                                     ),
                                             )
-                                            .children(s.result.as_ref().map(|r| {
+                                            .children(s.elapsed_ms.map(|ms| {
                                                 tinted_badge(
-                                                    format!("{} ms", r.elapsed_ms),
-                                                    if r.elapsed_ms >= 1000 {
+                                                    format!("{ms} ms"),
+                                                    if ms >= 1000 {
                                                         tokens.warning
                                                     } else {
                                                         tokens.code_type
@@ -4272,13 +4368,11 @@ mod multi_result_tests {
     #[test]
     fn successful_inline_commit_rebases_only_the_sent_cells() {
         let mut baseline = vec![vec![CellValue::Int(1), CellValue::Null, CellValue::Null]];
-        let mut visible = baseline.clone();
         let sent = HashMap::from([((0, 0), CellValue::Int(2)), ((0, 1), CellValue::Int(3))]);
         let mut pending = sent.clone();
         pending.insert((0, 0), CellValue::Int(4));
         pending.insert((0, 2), CellValue::Int(5));
-        acknowledge_inline(&mut baseline, &mut visible, &mut pending, sent);
-        assert_eq!(baseline, visible);
+        acknowledge_inline_rows(&mut baseline, &mut pending, sent);
         assert_eq!(baseline[0], vec![CellValue::Int(2), CellValue::Int(3), CellValue::Null]);
         assert_eq!(pending.len(), 2);
         assert_eq!(pending[&(0, 0)], CellValue::Int(4));
@@ -4311,6 +4405,7 @@ mod multi_result_tests {
             }],
             rows: vec![vec![CellValue::Int(1)]],
             row_locators: Vec::new(),
+            edit_pk_columns: Vec::new(),
             affected_rows: 0,
             elapsed_ms: 42,
             has_more: false,
@@ -4360,10 +4455,30 @@ mod multi_result_tests {
         assert_eq!(results[2].affected_rows, 3);
     }
 
+    fn test_backing(rows: Vec<Vec<CellValue>>) -> Option<Arc<SqlResult>> {
+        Some(Arc::new(SqlResult {
+            columns: Vec::new(),
+            rows,
+            row_locators: Vec::new(),
+            edit_pk_columns: Vec::new(),
+            affected_rows: 0,
+            elapsed_ms: 0,
+            has_more: false,
+            offset: 0,
+            page_size: 100,
+            pageable: false,
+            editable: false,
+            edit_schema: None,
+            edit_table: None,
+            warnings: Vec::new(),
+            compilation_errors: Vec::new(),
+        }))
+    }
+
     #[test]
     fn local_sort_and_quick_filter_preserve_display_order_and_null_semantics() {
         let mut del = SqlResultTableDelegate::empty(ThemeTokens::light());
-        del.all_rows = vec![
+        del.backing = test_backing(vec![
             vec![CellValue::Int(2)],
             vec![CellValue::Null],
             vec![CellValue::String("2".into())],
@@ -4371,7 +4486,7 @@ mod multi_result_tests {
             vec![],
             vec![CellValue::String("项目AbC".into())],
             vec![CellValue::Bool(true)],
-        ];
+        ]);
         del.sort_col = Some((0, SortDirection::Asc));
         del.rebuild_visible();
         assert_eq!(del.visible_indices, vec![1, 4, 3, 0, 2, 6, 5]);
@@ -4399,11 +4514,11 @@ mod multi_result_tests {
             editable: false,
         };
         del.columns = vec![column("code"), column("CODE")];
-        del.all_rows = vec![
+        del.backing = test_backing(vec![
             vec![CellValue::Int(2), CellValue::Int(1)],
             vec![CellValue::Int(1), CellValue::Int(2)],
             vec![CellValue::Int(2)],
-        ];
+        ]);
         let rule = |name: &str| TableFilterRule {
             column: name.into(),
             operator: FilterOperator::Eq,
@@ -4439,6 +4554,7 @@ mod multi_result_tests {
                 vec![CellValue::String("QS03-XML".into())],
             ],
             row_locators: Vec::new(),
+            edit_pk_columns: Vec::new(),
             affected_rows: 0,
             elapsed_ms: 12,
             has_more: false,

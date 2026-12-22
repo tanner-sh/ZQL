@@ -1,8 +1,15 @@
 use crate::enums::{DbType, ExportFormat};
 use crate::error::{ErrorCode, ZqlError, ZqlResult};
 use crate::models::{CellValue, ResultColumn};
-use crate::xlsx::write_xlsx;
+use crate::xlsx::{write_xlsx, write_xlsx_to_writer};
 use std::collections::HashSet;
+use std::fs::File;
+use std::io::{BufWriter, Seek, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, Default)]
 pub struct ExportOptions {
@@ -56,6 +63,313 @@ pub fn export_result_with_dialect(
             write_xlsx(sheet, columns, rows)
         }
     }
+}
+
+/// Atomically stream query/table rows in any of the 6 formats directly to `destination` via a
+/// same-directory `.part` temporary file and `BufWriter`, returning the final file size in bytes.
+/// Peak formatter buffer overhead stays O(1) (~64 KiB) even for 100,000-row exports.
+pub fn export_result_to_file(
+    destination: &Path,
+    format: ExportFormat,
+    columns: &[ResultColumn],
+    rows: &[Vec<CellValue>],
+    options: &ExportOptions,
+) -> ZqlResult<u64> {
+    export_result_to_file_with_dialect(destination, format, columns, rows, options, None)
+}
+
+/// Dialect-aware variant of [`export_result_to_file`].
+pub fn export_result_to_file_with_dialect(
+    destination: &Path,
+    format: ExportFormat,
+    columns: &[ResultColumn],
+    rows: &[Vec<CellValue>],
+    options: &ExportOptions,
+    db_type: Option<DbType>,
+) -> ZqlResult<u64> {
+    if format == ExportFormat::Sql
+        && options
+            .target_table
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+    {
+        return Err(ZqlError::bad_request("导出为 SQL 时必须指定目标表名。")
+            .with_details(serde_json::json!({ "code": ErrorCode::SqlExportTargetRequired })));
+    }
+    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| ZqlError::internal(format!("创建导出目录失败：{e}")))?;
+    }
+    let stem = destination
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("export");
+    let seq = EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let part_path = parent.join(format!(
+        ".{stem}.{}.{nanos}.{seq}.part",
+        std::process::id()
+    ));
+    let write_outcome = (|| -> ZqlResult<u64> {
+        let file = File::create(&part_path)
+            .map_err(|e| ZqlError::internal(format!("创建导出临时文件失败：{e}")))?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        write_export_to_writer(&mut writer, format, columns, rows, options, db_type)?;
+        writer
+            .flush()
+            .map_err(|e| ZqlError::internal(format!("刷新导出文件缓冲区失败：{e}")))?;
+        let file = writer
+            .into_inner()
+            .map_err(|e| ZqlError::internal(format!("落盘导出临时文件失败：{e}")))?;
+        let len = file
+            .metadata()
+            .map(|m| m.len())
+            .unwrap_or(0);
+        drop(file);
+        std::fs::rename(&part_path, destination)
+            .map_err(|e| ZqlError::internal(format!("原子写入导出文件失败：{e}")))?;
+        Ok(len)
+    })();
+    if write_outcome.is_err() {
+        let _ = std::fs::remove_file(&part_path);
+    }
+    write_outcome
+}
+
+fn write_export_to_writer<W: Write + Seek>(
+    writer: &mut W,
+    format: ExportFormat,
+    columns: &[ResultColumn],
+    rows: &[Vec<CellValue>],
+    options: &ExportOptions,
+    db_type: Option<DbType>,
+) -> ZqlResult<()> {
+    let map_io = |e: std::io::Error| ZqlError::internal(format!("写入导出数据失败：{e}"));
+    match format {
+        ExportFormat::Csv => {
+            if options.csv_bom {
+                writer.write_all(&[0xEF, 0xBB, 0xBF]).map_err(map_io)?;
+            }
+            let mut line = String::with_capacity(256);
+            for (i, col) in columns.iter().enumerate() {
+                if i > 0 {
+                    line.push(',');
+                }
+                push_csv_cell(&mut line, &col.label);
+            }
+            line.push_str("\r\n");
+            writer.write_all(line.as_bytes()).map_err(map_io)?;
+            for row in rows {
+                line.clear();
+                for i in 0..columns.len() {
+                    if i > 0 {
+                        line.push(',');
+                    }
+                    if let Some(cell) = row.get(i)
+                        && !cell.is_null()
+                    {
+                        push_csv_cell(&mut line, &cell.as_display_string());
+                    }
+                }
+                line.push_str("\r\n");
+                writer.write_all(line.as_bytes()).map_err(map_io)?;
+            }
+            Ok(())
+        }
+        ExportFormat::Json => write_json_stream(writer, columns, rows),
+        ExportFormat::Sql => {
+            let table = options
+                .target_table
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ZqlError::bad_request("导出为 SQL 时必须指定目标表名。")
+                        .with_details(serde_json::json!({ "code": ErrorCode::SqlExportTargetRequired }))
+                })?;
+            let col_list = columns
+                .iter()
+                .map(|c| match db_type {
+                    Some(db) => dialect_quote_ident(db, &c.label),
+                    None => default_quote_ident(&c.label),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut line = String::with_capacity(256);
+            for row in rows {
+                line.clear();
+                line.push_str("INSERT INTO ");
+                line.push_str(table);
+                line.push_str(" (");
+                line.push_str(&col_list);
+                line.push_str(") VALUES (");
+                for i in 0..columns.len() {
+                    if i > 0 {
+                        line.push_str(", ");
+                    }
+                    let cell = row.get(i).unwrap_or(&CellValue::Null);
+                    let lit = match db_type {
+                        Some(db) => dialect_sql_literal(db, cell),
+                        None => default_sql_literal(cell),
+                    };
+                    line.push_str(&lit);
+                }
+                line.push_str(");\n");
+                writer.write_all(line.as_bytes()).map_err(map_io)?;
+            }
+            Ok(())
+        }
+        ExportFormat::Xml => {
+            writer
+                .write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rows>\n")
+                .map_err(map_io)?;
+            let tags: Vec<String> = columns.iter().map(|c| sanitize_xml_tag(&c.label)).collect();
+            let mut line = String::with_capacity(256);
+            for row in rows {
+                line.clear();
+                line.push_str("  <row>\n");
+                for (i, tag) in tags.iter().enumerate() {
+                    match row.get(i).unwrap_or(&CellValue::Null) {
+                        CellValue::Null => {
+                            line.push_str("    <");
+                            line.push_str(tag);
+                            line.push_str(" nil=\"true\"/>\n");
+                        }
+                        val => {
+                            line.push_str("    <");
+                            line.push_str(tag);
+                            line.push('>');
+                            line.push_str(&escape_xml(&val.as_display_string()));
+                            line.push_str("</");
+                            line.push_str(tag);
+                            line.push_str(">\n");
+                        }
+                    }
+                }
+                line.push_str("  </row>\n");
+                writer.write_all(line.as_bytes()).map_err(map_io)?;
+            }
+            writer.write_all(b"</rows>\n").map_err(map_io)?;
+            Ok(())
+        }
+        ExportFormat::Markdown => {
+            if columns.is_empty() {
+                return Ok(());
+            }
+            let mut line = String::with_capacity(256);
+            line.push('|');
+            for c in columns {
+                line.push(' ');
+                line.push_str(&escape_md(&c.label));
+                line.push_str(" |");
+            }
+            line.push('\n');
+            line.push('|');
+            for (idx, col) in columns.iter().enumerate() {
+                if is_numeric_column(col, idx, rows) {
+                    line.push_str(" ---: |");
+                } else {
+                    line.push_str(" --- |");
+                }
+            }
+            line.push('\n');
+            writer.write_all(line.as_bytes()).map_err(map_io)?;
+            for row in rows {
+                line.clear();
+                line.push('|');
+                for i in 0..columns.len() {
+                    line.push(' ');
+                    match row.get(i).unwrap_or(&CellValue::Null) {
+                        CellValue::Null => line.push_str("NULL"),
+                        v => line.push_str(&escape_md(&v.as_display_string())),
+                    }
+                    line.push_str(" |");
+                }
+                line.push('\n');
+                writer.write_all(line.as_bytes()).map_err(map_io)?;
+            }
+            Ok(())
+        }
+        ExportFormat::Xlsx => {
+            let sheet = options.sheet_name.as_deref().unwrap_or("Result");
+            write_xlsx_to_writer(writer, sheet, columns, rows)
+        }
+    }
+}
+
+fn write_json_stream<W: Write>(
+    writer: &mut W,
+    columns: &[ResultColumn],
+    rows: &[Vec<CellValue>],
+) -> ZqlResult<()> {
+    let map_io = |e: std::io::Error| ZqlError::internal(format!("JSON 导出写入失败：{e}"));
+    if rows.is_empty() {
+        writer.write_all(b"[]").map_err(map_io)?;
+        return Ok(());
+    }
+    let keys = unique_json_keys(columns);
+    writer.write_all(b"[\n").map_err(map_io)?;
+    let mut key_literals = Vec::with_capacity(keys.len());
+    for key in &keys {
+        let encoded = serde_json::to_string(key)
+            .map_err(|e| ZqlError::internal(format!("JSON 键序列化失败：{e}")))?;
+        key_literals.push(encoded);
+    }
+    let mut row_buf = Vec::with_capacity(256);
+    for (row_idx, row) in rows.iter().enumerate() {
+        row_buf.clear();
+        if row_idx > 0 {
+            row_buf.extend_from_slice(b",\n");
+        }
+        if key_literals.is_empty() {
+            row_buf.extend_from_slice(b"  {}");
+        } else {
+            row_buf.extend_from_slice(b"  {\n");
+            for (col_idx, key_lit) in key_literals.iter().enumerate() {
+                if col_idx > 0 {
+                    row_buf.extend_from_slice(b",\n");
+                }
+                row_buf.extend_from_slice(b"    ");
+                row_buf.extend_from_slice(key_lit.as_bytes());
+                row_buf.extend_from_slice(b": ");
+                match row.get(col_idx).unwrap_or(&CellValue::Null) {
+                    CellValue::Null => row_buf.extend_from_slice(b"null"),
+                    CellValue::Bool(true) => row_buf.extend_from_slice(b"true"),
+                    CellValue::Bool(false) => row_buf.extend_from_slice(b"false"),
+                    CellValue::Int(n) => {
+                        serde_json::to_writer(&mut row_buf, n)
+                            .map_err(|e| ZqlError::internal(format!("JSON 数值序列化失败：{e}")))?;
+                    }
+                    CellValue::Float(f) => {
+                        if let Some(num) = serde_json::Number::from_f64(*f) {
+                            serde_json::to_writer(&mut row_buf, &num).map_err(|e| {
+                                ZqlError::internal(format!("JSON 浮点序列化失败：{e}"))
+                            })?;
+                        } else {
+                            serde_json::to_writer(&mut row_buf, &f.to_string()).map_err(|e| {
+                                ZqlError::internal(format!("JSON 浮点序列化失败：{e}"))
+                            })?;
+                        }
+                    }
+                    CellValue::String(s) => {
+                        serde_json::to_writer(&mut row_buf, s).map_err(|e| {
+                            ZqlError::internal(format!("JSON 字符串序列化失败：{e}"))
+                        })?;
+                    }
+                }
+            }
+            row_buf.extend_from_slice(b"\n  }");
+        }
+        writer.write_all(&row_buf).map_err(map_io)?;
+    }
+    writer.write_all(b"\n]").map_err(map_io)?;
+    Ok(())
 }
 
 pub fn format_csv(columns: &[ResultColumn], rows: &[Vec<CellValue>], with_bom: bool) -> Vec<u8> {
@@ -144,28 +458,9 @@ fn unique_json_keys(columns: &[ResultColumn]) -> Vec<String> {
 }
 
 pub fn format_json(columns: &[ResultColumn], rows: &[Vec<CellValue>]) -> ZqlResult<Vec<u8>> {
-    let keys = unique_json_keys(columns);
-    let records: Vec<serde_json::Map<String, serde_json::Value>> = rows
-        .iter()
-        .map(|row| {
-            let mut obj = serde_json::Map::with_capacity(columns.len());
-            for (i, key) in keys.iter().enumerate() {
-                let val = match row.get(i).unwrap_or(&CellValue::Null) {
-                    CellValue::Null => serde_json::Value::Null,
-                    CellValue::Bool(b) => serde_json::Value::Bool(*b),
-                    CellValue::Int(n) => serde_json::Value::Number((*n).into()),
-                    CellValue::Float(f) => serde_json::Number::from_f64(*f)
-                        .map(serde_json::Value::Number)
-                        .unwrap_or_else(|| serde_json::Value::String(f.to_string())),
-                    CellValue::String(s) => serde_json::Value::String(s.clone()),
-                };
-                obj.insert(key.clone(), val);
-            }
-            obj
-        })
-        .collect();
-    serde_json::to_vec_pretty(&records)
-        .map_err(|e| ZqlError::internal(format!("JSON 导出序列化失败：{e}")))
+    let mut out = Vec::with_capacity(rows.len().saturating_mul(columns.len()).saturating_mul(16));
+    write_json_stream(&mut out, columns, rows)?;
+    Ok(out)
 }
 
 fn default_quote_ident(ident: &str) -> String {

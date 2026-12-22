@@ -1,6 +1,7 @@
 use crate::{crypto::CryptoService, home::AppHome, migrations};
 use zql_core::{ErrorCode, ZqlError, ZqlResult};
 use rusqlite::Connection;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Thread-safe SQLite metadata store + crypto service + desktop paths facade.
@@ -9,6 +10,7 @@ pub struct Store {
     conn: Arc<Mutex<Connection>>,
     crypto: Arc<CryptoService>,
     home: AppHome,
+    schedule_revision: Arc<AtomicU64>,
     pub(crate) alerts: Arc<std::sync::OnceLock<crate::audit::AlertSettings>>,
 }
 
@@ -37,6 +39,7 @@ impl Store {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             alerts: Arc::default(),
+            schedule_revision: Arc::new(AtomicU64::new(1)),
             crypto,
             home,
         })
@@ -60,6 +63,7 @@ impl Store {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             alerts: Arc::default(),
+            schedule_revision: Arc::new(AtomicU64::new(1)),
             crypto,
             home: temp_home,
         })
@@ -87,7 +91,46 @@ impl Store {
     /// Execute a closure with exclusive access to the underlying `rusqlite::Connection`.
     pub fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> ZqlResult<T>) -> ZqlResult<T> {
         let mut guard = self.lock_conn()?;
-        f(&mut guard)
+        let out = f(&mut guard);
+        self.bump_schedule_revision();
+        out
+    }
+
+    /// Monotonic counter incremented whenever scheduled tasks (`backup_task`, `scheduled_query`,
+    /// `schema_snapshot_target`) may have been modified.
+    pub fn schedule_revision(&self) -> u64 {
+        self.schedule_revision.load(Ordering::Acquire)
+    }
+
+    pub fn bump_schedule_revision(&self) {
+        self.schedule_revision.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Fast index-backed existence check across all 3 scheduled task tables so idle desktop Cron
+    /// sweeps avoid full table scans and struct deserialization when zero tasks are enabled.
+    pub fn has_any_enabled_schedules(&self) -> ZqlResult<bool> {
+        let conn = self.lock_conn()?;
+        let active: i64 = conn
+            .query_row(
+                "SELECT CASE
+                    WHEN EXISTS(SELECT 1 FROM backup_task WHERE enabled = 1 AND cron IS NOT NULL AND TRIM(cron) != '') THEN 1
+                    WHEN EXISTS(SELECT 1 FROM scheduled_query WHERE enabled = 1) THEN 1
+                    WHEN EXISTS(SELECT 1 FROM schema_snapshot_target WHERE enabled = 1) THEN 1
+                    ELSE 0
+                 END",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sqlite_err)?;
+        Ok(active != 0)
+    }
+
+    /// Run a non-blocking passive WAL checkpoint during periodic maintenance to prevent
+    /// `<ZQL_HOME>/data/zql.db-wal` from growing indefinitely on disk.
+    pub fn checkpoint_wal_passive(&self) -> ZqlResult<()> {
+        let conn = self.lock_conn()?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        Ok(())
     }
 
     /// Verify all encrypted secrets in `db_connection` and `storage_profile` decrypt cleanly.

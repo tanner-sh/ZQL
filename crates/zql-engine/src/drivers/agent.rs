@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, oneshot};
@@ -29,6 +29,14 @@ use zql_core::{
 
 const DEFAULT_RPC_TIMEOUT_SECS: u64 = 30;
 const CANCEL_RPC_TIMEOUT_SECS: u64 = 3;
+pub const DEFAULT_AGENT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const AGENT_REAPER_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
+static MONOTONIC_ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn monotonic_now_ms() -> u64 {
+    MONOTONIC_ORIGIN.elapsed().as_millis() as u64
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct AgentLaunchKey {
@@ -91,6 +99,7 @@ struct AgentProcess {
     pending: PendingRpcMap,
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
+    last_used_ms: AtomicU64,
     child: Mutex<Option<Child>>,
 }
 
@@ -194,12 +203,23 @@ impl AgentProcess {
             pending,
             next_id: AtomicU64::new(1),
             alive,
+            last_used_ms: AtomicU64::new(monotonic_now_ms()),
             child: Mutex::new(Some(child)),
         }))
     }
 
     fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire)
+    }
+
+    fn touch(&self) {
+        self.last_used_ms
+            .store(monotonic_now_ms(), Ordering::Release);
+    }
+
+    fn idle_duration(&self) -> Duration {
+        let last = self.last_used_ms.load(Ordering::Acquire);
+        Duration::from_millis(monotonic_now_ms().saturating_sub(last))
     }
 
     async fn request_raw(
@@ -216,6 +236,7 @@ impl AgentProcess {
                 format!("外部驱动代理 {} 已退出，请重试以自动拉起。", self.driver_label),
             ));
         }
+        self.touch();
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req_id_str = id.to_string();
@@ -353,6 +374,80 @@ fn map_rpc_error(err: JsonRpcError, driver_label: &str) -> ZqlError {
 
 static AGENT_PROCESS_POOL: LazyLock<Mutex<HashMap<AgentLaunchKey, Arc<AgentProcess>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static AGENT_REAPER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn ensure_agent_idle_reaper_spawned() {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    if AGENT_REAPER_ACTIVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    handle.spawn(async move {
+        loop {
+            tokio::time::sleep(AGENT_REAPER_SWEEP_INTERVAL).await;
+            let _ = reap_idle_agents(DEFAULT_AGENT_IDLE_TIMEOUT).await;
+            let empty = AGENT_PROCESS_POOL.lock().await.is_empty();
+            if empty {
+                AGENT_REAPER_ACTIVE.store(false, Ordering::Release);
+                // Re-check in case a process was inserted concurrently right before store(false)
+                if !AGENT_PROCESS_POOL.lock().await.is_empty()
+                    && AGENT_REAPER_ACTIVE
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    continue;
+                }
+                break;
+            }
+        }
+    });
+}
+
+/// Reap dead or idle (`Arc::strong_count == 1` for at least `max_idle`) external driver agent
+/// child processes, returning the number of processes evicted and terminated.
+pub async fn reap_idle_agents(max_idle: Duration) -> usize {
+    let evicted: Vec<Arc<AgentProcess>> = {
+        let mut pool = AGENT_PROCESS_POOL.lock().await;
+        let keys_to_remove: Vec<AgentLaunchKey> = pool
+            .iter()
+            .filter_map(|(k, proc_arc)| {
+                let evict = !proc_arc.is_alive()
+                    || (Arc::strong_count(proc_arc) == 1 && proc_arc.idle_duration() >= max_idle);
+                evict.then(|| k.clone())
+            })
+            .collect();
+        keys_to_remove
+            .into_iter()
+            .filter_map(|k| pool.remove(&k))
+            .collect()
+    };
+    let count = evicted.len();
+    for proc_arc in evicted {
+        tracing::info!(
+            agent = %proc_arc.driver_label,
+            "外部驱动代理空闲超时或已退出，正在回收子进程"
+        );
+        proc_arc.shutdown().await;
+    }
+    count
+}
+
+/// Force-terminate all pooled external driver agent processes (used during application shutdown).
+pub async fn shutdown_all_agents() -> usize {
+    let all: Vec<Arc<AgentProcess>> = {
+        let mut pool = AGENT_PROCESS_POOL.lock().await;
+        pool.drain().map(|(_, v)| v).collect()
+    };
+    let count = all.len();
+    for proc_arc in all {
+        proc_arc.shutdown().await;
+    }
+    count
+}
 
 // 进程池持有一个强引用。池锁内克隆的强引用就是租约，覆盖探测、打开中、
 // 已打开、关闭中等状态，打开失败或请求取消时随 Future 自动释放。
@@ -365,6 +460,7 @@ async fn get_or_spawn_process(spec: &AgentLaunchSpec) -> ZqlResult<Arc<AgentProc
                 if existing.jdbc_fingerprint == spec.jdbc_fingerprint
                     || Arc::strong_count(existing) > 1
                 {
+                    existing.touch();
                     return Ok(existing.clone());
                 }
                 pool.remove(&key)
@@ -381,15 +477,29 @@ async fn get_or_spawn_process(spec: &AgentLaunchSpec) -> ZqlResult<Arc<AgentProc
     }
 
     let spawned = AgentProcess::spawn(spec).await?;
-    let mut pool = AGENT_PROCESS_POOL.lock().await;
-    if let Some(existing) = pool.get(&key)
-        && existing.is_alive()
-        && (existing.jdbc_fingerprint == spec.jdbc_fingerprint || Arc::strong_count(existing) > 1)
-    {
-        return Ok(existing.clone());
-    }
-    pool.insert(key, spawned.clone());
-    Ok(spawned)
+    let outcome = {
+        let mut pool = AGENT_PROCESS_POOL.lock().await;
+        if let Some(existing) = pool.get(&key)
+            && existing.is_alive()
+            && (existing.jdbc_fingerprint == spec.jdbc_fingerprint || Arc::strong_count(existing) > 1)
+        {
+            existing.touch();
+            Err((existing.clone(), spawned))
+        } else {
+            spawned.touch();
+            pool.insert(key, spawned.clone());
+            Ok(spawned)
+        }
+    };
+    let chosen = match outcome {
+        Ok(proc_arc) => proc_arc,
+        Err((winner, extra)) => {
+            extra.shutdown().await;
+            winner
+        }
+    };
+    ensure_agent_idle_reaper_spawned();
+    Ok(chosen)
 }
 
 fn jdbc_jars_fingerprint(jdbc_dir: &Path, extra_jars: &[PathBuf]) -> String {
@@ -832,6 +942,7 @@ impl AgentSession {
 
 impl Drop for AgentSession {
     fn drop(&mut self) {
+        self.process.touch();
         if !self.process.is_alive() {
             return;
         }
@@ -842,6 +953,7 @@ impl Drop for AgentSession {
                 let _ = process
                     .request_raw("session.close", json!({ "sessionId": session_id }), 3, None)
                     .await;
+                process.touch();
             });
         }
     }
@@ -1549,6 +1661,81 @@ for raw in sys.stdin:
         assert_eq!(err.code, ErrorCode::SqlCancelled);
 
         drop(sess);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_agent_reaper_preserves_active_sessions_and_evicts_idle_process() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("zql-idle-agent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("idle-agent.py");
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "session.open":
+        res = {"sessionId": "idle-sess-1"}
+    else:
+        res = {"ok": True, "agent": "idle-mock", "protocolVersion": "2.0", "supportedDbTypes": ["h2"]}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
+    sys.stdout.flush()
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let params = ConnectParams {
+            db_type: DbType::H2,
+            jdbc_url: "jdbc:h2:mem:idle_test".into(),
+            username: String::new(),
+            password: String::new(),
+            default_schema: None,
+            init_sql: None,
+            connect_timeout_secs: 5,
+            driver_mode: DriverMode::ExternalAgent,
+            drivers_dir: Some(dir.clone()),
+        };
+
+        let sess = AgentSession::connect_binary(&script_path, &params)
+            .await
+            .unwrap();
+        let proc_weak = Arc::downgrade(&sess.process);
+
+        // While session is live, strong_count > 1 so even zero-TTL reaper must NOT kill it
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        reap_idle_agents(Duration::from_millis(5)).await;
+        assert!(
+            proc_weak.upgrade().is_some_and(|p| p.is_alive()),
+            "active session must keep agent process alive"
+        );
+
+        // Drop session and wait for async session.close to release its Arc lease
+        drop(sess);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while proc_weak.strong_count() > 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("session.close lease should finish");
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let reaped = reap_idle_agents(Duration::from_millis(15)).await;
+        assert!(reaped >= 1, "idle agent process should be reaped");
+        assert!(
+            proc_weak.upgrade().is_none(),
+            "reaped agent process Arc must be dropped from pool"
+        );
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

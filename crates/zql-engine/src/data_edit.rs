@@ -3,7 +3,9 @@ use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
 use crate::sql::{classify_sql_batch, sanitize_error_for_history};
 use zql_core::codec::{CursorDirection, RowLocatorCodec, RowLocatorPayload, TableCursorCodec, TableCursorPayload};
-use zql_core::sql_export::{export_result_with_dialect, ExportOptions};
+use zql_core::sql_export::{
+    export_result_to_file_with_dialect, export_result_with_dialect, ExportOptions,
+};
 use zql_core::{
     CellValue, ColumnInfo, DataEditConflictDetail, DbType, ErrorCode, ExecutionGuard, ExportFormat,
     FilterLogic, FilterOperator, ResultColumn, SortDirection, StatementKind, TablePage, TableQuery,
@@ -126,12 +128,24 @@ pub struct QueryExportRequest {
     pub actor: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileExportSummary {
+    pub row_count: usize,
+    pub byte_len: u64,
+    pub truncated: bool,
+    pub row_limit: Option<usize>,
+}
+
 pub struct DataEditService {
     store: Arc<Store>,
     pools: Arc<PoolRegistry>,
     dialects: Arc<DialectRegistry>,
     metadata: Arc<MetadataCacheService>,
+    table_view_audit_gate: std::sync::Mutex<HashMap<(String, i64, String), Instant>>,
 }
+
+const TABLE_VIEW_AUDIT_COALESCE_SECS: u64 = 60;
+const MAX_TABLE_VIEW_AUDIT_GATE_ENTRIES: usize = 256;
 
 impl DataEditService {
     pub fn new(
@@ -145,11 +159,94 @@ impl DataEditService {
             pools,
             dialects,
             metadata,
+            table_view_audit_gate: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    fn should_record_table_view_audit(
+        &self,
+        actor: &str,
+        connection_id: i64,
+        schema_name: Option<&str>,
+        table_name: &str,
+    ) -> bool {
+        let Ok(mut gate) = self.table_view_audit_gate.lock() else {
+            return true;
+        };
+        let key = (
+            actor.to_string(),
+            connection_id,
+            format!(
+                "{}.{}",
+                schema_name.unwrap_or_default().to_ascii_lowercase(),
+                table_name.to_ascii_lowercase()
+            ),
+        );
+        let now = Instant::now();
+        if let Some(prev) = gate.get(&key)
+            && now.duration_since(*prev).as_secs() < TABLE_VIEW_AUDIT_COALESCE_SECS
+        {
+            return false;
+        }
+        if gate.len() >= MAX_TABLE_VIEW_AUDIT_GATE_ENTRIES && !gate.contains_key(&key) {
+            gate.retain(|_, ts| now.duration_since(*ts).as_secs() < TABLE_VIEW_AUDIT_COALESCE_SECS);
+            if gate.len() >= MAX_TABLE_VIEW_AUDIT_GATE_ENTRIES
+                && let Some(evict) = gate.keys().next().cloned()
+            {
+                gate.remove(&evict);
+            }
+        }
+        gate.insert(key, now);
+        true
     }
 
     /// Browse table rows with server-side filters, sorts, cursor/offset paging, and HMAC row locators.
     pub async fn browse_table(&self, req: &TableDataRequest) -> ZqlResult<TablePage> {
+        self.browse_table_inner(req, false).await
+    }
+
+    /// 桌面端表数据浏览入口：跳过全页 `row_locators` 预编码，仅在用户实际提交编辑/删除时按需签发定位符。
+    pub async fn browse_table_lazy(&self, req: &TableDataRequest) -> ZqlResult<TablePage> {
+        self.browse_table_inner(req, true).await
+    }
+
+    /// 按需为单行数据签发 HMAC-SHA256 `RowLocator`（主键列存在 `NULL` 或越界时返回 `None`）。
+    pub fn encode_row_locator(
+        &self,
+        connection_id: i64,
+        schema_name: Option<&str>,
+        table_name: &str,
+        row: &[CellValue],
+        pk_columns: &[(String, usize)],
+    ) -> Option<String> {
+        if pk_columns.is_empty() {
+            return None;
+        }
+        let mut keys = Vec::with_capacity(pk_columns.len());
+        for (name, idx) in pk_columns {
+            let val = row.get(*idx)?;
+            if val.is_null() {
+                return None;
+            }
+            keys.push((name.clone(), val.clone()));
+        }
+        RowLocatorCodec::encode(
+            &RowLocatorPayload {
+                connection_id,
+                schema_name: schema_name.map(Into::into),
+                table_name: table_name.to_string(),
+                keys,
+            },
+            self.store.crypto().key_bytes(),
+        )
+        .ok()
+    }
+
+    async fn browse_table_inner(
+        &self,
+        req: &TableDataRequest,
+        lazy_locators: bool,
+    ) -> ZqlResult<TablePage> {
         let profile = self.store.get_connection(req.connection_id)?;
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let detail = self
@@ -276,24 +373,19 @@ impl DataEditService {
             vec![]
         };
 
-        let row_locators: Vec<Option<String>> = if editable && pk_indices.len() == detail.primary_keys.len() {
+        let row_locators: Vec<Option<String>> = if lazy_locators {
+            Vec::new()
+        } else if editable && pk_indices.len() == detail.primary_keys.len() {
             raw.rows
                 .iter()
                 .map(|row| {
-                    let keys = pk_indices
-                        .iter()
-                        .map(|(k, i)| (k.clone(), row.get(*i).cloned().unwrap_or(CellValue::Null)))
-                        .collect();
-                    RowLocatorCodec::encode(
-                        &RowLocatorPayload {
-                            connection_id: profile.id,
-                            schema_name: req.schema_name.clone(),
-                            table_name: req.table_name.clone(),
-                            keys,
-                        },
-                        hmac_key,
+                    self.encode_row_locator(
+                        profile.id,
+                        req.schema_name.as_deref(),
+                        &req.table_name,
+                        row,
+                        &pk_indices,
                     )
-                    .ok()
                 })
                 .collect()
         } else {
@@ -322,14 +414,21 @@ impl DataEditService {
             effective_offset.saturating_sub(page_size))).transpose()?;
 
         let actor = req.actor.as_deref().unwrap_or("desktop");
-        let _ = self.store.append_audit_log(&NewAuditEvent {
-            actor: actor.into(),
-            action: "TABLE_VIEW".into(),
-            connection_id: Some(profile.id),
-            target: Some(format!("connection:{} table:{}", profile.id, req.table_name)),
-            detail: Some(format!("offset={effective_offset}, rows={}", raw.rows.len())),
-            ..Default::default()
-        });
+        if self.should_record_table_view_audit(
+            actor,
+            profile.id,
+            req.schema_name.as_deref(),
+            &req.table_name,
+        ) {
+            let _ = self.store.append_audit_log(&NewAuditEvent {
+                actor: actor.into(),
+                action: "TABLE_VIEW".into(),
+                connection_id: Some(profile.id),
+                target: Some(format!("connection:{} table:{}", profile.id, req.table_name)),
+                detail: Some(format!("offset={effective_offset}, rows={}", raw.rows.len())),
+                ..Default::default()
+            });
+        }
 
         Ok(TablePage {
             schema_name: req.schema_name.clone(),
@@ -742,6 +841,82 @@ impl DataEditService {
         })
     }
 
+    /// Stream table export directly to `destination` via an atomic `.part` file without allocating
+    /// a full-file `Vec<u8>` buffer in memory.
+    pub async fn export_table_to_file(
+        &self,
+        req: &TableExportRequest,
+        destination: &std::path::Path,
+    ) -> ZqlResult<FileExportSummary> {
+        let profile = self.store.get_connection(req.connection_id)?;
+        ExecutionGuard::check_production(&profile, req.production_confirmation.as_deref())?;
+        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let detail = self
+            .metadata
+            .object_detail_shared(profile.id, req.schema_name.as_deref(), &req.table_name)
+            .await?;
+
+        let mut effective_query = req.query.clone();
+        if effective_query.sorts.is_empty() && !detail.primary_keys.is_empty() {
+            effective_query
+                .sorts
+                .extend(detail.primary_keys.iter().map(|pk| TableSortRule {
+                    column: pk.clone(),
+                    direction: SortDirection::Asc,
+                }));
+        }
+
+        let qualified = dialect.qualified_name(req.schema_name.as_deref(), &req.table_name);
+        let base_sql = format!("SELECT * FROM {qualified}");
+        let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
+        let (pushed_sql, binds) = build_typed_table_pushdown(
+            dialect.as_ref(),
+            &base_sql,
+            &effective_query,
+            &detail.columns,
+            numbered,
+            0,
+        )?;
+        let max_rows = req.max_rows.unwrap_or(10_000).clamp(1, 100_000);
+
+        let pooled = self.pools.borrow(profile.id).await?;
+        self.pools.ensure_current(&profile)?;
+        let raw = pooled
+            .session()
+            .execute_query(&pushed_sql, &binds, max_rows, 120, CancellationToken::new())
+            .await?;
+
+        let byte_len = export_result_to_file_with_dialect(
+            destination,
+            req.format,
+            &raw.columns,
+            &raw.rows,
+            &ExportOptions {
+                csv_bom: req.csv_bom,
+                target_table: Some(qualified),
+                sheet_name: Some(req.table_name.clone()),
+            },
+            Some(profile.db_type),
+        )?;
+
+        let actor = req.actor.as_deref().unwrap_or("desktop");
+        let _ = self.store.append_audit_log(&NewAuditEvent {
+            actor: actor.into(),
+            action: "SQL_EXPORT".into(),
+            connection_id: Some(profile.id),
+            target: Some(format!("connection:{} table:{}", profile.id, req.table_name)),
+            detail: Some(format!("format={:?}, rows={}", req.format, raw.rows.len())),
+            ..Default::default()
+        });
+
+        Ok(FileExportSummary {
+            row_count: raw.rows.len(),
+            byte_len,
+            truncated: raw.has_more,
+            row_limit: Some(max_rows),
+        })
+    }
+
     /// Export a single read-only SQL query in any of the 6 formats.
     pub async fn export_query(&self, req: &QueryExportRequest) -> ZqlResult<ExportArtifact> {
         self.export_query_cancellable(req, CancellationToken::new()).await
@@ -831,6 +1006,114 @@ impl DataEditService {
             truncated: raw.has_more,
             row_limit: Some(max_rows),
             bytes,
+        })
+    }
+
+    /// Stream single read-only SQL query export directly to `destination` via an atomic `.part` file.
+    /// When `reject_if_truncated` is `true` and the query exceeds `max_rows` (`raw.has_more`),
+    /// returns `truncated: true` immediately WITHOUT creating or overwriting `destination`.
+    pub async fn export_query_to_file(
+        &self,
+        req: &QueryExportRequest,
+        destination: &std::path::Path,
+        reject_if_truncated: bool,
+    ) -> ZqlResult<FileExportSummary> {
+        self.export_query_to_file_cancellable(
+            req,
+            destination,
+            reject_if_truncated,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    pub async fn export_query_to_file_cancellable(
+        &self,
+        req: &QueryExportRequest,
+        destination: &std::path::Path,
+        reject_if_truncated: bool,
+        cancel: CancellationToken,
+    ) -> ZqlResult<FileExportSummary> {
+        let profile = self.store.get_connection(req.connection_id)?;
+        let sql_trimmed = req.sql.trim().trim_end_matches(';');
+        let (classified, _, stmt_count) = classify_sql_batch(sql_trimmed, profile.db_type);
+        if stmt_count != 1 || !classified.readonly_safe {
+            return Err(ZqlError::forbidden(
+                ErrorCode::ReadonlyQueryRequired,
+                "导出仅接受单条只读查询语句。",
+            ));
+        }
+        ExecutionGuard::check_production(&profile, req.production_confirmation.as_deref())?;
+
+        let max_rows = req.max_rows.unwrap_or(10_000).clamp(1, 100_000);
+        let actor = req.actor.as_deref().unwrap_or("desktop");
+        let started = Instant::now();
+
+        let mut pooled = self.pools.borrow(profile.id).await?;
+        self.pools.ensure_current(&profile)?;
+        let orig_ns = pooled.select_namespace(req.schema_name.as_deref()).await?;
+        let raw_res = pooled
+            .session()
+            .execute_query(sql_trimmed, &[], max_rows, 120, cancel.clone())
+            .await;
+        pooled.restore_namespace(orig_ns.as_deref()).await;
+        let raw = match raw_res {
+            Ok(r) => r,
+            Err(err) => {
+                let sanitized = sanitize_error_for_history(&err.message, None);
+                let _ = self.store.insert_sql_history(
+                    profile.id,
+                    sql_trimmed,
+                    "Query",
+                    "FAILED",
+                    started.elapsed().as_millis() as i64,
+                    Some(&sanitized),
+                    actor,
+                );
+                return Err(err);
+            }
+        };
+
+        if cancel.is_cancelled() {
+            return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "导出已取消。"));
+        }
+
+        if reject_if_truncated && raw.has_more {
+            return Ok(FileExportSummary {
+                row_count: raw.rows.len(),
+                byte_len: 0,
+                truncated: true,
+                row_limit: Some(max_rows),
+            });
+        }
+
+        let byte_len = export_result_to_file_with_dialect(
+            destination,
+            req.format,
+            &raw.columns,
+            &raw.rows,
+            &ExportOptions {
+                csv_bom: req.csv_bom,
+                target_table: req.target_table.clone(),
+                sheet_name: Some("QueryResult".into()),
+            },
+            Some(profile.db_type),
+        )?;
+
+        let _ = self.store.append_audit_log(&NewAuditEvent {
+            actor: actor.into(),
+            action: "SQL_EXPORT".into(),
+            connection_id: Some(profile.id),
+            target: Some(format!("connection:{}", profile.id)),
+            detail: Some(format!("format={:?}, rows={}", req.format, raw.rows.len())),
+            ..Default::default()
+        });
+
+        Ok(FileExportSummary {
+            row_count: raw.rows.len(),
+            byte_len,
+            truncated: raw.has_more,
+            row_limit: Some(max_rows),
         })
     }
 

@@ -122,14 +122,66 @@ impl From<OracleTableStorage> for OracleTableStorageInfo {
     }
 }
 
-/// Bounded multi-level metadata cache backed by `moka`.
+const OBJECTS_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const DETAIL_CACHE_MAX_BYTES: u64 = 24 * 1024 * 1024;
+
+fn weigh_object_summaries((_, sc): &(i64, String), objs: &Arc<Vec<RawObjectSummary>>) -> u32 {
+    let mut bytes = 64usize
+        .saturating_add(sc.capacity())
+        .saturating_add(objs.capacity().saturating_mul(std::mem::size_of::<RawObjectSummary>()));
+    for o in objs.iter() {
+        bytes = bytes
+            .saturating_add(o.name.capacity())
+            .saturating_add(o.object_type.capacity())
+            .saturating_add(o.schema_name.as_ref().map_or(0, String::capacity))
+            .saturating_add(o.remarks.as_ref().map_or(0, String::capacity));
+    }
+    bytes.clamp(1, u32::MAX as usize) as u32
+}
+
+fn weigh_object_detail((_, sc, tbl): &(i64, String, String), d: &Arc<ObjectDetail>) -> u32 {
+    let mut bytes = 128usize
+        .saturating_add(sc.capacity())
+        .saturating_add(tbl.capacity())
+        .saturating_add(d.name.capacity())
+        .saturating_add(d.object_type.capacity())
+        .saturating_add(d.structure_version.capacity())
+        .saturating_add(d.schema_name.as_ref().map_or(0, String::capacity))
+        .saturating_add(d.remarks.as_ref().map_or(0, String::capacity))
+        .saturating_add(d.columns.capacity().saturating_mul(std::mem::size_of::<zql_core::ColumnInfo>()))
+        .saturating_add(d.indexes.capacity().saturating_mul(std::mem::size_of::<zql_core::IndexInfo>()))
+        .saturating_add(d.foreign_keys.capacity().saturating_mul(std::mem::size_of::<ForeignKeyInfo>()));
+    for c in &d.columns {
+        bytes = bytes
+            .saturating_add(c.name.capacity())
+            .saturating_add(c.type_name.capacity())
+            .saturating_add(c.default_value.as_ref().map_or(0, String::capacity))
+            .saturating_add(c.remarks.as_ref().map_or(0, String::capacity))
+            .saturating_add(c.extra.as_ref().map_or(0, String::capacity));
+    }
+    for idx in &d.indexes {
+        bytes = bytes.saturating_add(idx.name.capacity());
+        for col in &idx.columns {
+            bytes = bytes.saturating_add(col.capacity());
+        }
+    }
+    for fk in &d.foreign_keys {
+        bytes = bytes
+            .saturating_add(fk.column.capacity())
+            .saturating_add(fk.referenced_table.capacity())
+            .saturating_add(fk.referenced_column.capacity());
+    }
+    bytes.clamp(1, u32::MAX as usize) as u32
+}
+
+/// Bounded multi-level metadata cache backed by `moka` (byte-weighted + `Arc` zero-copy hits).
 pub struct MetadataCacheService {
     store: Arc<Store>,
     pools: Arc<PoolRegistry>,
     dialects: Arc<DialectRegistry>,
     namespaces_cache: Cache<i64, Vec<String>>,
-    objects_cache: Cache<(i64, String), Vec<RawObjectSummary>>,
-    detail_cache: Cache<(i64, String, String), ObjectDetail>,
+    objects_cache: Cache<(i64, String), Arc<Vec<RawObjectSummary>>>,
+    detail_cache: Cache<(i64, String, String), Arc<ObjectDetail>>,
 }
 
 impl MetadataCacheService {
@@ -147,12 +199,14 @@ impl MetadataCacheService {
                 .time_to_live(Duration::from_secs(300))
                 .build(),
             objects_cache: Cache::builder()
-                .max_capacity(500)
+                .weigher(weigh_object_summaries)
+                .max_capacity(OBJECTS_CACHE_MAX_BYTES)
                 .time_to_live(Duration::from_secs(180))
                 .support_invalidation_closures()
                 .build(),
             detail_cache: Cache::builder()
-                .max_capacity(2000)
+                .weigher(weigh_object_detail)
+                .max_capacity(DETAIL_CACHE_MAX_BYTES)
                 .time_to_live(Duration::from_secs(180))
                 .support_invalidation_closures()
                 .build(),
@@ -189,19 +243,28 @@ impl MetadataCacheService {
         Ok(ns)
     }
 
-    pub async fn list_all_objects(
+    pub async fn list_all_objects_shared(
         &self,
         connection_id: i64,
         schema: Option<&str>,
-    ) -> ZqlResult<Vec<RawObjectSummary>> {
+    ) -> ZqlResult<Arc<Vec<RawObjectSummary>>> {
         let key = (connection_id, schema.unwrap_or("").to_string());
         if let Some(cached) = self.objects_cache.get(&key).await {
             return Ok(cached);
         }
         let pooled = self.pools.borrow(connection_id).await?;
-        let objects = pooled.session().list_objects(schema).await?;
-        self.objects_cache.insert(key, objects.clone()).await;
+        let objects = Arc::new(pooled.session().list_objects(schema).await?);
+        self.objects_cache.insert(key, Arc::clone(&objects)).await;
         Ok(objects)
+    }
+
+    pub async fn list_all_objects(
+        &self,
+        connection_id: i64,
+        schema: Option<&str>,
+    ) -> ZqlResult<Vec<RawObjectSummary>> {
+        let shared = self.list_all_objects_shared(connection_id, schema).await?;
+        Ok(Arc::unwrap_or_clone(shared))
     }
 
     pub async fn list_objects_page(
@@ -213,12 +276,12 @@ impl MetadataCacheService {
         page: usize,
         page_size: usize,
     ) -> ZqlResult<ObjectPage> {
-        let all = self.list_all_objects(connection_id, schema).await?;
+        let all = self.list_all_objects_shared(connection_id, schema).await?;
         let kw = keyword.unwrap_or("").trim().to_lowercase();
         let kind_filter = object_type.map(|t| t.trim().to_ascii_uppercase());
 
-        let filtered: Vec<RawObjectSummary> = all
-            .into_iter()
+        let filtered: Vec<&RawObjectSummary> = all
+            .iter()
             .filter(|o| {
                 let kind_ok = kind_filter
                     .as_deref()
@@ -237,7 +300,7 @@ impl MetadataCacheService {
         let ps = page_size.clamp(1, 500);
         let start = page.saturating_mul(ps).min(total);
         let end = (start + ps).min(total);
-        let items = filtered[start..end].to_vec();
+        let items = filtered[start..end].iter().map(|o| (*o).clone()).collect();
         let has_more = end < total;
 
         Ok(ObjectPage {
@@ -258,17 +321,17 @@ impl MetadataCacheService {
         keyword: &str,
         limit: usize,
     ) -> ZqlResult<Vec<ObjectSearchHit>> {
-        let all = self.list_all_objects(connection_id, schema).await?;
+        let all = self.list_all_objects_shared(connection_id, schema).await?;
         let needle = keyword.trim().to_lowercase();
         let mut hits: Vec<ObjectSearchHit> = all
-            .into_iter()
+            .iter()
             .filter(|o| needle.is_empty() || o.name.to_lowercase().contains(&needle))
             .take(limit.clamp(1, 200))
             .map(|o| ObjectSearchHit {
-                kind: o.object_type,
-                schema_name: o.schema_name,
-                name: o.name,
-                remarks: o.remarks,
+                kind: o.object_type.clone(),
+                schema_name: o.schema_name.clone(),
+                name: o.name.clone(),
+                remarks: o.remarks.clone(),
             })
             .collect();
         hits.sort_by(|a, b| {
@@ -284,8 +347,8 @@ impl MetadataCacheService {
         connection_id: i64,
         schema: Option<&str>,
     ) -> ZqlResult<CompletionCatalog> {
-        let all = self.list_all_objects(connection_id, schema).await?;
-        let names = all.into_iter().map(|o| o.name).collect();
+        let all = self.list_all_objects_shared(connection_id, schema).await?;
+        let names = all.iter().map(|o| o.name.clone()).collect();
         Ok(CompletionCatalog {
             schema_name: schema.unwrap_or("").to_string(),
             names,
@@ -294,12 +357,12 @@ impl MetadataCacheService {
         })
     }
 
-    pub async fn object_detail(
+    pub async fn object_detail_shared(
         &self,
         connection_id: i64,
         schema: Option<&str>,
         object_name: &str,
-    ) -> ZqlResult<ObjectDetail> {
+    ) -> ZqlResult<Arc<ObjectDetail>> {
         let key = (
             connection_id,
             schema.unwrap_or("").to_string(),
@@ -328,7 +391,7 @@ impl MetadataCacheService {
             .unwrap_or_default();
         let structure_version = format!("{:x}", Sha256::digest(&version_input));
 
-        let detail = ObjectDetail {
+        let detail = Arc::new(ObjectDetail {
             schema_name: schema.map(Into::into),
             name: object_name.to_string(),
             object_type: "TABLE".into(),
@@ -339,9 +402,21 @@ impl MetadataCacheService {
             foreign_keys,
             incoming_foreign_keys: Vec::new(),
             structure_version,
-        };
-        self.detail_cache.insert(key, detail.clone()).await;
+        });
+        self.detail_cache.insert(key, Arc::clone(&detail)).await;
         Ok(detail)
+    }
+
+    pub async fn object_detail(
+        &self,
+        connection_id: i64,
+        schema: Option<&str>,
+        object_name: &str,
+    ) -> ZqlResult<ObjectDetail> {
+        let shared = self
+            .object_detail_shared(connection_id, schema, object_name)
+            .await?;
+        Ok(Arc::unwrap_or_clone(shared))
     }
 
     pub async fn object_ddl(
@@ -359,7 +434,9 @@ impl MetadataCacheService {
         // Synthesize DDL from ObjectDetail using the connection's dialect
         let profile = self.store.get_connection(connection_id)?;
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
-        let detail = self.object_detail(connection_id, schema, object_name).await?;
+        let detail = self
+            .object_detail_shared(connection_id, schema, object_name)
+            .await?;
         let req = zql_core::TableDesignRequest {
             schema_name: schema.map(Into::into),
             table_name: object_name.to_string(),
@@ -400,9 +477,9 @@ impl MetadataCacheService {
         connection_id: i64,
         schema: Option<&str>,
     ) -> ZqlResult<SchemaDiagram> {
-        let objects = self.list_all_objects(connection_id, schema).await?;
-        let base_tables: Vec<RawObjectSummary> = objects
-            .into_iter()
+        let objects = self.list_all_objects_shared(connection_id, schema).await?;
+        let base_tables: Vec<&RawObjectSummary> = objects
+            .iter()
             .filter(|o| o.object_type.eq_ignore_ascii_case("TABLE"))
             .take(150)
             .collect();
@@ -412,7 +489,7 @@ impl MetadataCacheService {
 
         for obj in base_tables {
             let detail = self
-                .object_detail(connection_id, obj.schema_name.as_deref().or(schema), &obj.name)
+                .object_detail_shared(connection_id, obj.schema_name.as_deref().or(schema), &obj.name)
                 .await?;
             let fk_cols: HashSet<String> = detail
                 .foreign_keys
@@ -440,8 +517,12 @@ impl MetadataCacheService {
                 })
                 .collect();
             tables.push(DiagramTable {
-                name: obj.name,
-                schema_name: obj.schema_name.or_else(|| schema.map(Into::into)).unwrap_or_default(),
+                name: obj.name.clone(),
+                schema_name: obj
+                    .schema_name
+                    .clone()
+                    .or_else(|| schema.map(Into::into))
+                    .unwrap_or_default(),
                 key_columns,
                 column_count: detail.columns.len(),
             });

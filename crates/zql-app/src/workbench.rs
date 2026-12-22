@@ -112,12 +112,12 @@ pub struct WorkbenchRootView {
     tab_strip: Entity<DocumentTabStripView>,
     status_bar: Entity<WorkspaceStatusBarView>,
 
-    management_drawer: Entity<ManagementDrawerView>,
-    command_palette: Entity<CommandPaletteModal>,
-    object_search: Entity<ObjectSearchModal>,
-    confirmation_modal: Entity<TypedConfirmationModal>,
-    cell_viewer_modal: Entity<CellViewerModal>,
-    bg_tasks_popover: Entity<BackgroundTasksPopoverView>,
+    management_drawer: Option<Entity<ManagementDrawerView>>,
+    command_palette: Option<Entity<CommandPaletteModal>>,
+    object_search: Option<Entity<ObjectSearchModal>>,
+    confirmation_modal: Option<Entity<TypedConfirmationModal>>,
+    cell_viewer_modal: Option<Entity<CellViewerModal>>,
+    bg_tasks_popover: Option<Entity<BackgroundTasksPopoverView>>,
     lifecycle_panel: Option<Entity<TableLifecyclePanel>>,
     _lifecycle_sub: Option<Subscription>,
 
@@ -153,16 +153,6 @@ impl WorkbenchRootView {
         let tab_strip = cx.new(|cx| DocumentTabStripView::new(app_state.clone(), cx));
         let status_bar = cx.new(|cx| WorkspaceStatusBarView::new(app_state.clone(), cx));
 
-        let management_drawer = cx.new(|cx| {
-            ManagementDrawerView::new(services.clone(), app_state.clone(), window, cx)
-        });
-        let command_palette = cx.new(|cx| CommandPaletteModal::new(app_state.clone(), window, cx));
-        let object_search = cx.new(|cx| ObjectSearchModal::new(app_state.clone(), window, cx));
-        let confirmation_modal =
-            cx.new(|cx| TypedConfirmationModal::new(app_state.clone(), window, cx));
-        let cell_viewer_modal = cx.new(|cx| CellViewerModal::new(app_state.clone(), cx));
-        let bg_tasks_popover = cx.new(|cx| BackgroundTasksPopoverView::new(app_state.clone(), cx));
-
         let app_sub = cx.subscribe_in(
             &app_state,
             window,
@@ -182,12 +172,12 @@ impl WorkbenchRootView {
             explorer,
             tab_strip,
             status_bar,
-            management_drawer,
-            command_palette,
-            object_search,
-            confirmation_modal,
-            cell_viewer_modal,
-            bg_tasks_popover,
+            management_drawer: None,
+            command_palette: None,
+            object_search: None,
+            confirmation_modal: None,
+            cell_viewer_modal: None,
+            bg_tasks_popover: None,
             lifecycle_panel: None,
             _lifecycle_sub: None,
             tab_views: HashMap::new(),
@@ -691,8 +681,8 @@ impl WorkbenchRootView {
                 });
                 // Wire Large SQL File drawer directly to streaming OpsHub::sql_file (no 500-stmt cap)
                 view.update(cx, |ws, cx| {
-                    ws.file_drawer.update(cx, |drawer, _| {
-                        drawer.on_submit_file = Some(Arc::new(move |req: SqlFileSubmitRequest| {
+                    ws.set_file_submit_callback(
+                        Arc::new(move |req: SqlFileSubmitRequest| {
                             let ops = ops_for_file.clone();
                             Box::pin(async move {
                                 let file_name = std::path::Path::new(&req.file_path)
@@ -713,8 +703,9 @@ impl WorkbenchRootView {
                                 };
                                 ops.sql_file.execute_file(&ops_req).await
                             })
-                        }));
-                    });
+                        }),
+                        cx,
+                    );
                 });
                 TabView::Sql(view)
             }
@@ -776,7 +767,13 @@ impl WorkbenchRootView {
                 let view = cx.new(|cx| WorkspaceToolView::new(k, services, app_state, window, cx));
                 TabView::Tool(view)
             }
-            DocumentTabId::Management => TabView::Management(self.management_drawer.clone()),
+            DocumentTabId::Management => {
+                let services = self.services.clone();
+                let drawer = self.management_drawer.get_or_insert_with(|| {
+                    cx.new(|cx| ManagementDrawerView::new(services, app_state, window, cx))
+                });
+                TabView::Management(drawer.clone())
+            }
         };
         self.tab_views.insert(tab.id.clone(), tab_view);
     }
@@ -1486,9 +1483,9 @@ impl WorkbenchRootView {
                         ws.goto_definition(cx);
                     });
                 }
-                "sql.history" => self.with_active_sql_view(cx, |ws, cx| ws.open_history(cx)),
-                "sql.snippets" => self.with_active_sql_view(cx, |ws, cx| ws.open_snippets(cx)),
-                "sql.files" => self.with_active_sql_view(cx, |ws, cx| ws.open_files(cx)),
+                "sql.history" => self.with_active_sql_view(cx, |ws, cx| ws.open_history(window, cx)),
+                "sql.snippets" => self.with_active_sql_view(cx, |ws, cx| ws.open_snippets(window, cx)),
+                "sql.files" => self.with_active_sql_view(cx, |ws, cx| ws.open_files(window, cx)),
                 "sql.tx.begin" => self.with_active_sql_view(cx, |ws, cx| ws.trigger_begin_tx(cx)),
                 "sql.tx.commit" => {
                     self.with_active_sql_view(cx, |ws, cx| ws.trigger_finish_tx(true, cx));
@@ -1958,15 +1955,24 @@ impl Render for WorkbenchRootView {
             is_prod_active,
             is_staging_active,
             is_test_active,
+            cmd_palette_open,
+            obj_search_open,
+            bg_popover_open,
+            cell_viewer_open,
+            confirm_open,
             any_overlay_open,
         ) = {
             let s = self.app_state.read(cx);
-            let overlay = s.command_palette_open
-                || s.object_search_open
-                || s.error_center_open
-                || s.bg_tasks_open
-                || s.cell_viewer.is_some()
-                || s.pending_confirmation.is_some()
+            let cmd_open = s.command_palette_open;
+            let obj_open = s.object_search_open;
+            let bg_open = s.error_center_open || s.bg_tasks_open;
+            let cell_open = s.cell_viewer.is_some();
+            let conf_open = s.pending_confirmation.is_some();
+            let overlay = cmd_open
+                || obj_open
+                || bg_open
+                || cell_open
+                || conf_open
                 || self.lifecycle_panel.is_some();
             let exec_conn = s.execution_connection();
             let prod = exec_conn.is_some_and(|c| c.environment == Environment::Prod);
@@ -1982,8 +1988,66 @@ impl Render for WorkbenchRootView {
                 prod,
                 staging,
                 test,
+                cmd_open,
+                obj_open,
+                bg_open,
+                cell_open,
+                conf_open,
                 overlay,
             )
+        };
+
+        let active_command_palette = if cmd_palette_open {
+            let st = self.app_state.clone();
+            Some(
+                self.command_palette
+                    .get_or_insert_with(|| cx.new(|cx| CommandPaletteModal::new(st, window, cx)))
+                    .clone(),
+            )
+        } else {
+            self.command_palette.clone()
+        };
+        let active_object_search = if obj_search_open {
+            let st = self.app_state.clone();
+            Some(
+                self.object_search
+                    .get_or_insert_with(|| cx.new(|cx| ObjectSearchModal::new(st, window, cx)))
+                    .clone(),
+            )
+        } else {
+            self.object_search.clone()
+        };
+        let active_cell_viewer = if cell_viewer_open {
+            let st = self.app_state.clone();
+            Some(
+                self.cell_viewer_modal
+                    .get_or_insert_with(|| cx.new(|cx| CellViewerModal::new(st, cx)))
+                    .clone(),
+            )
+        } else {
+            None
+        };
+        let active_bg_popover = if bg_popover_open {
+            let st = self.app_state.clone();
+            Some(
+                self.bg_tasks_popover
+                    .get_or_insert_with(|| cx.new(|cx| BackgroundTasksPopoverView::new(st, cx)))
+                    .clone(),
+            )
+        } else {
+            None
+        };
+        let active_confirmation = if confirm_open {
+            let st = self.app_state.clone();
+            Some(
+                self.confirmation_modal
+                    .get_or_insert_with(|| {
+                        cx.new(|cx| TypedConfirmationModal::new(st, window, cx))
+                    })
+                    .clone(),
+            )
+        } else {
+            self.confirmation_modal.clone()
         };
 
         // Heal dangling/unmounted focus so global shortcuts never require clicking the window first:
@@ -2361,11 +2425,11 @@ impl Render for WorkbenchRootView {
             .child(self.status_bar.clone())
             // Overlay stack: Lifecycle Panel, Palettes, Cell Viewer, Notification Center, Confirmation Modal (topmost)
             .children(self.lifecycle_panel.clone())
-            .child(self.command_palette.clone())
-            .child(self.object_search.clone())
-            .child(self.cell_viewer_modal.clone())
-            .child(self.bg_tasks_popover.clone())
-            .child(self.confirmation_modal.clone())
+            .children(active_command_palette)
+            .children(active_object_search)
+            .children(active_cell_viewer)
+            .children(active_bg_popover)
+            .children(active_confirmation)
     }
 }
 

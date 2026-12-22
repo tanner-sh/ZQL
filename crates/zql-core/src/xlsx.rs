@@ -4,7 +4,7 @@ use chrono::{Duration, NaiveDate, NaiveDateTime};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use std::collections::{HashMap, HashSet};
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read, Seek, Write};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -27,67 +27,96 @@ pub fn write_xlsx(
     columns: &[ResultColumn],
     rows: &[Vec<CellValue>],
 ) -> ZqlResult<Vec<u8>> {
+    let mut buf = Cursor::new(Vec::new());
+    write_xlsx_to_writer(&mut buf, sheet_name, columns, rows)?;
+    Ok(buf.into_inner())
+}
+
+/// Stream a single-worksheet OOXML `.xlsx` directly into any `Write + Seek` sink (such as a file
+/// or in-memory cursor) row-by-row without buffering the entire uncompressed worksheet XML in RAM.
+pub fn write_xlsx_to_writer<W: Write + Seek>(
+    writer: W,
+    sheet_name: &str,
+    columns: &[ResultColumn],
+    rows: &[Vec<CellValue>],
+) -> ZqlResult<()> {
     if rows.len() + 1 > XLSX_MAX_ROWS {
         return Err(ZqlError::bad_request("导出行数超过 Excel 单表上限。"));
     }
     let clean_name = sanitize_sheet_name(sheet_name);
-    let mut buf = Cursor::new(Vec::new());
-    {
-        let mut zip = ZipWriter::new(&mut buf);
-        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let mut zip = ZipWriter::new(writer);
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
-        let write_part = |zip: &mut ZipWriter<&mut Cursor<Vec<u8>>>, name: &str, body: &str| -> ZqlResult<()> {
-            zip.start_file(name, opts)
-                .map_err(|e| ZqlError::internal(format!("写入 xlsx 失败：{e}")))?;
-            zip.write_all(body.as_bytes())
-                .map_err(|e| ZqlError::internal(format!("写入 xlsx 失败：{e}")))?;
-            Ok(())
-        };
-
-        write_part(&mut zip, "[Content_Types].xml", CONTENT_TYPES)?;
-        write_part(&mut zip, "_rels/.rels", ROOT_RELS)?;
-        let workbook = format!(
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="{}" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
-            escape_xml_1_0(&clean_name)
-        );
-        write_part(&mut zip, "xl/workbook.xml", &workbook)?;
-        write_part(&mut zip, "xl/_rels/workbook.xml.rels", WORKBOOK_RELS)?;
-
-        zip.start_file("xl/worksheets/sheet1.xml", opts)
-            .map_err(|e| ZqlError::internal(format!("写入 xlsx 工作表失败：{e}")))?;
-
-        let mut sheet = String::from(
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
-        );
-
-        // Header row (r=1)
-        sheet.push_str("<row r=\"1\">");
-        for (idx, col) in columns.iter().enumerate() {
-            let cell_ref = cell_reference(idx + 1, 1);
-            write_inline_string(&mut sheet, &cell_ref, &col.label);
-        }
-        sheet.push_str("</row>");
-
-        // Data rows
-        for (r_idx, row) in rows.iter().enumerate() {
-            let row_num = r_idx + 2;
-            sheet.push_str(&format!("<row r=\"{row_num}\">"));
-            for c_idx in 0..columns.len() {
-                if let Some(val) = row.get(c_idx) {
-                    let cell_ref = cell_reference(c_idx + 1, row_num);
-                    write_cell(&mut sheet, &cell_ref, val);
-                }
-            }
-            sheet.push_str("</row>");
-        }
-
-        sheet.push_str("</sheetData></worksheet>");
-        zip.write_all(sheet.as_bytes())
-            .map_err(|e| ZqlError::internal(format!("写入 xlsx 数据失败：{e}")))?;
-        zip.finish()
-            .map_err(|e| ZqlError::internal(format!("封装 xlsx 失败：{e}")))?;
+    fn write_part<W: Write + Seek>(
+        zip: &mut ZipWriter<W>,
+        opts: SimpleFileOptions,
+        name: &str,
+        body: &str,
+    ) -> ZqlResult<()> {
+        zip.start_file(name, opts)
+            .map_err(|e| ZqlError::internal(format!("写入 xlsx 失败：{e}")))?;
+        zip.write_all(body.as_bytes())
+            .map_err(|e| ZqlError::internal(format!("写入 xlsx 失败：{e}")))?;
+        Ok(())
     }
-    Ok(buf.into_inner())
+
+    write_part(&mut zip, opts, "[Content_Types].xml", CONTENT_TYPES)?;
+    write_part(&mut zip, opts, "_rels/.rels", ROOT_RELS)?;
+    let workbook = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="{}" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+        escape_xml_1_0(&clean_name)
+    );
+    write_part(&mut zip, opts, "xl/workbook.xml", &workbook)?;
+    write_part(&mut zip, opts, "xl/_rels/workbook.xml.rels", WORKBOOK_RELS)?;
+
+    zip.start_file("xl/worksheets/sheet1.xml", opts)
+        .map_err(|e| ZqlError::internal(format!("写入 xlsx 工作表失败：{e}")))?;
+
+    // Precompute column letter prefixes ("A", "B", ..., "AA") once instead of per-cell allocation
+    let col_letters: Vec<String> = (1..=columns.len()).map(column_letters).collect();
+    let mut chunk_buf = String::with_capacity(8192);
+    chunk_buf.push_str(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+    );
+
+    // Header row (r=1)
+    chunk_buf.push_str("<row r=\"1\">");
+    for (idx, col) in columns.iter().enumerate() {
+        let cell_ref = format!("{}1", col_letters[idx]);
+        write_inline_string(&mut chunk_buf, &cell_ref, &col.label);
+    }
+    chunk_buf.push_str("</row>");
+
+    // Stream data rows in bounded 8 KiB chunks into the DEFLATE writer
+    let mut num_buf = String::with_capacity(24);
+    for (r_idx, row) in rows.iter().enumerate() {
+        let row_num = r_idx + 2;
+        use std::fmt::Write as _;
+        let _ = write!(chunk_buf, "<row r=\"{row_num}\">");
+        for (c_idx, col_prefix) in col_letters.iter().enumerate() {
+            if let Some(val) = row.get(c_idx)
+                && !val.is_null()
+            {
+                num_buf.clear();
+                num_buf.push_str(col_prefix);
+                let _ = write!(num_buf, "{row_num}");
+                write_cell(&mut chunk_buf, &num_buf, val);
+            }
+        }
+        chunk_buf.push_str("</row>");
+        if chunk_buf.len() >= 8192 {
+            zip.write_all(chunk_buf.as_bytes())
+                .map_err(|e| ZqlError::internal(format!("写入 xlsx 数据失败：{e}")))?;
+            chunk_buf.clear();
+        }
+    }
+
+    chunk_buf.push_str("</sheetData></worksheet>");
+    zip.write_all(chunk_buf.as_bytes())
+        .map_err(|e| ZqlError::internal(format!("写入 xlsx 数据失败：{e}")))?;
+    zip.finish()
+        .map_err(|e| ZqlError::internal(format!("封装 xlsx 失败：{e}")))?;
+    Ok(())
 }
 
 fn write_cell(out: &mut String, cell_ref: &str, value: &CellValue) {
@@ -147,8 +176,7 @@ pub fn sanitize_sheet_name(name: &str) -> String {
     if cleaned.is_empty() { "Sheet1".into() } else { cleaned }
 }
 
-/// 1 -> "A", 26 -> "Z", 27 -> "AA".
-pub fn cell_reference(col_one_based: usize, row_one_based: usize) -> String {
+fn column_letters(col_one_based: usize) -> String {
     let mut letters = Vec::new();
     let mut rem = col_one_based;
     while rem > 0 {
@@ -157,7 +185,12 @@ pub fn cell_reference(col_one_based: usize, row_one_based: usize) -> String {
         rem = (rem - 1) / 26;
     }
     letters.reverse();
-    let col_str: String = letters.into_iter().collect();
+    letters.into_iter().collect()
+}
+
+/// 1 -> "A1", 26 -> "Z1", 27 -> "AA1".
+pub fn cell_reference(col_one_based: usize, row_one_based: usize) -> String {
+    let col_str = column_letters(col_one_based);
     format!("{col_str}{row_one_based}")
 }
 

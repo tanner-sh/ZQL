@@ -553,6 +553,24 @@ impl SqlService {
         req: &SqlExecuteRequest,
         readonly_only: bool,
     ) -> ZqlResult<MultiSqlResult> {
+        self.execute_multi_inner(req, readonly_only, false).await
+    }
+
+    /// 桌面端单条执行入口：按需延后 `row_locators` 预编码，避免为未编辑的大结果集分配和签名数千个定位令牌。
+    pub async fn execute_multi_lazy(
+        &self,
+        req: &SqlExecuteRequest,
+        readonly_only: bool,
+    ) -> ZqlResult<MultiSqlResult> {
+        self.execute_multi_inner(req, readonly_only, true).await
+    }
+
+    async fn execute_multi_inner(
+        &self,
+        req: &SqlExecuteRequest,
+        readonly_only: bool,
+        lazy_locators: bool,
+    ) -> ZqlResult<MultiSqlResult> {
         let profile = self.store.get_connection(req.connection_id)?;
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let sql_trimmed = req.sql.trim().trim_end_matches(';');
@@ -702,7 +720,7 @@ impl SqlService {
 
                 drop(pooled);
                 // Attempt single-table editability resolution for SELECT queries
-                let (editable, edit_schema, edit_table, row_locators) =
+                let (editable, edit_schema, edit_table, row_locators, edit_pk_columns) =
                     if classified.detailed_kind == DetailedStatementKind::Query
                         && !profile.readonly
                         && profile.db_type != DbType::ClickHouse
@@ -713,16 +731,23 @@ impl SqlService {
                             &exec_sql,
                             &mut raw.columns,
                             &raw.rows,
+                            lazy_locators,
                         )
                         .await
                     } else {
-                        (false, None, None, vec![None; raw.rows.len()])
+                        let empty_locs = if lazy_locators {
+                            Vec::new()
+                        } else {
+                            vec![None; raw.rows.len()]
+                        };
+                        (false, None, None, empty_locs, Vec::new())
                     };
 
                 let primary = SqlResult {
                     columns: raw.columns,
                     rows: raw.rows,
                     row_locators,
+                    edit_pk_columns,
                     affected_rows: raw.affected_rows,
                     elapsed_ms,
                     has_more: raw.has_more,
@@ -755,6 +780,19 @@ impl SqlService {
 
     /// Execute a multi-statement script with `AUTO` or `SCRIPT` transaction semantics.
     pub async fn execute_script(&self, req: &SqlScriptRequest) -> ZqlResult<SqlScriptResponse> {
+        self.execute_script_inner(req, false).await
+    }
+
+    /// 桌面端脚本执行入口：按需延后每个子结果集的 `row_locators` 预编码。
+    pub async fn execute_script_lazy(&self, req: &SqlScriptRequest) -> ZqlResult<SqlScriptResponse> {
+        self.execute_script_inner(req, true).await
+    }
+
+    async fn execute_script_inner(
+        &self,
+        req: &SqlScriptRequest,
+        lazy_locators: bool,
+    ) -> ZqlResult<SqlScriptResponse> {
         let profile = self.store.get_connection(req.connection_id)?;
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let spans = SqlSplitter::split(&req.script, profile.db_type, req.delimiter.as_deref());
@@ -856,7 +894,12 @@ impl SqlService {
                         result: Some(SqlResult {
                             columns: raw.columns,
                             rows: raw.rows,
-                            row_locators: vec![None; row_count],
+                            row_locators: if lazy_locators {
+                                Vec::new()
+                            } else {
+                                vec![None; row_count]
+                            },
+                            edit_pk_columns: Vec::new(),
                             affected_rows: raw.affected_rows,
                             elapsed_ms: s_elapsed,
                             has_more: raw.has_more,
@@ -913,19 +956,21 @@ impl SqlService {
                     && res.pageable
                     && !res.columns.is_empty()
                 {
-                    let (editable, edit_schema, edit_table, row_locators) = self
+                    let (editable, edit_schema, edit_table, row_locators, edit_pk_columns) = self
                         .resolve_result_editability(
                             &profile,
                             req.schema_name.as_deref(),
                             &stmt.sql,
                             &mut res.columns,
                             &res.rows,
+                            lazy_locators,
                         )
                         .await;
                     res.editable = editable;
                     res.edit_schema = edit_schema;
                     res.edit_table = edit_table;
                     res.row_locators = row_locators;
+                    res.edit_pk_columns = edit_pk_columns;
                 }
             }
         }
@@ -952,6 +997,19 @@ impl SqlService {
 
     /// Server-side paged + filtered + sorted query execution via `SqlResultPushdown`.
     pub async fn query_page(&self, req: &SqlPageRequest) -> ZqlResult<SqlResult> {
+        self.query_page_inner(req, false).await
+    }
+
+    /// 桌面端分页查询入口：按需延后 `row_locators` 预编码。
+    pub async fn query_page_lazy(&self, req: &SqlPageRequest) -> ZqlResult<SqlResult> {
+        self.query_page_inner(req, true).await
+    }
+
+    async fn query_page_inner(
+        &self,
+        req: &SqlPageRequest,
+        lazy_locators: bool,
+    ) -> ZqlResult<SqlResult> {
         if req.offset > 1_000_000 {
             return Err(ZqlError::bad_request("分页偏移量不能超过 1000000。"));
         }
@@ -1036,7 +1094,7 @@ impl SqlService {
         let has_more = raw.rows.len() > page_size;
         raw.rows.truncate(page_size);
 
-        let (editable, edit_schema, edit_table, row_locators) =
+        let (editable, edit_schema, edit_table, row_locators, edit_pk_columns) =
             if !profile.readonly && profile.db_type != DbType::ClickHouse {
                 self.resolve_result_editability(
                     &profile,
@@ -1044,10 +1102,16 @@ impl SqlService {
                     base_sql,
                     &mut raw.columns,
                     &raw.rows,
+                    lazy_locators,
                 )
                 .await
             } else {
-                (false, None, None, vec![None; raw.rows.len()])
+                let empty_locs = if lazy_locators {
+                    Vec::new()
+                } else {
+                    vec![None; raw.rows.len()]
+                };
+                (false, None, None, empty_locs, Vec::new())
             };
 
         let actor = req.actor.as_deref().unwrap_or("desktop");
@@ -1064,6 +1128,7 @@ impl SqlService {
             columns: raw.columns,
             rows: raw.rows,
             row_locators,
+            edit_pk_columns,
             affected_rows: 0,
             elapsed_ms: started.elapsed().as_millis() as u64,
             has_more,
@@ -1236,7 +1301,6 @@ impl SqlService {
         let raw = raw_res?;
 
         let insights = analyze_explain_rows(&raw.rows);
-        let row_count = raw.rows.len();
         let actor = req.actor.as_deref().unwrap_or("desktop");
         let _ = self.store.append_audit_log(&NewAuditEvent {
             actor: actor.into(),
@@ -1251,7 +1315,8 @@ impl SqlService {
             result: SqlResult {
                 columns: raw.columns,
                 rows: raw.rows,
-                row_locators: vec![None; row_count],
+                row_locators: Vec::new(),
+                edit_pk_columns: Vec::new(),
                 affected_rows: 0,
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 has_more: raw.has_more,
@@ -1495,7 +1560,6 @@ impl SqlService {
                         None,
                         actor,
                     );
-                    let row_len = raw.rows.len();
                     results.push(SqlStatementResult {
                         index: span.index,
                         sql: span.sql.clone(),
@@ -1505,7 +1569,8 @@ impl SqlService {
                         result: Some(SqlResult {
                             columns: raw.columns,
                             rows: raw.rows,
-                            row_locators: vec![None; row_len],
+                            row_locators: Vec::new(),
+                            edit_pk_columns: Vec::new(),
                             affected_rows: raw.affected_rows,
                             elapsed_ms: s_ms,
                             has_more: raw.has_more,
@@ -1642,9 +1707,23 @@ impl SqlService {
         sql: &str,
         columns: &mut [zql_core::ResultColumn],
         rows: &[Vec<CellValue>],
-    ) -> (bool, Option<String>, Option<String>, Vec<Option<String>>) {
+        lazy_locators: bool,
+    ) -> (
+        bool,
+        Option<String>,
+        Option<String>,
+        Vec<Option<String>>,
+        Vec<(String, usize)>,
+    ) {
         let connection_id = profile.id;
-        let disabled = || (false, None, None, vec![None; rows.len()]);
+        let disabled = || {
+            let empty_locs = if lazy_locators {
+                Vec::new()
+            } else {
+                vec![None; rows.len()]
+            };
+            (false, None, None, empty_locs, Vec::new())
+        };
         for column in columns.iter_mut() {
             column.editable = false;
         }
@@ -1717,6 +1796,15 @@ impl SqlService {
         if !columns.iter().any(|c| c.editable) {
             return disabled();
         }
+        if lazy_locators {
+            return (
+                true,
+                eff_schema.map(Into::into),
+                Some(canonical_table),
+                Vec::new(),
+                pk_indices,
+            );
+        }
         let hmac_key = self.store.crypto().key_bytes();
         let locators = rows
             .iter()
@@ -1740,7 +1828,13 @@ impl SqlService {
                 .ok()
             })
             .collect();
-        (true, eff_schema.map(Into::into), Some(canonical_table), locators)
+        (
+            true,
+            eff_schema.map(Into::into),
+            Some(canonical_table),
+            locators,
+            pk_indices,
+        )
     }
 }
 

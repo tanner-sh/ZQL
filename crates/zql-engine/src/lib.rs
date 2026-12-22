@@ -14,8 +14,8 @@ pub mod ssh;
 
 pub use data_edit::{
     DataChangeBatch, DataCommitResponse, DataEditService, DataPreviewResponse, ExportArtifact,
-    MAX_DATA_COMMIT_CHANGES, QueryExportRequest, RowDeleteChange, RowUpdateChange,
-    TableDataRequest, TableExportRequest,
+    FileExportSummary, MAX_DATA_COMMIT_CHANGES, QueryExportRequest, RowDeleteChange,
+    RowUpdateChange, TableDataRequest, TableExportRequest,
 };
 pub use design::{
     MySqlTablePropertiesChange, TableDesignResponse, TableDesignService, TableLifecycleAction,
@@ -433,6 +433,26 @@ impl EngineHub {
             ..Default::default()
         });
         Ok(updated)
+    }
+
+    /// Reap idle pooled DB sessions, idle SSH tunnels, and idle external driver agent processes.
+    pub async fn reap_idle_resources(&self) -> (usize, usize, usize) {
+        let (sessions, pools) = self
+            .pools
+            .reap_idle(
+                pool::DEFAULT_IDLE_SESSION_TTL,
+                pool::DEFAULT_IDLE_POOL_TTL,
+            )
+            .await;
+        let agents =
+            drivers::agent::reap_idle_agents(drivers::agent::DEFAULT_AGENT_IDLE_TIMEOUT).await;
+        (sessions, pools, agents)
+    }
+
+    /// Cleanly drop all pooled DB sessions / SSH tunnels and terminate external agent child processes.
+    pub async fn shutdown_all_resources(&self) {
+        self.pools.evict_all().await;
+        let _ = drivers::agent::shutdown_all_agents().await;
     }
 }
 

@@ -161,10 +161,19 @@ impl ScheduledQueryService {
             None
         };
 
+        let task_dir = self.task_export_dir(task.id);
+        let file_name = format!(
+            "export_{}_{}.{}",
+            task.id,
+            Utc::now().format("%Y%m%d_%H%M%S_%3f"),
+            format.extension()
+        );
+        let file_path = task_dir.join(&file_name);
+
         let export_res = self
             .engine
             .data_edit
-            .export_query_cancellable(
+            .export_query_to_file_cancellable(
                 &QueryExportRequest {
                     connection_id: task.connection_id,
                     schema_name: None,
@@ -176,47 +185,27 @@ impl ScheduledQueryService {
                     production_confirmation: prod_confirm,
                     actor: Some(actor.into()),
                 },
+                &file_path,
+                true,
                 op_guard.cancel_token(),
             )
             .await;
 
-        let task_dir = self.task_export_dir(task.id);
         let run = export_res
-            .and_then(|art| {
+            .and_then(|summary| {
                 if op_guard.is_cancelled() {
+                    let _ = std::fs::remove_file(&file_path);
                     return Err(ZqlError::new(
                         409,
                         ErrorCode::SqlCancelled,
                         "定时导出已取消。",
                     ));
                 }
-                if art.truncated {
+                if summary.truncated {
                     return Err(ZqlError::bad_request(format!(
                         "查询结果超过 {} 行上限，未生成导出文件。请缩小查询范围。",
-                        art.row_limit.unwrap_or(art.row_count)
+                        summary.row_limit.unwrap_or(summary.row_count)
                     )));
-                }
-                std::fs::create_dir_all(&task_dir)
-                    .map_err(|e| ZqlError::internal(format!("创建导出产物目录失败：{e}")))?;
-                let file_name = format!(
-                    "export_{}_{}.{}",
-                    task.id,
-                    Utc::now().format("%Y%m%d_%H%M%S_%3f"),
-                    format.extension()
-                );
-                let file_path = task_dir.join(&file_name);
-                let part_path = task_dir.join(format!(".{file_name}.part"));
-                if let Err(e) = (|| -> std::io::Result<()> {
-                    use std::io::Write;
-                    let mut f = std::fs::File::create(&part_path)?;
-                    f.write_all(&art.bytes)?;
-                    f.flush()?;
-                    drop(f);
-                    std::fs::rename(&part_path, &file_path)?;
-                    Ok(())
-                })() {
-                    let _ = std::fs::remove_file(&part_path);
-                    return Err(ZqlError::internal(format!("写入导出文件失败：{e}")));
                 }
 
                 self.prune_old_files(&task_dir);
@@ -227,12 +216,12 @@ impl ScheduledQueryService {
                     connection_id: task.connection_id,
                     task_name: task.name.clone(),
                     status: "SUCCESS".into(),
-                    message: Some(format!("已导出 {} 行", art.row_count)),
+                    message: Some(format!("已导出 {} 行", summary.row_count)),
                     started_at: started_at.clone(),
                     finished_at: Some(Utc::now().to_rfc3339()),
                     file_name: Some(file_name),
                     file_path: Some(file_path.display().to_string()),
-                    file_size: Some(art.bytes.len() as i64),
+                    file_size: Some(summary.byte_len as i64),
                 })
             })
             .unwrap_or_else(|err| ScheduledQueryRunRecord {
