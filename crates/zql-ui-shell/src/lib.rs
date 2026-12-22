@@ -39,8 +39,9 @@ pub use state::{
     ActiveOperations, ActiveTxStatus, AppState, BackgroundTaskSummary, CatalogObjectItem,
     ConfirmationPrompt, ConfirmationResult, DocumentTab, DocumentTabId, EditorCursorStatus,
     ErrorLogEntry, ExplorerColumnItem, HeaderDockAction, HeaderDockState, PendingConfirmation,
-    SchemaCatalog, TableColumnCacheKey, TableColumnsEntry, WorkbenchEvent, is_system_schema,
-    management_tab_title, resolve_configured_default_schema, resolve_effective_default_schema,
+    SchemaCatalog, TableColumnCacheKey, TableColumnsEntry, WorkbenchEvent,
+    default_sql_delimiter_label, is_system_schema, management_tab_title,
+    resolve_configured_default_schema, resolve_effective_default_schema,
 };
 pub use status_bar::{BackgroundTasksPopoverView, WorkspaceStatusBarView};
 pub use tab_strip::DocumentTabStripView;
@@ -640,7 +641,6 @@ mod tests {
             "mgmt.scheduled_exports",
             "mgmt.data_transfer",
             "mgmt.migration",
-            "mgmt.table_relations",
             "mgmt.data_search",
             "mgmt.mcp",
             "mgmt.audit",
@@ -712,13 +712,15 @@ mod tests {
         };
         let g_fmt = dock_action_group(&act("sql.format", false, false));
         let g_hist = dock_action_group(&act("sql.history", false, false));
-        let g_more = dock_action_group(&act("sql.more", false, false));
+        let g_snip = dock_action_group(&act("sql.snippets", false, false));
+        let g_explain = dock_action_group(&act("sql.explain", false, false));
         let g_tx = dock_action_group(&act("sql.tx.begin", false, false));
         let g_cancel = dock_action_group(&act("sql.cancel", false, true));
         let g_run = dock_action_group(&act("sql.run", true, false));
 
         assert_eq!(g_fmt, g_hist);
-        assert_eq!(g_hist, g_more);
+        assert_eq!(g_hist, g_snip);
+        assert_eq!(g_snip, g_explain);
         assert_ne!(g_fmt, g_tx);
         assert_ne!(g_tx, g_run);
         assert_eq!(g_cancel, g_run);

@@ -2300,32 +2300,6 @@ async fn legacy_restore_table_edit_and_scope_contracts() {
             .status(),
         400
     );
-    let rel_url = format!("{base}/api/metadata/{}/table-relations", conn.id);
-    let rel = json!({"leftTable":"orders","leftColumn":"id","rightTable":"other","rightColumn":"id","status":"CONFIRMED"});
-    let decided: Value = client
-        .put(&rel_url)
-        .json(&rel)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(decided["decided"].as_array().unwrap().len(), 1);
-    let removed: Value = client
-        .delete(&rel_url)
-        .json(&rel)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(removed["decided"], json!([]));
 
     let config_url = format!("{base}/api/mcp/config");
     let config: Value = client

@@ -355,20 +355,12 @@ pub fn default_workbench_commands(has_connection: bool) -> Vec<PaletteCommand> {
             disabled_reason: None,
         },
         PaletteCommand {
-            id: "mgmt.table_relations".into(),
-            title: "表关系管理 (智能 JOIN)".into(),
-            section: "管理中心".into(),
-            keywords: Some("table relations join foreign key 表关系".into()),
-            hint: None,
-            disabled_reason: need_conn.clone(),
-        },
-        PaletteCommand {
             id: "mgmt.data_search".into(),
             title: "全库数据检索".into(),
             section: "管理中心".into(),
             keywords: Some("data search full database 全库检索".into()),
             hint: None,
-            disabled_reason: need_conn.clone(),
+            disabled_reason: None,
         },
         PaletteCommand {
             id: "mgmt.mcp".into(),
@@ -612,10 +604,6 @@ impl CommandPaletteModal {
                 }
                 "mgmt.migration" => {
                     s.open_management(ManagementSection::DatabaseMigration, cx);
-                    cx.emit(WorkbenchEvent::RestoreFocus);
-                }
-                "mgmt.table_relations" => {
-                    s.open_management(ManagementSection::TableRelations, cx);
                     cx.emit(WorkbenchEvent::RestoreFocus);
                 }
                 "mgmt.data_search" => {

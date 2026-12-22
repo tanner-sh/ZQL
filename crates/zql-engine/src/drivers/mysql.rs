@@ -378,13 +378,26 @@ impl DbSession for MySqlSession {
             guard.clear();
         }
         let mp = to_mysql_params(params);
+        let row_cap = if max_rows > 0 {
+            max_rows.saturating_add(1)
+        } else {
+            usize::MAX
+        };
         let fut = async {
             let mut sets: Vec<(Vec<Column>, Vec<Row>, i64)> = Vec::new();
             if matches!(mp, Params::Empty) {
                 let mut result = conn.query_iter(sql).await?;
                 loop {
                     let col_defs: Vec<Column> = result.columns_ref().to_vec();
-                    let raw_rows: Vec<Row> = result.collect().await?;
+                    let mut raw_rows: Vec<Row> =
+                        Vec::with_capacity(if max_rows > 0 { row_cap.min(4096) } else { 0 });
+                    result
+                        .for_each(|row: Row| {
+                            if raw_rows.len() < row_cap {
+                                raw_rows.push(row);
+                            }
+                        })
+                        .await?;
                     let affected = result.affected_rows() as i64;
                     if !col_defs.is_empty() || !raw_rows.is_empty() || sets.is_empty() {
                         sets.push((col_defs, raw_rows, affected));
@@ -398,7 +411,15 @@ impl DbSession for MySqlSession {
                 let mut result = conn.exec_iter(sql, mp).await?;
                 loop {
                     let col_defs: Vec<Column> = result.columns_ref().to_vec();
-                    let raw_rows: Vec<Row> = result.collect().await?;
+                    let mut raw_rows: Vec<Row> =
+                        Vec::with_capacity(if max_rows > 0 { row_cap.min(4096) } else { 0 });
+                    result
+                        .for_each(|row: Row| {
+                            if raw_rows.len() < row_cap {
+                                raw_rows.push(row);
+                            }
+                        })
+                        .await?;
                     let affected = result.affected_rows() as i64;
                     if !col_defs.is_empty() || !raw_rows.is_empty() || sets.is_empty() {
                         sets.push((col_defs, raw_rows, affected));

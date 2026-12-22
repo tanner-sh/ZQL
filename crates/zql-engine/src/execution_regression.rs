@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Duration;
 use zql_core::{CellValue, Environment, ErrorCode, ScriptEofAction, ScriptTransactionMode};
 
 fn fixture() -> (EngineHub, ConnectionRequest) {

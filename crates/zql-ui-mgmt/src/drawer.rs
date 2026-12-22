@@ -4,7 +4,6 @@ use crate::{
     data_panels::{
         DataDiffPanelView, DataSearchPanelView, DataTransferPanelView, ScheduledExportsPanelView,
         SchemaDiffPanelView, SchemaExportPanelView, SchemaSnapshotsPanelView,
-        TableRelationsPanelView,
     },
     governance_panels::AuditLogPanelView,
     mcp_panel::McpPanelView,
@@ -55,7 +54,7 @@ pub struct NavGroupSpec {
     pub entries: &'static [NavEntrySpec],
 }
 
-/// Exact 4-group, 10-nav-entry, 18-section Management Drawer topology (`ORIGINAL_SPEC.md` §2.6).
+/// Exact 4-group, 9-nav-entry, 15-desktop-section Management Drawer topology.
 pub const MANAGEMENT_NAV_GROUPS: &[NavGroupSpec] = &[
     NavGroupSpec {
         id: "ops",
@@ -111,12 +110,6 @@ pub const MANAGEMENT_NAV_GROUPS: &[NavGroupSpec] = &[
                 ],
             },
             NavEntrySpec {
-                id: "table-relations",
-                label: "表关系",
-                icon: IconName::Link,
-                sections: &[ManagementSection::TableRelations],
-            },
-            NavEntrySpec {
                 id: "data-search",
                 label: "数据检索",
                 icon: IconName::Search,
@@ -160,7 +153,6 @@ pub fn section_label(section: ManagementSection) -> &'static str {
         ManagementSection::ScheduledExports => "定时查询导出",
         ManagementSection::DataTransfer => "跨连接传输",
         ManagementSection::DatabaseMigration => "异构数据库迁移",
-        ManagementSection::TableRelations => "表关系管理",
         ManagementSection::DataSearch => "全库数据检索",
         ManagementSection::Mcp => "MCP Server",
         ManagementSection::Audit => "审计日志",
@@ -183,8 +175,7 @@ fn section_subtitle(section: ManagementSection) -> &'static str {
         ManagementSection::ScheduledExports => "配置 Cron 定时查询导出任务与历史产物下载",
         ManagementSection::DataTransfer => "跨连接流式表数据或查询结果传输与后台执行",
         ManagementSection::DatabaseMigration => "11 种方言异构迁移评估、在线直迁与 .zqlpkg 迁移包",
-        ManagementSection::TableRelations => "维护自定义 JOIN 关系并审核从历史 SQL 挖掘的候选关联",
-        ManagementSection::DataSearch => "在预算限制内全库检索关键字并一键钻取查询",
+        ManagementSection::DataSearch => "在指定连接与 Schema 下检索匹配数据并一键钻取查询",
         ManagementSection::Mcp => "配置嵌入式 Streamable HTTP MCP 服务、Agent 密钥与连接授权",
         ManagementSection::Audit => "检索不可篡改审计日志、校验 SHA-256 哈希链与导出 CSV",
         ManagementSection::Users => "管理本地系统用户与角色权限",
@@ -202,8 +193,6 @@ pub fn section_requires_active_connection(section: ManagementSection) -> bool {
             | ManagementSection::SchemaSnapshots
             | ManagementSection::SchemaExport
             | ManagementSection::ScheduledExports
-            | ManagementSection::TableRelations
-            | ManagementSection::DataSearch
     )
 }
 
@@ -249,7 +238,6 @@ pub struct ManagementDrawerView {
     scheduled_exports_panel: Option<Entity<ScheduledExportsPanelView>>,
     data_transfer_panel: Option<Entity<DataTransferPanelView>>,
     migration_panel: Option<Entity<MigrationPanelView>>,
-    table_relations_panel: Option<Entity<TableRelationsPanelView>>,
     data_search_panel: Option<Entity<DataSearchPanelView>>,
     mcp_panel: Option<Entity<McpPanelView>>,
     audit_panel: Option<Entity<AuditLogPanelView>>,
@@ -286,7 +274,6 @@ impl ManagementDrawerView {
             scheduled_exports_panel: None,
             data_transfer_panel: None,
             migration_panel: None,
-            table_relations_panel: None,
             data_search_panel: None,
             mcp_panel: None,
             audit_panel: None,
@@ -305,8 +292,6 @@ impl ManagementDrawerView {
             self.schema_snapshots_panel = None;
             self.schema_export_panel = None;
             self.scheduled_exports_panel = None;
-            self.table_relations_panel = None;
-            self.data_search_panel = None;
         }
     }
 
@@ -405,13 +390,6 @@ impl ManagementDrawerView {
                 .migration_panel
                 .get_or_insert_with(|| {
                     cx.new(|cx| MigrationPanelView::new(services, app_state, window, cx))
-                })
-                .clone()
-                .into_any_element(),
-            ManagementSection::TableRelations => self
-                .table_relations_panel
-                .get_or_insert_with(|| {
-                    cx.new(|cx| TableRelationsPanelView::new(services, app_state, window, cx))
                 })
                 .clone()
                 .into_any_element(),
@@ -920,7 +898,7 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn nav_groups_cover_exact_16_desktop_sections_without_users_or_access() {
+    fn nav_groups_cover_exact_15_desktop_sections_without_users_or_access() {
         assert_eq!(MANAGEMENT_NAV_GROUPS.len(), 4);
         let mut seen = HashSet::new();
         for g in MANAGEMENT_NAV_GROUPS {
@@ -932,7 +910,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen.len(), 16);
+        assert_eq!(seen.len(), 15);
         assert!(!seen.contains(&ManagementSection::Users));
         assert!(!seen.contains(&ManagementSection::Access));
     }
@@ -943,8 +921,8 @@ mod tests {
         assert!(!section_requires_active_connection(ManagementSection::Pool));
         assert!(!section_requires_active_connection(ManagementSection::Mcp));
         assert!(!section_requires_active_connection(ManagementSection::Audit));
+        assert!(!section_requires_active_connection(ManagementSection::DataSearch));
         assert!(section_requires_active_connection(ManagementSection::Backups));
         assert!(section_requires_active_connection(ManagementSection::Sessions));
-        assert!(section_requires_active_connection(ManagementSection::DataSearch));
     }
 }

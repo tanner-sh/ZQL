@@ -3,7 +3,7 @@ name = "zql-ui-mgmt"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "GPUI unified 18-section management drawer and administration panels"
+description = "GPUI unified management drawer and administration panels"
 
 [dependencies]
 zql-core.workspace = true

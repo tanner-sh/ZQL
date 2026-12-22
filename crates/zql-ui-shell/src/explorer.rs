@@ -9,9 +9,9 @@ use crate::{
         TableColumnCacheKey, WorkbenchEvent, is_system_schema,
     },
     theme::{
-        CONTROL_SM, FONT_MD, FONT_SM, ICON_SM, ICON_XS, ROW_LIST, ROW_MENU, ROW_TREE,
+        CONTROL_SM, FONT_MD, FONT_SM, ICON_SM, ICON_XS, ROW_LIST, ROW_TREE,
         SIDEBAR_CONN_ROW_HEIGHT, SIDEBAR_HEAD_HEIGHT, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD,
-        SPACE_SM, SPACE_XL, SPACE_XS, TRAFFIC_LIGHT_SAFE_WIDTH, ThemeTokens,
+        SPACE_SM, SPACE_XS, TRAFFIC_LIGHT_SAFE_WIDTH, ThemeTokens,
     },
 };
 use gpui_kit::{
@@ -115,15 +115,13 @@ impl ExplorerObjectKind {
 /// Winc floating sidebar panel content:
 /// - Row 1: traffic-light safe area + sidebar toggle + window drag region + explorer actions
 /// - Row 2: full-width connection monogram switcher
-/// - Body: filter + schema chip, collapsible object tree (with on-demand "收藏" group) & bottom "结构" section
+/// - Body: filter + schema chip & collapsible object tree (with on-demand "收藏" group)
 pub struct ResourceExplorerView {
     app_state: Entity<AppState>,
     search_input: Entity<InputState>,
     expanded_kinds: HashSet<ExplorerObjectKind>,
     favorites_expanded: bool,
     expanded_tables: HashSet<TableColumnCacheKey>,
-    structure_open: bool,
-    structure_requested: Option<TableColumnCacheKey>,
     drag_armed: Rc<Cell<bool>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -178,8 +176,6 @@ impl ResourceExplorerView {
             expanded_kinds,
             favorites_expanded: true,
             expanded_tables: HashSet::new(),
-            structure_open: false,
-            structure_requested: None,
             drag_armed: Rc::new(Cell::new(false)),
             _subscriptions: vec![input_sub, app_obs],
         }
@@ -769,21 +765,6 @@ impl ResourceExplorerView {
             .into_any_element()
         };
 
-        let total_tables = cat_ref.map_or(0, |c| c.tables.len());
-        let total_views = cat_ref.map_or(0, |c| c.views.len() + c.materialized_views.len());
-        let loaded_total = cat_ref.map_or(0, SchemaCatalog::loaded_count);
-        let server_total = cat_ref.map_or(0, |c| c.total_count);
-        let has_more = cat_ref.is_some_and(|c| c.has_more);
-        let summary = if has_more && server_total > loaded_total {
-            format!("{loaded_total} / {server_total}")
-        } else if total_views > 0 {
-            format!("{total_tables} 表 · {total_views} 视图")
-        } else {
-            format!("{total_tables} 表")
-        };
-
-        let structure = self.render_structure_section(active_tab_id.as_ref(), summary, tokens, cx);
-
         div()
             .flex_1()
             .min_h_0()
@@ -793,237 +774,8 @@ impl ResourceExplorerView {
             .overflow_hidden()
             .child(filter_bar)
             .child(tree_body)
-            .child(structure)
             .into_any_element()
     }
-
-    /// Winc "大纲"-style collapsible bottom section showing the active table's columns.
-    fn render_structure_section(
-        &mut self,
-        active_tab_id: Option<&DocumentTabId>,
-        summary: String,
-        tokens: &ThemeTokens,
-        cx: &mut Context<Self>,
-    ) -> gpui_kit::AnyElement {
-        let target: Option<TableColumnCacheKey> = match active_tab_id {
-            Some(DocumentTabId::TableData {
-                connection_id,
-                schema,
-                table,
-            }) => Some(TableColumnCacheKey::new(*connection_id, schema.clone(), table)),
-            Some(DocumentTabId::ObjectDetail {
-                connection_id,
-                schema,
-                name,
-                ..
-            }) => Some(TableColumnCacheKey::new(*connection_id, schema.clone(), name)),
-            _ => None,
-        };
-        let target_label = match active_tab_id {
-            Some(DocumentTabId::TableData { table, .. }) => Some(table.clone()),
-            Some(DocumentTabId::ObjectDetail { name, .. }) => Some(name.clone()),
-            _ => None,
-        };
-        let entry = target
-            .as_ref()
-            .and_then(|k| self.app_state.read(cx).explorer_table_columns.get(k).cloned());
-
-        // Fetch once per target when the section is open and nothing is cached yet.
-        if self.structure_open
-            && let Some(key) = target.clone()
-            && entry.is_none()
-            && self.structure_requested.as_ref() != Some(&key)
-        {
-            self.structure_requested = Some(key.clone());
-            let tbl = target_label.clone().unwrap_or_default();
-            let st = self.app_state.clone();
-            cx.defer(move |cx| {
-                st.update(cx, |_, cx| {
-                    cx.emit(WorkbenchEvent::LoadExplorerTableColumns {
-                        connection_id: key.connection_id,
-                        schema: key.schema.clone(),
-                        table: tbl,
-                    });
-                });
-            });
-        }
-
-        let open = self.structure_open;
-        let hover_bg = ThemeTokens::color(tokens.surface_hover);
-        let trailing_meta: Option<String> = match (&target_label, &entry) {
-            (Some(_), Some(e)) if !e.loading && e.error.is_none() && !e.columns.is_empty() => {
-                Some(format!("{} 列", e.columns.len()))
-            }
-            (Some(_), _) => None,
-            (None, _) => Some(summary),
-        };
-        let header_tip = target_label
-            .as_ref()
-            .map(|t| format!("结构 · {t}"))
-            .unwrap_or_else(|| "展开或收起当前表结构".to_string());
-        let mut header = div()
-            .id("sidebar-structure-toggle")
-            .w_full()
-            .h(px(ROW_MENU))
-            .flex_shrink_0()
-            .px(px(SPACE_MD))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(SPACE_SM))
-            .cursor_pointer()
-            .tooltip(move |window, cx| Tooltip::new(header_tip.clone()).build(window, cx))
-            .hover(move |s| s.bg(hover_bg))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.structure_open = !this.structure_open;
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(SPACE_XS))
-                    .min_w_0()
-                    .flex_1()
-                    .overflow_hidden()
-                    .child(
-                        Icon::new(if open {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .size(px(ICON_XS))
-                        .flex_shrink_0()
-                        .text_color(ThemeTokens::color(tokens.text_muted)),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(FONT_MD))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child("结构"),
-                    )
-                    .children(target_label.clone().map(|t| {
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .truncate()
-                            .text_size(px(FONT_MD))
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(ThemeTokens::color(tokens.text))
-                            .child(format!("· {t}"))
-                    })),
-            );
-        if let Some(meta) = trailing_meta {
-            header = header.child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(FONT_SM))
-                    .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child(meta),
-            );
-        }
-
-        let mut section = div()
-            .w_full()
-            .flex_shrink_0()
-            .border_t_1()
-            .border_color(ThemeTokens::color(tokens.border))
-            .flex()
-            .flex_col()
-            .child(header);
-
-        if open {
-            let body: gpui_kit::AnyElement = match (target_label, entry) {
-                (None, _) => div()
-                    .px(px(SPACE_XL))
-                    .py(px(SPACE_MD))
-                    .text_size(px(FONT_SM))
-                    .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child("打开一张表以查看其结构")
-                    .into_any_element(),
-                (Some(_), None) => div()
-                    .h(px(64.0))
-                    .child(PanelLoading::render("加载列…", tokens))
-                    .into_any_element(),
-                (Some(_), Some(e)) if e.loading => div()
-                    .h(px(64.0))
-                    .child(PanelLoading::render("加载列…", tokens))
-                    .into_any_element(),
-                (Some(_), Some(e)) if e.error.is_some() => div()
-                    .px(px(SPACE_MD))
-                    .py(px(SPACE_SM))
-                    .child(ErrorBanner::render(
-                        "sidebar-structure-retry",
-                        e.error.clone().unwrap_or_default(),
-                        Some(cx.listener(|this, _, _, cx| {
-                            this.structure_requested = None;
-                            cx.notify();
-                        })),
-                        tokens,
-                    ))
-                    .into_any_element(),
-                (Some(_), Some(e)) => {
-                    let mut list = div().flex().flex_col().pb(px(SPACE_XS));
-                    for (ix, col) in e.columns.iter().enumerate() {
-                        let name = col.name.clone();
-                        let col_hover = ThemeTokens::color(tokens.surface_hover);
-                        let mut row = div()
-                            .id(("sidebar-structure-col", ix))
-                            .h(px(ROW_TREE))
-                            .mx(px(SPACE_SM))
-                            .px(px(SPACE_SM + 2.0))
-                            .rounded(ThemeTokens::radius_md())
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_SM))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(col_hover))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let text = name.clone();
-                                this.app_state.update(cx, |_, cx| {
-                                    cx.emit(WorkbenchEvent::InsertTextIntoActiveSql(text));
-                                });
-                            }))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.text))
-                                    .child(col.name.clone()),
-                            );
-                        if col.primary_key {
-                            row = row.child(key_badge("PK", tokens));
-                        }
-                        if col.foreign_key {
-                            row = row.child(key_badge("FK", tokens));
-                        }
-                        row = row.child(
-                            div()
-                                .flex_shrink_0()
-                                .max_w(px(96.0))
-                                .truncate()
-                                .text_size(px(FONT_SM))
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child(col.type_name.clone()),
-                        );
-                        list = list.child(row);
-                    }
-                    div()
-                        .id("sidebar-structure-scroll")
-                        .max_h(px(220.0))
-                        .overflow_y_scrollbar()
-                        .child(list)
-                        .into_any_element()
-                }
-            };
-            section = section.child(body);
-        }
-        section.into_any_element()
-    }
-
 }
 
 impl ResourceExplorerView {
@@ -1253,7 +1005,7 @@ impl ResourceExplorerView {
                         row_seq += 1;
                     }
                     if hosts_load_more {
-                        let loaded = cat.loaded_count();
+                        let loaded = cat.tables.len();
                         let remaining = cat.total_count.saturating_sub(loaded);
                         let next_page = cat.page + 1;
                         let loaded_kw = cat.loaded_keyword.clone();

@@ -644,6 +644,69 @@ async fn schema_export_fk_topological_order_and_data_search_limits() {
         .expect("limited search");
     assert!(!limited_search.complete);
     assert!(limited_search.stop_reason.is_some());
+
+    // Default unlimited search (None / Some(0)): returns >20 rows per table without truncation
+    for i in 2..=30 {
+        env.exec(conn_id, &format!("INSERT INTO users VALUES ({i}, 'needle_user_{i}')"))
+            .await;
+    }
+    let unlimited = env
+        .services
+        .ops
+        .data_search
+        .search(&DataSearchRequest {
+            connection_id: conn_id,
+            schema_name: Some("main".into()),
+            keyword: "needle".into(),
+            max_tables: None,
+            max_rows_per_table: Some(0),
+            time_budget_secs: None,
+            production_confirmation: None,
+            actor: Some("tester".into()),
+        })
+        .await
+        .expect("unlimited search");
+    assert!(unlimited.complete);
+    assert!(unlimited.stop_reason.is_none());
+    let users_hit = unlimited
+        .hits
+        .iter()
+        .find(|h| h.table_name.eq_ignore_ascii_case("users"))
+        .expect("users hit");
+    assert_eq!(users_hit.sample_rows.len(), 30);
+    assert!(!users_hit.truncated_rows);
+
+    // Manual cancellation via CancellationToken stops cleanly without error
+    let cancel = zql_ops::CancellationToken::new();
+    cancel.cancel();
+    let cancelled = env
+        .services
+        .ops
+        .data_search
+        .search_with_cancel(
+            &DataSearchRequest {
+                connection_id: conn_id,
+                schema_name: Some("main".into()),
+                keyword: "needle".into(),
+                max_tables: None,
+                max_rows_per_table: None,
+                time_budget_secs: None,
+                production_confirmation: None,
+                actor: Some("tester".into()),
+            },
+            false,
+            cancel,
+        )
+        .await
+        .expect("cancelled search returns partial response");
+    assert!(!cancelled.complete);
+    assert_eq!(cancelled.scanned_tables, 0);
+    assert!(
+        cancelled
+            .stop_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("手动停止"))
+    );
 }
 
 #[tokio::test]

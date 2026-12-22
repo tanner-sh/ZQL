@@ -21,7 +21,7 @@ use zql_core::{
     CellValue, DbType, ErrorCode, ScriptEofAction, ScriptTransactionMode, StatusKind, TableQuery,
     WorkspaceStatus,
 };
-use zql_dialects::SqlParameters;
+use zql_dialects::{SqlParameters, SqlSplitter};
 use zql_engine::{
     EngineHub, SqlExecuteRequest, SqlPageRequest, SqlScriptRequest, SqlTransactionInfo,
 };
@@ -216,6 +216,16 @@ impl SqlWorkspaceView {
             }));
         });
 
+        let w_snip = this_weak.clone();
+        editor.update(cx, |ed, _| {
+            ed.on_save_snippet = Some(Rc::new(move |sql, window, cx| {
+                let _ = w_snip.update(cx, |this, cx| {
+                    this.snippet_drawer
+                        .update(cx, |d, cx| d.open_with_sql(sql, window, cx));
+                });
+            }));
+        });
+
         let tid_for_sub = tab_id.clone();
         let app_sub = cx.subscribe_in(&app_state, window, move |this, _, ev: &WorkbenchEvent, window, cx| {
             match ev {
@@ -335,18 +345,22 @@ impl SqlWorkspaceView {
                         "sql.tx.rollback" => this.finish_tx(false, cx),
                         "sql.delim.auto" => {
                             this.editor.update(cx, |ed, cx| ed.set_delimiter(None, cx));
+                            this.sync_header_dock(cx);
                         }
                         "sql.delim.semicolon" => {
                             this.editor
                                 .update(cx, |ed, cx| ed.set_delimiter(Some(";".into()), cx));
+                            this.sync_header_dock(cx);
                         }
                         "sql.delim.go" => {
                             this.editor
                                 .update(cx, |ed, cx| ed.set_delimiter(Some("GO".into()), cx));
+                            this.sync_header_dock(cx);
                         }
                         "sql.delim.slash" => {
                             this.editor
                                 .update(cx, |ed, cx| ed.set_delimiter(Some("/".into()), cx));
+                            this.sync_header_dock(cx);
                         }
                         _ => {}
                     }
@@ -441,7 +455,7 @@ impl SqlWorkspaceView {
             return;
         }
         // Exact ZQL docked SQL action order:
-        // `格式化 ⌘⇧F` | `历史` | `更多 ▾` | `手动事务` (or `回滚` / `提交`) | `[取消]` | `[▶ 执行 ⌘↵ | ▾]`
+        // `格式化 ⌘⇧F` | `历史` | `片段` | `执行计划` | `手动事务` (or `回滚` / `提交`) | `[取消]` | `[▶ 执行 ⌘↵ | ▾]`
         let mut actions = vec![
             HeaderDockAction {
                 id: "sql.format".into(),
@@ -460,12 +474,20 @@ impl SqlWorkspaceView {
                 disabled: false,
             },
             HeaderDockAction {
-                id: "sql.more".into(),
-                label: "更多".into(),
+                id: "sql.snippets".into(),
+                label: "片段".into(),
                 shortcut: None,
                 primary: false,
                 danger: false,
                 disabled: false,
+            },
+            HeaderDockAction {
+                id: "sql.explain".into(),
+                label: "执行计划".into(),
+                shortcut: None,
+                primary: false,
+                danger: false,
+                disabled: self.running,
             },
         ];
 
@@ -522,7 +544,9 @@ impl SqlWorkspaceView {
             .as_ref()
             .map(|tx| format!("事务中 ({} 条)", tx.statement_count));
 
+        let active_delim = self.editor.read(cx).delimiter.clone();
         self.app_state.update(cx, |s, cx| {
+            s.active_sql_delimiter = active_delim;
             s.set_header_dock(
                 HeaderDockState {
                     actions,
@@ -583,8 +607,15 @@ impl SqlWorkspaceView {
             return;
         }
 
+        let effective_as_script = if as_script {
+            true
+        } else {
+            let delimiter = self.editor.read(cx).delimiter.clone();
+            SqlSplitter::split(&sql, db_type, delimiter.as_deref()).len() > 1
+        };
+
         // Check for `:param` placeholders first (single query mode)
-        if !as_script {
+        if !effective_as_script {
             let param_names = SqlParameters::parse(&sql);
             if !param_names.is_empty() {
                 let this_weak = cx.weak_entity();
@@ -618,7 +649,7 @@ impl SqlWorkspaceView {
             }
         }
 
-        self.execute_with_confirmations(sql, as_script, None, None, false, cx);
+        self.execute_with_confirmations(sql, effective_as_script, None, None, false, cx);
     }
 
     fn execute_with_confirmations(
@@ -720,13 +751,19 @@ impl SqlWorkspaceView {
             match outcome {
                 Ok(ExecOutcome::Single(multi)) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.last_executed_sql = sql;
+                        this.last_executed_sql = sql.clone();
                         this.last_params = params.unwrap_or_default();
                         let rows = multi.primary.rows.len();
                         let ms = multi.primary.elapsed_ms;
                         let extra_cnt = multi.extra_result_sets.len();
                         this.results.update(cx, |r, cx| {
-                            r.set_multi_result(conn_id, schema.clone(), multi, cx);
+                            r.set_multi_result_with_sql(
+                                conn_id,
+                                schema.clone(),
+                                Some(sql),
+                                multi,
+                                cx,
+                            );
                         });
                         let status_text = if extra_cnt > 0 {
                             format!(
@@ -982,14 +1019,21 @@ impl SqlWorkspaceView {
     }
 
     pub fn load_page(&mut self, offset: usize, query: TableQuery, cx: &mut Context<Self>) {
-        if self.last_executed_sql.trim().is_empty() || self.running {
+        let target_sql = self
+            .results
+            .read(cx)
+            .active_result_sql()
+            .map(str::to_string)
+            .unwrap_or_else(|| self.last_executed_sql.clone());
+        if target_sql.trim().is_empty() || self.running {
             return;
         }
-        self.load_page_with_confirm(offset, query, None, cx);
+        self.load_page_with_confirm(target_sql, offset, query, None, cx);
     }
 
     fn load_page_with_confirm(
         &mut self,
+        target_sql: String,
         offset: usize,
         query: TableQuery,
         prod_confirm: Option<String>,
@@ -1010,7 +1054,7 @@ impl SqlWorkspaceView {
         let req = SqlPageRequest {
             connection_id: conn_id,
             schema_name: schema.clone(),
-            sql: self.last_executed_sql.clone(),
+            sql: target_sql.clone(),
             offset,
             page_size: 500,
             query: query.clone(),
@@ -1066,6 +1110,7 @@ impl SqlWorkspaceView {
                     if let Ok(Some(confirmed)) = rx.await {
                         let _ = this.update(cx, |this, cx| {
                             this.load_page_with_confirm(
+                                target_sql,
                                 offset,
                                 query,
                                 Some(confirmed.typed_text),
@@ -1319,11 +1364,19 @@ impl SqlWorkspaceView {
             return;
         };
         let selected_rows = self.results.read(cx).selected_row_values(cx);
-        let sql = if self.last_executed_sql.is_empty() {
-            self.editor.read(cx).sql_text(cx)
-        } else {
-            self.last_executed_sql.clone()
-        };
+        let sql = self
+            .results
+            .read(cx)
+            .active_result_sql()
+            .map(str::to_string)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if self.last_executed_sql.is_empty() {
+                    self.editor.read(cx).sql_text(cx)
+                } else {
+                    self.last_executed_sql.clone()
+                }
+            });
         let conn_id = self.connection_id;
         let schema = self.execution_schema.clone();
         self.export_modal.update(cx, |m, cx| {
@@ -1366,37 +1419,10 @@ impl Render for SqlWorkspaceView {
         let cur_delim = self.editor.read(cx).delimiter.clone();
 
         // On wide screens (>= 1200px), ALL SQL actions dock into the tab-strip right dock -> ZERO inline toolbar!
-        // On narrow screens (< 1200px), render a single TOOLBAR_HEIGHT row sharing the exact S1 action groups:
-        // `[格式化  历史  更多▾] | [事务模式]` on the left, `[取消] [▶ 执行 ⌘↵ | ▾]` on the right.
+        // On narrow screens (< 1200px), render a single TOOLBAR_HEIGHT row sharing the exact action groups:
+        // `[格式化  历史  片段  执行计划] | [事务模式]` on the left, `[取消] [▶ 执行 ⌘↵ | ▾]` on the right.
+        let default_delim_label = zql_ui_shell::default_sql_delimiter_label(Some(self.db_type(cx)));
         let inline_toolbar = (!is_wide).then(|| {
-            let st_more = self.app_state.clone();
-            let more_menu_btn = tool_button("sql-tb-more", IconName::Ellipsis, Some("更多".into()))
-                .dropdown_caret(true)
-                .dropdown_menu(move |menu: PopupMenu, _, _| {
-                    menu.min_w(px(184.0))
-                        .item(
-                            PopupMenuItem::new("SQL 片段库")
-                                .icon(IconName::BookOpen)
-                                .on_click(emit_dock_action(&st_more, "sql.snippets")),
-                        )
-                        .item(
-                            PopupMenuItem::new("查看执行计划 (EXPLAIN)")
-                                .icon(IconName::Zap)
-                                .on_click(emit_dock_action(&st_more, "sql.explain")),
-                        )
-                        .separator()
-                        .item(
-                            PopupMenuItem::new("执行本地 SQL 文件…")
-                                .icon(IconName::FileCode)
-                                .on_click(emit_dock_action(&st_more, "sql.files")),
-                        )
-                        .item(
-                            PopupMenuItem::new("在命令窗口执行")
-                                .icon(IconName::Terminal)
-                                .on_click(emit_dock_action(&st_more, "sql.cmd_window")),
-                        )
-                });
-
             let mut left = div()
                 .flex()
                 .items_center()
@@ -1415,7 +1441,19 @@ impl Render for SqlWorkspaceView {
                             this.history_drawer.update(cx, |d, cx| d.open(cid, cx));
                         })),
                 )
-                .child(more_menu_btn)
+                .child(
+                    tool_button("sql-tb-snippets", IconName::BookOpen, Some("片段".into()))
+                        .tooltip("SQL 片段库")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.snippet_drawer.update(cx, |d, cx| d.open(cx));
+                        })),
+                )
+                .child(
+                    tool_button("sql-tb-explain", IconName::Zap, Some("执行计划".into()))
+                        .tooltip("查看执行计划 (EXPLAIN)")
+                        .disabled(self.running)
+                        .on_click(cx.listener(|this, _, _, cx| this.trigger_explain(cx))),
+                )
                 .child(hairline_v(14.0, &tokens));
 
             if let Some(ref tx) = self.active_tx {
@@ -1479,6 +1517,7 @@ impl Render for SqlWorkspaceView {
                         )
                         .child(keycap("⌘↵", true, &tokens)),
                 );
+            let auto_label = format!("自动识别（默认 {default_delim_label}）");
             let run_split_menu = Button::new("sql-tb-run-menu")
                 .primary()
                 .small()
@@ -1492,12 +1531,7 @@ impl Render for SqlWorkspaceView {
                     let is_semi = delim_for_menu.as_deref() == Some(";");
                     let is_go = delim_for_menu.as_deref() == Some("GO");
                     let is_slash = delim_for_menu.as_deref() == Some("/");
-                    menu.min_w(px(200.0))
-                        .item(
-                            PopupMenuItem::new("执行整个脚本 (⌘⇧↵)")
-                                .icon(IconName::FileCode)
-                                .on_click(emit_dock_action(&st_exec_menu, "sql.script")),
-                        )
+                    menu.min_w(px(210.0))
                         .item(
                             PopupMenuItem::new("在命令窗口执行")
                                 .icon(IconName::Terminal)
@@ -1511,7 +1545,7 @@ impl Render for SqlWorkspaceView {
                         .separator()
                         .label("语句分隔符")
                         .item(
-                            PopupMenuItem::new("自动识别")
+                            PopupMenuItem::new(auto_label.clone())
                                 .checked(is_auto)
                                 .on_click(emit_dock_action(&st_exec_menu, "sql.delim.auto")),
                         )

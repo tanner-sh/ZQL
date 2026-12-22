@@ -61,7 +61,8 @@ impl TypedConfirmationModal {
         match prompt {
             ConfirmationPrompt::Production { connection_name, .. } => Some(connection_name.as_str()),
             ConfirmationPrompt::DangerAction { confirm_text, .. } => Some(confirm_text.as_str()),
-            ConfirmationPrompt::UnscopedMutation { .. } => None,
+            ConfirmationPrompt::UnscopedMutation { .. }
+            | ConfirmationPrompt::NoticeConfirm { .. } => None,
         }
     }
 
@@ -81,6 +82,11 @@ impl TypedConfirmationModal {
                 confirm_text,
                 ..
             } => format!("danger:{title}:{confirm_text}"),
+            ConfirmationPrompt::NoticeConfirm {
+                title,
+                confirm_label,
+                ..
+            } => format!("notice:{title}:{confirm_label}"),
         }
     }
 
@@ -145,43 +151,72 @@ impl Render for TypedConfirmationModal {
             }
         }
 
-        let (title, description, statements, required_label) = match &pending.prompt {
-            ConfirmationPrompt::Production {
-                connection_name,
-                action_label,
-                detail,
-            } => (
-                format!("生产环境安全确认 — {action_label}"),
-                detail.clone().unwrap_or_else(|| {
-                    format!(
-                        "目标连接「{connection_name}」为生产环境，请输入完整连接名称以继续执行。"
-                    )
-                }),
-                Vec::new(),
-                Some(connection_name.clone()),
-            ),
-            ConfirmationPrompt::UnscopedMutation {
-                connection_name,
-                statements,
-            } => (
-                format!("无 WHERE 条件变更确认 — {connection_name}"),
-                "检测到缺少 WHERE 条件的 UPDATE/DELETE 语句，可能影响整张表数据。请核对以下语句后确认执行：".to_string(),
-                statements.clone(),
-                None,
-            ),
-            ConfirmationPrompt::DangerAction {
-                title,
-                description,
-                confirm_text,
-            } => (
-                title.clone(),
-                description.clone(),
-                Vec::new(),
-                Some(confirm_text.clone()),
-            ),
-        };
+        let (title, description, statements, required_label, confirm_label, is_danger, accent) =
+            match &pending.prompt {
+                ConfirmationPrompt::Production {
+                    connection_name,
+                    action_label,
+                    detail,
+                } => (
+                    format!("生产环境安全确认 — {action_label}"),
+                    detail.clone().unwrap_or_else(|| {
+                        format!(
+                            "目标连接「{connection_name}」为生产环境，请输入完整连接名称以继续执行。"
+                        )
+                    }),
+                    Vec::new(),
+                    Some(connection_name.clone()),
+                    "确认执行".to_string(),
+                    true,
+                    tokens.danger,
+                ),
+                ConfirmationPrompt::UnscopedMutation {
+                    connection_name,
+                    statements,
+                } => (
+                    format!("无 WHERE 条件变更确认 — {connection_name}"),
+                    "检测到缺少 WHERE 条件的 UPDATE/DELETE 语句，可能影响整张表数据。请核对以下语句后确认执行：".to_string(),
+                    statements.clone(),
+                    None,
+                    "确认执行".to_string(),
+                    true,
+                    tokens.danger,
+                ),
+                ConfirmationPrompt::DangerAction {
+                    title,
+                    description,
+                    confirm_text,
+                } => (
+                    title.clone(),
+                    description.clone(),
+                    Vec::new(),
+                    Some(confirm_text.clone()),
+                    "确认执行".to_string(),
+                    true,
+                    tokens.danger,
+                ),
+                ConfirmationPrompt::NoticeConfirm {
+                    title,
+                    description,
+                    confirm_label,
+                    danger,
+                } => (
+                    title.clone(),
+                    description.clone(),
+                    Vec::new(),
+                    None,
+                    confirm_label.clone(),
+                    *danger,
+                    if *danger {
+                        tokens.danger
+                    } else {
+                        tokens.warning
+                    },
+                ),
+            };
 
         let can_submit = self.can_confirm(&pending.prompt, cx);
+        let allow_enter_confirm = required_label.is_none();
 
         let mut body = div()
             .flex()
@@ -347,16 +382,33 @@ impl Render for TypedConfirmationModal {
             );
         }
 
+        let ok_btn = {
+            let btn = Button::new("confirm-ok-btn")
+                .label(confirm_label)
+                .disabled(!can_submit)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.try_confirm(window, cx);
+                }));
+            if is_danger {
+                btn.danger()
+            } else {
+                btn.primary()
+            }
+        };
+
         div()
             .id("typed-confirm-backdrop")
             .absolute()
             .inset_0()
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &CloseModal, _, cx| this.cancel(cx)))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
                     cx.stop_propagation();
                     this.cancel(cx);
+                } else if allow_enter_confirm && ev.keystroke.key == "enter" {
+                    cx.stop_propagation();
+                    this.try_confirm(window, cx);
                 }
             }))
             .bg(tokens.overlay_scrim())
@@ -374,7 +426,7 @@ impl Render for TypedConfirmationModal {
                     .rounded(ThemeTokens::radius_lg())
                     .bg(ThemeTokens::color(tokens.surface_raised))
                     .border_1()
-                    .border_color(ThemeTokens::color_alpha(tokens.danger, 0.45))
+                    .border_color(ThemeTokens::color_alpha(accent, 0.45))
                     .shadow(tokens.popover_shadow())
                     .overflow_hidden()
                     .flex()
@@ -385,7 +437,7 @@ impl Render for TypedConfirmationModal {
                             .w_full()
                             .h(px(3.0))
                             .flex_shrink_0()
-                            .bg(ThemeTokens::color(tokens.danger)),
+                            .bg(ThemeTokens::color(accent)),
                     )
                     .child(
                         div()
@@ -410,7 +462,7 @@ impl Render for TypedConfirmationModal {
                                         Icon::new(IconName::TriangleAlert)
                                             .size(px(ICON_MD))
                                             .flex_shrink_0()
-                                            .text_color(ThemeTokens::color(tokens.danger)),
+                                            .text_color(ThemeTokens::color(accent)),
                                     )
                                     .child(
                                         div()
@@ -449,15 +501,7 @@ impl Render for TypedConfirmationModal {
                                     .label("取消")
                                     .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                             )
-                            .child(
-                                Button::new("confirm-ok-btn")
-                                    .danger()
-                                    .label("确认执行")
-                                    .disabled(!can_submit)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.try_confirm(window, cx);
-                                    })),
-                            ),
+                            .child(ok_btn),
                     ),
             )
             .into_any_element()
@@ -801,5 +845,17 @@ mod tests {
         assert!(confirmation_input_matches(&prompt, typed));
         assert_eq!(normalize_confirmation_input(typed), "prod-orders");
         assert!(!confirmation_input_matches(&prompt, "staging-orders"));
+    }
+
+    #[test]
+    fn notice_confirm_requires_no_typed_confirmation_text() {
+        let prompt = ConfirmationPrompt::NoticeConfirm {
+            title: "关闭 1 个标签页？".into(),
+            description: "存在未提交的修改".into(),
+            confirm_label: "放弃并关闭".into(),
+            danger: false,
+        };
+        assert!(TypedConfirmationModal::required_text(&prompt).is_none());
+        assert!(confirmation_input_matches(&prompt, ""));
     }
 }

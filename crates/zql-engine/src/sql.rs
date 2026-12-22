@@ -621,9 +621,11 @@ impl SqlService {
         pooled.session().clear_session_warnings().await;
 
         let res = if classified.detailed_kind == DetailedStatementKind::Query {
+            let query_sql = apply_auto_row_limit(&exec_sql, dialect.as_ref(), max_rows)
+                .unwrap_or_else(|| exec_sql.clone());
             pooled
                 .session()
-                .execute_multi_query(&exec_sql, &bind_vals, max_rows, timeout_secs, cancel)
+                .execute_multi_query(&query_sql, &bind_vals, max_rows, timeout_secs, cancel)
                 .await
         } else {
             let upd = pooled
@@ -754,6 +756,7 @@ impl SqlService {
     /// Execute a multi-statement script with `AUTO` or `SCRIPT` transaction semantics.
     pub async fn execute_script(&self, req: &SqlScriptRequest) -> ZqlResult<SqlScriptResponse> {
         let profile = self.store.get_connection(req.connection_id)?;
+        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let spans = SqlSplitter::split(&req.script, profile.db_type, req.delimiter.as_deref());
         if spans.is_empty() {
             return Err(ZqlError::bad_request("脚本中不包含可执行的 SQL 语句。"));
@@ -818,8 +821,10 @@ impl SqlService {
             let c = SqlClassifier::classify(&span.sql, profile.db_type);
             let s_start = Instant::now();
             let exec_res = if c.detailed_kind == DetailedStatementKind::Query {
+                let query_sql = apply_auto_row_limit(&span.sql, dialect.as_ref(), max_rows)
+                    .unwrap_or_else(|| span.sql.clone());
                 session
-                    .execute_query(&span.sql, &[], max_rows, timeout_secs, cancel.clone())
+                    .execute_query(&query_sql, &[], max_rows, timeout_secs, cancel.clone())
                     .await
             } else {
                 session
@@ -895,9 +900,34 @@ impl SqlService {
             None
         };
 
+        drop(session);
         drop(lease);
         if metadata_changed {
             self.metadata.invalidate_connection(profile.id).await;
+        }
+
+        if !profile.readonly && profile.db_type != DbType::ClickHouse {
+            for stmt in &mut results {
+                if stmt.status == "SUCCESS"
+                    && let Some(ref mut res) = stmt.result
+                    && res.pageable
+                    && !res.columns.is_empty()
+                {
+                    let (editable, edit_schema, edit_table, row_locators) = self
+                        .resolve_result_editability(
+                            &profile,
+                            req.schema_name.as_deref(),
+                            &stmt.sql,
+                            &mut res.columns,
+                            &res.rows,
+                        )
+                        .await;
+                    res.editable = editable;
+                    res.edit_schema = edit_schema;
+                    res.edit_table = edit_table;
+                    res.row_locators = row_locators;
+                }
+            }
         }
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -984,6 +1014,7 @@ impl SqlService {
         } else {
             pooled.restore_namespace(orig_ns.as_deref()).await;
         }
+        drop(pooled);
         drop(lease);
 
         let mut raw = raw_res?;
@@ -1004,7 +1035,20 @@ impl SqlService {
 
         let has_more = raw.rows.len() > page_size;
         raw.rows.truncate(page_size);
-        let row_count = raw.rows.len();
+
+        let (editable, edit_schema, edit_table, row_locators) =
+            if !profile.readonly && profile.db_type != DbType::ClickHouse {
+                self.resolve_result_editability(
+                    &profile,
+                    req.schema_name.as_deref(),
+                    base_sql,
+                    &mut raw.columns,
+                    &raw.rows,
+                )
+                .await
+            } else {
+                (false, None, None, vec![None; raw.rows.len()])
+            };
 
         let actor = req.actor.as_deref().unwrap_or("desktop");
         let _ = self.store.append_audit_log(&NewAuditEvent {
@@ -1019,16 +1063,16 @@ impl SqlService {
         Ok(SqlResult {
             columns: raw.columns,
             rows: raw.rows,
-            row_locators: vec![None; row_count],
+            row_locators,
             affected_rows: 0,
             elapsed_ms: started.elapsed().as_millis() as u64,
             has_more,
             offset: req.offset,
             page_size,
             pageable: true,
-            editable: false,
-            edit_schema: None,
-            edit_table: None,
+            editable,
+            edit_schema,
+            edit_table,
             warnings: raw.warnings,
             compilation_errors: vec![],
         })
@@ -1403,6 +1447,7 @@ impl SqlService {
         let cancel = lease.token.clone();
 
         let started = Instant::now();
+        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let mut results = Vec::new();
         let mut failed = false;
         for span in &spans {
@@ -1411,9 +1456,12 @@ impl SqlService {
             let sql_type_label = format!("{:?}", c.detailed_kind);
             let s_start = Instant::now();
             let r = if c.detailed_kind == DetailedStatementKind::Query {
+                let query_sql =
+                    apply_auto_row_limit(&span.sql, dialect.as_ref(), DEFAULT_SQL_MAX_ROWS)
+                        .unwrap_or_else(|| span.sql.clone());
                 tx.session
                     .execute_query(
-                        &span.sql,
+                        &query_sql,
                         &[],
                         DEFAULT_SQL_MAX_ROWS,
                         DEFAULT_SQL_TIMEOUT_SECS,
@@ -1609,9 +1657,10 @@ impl SqlService {
         let Ok(detail) = self.metadata.object_detail(connection_id, eff_schema, &src_table).await else {
             return disabled();
         };
-        if detail.primary_keys.is_empty() || detail.name != src_table {
+        if detail.primary_keys.is_empty() || !detail.name.eq_ignore_ascii_case(&src_table) {
             return disabled();
         }
+        let canonical_table = detail.name.clone();
         let projected = source.names.unwrap_or_else(|| {
             detail.columns.iter().map(|c| Some(c.name.clone())).collect()
         });
@@ -1630,18 +1679,28 @@ impl SqlService {
                 column.source_table = None;
                 continue;
             };
-            let Some(meta) = detail.columns.iter().find(|c| c.name == name
-                || (profile.db_type == DbType::Sqlite && c.name.eq_ignore_ascii_case(&name))) else {
+            let Some(meta) = detail
+                .columns
+                .iter()
+                .find(|c| c.name == name)
+                .or_else(|| detail.columns.iter().find(|c| c.name.eq_ignore_ascii_case(&name)))
+            else {
                 return disabled();
             };
             if !column.label.eq_ignore_ascii_case(&meta.name)
-                || column.source_table.as_ref().is_some_and(|t| t != &src_table)
-                || column.source_column.as_ref().is_some_and(|c| c != &meta.name)
+                || column
+                    .source_table
+                    .as_ref()
+                    .is_some_and(|t| !t.eq_ignore_ascii_case(&canonical_table))
+                || column
+                    .source_column
+                    .as_ref()
+                    .is_some_and(|c| !c.eq_ignore_ascii_case(&meta.name))
             {
                 return disabled();
             }
             column.source_column = Some(meta.name.clone());
-            column.source_table = Some(src_table.clone());
+            column.source_table = Some(canonical_table.clone());
             if meta.primary_key {
                 pk_indices.push((meta.name.clone(), pos));
             }
@@ -1673,7 +1732,7 @@ impl SqlService {
                     &RowLocatorPayload {
                         connection_id,
                         schema_name: eff_schema.map(Into::into),
-                        table_name: src_table.clone(),
+                        table_name: canonical_table.clone(),
                         keys,
                     },
                     hmac_key,
@@ -1681,7 +1740,7 @@ impl SqlService {
                 .ok()
             })
             .collect();
-        (true, eff_schema.map(Into::into), Some(src_table), locators)
+        (true, eff_schema.map(Into::into), Some(canonical_table), locators)
     }
 }
 
@@ -1706,6 +1765,68 @@ pub(crate) fn sanitize_error_for_history(
     sanitized
 }
 
+/// Append a server-side row cap (`max_rows + 1`) directly onto a top-level `SELECT` / `WITH`
+/// query that does not already specify a limit/fetch/top/locking/into clause.
+///
+/// Using a direct outer limit instead of wrapping `SELECT * FROM (...)` preserves index/streaming
+/// plans and avoids duplicate-column errors on `JOIN` queries while letting the database engine
+/// stop scanning and transmitting rows after `max_rows + 1` (preserving exact `has_more` detection).
+pub(crate) fn apply_auto_row_limit(
+    sql: &str,
+    dialect: &dyn zql_dialects::DatabaseDialect,
+    max_rows: usize,
+) -> Option<String> {
+    use sqlparser::ast::{SetExpr, Statement};
+    use sqlparser::dialect::{GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
+    use sqlparser::parser::Parser;
+
+    if max_rows == 0 || dialect.pagination_helper_column().is_some() {
+        return None;
+    }
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parser_dialect: &dyn sqlparser::dialect::Dialect = match dialect.db_type() {
+        DbType::Sqlite => &SQLiteDialect {},
+        DbType::SqlServer => &MsSqlDialect {},
+        DbType::PostgreSql => &PostgreSqlDialect {},
+        db if db.is_mysql_compatible() => &MySqlDialect {},
+        _ => &GenericDialect {},
+    };
+    let statements = Parser::parse_sql(parser_dialect, trimmed).ok()?;
+    let [Statement::Query(query)] = statements.as_slice() else {
+        return None;
+    };
+    if query.limit_clause.is_some()
+        || query.fetch.is_some()
+        || !query.locks.is_empty()
+        || query.for_clause.is_some()
+        || query.settings.is_some()
+        || query.format_clause.is_some()
+    {
+        return None;
+    }
+    if let SetExpr::Select(sel) = query.body.as_ref()
+        && (sel.top.is_some() || sel.into.is_some())
+    {
+        return None;
+    }
+
+    let fetch = max_rows.saturating_add(1);
+    if dialect.db_type() == DbType::SqlServer {
+        if query.order_by.is_some() {
+            Some(format!("{trimmed}\nOFFSET 0 ROWS FETCH NEXT {fetch} ROWS ONLY"))
+        } else {
+            Some(format!(
+                "{trimmed}\nORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT {fetch} ROWS ONLY"
+            ))
+        }
+    } else {
+        Some(format!("{trimmed}\nLIMIT {fetch}"))
+    }
+}
+
 struct EditableProjection {
     schema: Option<String>,
     table: String,
@@ -1714,7 +1835,10 @@ struct EditableProjection {
 }
 
 fn editable_projection(sql: &str, dialect: &dyn zql_dialects::DatabaseDialect) -> Option<EditableProjection> {
-    use sqlparser::ast::{Expr, GroupByExpr, Ident, SelectItem, SetExpr, Statement, TableFactor};
+    use sqlparser::ast::{
+        Expr, GroupByExpr, Ident, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement,
+        TableFactor,
+    };
     use sqlparser::dialect::{GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
     use sqlparser::parser::Parser;
 
@@ -1753,13 +1877,39 @@ fn editable_projection(sql: &str, dialect: &dyn zql_dialects::DatabaseDialect) -
     let qualifier = alias.as_ref().map(|a| fold(&a.name)).unwrap_or_else(|| table.clone());
     let names = match select.projection.as_slice() {
         [SelectItem::Wildcard(opts)] if opts.to_string().is_empty() => None,
+        [SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(obj), opts)]
+            if opts.to_string().is_empty() =>
+        {
+            let matches_target = match obj.0.as_slice() {
+                [prefix] => prefix.as_ident().is_some_and(|id| {
+                    let f = fold(id);
+                    f.eq_ignore_ascii_case(&qualifier) || f.eq_ignore_ascii_case(&table)
+                }),
+                [sc, tbl] => {
+                    let sc_ok = match (&schema, sc.as_ident()) {
+                        (Some(s), Some(id)) => fold(id).eq_ignore_ascii_case(s),
+                        _ => false,
+                    };
+                    let tbl_ok = tbl
+                        .as_ident()
+                        .is_some_and(|id| fold(id).eq_ignore_ascii_case(&table));
+                    sc_ok && tbl_ok
+                }
+                _ => false,
+            };
+            if matches_target {
+                None
+            } else {
+                return None;
+            }
+        }
         items => {
             let mut names = Vec::new();
             for item in items {
                 names.push(match item {
                     SelectItem::UnnamedExpr(Expr::Identifier(id)) => Some(fold(id)),
                     SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => match parts.as_slice() {
-                        [prefix, id] if fold(prefix) == qualifier => Some(fold(id)),
+                        [prefix, id] if fold(prefix).eq_ignore_ascii_case(&qualifier) => Some(fold(id)),
                         _ => return None,
                     },
                     SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => return None,
@@ -1899,5 +2049,72 @@ mod tests {
         let seek_insights = analyze_explain_rows(&[vec![CellValue::String(seek_xml.into())]]);
         assert_eq!(seek_insights.len(), 1);
         assert_eq!(seek_insights[0].severity, "info");
+    }
+
+    #[test]
+    fn editable_projection_accepts_qualified_table_and_alias_wildcards() {
+        let registry = DialectRegistry::new();
+        let mysql = registry.dialect_for(DbType::MySql, "");
+        let aliased = editable_projection("SELECT t.* FROM orders t WHERE t.id > 0", mysql.as_ref())
+            .expect("alias wildcard should be editable");
+        assert_eq!(aliased.table, "orders");
+        assert!(aliased.names.is_none());
+
+        let schema_qual = editable_projection(
+            "SELECT app.orders.* FROM app.orders",
+            mysql.as_ref(),
+        )
+        .expect("schema.table wildcard should be editable");
+        assert_eq!(schema_qual.schema.as_deref(), Some("app"));
+        assert_eq!(schema_qual.table, "orders");
+        assert!(schema_qual.names.is_none());
+
+        let foreign_prefix = editable_projection(
+            "SELECT other.* FROM orders t",
+            mysql.as_ref(),
+        );
+        assert!(foreign_prefix.is_none());
+    }
+
+    #[test]
+    fn apply_auto_row_limit_pushes_down_unbounded_selects_safely() {
+        let registry = DialectRegistry::new();
+        let mysql = registry.dialect_for(DbType::MySql, "");
+        let mssql = registry.dialect_for(DbType::SqlServer, "");
+        let oracle = registry.dialect_for(DbType::Oracle, "");
+
+        assert_eq!(
+            apply_auto_row_limit("SELECT * FROM bill_record;", mysql.as_ref(), 500).as_deref(),
+            Some("SELECT * FROM bill_record\nLIMIT 501")
+        );
+        // Trailing line comment must not swallow the appended LIMIT
+        assert_eq!(
+            apply_auto_row_limit("SELECT * FROM bill_record -- trailing", mysql.as_ref(), 500)
+                .as_deref(),
+            Some("SELECT * FROM bill_record -- trailing\nLIMIT 501")
+        );
+        // JOIN with duplicate column names works without derived-table wrapping
+        assert_eq!(
+            apply_auto_row_limit("SELECT a.id, b.id FROM a JOIN b ON a.id = b.id", mysql.as_ref(), 500)
+                .as_deref(),
+            Some("SELECT a.id, b.id FROM a JOIN b ON a.id = b.id\nLIMIT 501")
+        );
+        // Existing LIMIT / FOR UPDATE / SHOW are left untouched
+        assert!(apply_auto_row_limit("SELECT * FROM bill_record LIMIT 10", mysql.as_ref(), 500).is_none());
+        assert!(apply_auto_row_limit("SELECT * FROM bill_record FOR UPDATE", mysql.as_ref(), 500).is_none());
+        assert!(apply_auto_row_limit("SHOW TABLES", mysql.as_ref(), 500).is_none());
+        // SQL Server appends OFFSET/FETCH with or without ORDER BY
+        assert_eq!(
+            apply_auto_row_limit("SELECT * FROM t ORDER BY id", mssql.as_ref(), 500).as_deref(),
+            Some("SELECT * FROM t ORDER BY id\nOFFSET 0 ROWS FETCH NEXT 501 ROWS ONLY")
+        );
+        assert_eq!(
+            apply_auto_row_limit("SELECT * FROM t", mssql.as_ref(), 500).as_deref(),
+            Some("SELECT * FROM t\nORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT 501 ROWS ONLY")
+        );
+        // Existing TOP in MSSQL is left untouched
+        assert!(apply_auto_row_limit("SELECT TOP 20 * FROM t", mssql.as_ref(), 500).is_none());
+        // Oracle keeps helper-based pagination / driver maxRows without rewriting
+        assert!(apply_auto_row_limit("SELECT * FROM t", oracle.as_ref(), 500).is_none());
     }
 }

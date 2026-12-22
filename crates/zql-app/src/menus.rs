@@ -143,9 +143,6 @@ pub fn parse_management_section(raw: &str) -> Option<ManagementSection> {
         "database-migration" | "database_migration" | "migration" => {
             Some(ManagementSection::DatabaseMigration)
         }
-        "table-relations" | "table_relations" | "relations" => {
-            Some(ManagementSection::TableRelations)
-        }
         "data-search" | "data_search" | "search" => Some(ManagementSection::DataSearch),
         "mcp" => Some(ManagementSection::Mcp),
         "audit" => Some(ManagementSection::Audit),

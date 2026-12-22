@@ -57,25 +57,13 @@ pub use ssh::{SshTunnelGuard, SshTunnelManager};
 
 use zql_core::{
     ConnectionProfile, ConnectionRequest, DbType, DriverComponentState, DriverMode,
-    DriverRuntimeOverview, MinedTableRelation, SshTunnelConfig, ZqlResult,
+    DriverRuntimeOverview, SshTunnelConfig, ZqlResult,
 };
-use zql_dialects::{DialectCapabilities, DialectRegistry, SqlJoinMiner};
-use zql_store::{ConnectionSecrets, NewAuditEvent, RemotePoolSettings, SqlHistoryQuery, Store, TableRelationRecord};
+use zql_dialects::{DialectCapabilities, DialectRegistry};
+use zql_store::{ConnectionSecrets, NewAuditEvent, RemotePoolSettings, Store};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
-
-const RELATION_MINING_CACHE_TTL_SECS: u64 = 180;
-const RELATION_MINING_CACHE_MAX_ENTRIES: usize = 200;
-const RELATION_MINING_HISTORY_LIMIT: usize = 2000;
-
-#[derive(Clone, Debug)]
-struct CachedMinedRelations {
-    cached_at: Instant,
-    mined: Vec<MinedTableRelation>,
-    scanned_statements: usize,
-}
+use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -107,14 +95,6 @@ pub struct CapabilityReport {
     pub server_info: Option<DatabaseServerInfo>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct TableRelationsView {
-    pub decided: Vec<TableRelationRecord>,
-    pub mined: Vec<MinedTableRelation>,
-    pub scanned_statements: usize,
-}
-
 /// Unified `Arc`-friendly engine facade consumed by UI crates, `zql-ops`, and `zql-server`.
 pub struct EngineHub {
     pub store: Arc<Store>,
@@ -129,7 +109,6 @@ pub struct EngineHub {
     pub schema_objects: Arc<SchemaObjectService>,
     pub routines: Arc<RoutineInvocationService>,
     pub sessions: Arc<DatabaseSessionService>,
-    relation_mining_cache: StdMutex<HashMap<i64, CachedMinedRelations>>,
 }
 
 impl EngineHub {
@@ -186,7 +165,6 @@ impl EngineHub {
             pools.clone(),
             dialects.clone(),
         ));
-        let relation_mining_cache = StdMutex::new(HashMap::new());
 
         Self {
             store,
@@ -201,7 +179,6 @@ impl EngineHub {
             schema_objects,
             routines,
             sessions,
-            relation_mining_cache,
         }
     }
 
@@ -244,7 +221,6 @@ impl EngineHub {
         // Always evict pool and metadata cache when connection configuration changes
         self.pools.evict(id).await;
         self.metadata.invalidate_connection(id).await;
-        self.invalidate_relation_mining_cache(id);
         let _ = self.store.append_audit_log(&NewAuditEvent {
             actor: actor.into(),
             action: "CONNECTION_UPDATE".into(),
@@ -266,7 +242,6 @@ impl EngineHub {
         self.store.delete_connection(id, force)?;
         self.pools.evict(id).await;
         self.metadata.invalidate_connection(id).await;
-        self.invalidate_relation_mining_cache(id);
         let _ = self.store.append_audit_log(&NewAuditEvent {
             actor: actor.into(),
             action: "CONNECTION_DELETE".into(),
@@ -451,168 +426,6 @@ impl EngineHub {
         });
         Ok(updated)
     }
-
-    pub fn invalidate_relation_mining_cache(&self, connection_id: i64) {
-        if let Ok(mut guard) = self.relation_mining_cache.lock() {
-            guard.remove(&connection_id);
-        }
-    }
-
-    /// Return user-decided relations + cached JOIN pairs mined from up to 2000 successful SQL
-    /// history statements, deduplicating any candidate that has already been decided.
-    pub fn table_relations_view(&self, connection_id: i64) -> ZqlResult<TableRelationsView> {
-        let decided = self.store.list_table_relations(connection_id, None)?;
-        let ttl = Duration::from_secs(RELATION_MINING_CACHE_TTL_SECS);
-        let cached = {
-            let mut guard = self
-                .relation_mining_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(hit) = guard.get(&connection_id)
-                && hit.cached_at.elapsed() < ttl
-            {
-                Some(hit.clone())
-            } else {
-                guard.remove(&connection_id);
-                None
-            }
-        };
-
-        let cached = if let Some(hit) = cached {
-            hit
-        } else {
-            let history = self.store.list_sql_history(&SqlHistoryQuery {
-                connection_id: Some(connection_id),
-                keyword: None,
-                status: Some("SUCCESS".into()),
-                actor: None,
-                limit: Some(RELATION_MINING_HISTORY_LIMIT),
-                offset: None,
-            })?;
-            let stmts: Vec<String> = history.into_iter().map(|h| h.sql_text).collect();
-            let scanned_statements = stmts.len();
-            let mined = SqlJoinMiner::mine(&stmts);
-            let entry = CachedMinedRelations {
-                cached_at: Instant::now(),
-                mined,
-                scanned_statements,
-            };
-            if let Ok(mut guard) = self.relation_mining_cache.lock() {
-                if guard.len() >= RELATION_MINING_CACHE_MAX_ENTRIES
-                    && !guard.contains_key(&connection_id)
-                {
-                    guard.retain(|_, v| v.cached_at.elapsed() < ttl);
-                    if guard.len() >= RELATION_MINING_CACHE_MAX_ENTRIES
-                        && let Some((&oldest_key, _)) =
-                            guard.iter().min_by_key(|(_, v)| v.cached_at)
-                    {
-                        guard.remove(&oldest_key);
-                    }
-                }
-                guard.insert(connection_id, entry.clone());
-            }
-            entry
-        };
-
-        let decided_keys: HashSet<(String, String, String, String)> = decided
-            .iter()
-            .map(|r| {
-                canonical_relation_pair(
-                    &r.left_table,
-                    &r.left_column,
-                    &r.right_table,
-                    &r.right_column,
-                )
-            })
-            .collect();
-
-        let mined = cached
-            .mined
-            .into_iter()
-            .filter(|m| {
-                let key = canonical_relation_pair(
-                    &m.left_table,
-                    &m.left_column,
-                    &m.right_table,
-                    &m.right_column,
-                );
-                !decided_keys.contains(&key)
-            })
-            .collect();
-
-        Ok(TableRelationsView {
-            decided,
-            mined,
-            scanned_statements: cached.scanned_statements,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn decide_table_relation(
-        &self,
-        connection_id: i64,
-        left_table: &str,
-        left_column: &str,
-        right_table: &str,
-        right_column: &str,
-        status: &str,
-        actor: &str,
-    ) -> ZqlResult<TableRelationRecord> {
-        let rec = self.store.upsert_table_relation(
-            connection_id,
-            left_table,
-            left_column,
-            right_table,
-            right_column,
-            status,
-            "USER",
-            Some(actor),
-        )?;
-        self.invalidate_relation_mining_cache(connection_id);
-        let _ = self.store.append_audit_log(&NewAuditEvent {
-            actor: actor.into(),
-            action: "TABLE_RELATION_DECIDE".into(),
-            connection_id: Some(connection_id),
-            target: Some(format!("connection:{connection_id} {left_table}.{left_column}={right_table}.{right_column}")),
-            detail: Some(format!("status={status}")),
-            ..Default::default()
-        });
-        Ok(rec)
-    }
-
-    pub fn remove_table_relation(
-        &self,
-        connection_id: i64,
-        relation_id: i64,
-        actor: &str,
-    ) -> ZqlResult<()> {
-        self.store.delete_table_relation(connection_id, relation_id)?;
-        self.invalidate_relation_mining_cache(connection_id);
-        let _ = self.store.append_audit_log(&NewAuditEvent {
-            actor: actor.into(),
-            action: "TABLE_RELATION_REMOVE".into(),
-            connection_id: Some(connection_id),
-            target: Some(format!("connection:{connection_id} relation:{relation_id}")),
-            detail: None,
-            ..Default::default()
-        });
-        Ok(())
-    }
-}
-
-fn canonical_relation_pair(
-    lt: &str,
-    lc: &str,
-    rt: &str,
-    rc: &str,
-) -> (String, String, String, String) {
-    let left = (lt.trim().to_ascii_lowercase(), lc.trim().to_ascii_lowercase());
-    let right = (rt.trim().to_ascii_lowercase(), rc.trim().to_ascii_lowercase());
-    if left <= right {
-        (left.0, left.1, right.0, right.1)
-    } else {
-        (right.0, right.1, left.0, left.1)
-    }
 }
 
 #[cfg(test)]
@@ -627,7 +440,7 @@ mod tests {
         ScriptEofAction, ScriptTransactionMode, SortDirection, TableDesignRequest,
         TableFilterRule, TableQuery, TableSortRule,
     };
-    use zql_store::AuditLogQuery;
+    use zql_store::{AuditLogQuery, SqlHistoryQuery};
     use std::collections::HashMap;
     use std::path::PathBuf;
     use uuid::Uuid;
@@ -898,21 +711,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(script_tx.transaction_outcome.as_deref(), Some("ROLLED_BACK"));
-
-        // JOIN mining via table_relations_view
-        hub.sql
-            .execute(
-                &SqlExecuteRequest {
-                    connection_id: dev.id,
-                    sql: "SELECT a.id FROM items a JOIN items b ON a.id = b.price".into(),
-                    ..Default::default()
-                },
-                true,
-            )
-            .await
-            .unwrap();
-        let rel_view = hub.table_relations_view(dev.id).unwrap();
-        assert!(rel_view.scanned_statements >= 1);
 
         let _ = std::fs::remove_file(path);
     }
@@ -2050,45 +1848,6 @@ mod tests {
         assert_eq!(trig_detail.target_table.as_deref(), Some("products"));
         assert!(trig_detail.operations.contains(&SchemaObjectOperation::Drop));
 
-        // 10. table_relations_view deduplicates decided relations (even reversed) & invalidates cache
-        hub.sql
-            .execute(
-                &SqlExecuteRequest {
-                    connection_id: conn.id,
-                    sql: "SELECT p.id FROM products p JOIN products p2 ON p.id = p2.price".into(),
-                    ..Default::default()
-                },
-                true,
-            )
-            .await
-            .unwrap();
-        let rel1 = hub.table_relations_view(conn.id).unwrap();
-        assert!(!rel1.mined.is_empty());
-        // Decide the relation in reversed direction: products.price = products.id
-        let decided_rec = hub
-            .decide_table_relation(
-                conn.id,
-                "products",
-                "price",
-                "products",
-                "id",
-                "CONFIRMED",
-                "tester",
-            )
-            .unwrap();
-        let rel2 = hub.table_relations_view(conn.id).unwrap();
-        assert_eq!(rel2.decided.len(), 1);
-        assert!(
-            rel2.mined.is_empty(),
-            "decided relation must be filtered out from mined candidates: {:?}",
-            rel2.mined
-        );
-        hub.remove_table_relation(conn.id, decided_rec.id, "tester")
-            .unwrap();
-        let rel3 = hub.table_relations_view(conn.id).unwrap();
-        assert!(rel3.decided.is_empty());
-        assert!(!rel3.mined.is_empty());
-
         let _ = std::fs::remove_file(path);
     }
 
@@ -2348,5 +2107,89 @@ for raw in sys.stdin:
         assert_eq!(hist[0].sql_type, "RoutineCall");
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn explorer_auto_load_and_editable_script_and_paged_queries() {
+        let hub = make_hub();
+        let (url, path) = temp_sqlite_url("ux_polish");
+        let conn = create_sqlite_conn(&hub, "ux-polish-sqlite", &url, Environment::Dev, false);
+
+        let setup = hub
+            .sql
+            .execute_script(&SqlScriptRequest {
+                connection_id: conn.id,
+                script: "CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT NOT NULL, note TEXT);\n\
+                         INSERT INTO items VALUES (1, 'Alpha', NULL), (2, 'Beta', 'ok');\n\
+                         CREATE VIEW v_items AS SELECT id, title FROM items;\n\
+                         CREATE TRIGGER trg_items_ins AFTER INSERT ON items BEGIN SELECT 1; END;"
+                    .into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(setup.status, "SUCCESS");
+
+        // 1. Auto-loading all supported non-table objects returns both View and Trigger
+        let all_objs = hub
+            .schema_objects
+            .list_all_supported(conn.id, Some("main"), None)
+            .await
+            .unwrap();
+        assert!(all_objs.iter().any(|o| o.kind == SchemaObjectKind::View && o.name == "v_items"));
+        assert!(
+            all_objs
+                .iter()
+                .any(|o| o.kind == SchemaObjectKind::Trigger && o.name == "trg_items_ins")
+        );
+
+        // 2. Multi-statement script resolves editability + HMAC row locators per query statement
+        let multi = hub
+            .sql
+            .execute_script(&SqlScriptRequest {
+                connection_id: conn.id,
+                script: "SELECT t.* FROM items t ORDER BY t.id;\nSELECT id, title FROM items WHERE id = 2;"
+                    .into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(multi.status, "SUCCESS");
+        assert_eq!(multi.results.len(), 2);
+        let first_res = multi.results[0].result.as_ref().unwrap();
+        assert!(first_res.editable);
+        assert_eq!(first_res.edit_table.as_deref(), Some("items"));
+        assert_eq!(first_res.row_locators.len(), 2);
+        assert!(first_res.row_locators.iter().all(|l| l.is_some()));
+
+        let second_res = multi.results[1].result.as_ref().unwrap();
+        assert!(second_res.editable);
+        assert_eq!(second_res.edit_table.as_deref(), Some("items"));
+        assert_eq!(second_res.row_locators.len(), 1);
+        assert!(second_res.row_locators[0].is_some());
+
+        // 3. Paged query preserves editability and row locators
+        let paged = hub
+            .sql
+            .query_page(&SqlPageRequest {
+                connection_id: conn.id,
+                schema_name: Some("main".into()),
+                sql: "SELECT t.* FROM items t".into(),
+                offset: 0,
+                page_size: 10,
+                query: TableQuery::default(),
+                params: None,
+                execution_id: None,
+                production_confirmation: None,
+                actor: Some("tester".into()),
+            })
+            .await
+            .unwrap();
+        assert!(paged.editable);
+        assert_eq!(paged.edit_table.as_deref(), Some("items"));
+        assert_eq!(paged.row_locators.len(), 2);
+        assert!(paged.row_locators.iter().all(|l| l.is_some()));
+
+        let _ = std::fs::remove_file(path);
     }
 }

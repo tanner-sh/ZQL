@@ -130,12 +130,20 @@ impl PooledSession {
     }
 
     /// 切换前标记会话，取消、提前返回、恢复失败时一律不再复用。
+    /// 若未指定目标或会话已处于目标命名空间，跳过冗余的 `USE` 与恢复往返。
     pub(crate) async fn select_namespace(&mut self, target: Option<&str>) -> ZqlResult<Option<String>> {
+        let Some(ns) = target.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
         let original = self.session().current_namespace().await?;
-        if let Some(ns) = target.filter(|s| !s.trim().is_empty()) {
-            self.namespace_dirty = true;
-            self.session().activate_namespace(ns).await?;
+        if original
+            .as_deref()
+            .is_some_and(|cur| cur.eq_ignore_ascii_case(ns))
+        {
+            return Ok(None);
         }
+        self.namespace_dirty = true;
+        self.session().activate_namespace(ns).await?;
         Ok(original)
     }
 

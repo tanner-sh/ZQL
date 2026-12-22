@@ -2,10 +2,10 @@
 mod interaction_tests;
 mod popup;
 use gpui_kit::{
-    AppContext as _, Context, CursorStyle, Entity, Focusable as _, HighlightStyle, HitboxBehavior,
-    InteractiveElement as _, IntoElement, Modifiers, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, Render, ScrollHandle,
-    Styled as _, Subscription, UnderlineStyle, Window,
+    AppContext as _, ClipboardItem, Context, CursorStyle, Entity, Focusable as _, HighlightStyle,
+    HitboxBehavior, InteractiveElement as _, IntoElement, Modifiers, ModifiersChangedEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, Render,
+    ScrollHandle, Styled as _, Subscription, UnderlineStyle, Window,
     assets::IconName,
     base::input::{
         Diagnostic, DiagnosticSeverity, InputHitArea, Position, TextDecoration,
@@ -19,7 +19,7 @@ use gpui_kit::{
             Editor, EditorState, Enter, Escape, GutterStyle, IndentInline, InputEvent, MoveDown,
             MoveUp,
         },
-        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+        menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     },
     div, px,
 };
@@ -38,7 +38,7 @@ use zql_core::{
     },
 };
 use zql_dialects::{SqlFormatter, SqlSplitter};
-use zql_engine::{EngineHub, TableRelationsView};
+use zql_engine::EngineHub;
 use zql_ui_shell::{
     AppState, BREADCRUMB_HEIGHT, CONTROL_SM, CatalogObjectItem, DocumentTab, DocumentTabId,
     EditorCursorStatus, FONT_SM, FONT_XS, ICON_SM, ICON_XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
@@ -242,46 +242,13 @@ pub fn dialect_sql_functions(db_type: DbType) -> &'static [&'static str] {
     }
 }
 
-/// Convert a `TableRelationsView` + loaded foreign keys into a `RelationKnowledge` structure
+/// Convert loaded foreign keys into a `RelationKnowledge` structure
 /// ready for `infer_join_conditions`.
-pub fn build_relation_knowledge(
-    view: Option<&TableRelationsView>,
-    fk_pairs: &[TableRelationPair],
-) -> RelationKnowledge {
+pub fn build_relation_knowledge(fk_pairs: &[TableRelationPair]) -> RelationKnowledge {
     let mut knowledge = RelationKnowledge::default();
     let mut seen_confirmed = HashSet::new();
 
-    if let Some(v) = view {
-        for rec in &v.decided {
-            if rec.status.eq_ignore_ascii_case("CONFIRMED") {
-                let key = canonical_relation_key(
-                    &rec.left_table,
-                    &rec.left_column,
-                    &rec.right_table,
-                    &rec.right_column,
-                );
-                if seen_confirmed.insert(key) {
-                    knowledge.confirmed.push(TableRelationPair {
-                        left_table: rec.left_table.clone(),
-                        left_column: rec.left_column.clone(),
-                        right_table: rec.right_table.clone(),
-                        right_column: rec.right_column.clone(),
-                    });
-                }
-            } else if rec.status.eq_ignore_ascii_case("REJECTED") {
-                let key = canonical_relation_key(
-                    &rec.left_table,
-                    &rec.left_column,
-                    &rec.right_table,
-                    &rec.right_column,
-                );
-                knowledge.rejected_keys.insert(key);
-            }
-        }
-        knowledge.mined = v.mined.clone();
-    }
-
-    // Foreign keys discovered from ObjectDetail act as confirmed relations unless explicitly rejected
+    // Foreign keys discovered from ObjectDetail act as confirmed relations
     for fk in fk_pairs {
         let key = canonical_relation_key(
             &fk.left_table,
@@ -1076,6 +1043,9 @@ fn full_catalog(
     cat
 }
 
+pub type SaveSnippetCallback =
+    std::rc::Rc<dyn Fn(String, &mut Window, &mut gpui_kit::App)>;
+
 /// GPUI SQL Editor wrapping `gpui-kit`'s Tree-sitter SQL `Editor` with interactive autocomplete popup,
 /// real in-editor squiggly unknown-object diagnostics, relation-backed JOIN inference,
 /// cursor-aware Go-to-Definition, statement-at-cursor extraction, delimiter picker, and formatter.
@@ -1086,6 +1056,7 @@ pub struct SqlEditorView {
     app_state: Entity<AppState>,
     pub editor_state: Entity<EditorState>,
     pub delimiter: Option<String>,
+    pub on_save_snippet: Option<SaveSnippetCallback>,
     pub show_completions: bool,
     pub selected_completion_idx: usize,
     completion_scroll_handle: ScrollHandle,
@@ -1099,7 +1070,6 @@ pub struct SqlEditorView {
     known_columns_map: HashMap<String, (String, Vec<JoinColumn>)>,
     known_primary_keys: HashMap<String, Vec<String>>,
     known_fk_pairs: Vec<TableRelationPair>,
-    relations_view_cache: Option<TableRelationsView>,
     relation_knowledge: RelationKnowledge,
     loaded_column_tables: HashSet<String>,
     pending_column_tables: HashSet<String>,
@@ -1202,11 +1172,6 @@ impl SqlEditorView {
             &app_state,
             window,
             move |this, _, ev: &WorkbenchEvent, _, cx| {
-                if let WorkbenchEvent::TableRelationsChanged { connection_id } = ev
-                    && *connection_id == this.connection_id
-                {
-                    this.reload_table_relations(cx);
-                }
                 if let WorkbenchEvent::MetadataInvalidated {
                     connection_id,
                     schema,
@@ -1231,6 +1196,7 @@ impl SqlEditorView {
             app_state,
             editor_state,
             delimiter: None,
+            on_save_snippet: None,
             show_completions: false,
             selected_completion_idx: 0,
             completion_scroll_handle: ScrollHandle::new(),
@@ -1244,7 +1210,6 @@ impl SqlEditorView {
             known_columns_map: HashMap::new(),
             known_primary_keys: HashMap::new(),
             known_fk_pairs: Vec::new(),
-            relations_view_cache: None,
             relation_knowledge: RelationKnowledge::default(),
             loaded_column_tables: HashSet::new(),
             pending_column_tables: HashSet::new(),
@@ -1257,17 +1222,8 @@ impl SqlEditorView {
             hovered_def_ref: None,
             _subscriptions: vec![input_sub, caret_obs, app_obs, app_ev_sub],
         };
-        view.reload_table_relations(cx);
         view.recompute_intelligence(false, cx);
         view
-    }
-
-    pub fn reload_table_relations(&mut self, cx: &mut Context<Self>) {
-        self.relations_view_cache = self.engine.table_relations_view(self.connection_id).ok();
-        self.relation_knowledge =
-            build_relation_knowledge(self.relations_view_cache.as_ref(), &self.known_fk_pairs);
-        self.recompute_intelligence(false, cx);
-        cx.notify();
     }
 
     fn db_type(&self, cx: &gpui_kit::App) -> DbType {
@@ -1304,9 +1260,8 @@ impl SqlEditorView {
         if changed {
             self.dismiss_completions(cx);
             self.metadata_schema = None;
-            self.relations_view_cache = None;
             self.invalidate_metadata();
-            self.reload_table_relations(cx);
+            self.recompute_intelligence(false, cx);
             self.sync_cursor_to_status_bar(cx);
         }
         cx.notify();
@@ -1323,7 +1278,7 @@ impl SqlEditorView {
         self.tab_schema_catalog = None;
         self.catalog_fetch_failed = false;
         self.tab_schema_catalog_loading = false;
-        self.relation_knowledge = build_relation_knowledge(self.relations_view_cache.as_ref(), &[]);
+        self.relation_knowledge = build_relation_knowledge(&[]);
     }
 
     pub fn sql_text(&self, cx: &gpui_kit::App) -> String {
@@ -1775,10 +1730,8 @@ impl SqlEditorView {
                                     right_column: fk.referenced_column,
                                 });
                             }
-                            this.relation_knowledge = build_relation_knowledge(
-                                this.relations_view_cache.as_ref(),
-                                &this.known_fk_pairs,
-                            );
+                            this.relation_knowledge =
+                                build_relation_knowledge(&this.known_fk_pairs);
                             this.known_columns_map.insert(low, (tbl_name, cols));
                             this.recompute_intelligence(false, cx);
                             cx.notify();
@@ -2363,18 +2316,21 @@ impl Render for SqlEditorView {
                     ))),
             );
         }
-        if let Some(ref delim) = self.delimiter {
-            crumb_right = crumb_right.child(
-                div()
-                    .px(px(SPACE_SM))
-                    .py(px(2.0))
-                    .rounded(ThemeTokens::radius_xs())
-                    .bg(ThemeTokens::color(tokens.surface_inset))
-                    .text_size(px(FONT_XS))
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(format!("分隔符 {delim}")),
-            );
-        }
+        let default_delim = zql_ui_shell::default_sql_delimiter_label(Some(self.db_type(cx)));
+        let delim_badge = match &self.delimiter {
+            Some(delim) => format!("分隔符: {delim}"),
+            None => format!("分隔符: 自动 ({default_delim})"),
+        };
+        crumb_right = crumb_right.child(
+            div()
+                .px(px(SPACE_SM))
+                .py(px(2.0))
+                .rounded(ThemeTokens::radius_xs())
+                .bg(ThemeTokens::color(tokens.surface_inset))
+                .text_size(px(FONT_XS))
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child(delim_badge),
+        );
 
         let breadcrumb_bar = div()
             .w_full()
@@ -2414,6 +2370,179 @@ impl Render for SqlEditorView {
         } else {
             None
         };
+
+        let editor_entity = cx.entity();
+        let app_state_ctx = self.app_state.clone();
+        let save_snippet_cb = self.on_save_snippet.clone();
+        let surface_with_ctx = div()
+            .id("sql-editor-surface")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                let next = if Self::is_definition_modifier(ev.modifiers) {
+                    this.probe_definition_at_point(ev.position, cx)
+                } else {
+                    None
+                };
+                this.update_hovered_definition(next, cx);
+            }))
+            .on_modifiers_changed(cx.listener(
+                |this, ev: &ModifiersChangedEvent, window, cx| {
+                    let next = if Self::is_definition_modifier(ev.modifiers) {
+                        this.probe_definition_at_point(window.mouse_position(), cx)
+                    } else {
+                        None
+                    };
+                    this.update_hovered_definition(next, cx);
+                },
+            ))
+            .capture_any_mouse_down(cx.listener(
+                |this, ev: &MouseDownEvent, window, cx| {
+                    if ev.button == MouseButton::Left
+                        && Self::is_definition_modifier(ev.modifiers)
+                        && let Some(obj_ref) =
+                            this.probe_definition_at_point(ev.position, cx)
+                    {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        this.dismiss_completions(cx);
+                        this.update_hovered_definition(None, cx);
+                        this.navigate_to_object_ref(&obj_ref, cx);
+                    }
+                },
+            ))
+            .child(
+                Editor::new(&self.editor_state)
+                    .h_full()
+                    .bordered(false)
+                    .gutter_style(
+                        GutterStyle::default()
+                            .with_line_number_color(ThemeTokens::color(
+                                tokens.text_disabled,
+                            ))
+                            .with_active_line_number_color(ThemeTokens::color(
+                                tokens.text_secondary,
+                            )),
+                    ),
+            )
+            .children(self.hovered_def_ref.clone().map(|hovered| {
+                let ed_weak = self.editor_state.downgrade();
+                canvas(
+                    move |_, window, cx| {
+                        ed_weak
+                            .upgrade()
+                            .and_then(|ed| {
+                                ed.read(cx)
+                                    .range_to_bounds(&(hovered.start..hovered.end))
+                            })
+                            .map(|bounds| {
+                                window.insert_hitbox(bounds, HitboxBehavior::Normal)
+                            })
+                    },
+                    move |_, hitbox, window, _| {
+                        if let Some(hb) = hitbox {
+                            window.set_cursor_style(CursorStyle::PointingHand, &hb);
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0()
+            }))
+            .context_menu(move |menu: PopupMenu, _, cx| {
+                let (has_selection, target_sql) = {
+                    let ed = editor_entity.read(cx);
+                    let sel = ed.editor_state.read(cx).selected_text().to_string();
+                    let has_sel = !sel.trim().is_empty();
+                    let sql = if has_sel {
+                        sel
+                    } else {
+                        let dt = ed.db_type(cx);
+                        ed.statement_under_cursor_or_selection(dt, cx)
+                    };
+                    (has_sel, sql)
+                };
+                let has_sql = !target_sql.trim().is_empty();
+                let st_run = app_state_ctx.clone();
+                let st_fmt = app_state_ctx.clone();
+                let st_exp = app_state_ctx.clone();
+                let cb_snip = save_snippet_cb.clone();
+                let sql_for_snip = target_sql.clone();
+                let sql_for_copy = target_sql;
+
+                menu.min_w(px(196.0))
+                    .item(
+                        PopupMenuItem::new(if has_selection {
+                            "加入 SQL 片段库（选中）"
+                        } else {
+                            "加入 SQL 片段库"
+                        })
+                        .icon(IconName::BookOpen)
+                        .disabled(!has_sql)
+                        .on_click(move |_, window, cx| {
+                            if let Some(ref cb) = cb_snip {
+                                cb(sql_for_snip.clone(), window, cx);
+                            }
+                        }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(if has_selection {
+                            "执行选中语句"
+                        } else {
+                            "执行当前语句"
+                        })
+                        .icon(IconName::Play)
+                        .disabled(!has_sql)
+                        .on_click(move |_, _, cx| {
+                            st_run.update(cx, |_, cx| {
+                                cx.emit(WorkbenchEvent::HeaderDockActionClicked(
+                                    "sql.run".into(),
+                                ));
+                            });
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new("格式化 SQL")
+                            .icon(IconName::Sparkles)
+                            .disabled(!has_sql)
+                            .on_click(move |_, _, cx| {
+                                st_fmt.update(cx, |_, cx| {
+                                    cx.emit(WorkbenchEvent::HeaderDockActionClicked(
+                                        "sql.format".into(),
+                                    ));
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("查看执行计划 (EXPLAIN)")
+                            .icon(IconName::Zap)
+                            .disabled(!has_sql)
+                            .on_click(move |_, _, cx| {
+                                st_exp.update(cx, |_, cx| {
+                                    cx.emit(WorkbenchEvent::HeaderDockActionClicked(
+                                        "sql.explain".into(),
+                                    ));
+                                });
+                            }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(if has_selection {
+                            "复制选中 SQL"
+                        } else {
+                            "复制当前语句"
+                        })
+                        .icon(IconName::Copy)
+                        .disabled(!has_sql)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                sql_for_copy.clone(),
+                            ));
+                        }),
+                    )
+            });
 
         div()
             .id("sql-editor-view-root")
@@ -2483,84 +2612,7 @@ impl Render for SqlEditorView {
                 this.sync_cursor_to_status_bar(cx);
             }))
             .child(breadcrumb_bar)
-            .child(
-                div()
-                    .id("sql-editor-surface")
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                        let next = if Self::is_definition_modifier(ev.modifiers) {
-                            this.probe_definition_at_point(ev.position, cx)
-                        } else {
-                            None
-                        };
-                        this.update_hovered_definition(next, cx);
-                    }))
-                    .on_modifiers_changed(cx.listener(
-                        |this, ev: &ModifiersChangedEvent, window, cx| {
-                            let next = if Self::is_definition_modifier(ev.modifiers) {
-                                this.probe_definition_at_point(window.mouse_position(), cx)
-                            } else {
-                                None
-                            };
-                            this.update_hovered_definition(next, cx);
-                        },
-                    ))
-                    .capture_any_mouse_down(cx.listener(
-                        |this, ev: &MouseDownEvent, window, cx| {
-                            if ev.button == MouseButton::Left
-                                && Self::is_definition_modifier(ev.modifiers)
-                                && let Some(obj_ref) =
-                                    this.probe_definition_at_point(ev.position, cx)
-                            {
-                                cx.stop_propagation();
-                                window.prevent_default();
-                                this.dismiss_completions(cx);
-                                this.update_hovered_definition(None, cx);
-                                this.navigate_to_object_ref(&obj_ref, cx);
-                            }
-                        },
-                    ))
-                    .child(
-                        Editor::new(&self.editor_state)
-                            .h_full()
-                            .bordered(false)
-                            .gutter_style(
-                                GutterStyle::default()
-                                    .with_line_number_color(ThemeTokens::color(
-                                        tokens.text_disabled,
-                                    ))
-                                    .with_active_line_number_color(ThemeTokens::color(
-                                        tokens.text_secondary,
-                                    )),
-                            ),
-                    )
-                    .children(self.hovered_def_ref.clone().map(|hovered| {
-                        let ed_weak = self.editor_state.downgrade();
-                        canvas(
-                            move |_, window, cx| {
-                                ed_weak
-                                    .upgrade()
-                                    .and_then(|ed| {
-                                        ed.read(cx)
-                                            .range_to_bounds(&(hovered.start..hovered.end))
-                                    })
-                                    .map(|bounds| {
-                                        window.insert_hitbox(bounds, HitboxBehavior::Normal)
-                                    })
-                            },
-                            move |_, hitbox, window, _| {
-                                if let Some(hb) = hitbox {
-                                    window.set_cursor_style(CursorStyle::PointingHand, &hb);
-                                }
-                            },
-                        )
-                        .absolute()
-                        .inset_0()
-                    })),
-            )
+            .child(surface_with_ctx)
             .children(completion_popover)
     }
 }
@@ -2568,7 +2620,6 @@ impl Render for SqlEditorView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zql_store::TableRelationRecord;
 
     pub(super) fn sample_catalog(active_schema: &str, tables: &[&str]) -> SchemaCatalog {
         SchemaCatalog {
@@ -2752,24 +2803,13 @@ mod tests {
         pks.insert("bd_org".to_string(), vec!["pk_org".to_string()]);
         pks.insert("bd_dept".to_string(), vec!["pk_dept".to_string()]);
 
-        let view = TableRelationsView {
-            decided: vec![TableRelationRecord {
-                id: 1,
-                connection_id: 1,
-                relation_key: "bd_dept.parent_org_code=bd_org.org_code".into(),
-                left_table: "bd_org".into(),
-                left_column: "org_code".into(),
-                right_table: "bd_dept".into(),
-                right_column: "parent_org_code".into(),
-                status: "CONFIRMED".into(),
-                source: "USER".into(),
-                decided_by: Some("desktop".into()),
-                decided_at: "2026-01-01T00:00:00Z".into(),
-            }],
-            mined: vec![],
-            scanned_statements: 1,
-        };
-        let knowledge = build_relation_knowledge(Some(&view), &[]);
+        let fk_pairs = vec![TableRelationPair {
+            left_table: "bd_org".into(),
+            left_column: "org_code".into(),
+            right_table: "bd_dept".into(),
+            right_column: "parent_org_code".into(),
+        }];
+        let knowledge = build_relation_knowledge(&fk_pairs);
 
         let items = compute_sql_completions_rich(
             "SELECT * FROM bd_org o JOIN bd_dept d ON",

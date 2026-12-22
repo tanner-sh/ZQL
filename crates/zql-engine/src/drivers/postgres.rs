@@ -3,6 +3,7 @@ use super::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use futures::TryStreamExt as _;
 use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -1321,7 +1322,23 @@ impl DbSession for PostgresSession {
 
         let binds = to_pg_binds(params, stmt.params())?;
         let refs = as_sql_refs(&binds);
-        let fut = self.client.query(&stmt, &refs);
+        let row_cap = if max_rows > 0 {
+            max_rows.saturating_add(1)
+        } else {
+            usize::MAX
+        };
+        let fut = async {
+            let stream = self.client.query_raw(&stmt, refs.iter().copied()).await?;
+            futures::pin_mut!(stream);
+            let mut collected =
+                Vec::with_capacity(if max_rows > 0 { row_cap.min(4096) } else { 0 });
+            while let Some(row) = stream.try_next().await? {
+                if collected.len() < row_cap {
+                    collected.push(row);
+                }
+            }
+            Ok::<_, tokio_postgres::Error>(collected)
+        };
 
         let pg_rows = tokio::select! {
             res = fut => res.map_err(|e| self.handle_pg_err(e))?,

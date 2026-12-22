@@ -4,7 +4,7 @@ use crate::runtime::{
     list_snapshot_targets, request_confirmation, run_on_tokio, update_weak,
 };
 use crate::style::{
-    callout_box, callout_row, centered_content, flat_row, form_cell, form_row, form_section,
+    callout_box, callout_row, centered_content, flat_row, form_cell, form_row,
     full_width_content, group_header, inline_field, labeled_field, list_row, neutral_pill,
     panel_toolbar, section_card, settings_card, soft_pill,
 };
@@ -31,10 +31,9 @@ use zql_core::{
     ConnectionProfile, DbType, Environment, ErrorCode, ExportFormat, ImportConflictMode,
     StatusKind, WorkspaceStatus,
 };
-use zql_engine::TableRelationsView;
 use zql_ops::{
-    AppServices, DataDiffRequest, DataDiffResponse, DataSearchRequest, DataSearchResponse,
-    DataTransferPreparedTask, DataTransferRequest, DataTransferResult,
+    AppServices, CancellationToken, DataDiffRequest, DataDiffResponse, DataSearchRequest,
+    DataSearchResponse, DataTransferPreparedTask, DataTransferRequest, DataTransferResult,
     ScheduledQueryCreateRequest, SchemaDiffOptions, SchemaDiffRequest, SchemaDiffResponse,
     SchemaDriftResponse, SchemaExportResponse, preview_cron_schedule,
 };
@@ -4832,439 +4831,49 @@ impl Render for DataTransferPanelView {
 }
 
 // ---------------------------------------------------------------------------
-// 7. Table Relations Panel (`ManagementSection::TableRelations`)
-// ---------------------------------------------------------------------------
-
-pub struct TableRelationsPanelView {
-    services: Arc<AppServices>,
-    app_state: Entity<AppState>,
-    left_table_input: Entity<InputState>,
-    left_col_input: Entity<InputState>,
-    right_table_input: Entity<InputState>,
-    right_col_input: Entity<InputState>,
-    view_data: Option<TableRelationsView>,
-    status_msg: Option<(bool, String)>,
-    _app_state_sub: Subscription,
-}
-
-impl TableRelationsPanelView {
-    pub fn new(
-        services: Arc<AppServices>,
-        app_state: Entity<AppState>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
-        let mut view = Self {
-            services,
-            app_state,
-            left_table_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("例如 orders")),
-            left_col_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("例如 customer_id")),
-            right_table_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("例如 customers")),
-            right_col_input: cx.new(|cx| InputState::new(window, cx).placeholder("例如 id")),
-            view_data: None,
-            status_msg: None,
-            _app_state_sub,
-        };
-        view.reload(cx);
-        view
-    }
-
-    pub fn reload(&mut self, cx: &mut Context<Self>) {
-        let Some(cid) = self.app_state.read(cx).active_connection_id else {
-            self.view_data = None;
-            cx.notify();
-            return;
-        };
-        match self.services.engine.table_relations_view(cid) {
-            Ok(v) => self.view_data = Some(v),
-            Err(e) => self.status_msg = Some((false, e.message)),
-        }
-        cx.notify();
-    }
-
-    fn broadcast_relations_changed(&self, cid: i64, cx: &mut Context<Self>) {
-        self.app_state.update(cx, |_, cx| {
-            cx.emit(WorkbenchEvent::TableRelationsChanged { connection_id: cid });
-        });
-    }
-
-    fn add_custom_relation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let lt = self.left_table_input.read(cx).value().trim().to_string();
-        let lc = self.left_col_input.read(cx).value().trim().to_string();
-        let rt = self.right_table_input.read(cx).value().trim().to_string();
-        let rc = self.right_col_input.read(cx).value().trim().to_string();
-        if lt.is_empty() || lc.is_empty() || rt.is_empty() || rc.is_empty() {
-            self.status_msg = Some((false, "请完整填写源表、源列、目标表与目标列。".into()));
-            cx.notify();
-            return;
-        }
-        self.decide(&lt, &lc, &rt, &rc, "CONFIRMED", cx);
-        self.left_table_input
-            .update(cx, |i, cx| i.set_value("", window, cx));
-        self.left_col_input
-            .update(cx, |i, cx| i.set_value("", window, cx));
-        self.right_table_input
-            .update(cx, |i, cx| i.set_value("", window, cx));
-        self.right_col_input
-            .update(cx, |i, cx| i.set_value("", window, cx));
-    }
-
-    fn decide(
-        &mut self,
-        lt: &str,
-        lc: &str,
-        rt: &str,
-        rc: &str,
-        status: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(cid) = self.app_state.read(cx).active_connection_id else {
-            return;
-        };
-        match self
-            .services
-            .engine
-            .decide_table_relation(cid, lt, lc, rt, rc, status, "desktop")
-        {
-            Ok(_) => {
-                self.status_msg = Some((
-                    true,
-                    format!(
-                        "已标记关系 {lt}.{lc} = {rt}.{rc} 为 {status}，已同步刷新编辑器智能补全"
-                    ),
-                ));
-                self.broadcast_relations_changed(cid, cx);
-                self.reload(cx);
-            }
-            Err(e) => {
-                self.status_msg = Some((false, e.message));
-                cx.notify();
-            }
-        }
-    }
-}
-
-impl Render for TableRelationsPanelView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = self.app_state.read(cx).tokens();
-        let Some(data) = self.view_data.clone() else {
-            return data_empty_block(
-                IconName::Link,
-                "暂无表关系数据",
-                "请先选择一个活动数据库连接以管理自定义关联与候选挖掘",
-                &tokens,
-            )
-            .into_any_element();
-        };
-
-        div()
-            .id("tr-scroll")
-            .size_full()
-            .min_w_0()
-            .min_h_0()
-            .overflow_y_scrollbar()
-            .child(
-                centered_content()
-                    // Row 1: grouped CONTROL_SM panel_toolbar card
-                    .child(
-                        settings_card(&tokens).py(px(SPACE_MD)).child(
-                            panel_toolbar()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_SM))
-                                        .min_w_0()
-                                        .flex_wrap()
-                                        .child(neutral_pill(
-                                            format!(
-                                                "已扫描 {} 条历史 SQL",
-                                                data.scanned_statements
-                                            ),
-                                            &tokens,
-                                        ))
-                                        .child(neutral_pill(
-                                            format!("已决策 {}", data.decided.len()),
-                                            &tokens,
-                                        ))
-                                        .child(soft_pill(
-                                            format!("候选 {}", data.mined.len()),
-                                            tokens.primary,
-                                            &tokens,
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_SM))
-                                        .flex_shrink_0()
-                                        .child(
-                                            Button::new("tr-refresh")
-                                                .outline()
-                                                .small()
-                                                .icon(IconName::RefreshCw)
-                                                .label("重新挖掘")
-                                                .on_click(
-                                                    cx.listener(|this, _, _, cx| this.reload(cx)),
-                                                ),
-                                        )
-                                        .child(
-                                            Button::new("tr-add-custom")
-                                                .primary()
-                                                .small()
-                                                .icon(IconName::Plus)
-                                                .label("保存自定义关系")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.add_custom_relation(window, cx);
-                                                })),
-                                        ),
-                                ),
-                        ),
-                    )
-                    .when_some(self.status_msg.clone(), |d, (ok, msg)| {
-                        d.child(inline_feedback_banner(ok, msg, &tokens))
-                    })
-                    // Two-column CONTROL_MD form (zero placeholder clipping)
-                    .child(
-                        form_section(
-                            "手动新增自定义表关系",
-                            Some("保存后立即生效于 SQL 编辑器智能 JOIN 关联补全".into()),
-                            &tokens,
-                        )
-                        .child(
-                            form_row()
-                                .child(labeled_field(
-                                    "源表名 *",
-                                    Input::new(&self.left_table_input).into_any_element(),
-                                    None,
-                                    &tokens,
-                                ))
-                                .child(labeled_field(
-                                    "目标表名 *",
-                                    Input::new(&self.right_table_input).into_any_element(),
-                                    None,
-                                    &tokens,
-                                )),
-                        )
-                        .child(
-                            form_row()
-                                .child(labeled_field(
-                                    "源关联列名 *",
-                                    Input::new(&self.left_col_input).into_any_element(),
-                                    None,
-                                    &tokens,
-                                ))
-                                .child(labeled_field(
-                                    "目标关联列名 *",
-                                    Input::new(&self.right_col_input).into_any_element(),
-                                    None,
-                                    &tokens,
-                                )),
-                        ),
-                    )
-                    // Decided relations
-                    .child(
-                        section_card(&tokens)
-                            .child(group_header(
-                                format!("已决策关系 ({})", data.decided.len()),
-                                None,
-                                None,
-                                &tokens,
-                            ))
-                            .child(if data.decided.is_empty() {
-                                div()
-                                    .py(px(SPACE_MD))
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.text_muted))
-                                    .child("暂无已确认或已忽略的表关联记录")
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .children(data.decided.into_iter().map(|r| {
-                                        let rid = r.id;
-                                        let cid = r.connection_id;
-                                        list_row(("tr-dec-row", rid as usize), false, &tokens)
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(SPACE_SM))
-                                                    .min_w_0()
-                                                    .flex_1()
-                                                    .child(if r.status == "CONFIRMED" {
-                                                        soft_pill("已确认", tokens.success, &tokens)
-                                                    } else {
-                                                        neutral_pill("已忽略", &tokens)
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .text_size(px(FONT_MD))
-                                                            .text_color(ThemeTokens::color(
-                                                                tokens.text,
-                                                            ))
-                                                            .child(format!(
-                                                                "{}.{}  =  {}.{}",
-                                                                r.left_table,
-                                                                r.left_column,
-                                                                r.right_table,
-                                                                r.right_column
-                                                            )),
-                                                    ),
-                                            )
-                                            .child(
-                                                Button::new(("tr-rm", rid as usize))
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(IconName::Trash)
-                                                    .label("移除")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let _ = this
-                                                            .services
-                                                            .engine
-                                                            .remove_table_relation(
-                                                                cid, rid, "desktop",
-                                                            );
-                                                        this.broadcast_relations_changed(cid, cx);
-                                                        this.reload(cx);
-                                                    })),
-                                            )
-                                    }))
-                                    .into_any_element()
-                            }),
-                    )
-                    // Mined candidates
-                    .child(
-                        section_card(&tokens)
-                            .child(group_header(
-                                format!("从 SQL 历史挖掘的候选关联 ({})", data.mined.len()),
-                                None,
-                                None,
-                                &tokens,
-                            ))
-                            .child(if data.mined.is_empty() {
-                                data_empty_block(
-                                    IconName::Link,
-                                    "暂无待审核的候选 JOIN 关联",
-                                    "在 SQL 工作台执行包含 JOIN 的查询后，点击右上角「重新挖掘」即可自动提取候选关联",
-                                    &tokens,
-                                )
-                                .into_any_element()
-                            } else {
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .children(data.mined.into_iter().enumerate().map(|(i, m)| {
-                                        let (lt, lc, rt, rc) = (
-                                            m.left_table.clone(),
-                                            m.left_column.clone(),
-                                            m.right_table.clone(),
-                                            m.right_column.clone(),
-                                        );
-                                        let (lt2, lc2, rt2, rc2) =
-                                            (lt.clone(), lc.clone(), rt.clone(), rc.clone());
-                                        list_row(("tr-mined-row", i), false, &tokens)
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(SPACE_SM))
-                                                    .min_w_0()
-                                                    .flex_1()
-                                                    .child(soft_pill(
-                                                        format!("命中 {} 次", m.hits),
-                                                        tokens.primary,
-                                                        &tokens,
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .text_size(px(FONT_MD))
-                                                            .text_color(ThemeTokens::color(
-                                                                tokens.text,
-                                                            ))
-                                                            .child(format!(
-                                                                "{lt}.{lc}  =  {rt}.{rc}"
-                                                            )),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(SPACE_XS))
-                                                    .flex_shrink_0()
-                                                    .child(
-                                                        Button::new(("tr-conf", i))
-                                                            .secondary()
-                                                            .small()
-                                                            .label("确认关联")
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.decide(
-                                                                        &lt,
-                                                                        &lc,
-                                                                        &rt,
-                                                                        &rc,
-                                                                        "CONFIRMED",
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        Button::new(("tr-rej", i))
-                                                            .ghost()
-                                                            .small()
-                                                            .label("忽略")
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.decide(
-                                                                        &lt2,
-                                                                        &lc2,
-                                                                        &rt2,
-                                                                        &rc2,
-                                                                        "REJECTED",
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                    ),
-                                            )
-                                    }))
-                                    .into_any_element()
-                            }),
-                    ),
-            )
-            .into_any_element()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 8. Full-Schema Data Search Panel (`ManagementSection::DataSearch`)
+// 7. Full-Schema Data Search Panel (`ManagementSection::DataSearch`)
 // ---------------------------------------------------------------------------
 
 pub struct DataSearchPanelView {
     services: Arc<AppServices>,
     app_state: Entity<AppState>,
+    selected_connection_id: Option<i64>,
+    selected_schema: Option<String>,
+    available_schemas: Vec<String>,
+    schemas_loading: bool,
+    last_search_connection_id: Option<i64>,
+    last_search_schema: Option<String>,
     keyword_input: Entity<InputState>,
-    schema_input: Entity<InputState>,
     max_tables_input: Entity<InputState>,
     max_rows_input: Entity<InputState>,
     time_budget_input: Entity<InputState>,
+    cancel_token: Option<CancellationToken>,
     response: Option<DataSearchResponse>,
     busy: bool,
     error: Option<String>,
     _app_state_sub: Subscription,
+}
+
+fn parse_optional_positive_usize(raw: &str, label: &str) -> Result<Option<usize>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "0" {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<usize>()
+        .map(|v| (v > 0).then_some(v))
+        .map_err(|_| format!("{label}需填写正整数，或留空表示不限制。"))
+}
+
+fn parse_optional_positive_u64(raw: &str, label: &str) -> Result<Option<u64>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "0" {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<u64>()
+        .map(|v| (v > 0).then_some(v))
+        .map_err(|_| format!("{label}需填写正整数，或留空表示不限制。"))
 }
 
 impl DataSearchPanelView {
@@ -5274,33 +4883,161 @@ impl DataSearchPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let default_sc = app_state.read(cx).explorer_schema.clone().unwrap_or_default();
-        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
-        Self {
+        let pending_target = app_state.update(cx, |s, _| s.pending_data_search_target.take());
+        let (initial_cid, initial_schema) = {
+            let s = app_state.read(cx);
+            if let Some((cid, sc)) = pending_target {
+                (Some(cid), sc.filter(|v| !v.trim().is_empty()))
+            } else {
+                let cid = s
+                    .active_connection_id
+                    .or_else(|| s.connections.first().map(|c| c.id));
+                let sc = if cid == s.active_connection_id {
+                    s.explorer_schema
+                        .clone()
+                        .filter(|v| !v.trim().is_empty())
+                } else {
+                    None
+                };
+                (cid, sc)
+            }
+        };
+
+        let _app_state_sub = cx.observe_in(&app_state, window, |this, app_state, window, cx| {
+            let pending = app_state.update(cx, |s, _| s.pending_data_search_target.take());
+            if let Some((cid, sc)) = pending {
+                this.apply_target(cid, sc.filter(|v| !v.trim().is_empty()), window, cx);
+                return;
+            }
+            if this.selected_connection_id.is_none() {
+                let fallback = {
+                    let s = app_state.read(cx);
+                    s.active_connection_id
+                        .or_else(|| s.connections.first().map(|c| c.id))
+                };
+                if let Some(cid) = fallback {
+                    this.select_connection(cid, window, cx);
+                    return;
+                }
+            }
+            cx.notify();
+        });
+
+        let mut view = Self {
             services,
             app_state,
+            selected_connection_id: initial_cid,
+            selected_schema: initial_schema,
+            available_schemas: Vec::new(),
+            schemas_loading: false,
+            last_search_connection_id: initial_cid,
+            last_search_schema: None,
             keyword_input: cx
                 .new(|cx| InputState::new(window, cx).placeholder("输入要检索的字段值关键字...")),
-            schema_input: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("留空使用默认 Schema")
-                    .default_value(default_sc)
-            }),
-            max_tables_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("100").default_value("100")),
-            max_rows_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("20").default_value("20")),
-            time_budget_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("30").default_value("30")),
+            max_tables_input: cx.new(|cx| InputState::new(window, cx).placeholder("不限制")),
+            max_rows_input: cx.new(|cx| InputState::new(window, cx).placeholder("不限制")),
+            time_budget_input: cx.new(|cx| InputState::new(window, cx).placeholder("不限制")),
+            cancel_token: None,
             response: None,
             busy: false,
             error: None,
             _app_state_sub,
+        };
+        if let Some(cid) = initial_cid {
+            view.load_schemas(cid, window, cx);
+        }
+        view
+    }
+
+    fn apply_target(
+        &mut self,
+        cid: i64,
+        schema: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let conn_changed = self.selected_connection_id != Some(cid);
+        self.selected_connection_id = Some(cid);
+        self.selected_schema = schema;
+        self.error = None;
+        if conn_changed || self.available_schemas.is_empty() {
+            self.available_schemas.clear();
+            self.load_schemas(cid, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn select_connection(&mut self, cid: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_connection_id == Some(cid) {
+            return;
+        }
+        self.selected_connection_id = Some(cid);
+        self.selected_schema = None;
+        self.available_schemas.clear();
+        self.error = None;
+        self.load_schemas(cid, window, cx);
+        cx.notify();
+    }
+
+    fn load_schemas(&mut self, cid: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.schemas_loading = true;
+        cx.notify();
+        let services = self.services.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let schemas = run_on_tokio(async move {
+                services
+                    .engine
+                    .metadata
+                    .list_namespaces(cid)
+                    .await
+                    .unwrap_or_default()
+            })
+            .await;
+            update_weak(&weak, cx, |this, _, cx| {
+                if this.selected_connection_id == Some(cid) {
+                    this.schemas_loading = false;
+                    this.available_schemas = schemas;
+                    if let Some(cur) = &this.selected_schema
+                        && !this.available_schemas.is_empty()
+                        && !this
+                            .available_schemas
+                            .iter()
+                            .any(|s| s.eq_ignore_ascii_case(cur))
+                    {
+                        this.selected_schema = None;
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn stop_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(token) = &self.cancel_token {
+            token.cancel();
+            self.app_state.update(cx, |s, cx| {
+                s.set_status(
+                    WorkspaceStatus {
+                        kind: StatusKind::Info,
+                        text: "正在停止全库数据检索...".into(),
+                        detail: None,
+                    },
+                    cx,
+                );
+            });
+            cx.notify();
         }
     }
 
     fn run_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(cid) = self.app_state.read(cx).active_connection_id else {
+        if self.busy {
+            return;
+        }
+        let Some(cid) = self.selected_connection_id else {
+            self.error = Some("请先选择要检索的数据库连接。".into());
+            cx.notify();
             return;
         };
         let keyword = self.keyword_input.read(cx).value().trim().to_string();
@@ -5309,18 +5046,53 @@ impl DataSearchPanelView {
             cx.notify();
             return;
         }
-        let schema = {
-            let v = self.schema_input.read(cx).value().trim().to_string();
-            if v.is_empty() { None } else { Some(v) }
+        let max_tables = match parse_optional_positive_usize(
+            &self.max_tables_input.read(cx).value(),
+            "扫描表数上限",
+        ) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.error = Some(msg);
+                cx.notify();
+                return;
+            }
         };
-        let max_tables = self.max_tables_input.read(cx).value().trim().parse().ok();
-        let max_rows = self.max_rows_input.read(cx).value().trim().parse().ok();
-        let time_budget = self.time_budget_input.read(cx).value().trim().parse().ok();
+        let max_rows = match parse_optional_positive_usize(
+            &self.max_rows_input.read(cx).value(),
+            "每表采样行数",
+        ) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.error = Some(msg);
+                cx.notify();
+                return;
+            }
+        };
+        let time_budget = match parse_optional_positive_u64(
+            &self.time_budget_input.read(cx).value(),
+            "时间预算（秒）",
+        ) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.error = Some(msg);
+                cx.notify();
+                return;
+            }
+        };
+
+        let schema = self
+            .selected_schema
+            .clone()
+            .filter(|v| !v.trim().is_empty());
         let profile = self.app_state.read(cx).connection_by_id(cid).cloned();
+        let cancel_token = CancellationToken::new();
 
         self.busy = true;
         self.error = None;
         self.response = None;
+        self.last_search_connection_id = Some(cid);
+        self.last_search_schema = schema.clone();
+        self.cancel_token = Some(cancel_token.clone());
         cx.notify();
 
         let services = self.services.clone();
@@ -5332,7 +5104,7 @@ impl DataSearchPanelView {
                 app_state,
                 profile,
                 format!("全库数据检索 ({keyword})"),
-                Some("将在目标 Schema 下扫描多张基础表以检索匹配值。".into()),
+                Some("将在目标连接 / Schema 下扫描基础表以检索匹配值。".into()),
                 cx,
             )
             .await
@@ -5341,6 +5113,7 @@ impl DataSearchPanelView {
                 Err(_) => {
                     update_weak(&weak, cx, |this, _, cx| {
                         this.busy = false;
+                        this.cancel_token = None;
                         cx.notify();
                     });
                     return;
@@ -5351,22 +5124,27 @@ impl DataSearchPanelView {
                 services
                     .ops
                     .data_search
-                    .search(&DataSearchRequest {
-                        connection_id: cid,
-                        schema_name: schema,
-                        keyword,
-                        max_tables,
-                        max_rows_per_table: max_rows,
-                        time_budget_secs: time_budget,
-                        production_confirmation: prod_confirm,
-                        actor: Some("desktop".into()),
-                    })
+                    .search_with_cancel(
+                        &DataSearchRequest {
+                            connection_id: cid,
+                            schema_name: schema,
+                            keyword,
+                            max_tables,
+                            max_rows_per_table: max_rows,
+                            time_budget_secs: time_budget,
+                            production_confirmation: prod_confirm,
+                            actor: Some("desktop".into()),
+                        },
+                        false,
+                        cancel_token,
+                    )
                     .await
             })
             .await;
 
             update_weak(&weak, cx, |this, _, cx| {
                 this.busy = false;
+                this.cancel_token = None;
                 match res {
                     Ok(resp) => {
                         this.app_state.update(cx, |s, cx| {
@@ -5398,8 +5176,15 @@ impl DataSearchPanelView {
 
 impl Render for DataSearchPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = self.app_state.read(cx).tokens();
-        let cid = self.app_state.read(cx).active_connection_id.unwrap_or(0);
+        let (tokens, connections) = {
+            let s = self.app_state.read(cx);
+            (s.tokens(), s.connections.clone())
+        };
+        let drill_cid = self
+            .last_search_connection_id
+            .or(self.selected_connection_id)
+            .unwrap_or(0);
+        let drill_schema = self.last_search_schema.clone();
         let summary_txt = match &self.response {
             Some(resp) => format!(
                 "已扫描 {}/{} 张表 · 命中 {} 张表（{} ms）",
@@ -5408,8 +5193,85 @@ impl Render for DataSearchPanelView {
                 resp.hits.len(),
                 resp.elapsed_ms
             ),
-            None => "自动跳过视图与二进制/LOB 列，在预算阈值保护下检索匹配行".to_string(),
+            None => "自动跳过视图与二进制/LOB 列，默认不限制表数、行数与时间预算，可随时停止"
+                .to_string(),
         };
+
+        let conn_picker = conn_select_control(
+            "ds-conn-pick",
+            self.selected_connection_id,
+            &connections,
+            &tokens,
+            cx.entity(),
+            |cid, this, window, cx| this.select_connection(cid, window, cx),
+        );
+
+        let schema_label = if self.schemas_loading {
+            "加载 Schema 中...".to_string()
+        } else {
+            self.selected_schema
+                .clone()
+                .unwrap_or_else(|| "默认 Schema（不限定）".to_string())
+        };
+        let schema_muted = self.selected_schema.is_none() || self.schemas_loading;
+        let schemas = self.available_schemas.clone();
+        let current_schema = self.selected_schema.clone();
+        let entity = cx.entity();
+        let schema_picker = Button::new("ds-schema-pick")
+            .outline()
+            .w_full()
+            .dropdown_caret(true)
+            .disabled(self.selected_connection_id.is_none() || self.schemas_loading)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .truncate()
+                    .text_size(px(FONT_MD))
+                    .text_color(ThemeTokens::color(if schema_muted {
+                        tokens.text_muted
+                    } else {
+                        tokens.text
+                    }))
+                    .child(schema_label),
+            )
+            .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                menu = menu.min_w(px(220.0)).max_h(px(320.0)).scrollable(true);
+                let ent_default = entity.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("默认 Schema（不限定）")
+                        .checked(current_schema.is_none())
+                        .on_click(move |_, _, cx| {
+                            ent_default.update(cx, |this, cx| {
+                                this.selected_schema = None;
+                                cx.notify();
+                            });
+                        }),
+                );
+                if !schemas.is_empty() {
+                    menu = menu.separator();
+                    for sc in &schemas {
+                        let sc_val = sc.clone();
+                        let checked = current_schema
+                            .as_deref()
+                            .is_some_and(|c| c.eq_ignore_ascii_case(&sc_val));
+                        let ent = entity.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(sc_val.clone())
+                                .checked(checked)
+                                .on_click(move |_, _, cx| {
+                                    ent.update(cx, |this, cx| {
+                                        this.selected_schema = Some(sc_val.clone());
+                                        cx.notify();
+                                    });
+                                }),
+                        );
+                    }
+                }
+                menu
+            })
+            .into_any_element();
 
         div()
             .id("ds-scroll")
@@ -5436,33 +5298,61 @@ impl Render for DataSearchPanelView {
                                             .child(summary_txt),
                                     )
                                     .child(
-                                        Button::new("ds-go")
-                                            .primary()
-                                            .small()
-                                            .icon(IconName::Search)
-                                            .label("开始检索")
-                                            .loading(self.busy)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.run_search(window, cx);
-                                            })),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_SM))
+                                            .flex_shrink_0()
+                                            .when(self.busy, |d| {
+                                                d.child(
+                                                    Button::new("ds-stop")
+                                                        .danger()
+                                                        .small()
+                                                        .icon(IconName::Square)
+                                                        .label("停止检索")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.stop_search(cx);
+                                                        })),
+                                                )
+                                            })
+                                            .child(
+                                                Button::new("ds-go")
+                                                    .primary()
+                                                    .small()
+                                                    .icon(IconName::Search)
+                                                    .label("开始检索")
+                                                    .loading(self.busy)
+                                                    .disabled(self.selected_connection_id.is_none())
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.run_search(window, cx);
+                                                    })),
+                                            ),
                                     ),
                             )
                             .child(
                                 form_row()
                                     .child(labeled_field(
-                                        "检索关键字 *",
-                                        Input::new(&self.keyword_input)
-                                            .cleanable(true)
-                                            .into_any_element(),
+                                        "数据库连接 *",
+                                        conn_picker,
                                         None,
                                         &tokens,
                                     ))
                                     .child(labeled_field(
                                         "限定 Schema（可选）",
-                                        Input::new(&self.schema_input).into_any_element(),
+                                        schema_picker,
                                         None,
                                         &tokens,
                                     )),
+                            )
+                            .child(
+                                form_row().child(labeled_field(
+                                    "检索关键字 *",
+                                    Input::new(&self.keyword_input)
+                                        .cleanable(true)
+                                        .into_any_element(),
+                                    None,
+                                    &tokens,
+                                )),
                             )
                             .child(
                                 form_row()
@@ -5495,12 +5385,9 @@ impl Render for DataSearchPanelView {
                                 d2.child(callout_row(
                                     IconName::TriangleAlert,
                                     tokens.warning,
-                                    format!(
-                                        "检索已触达保护预算上限：{}",
-                                        resp.stop_reason
-                                            .as_deref()
-                                            .unwrap_or("已达到表数或时间阈值")
-                                    ),
+                                    resp.stop_reason
+                                        .clone()
+                                        .unwrap_or_else(|| "本次检索未完整覆盖所有基础表。".into()),
                                 ))
                             })
                             .child(group_header(
@@ -5514,7 +5401,7 @@ impl Render for DataSearchPanelView {
                                     IconName::Search,
                                     "未检索到包含该关键字的数据行",
                                     format!(
-                                        "已在预算范围内扫描 {}/{} 张表（耗时 {} ms）",
+                                        "已扫描 {}/{} 张表（耗时 {} ms）",
                                         resp.scanned_tables, resp.total_tables, resp.elapsed_ms
                                     ),
                                     &tokens,
@@ -5527,6 +5414,7 @@ impl Render for DataSearchPanelView {
                                     .children(resp.hits.into_iter().enumerate().map(|(i, hit)| {
                                         let sql = hit.drill_down_sql.clone();
                                         let tbl_title = format!("检索命中: {}", hit.table_name);
+                                        let drill_schema_row = drill_schema.clone();
                                         list_row(("ds-hit-row", i), false, &tokens)
                                             .min_h(px(ROW_LIST_TWO_LINE))
                                             .child(
@@ -5555,7 +5443,7 @@ impl Render for DataSearchPanelView {
                                                             )
                                                             .child(soft_pill(
                                                                 format!(
-                                                                    "{} 样本行",
+                                                                    "{} 命中行",
                                                                     hit.sample_rows.len()
                                                                 ),
                                                                 tokens.primary,
@@ -5584,8 +5472,8 @@ impl Render for DataSearchPanelView {
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         send_sql_to_workbench(
                                                             &this.app_state,
-                                                            cid,
-                                                            None,
+                                                            drill_cid,
+                                                            drill_schema_row.clone(),
                                                             tbl_title.clone(),
                                                             sql.clone(),
                                                             cx,
@@ -5599,8 +5487,8 @@ impl Render for DataSearchPanelView {
                     } else {
                         data_empty_block(
                             IconName::Search,
-                            "输入关键字开始全库数据检索",
-                            "命中目标表后可一键跳转至 SQL 工作台执行钻取查询",
+                            "选择数据库连接并输入关键字开始检索",
+                            "默认不限制表数、行数与时间预算，命中目标表后可一键跳转至 SQL 工作台执行钻取查询",
                             &tokens,
                         )
                         .into_any_element()

@@ -33,7 +33,10 @@ pub use coordinator::{
     ActiveOperationItem, ActiveOperationsSnapshot, BackendEvent, BackgroundTaskCoordinator,
     OperationGuard, OperationKind,
 };
-pub use data_search::{DataSearchRequest, DataSearchResponse, DataSearchService, DataSearchTableHit};
+pub use data_search::{
+    CancellationToken, DataSearchRequest, DataSearchResponse, DataSearchService,
+    DataSearchTableHit,
+};
 pub use data_transfer::{
     DataTransferPreparedTask, DataTransferRequest, DataTransferResult, DataTransferService,
 };
@@ -557,7 +560,6 @@ impl AppServices {
         for id in overwritten {
             self.engine.pools.evict(id).await;
             self.engine.metadata.invalidate_connection(id).await;
-            self.engine.invalidate_relation_mining_cache(id);
         }
         Ok(summary)
     }

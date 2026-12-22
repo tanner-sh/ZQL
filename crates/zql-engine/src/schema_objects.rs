@@ -159,6 +159,100 @@ impl SchemaObjectService {
         Ok(items)
     }
 
+    /// List all supported non-table schema objects (`VIEW`, `MATERIALIZED_VIEW`, `SEQUENCE`,
+    /// `TRIGGER`, `PROCEDURE`, `FUNCTION`) for the active connection and schema using a single
+    /// borrowed session. Kinds unsupported by the dialect or failing due to missing privileges are
+    /// skipped so explorer auto-loading never blocks table browsing.
+    pub async fn list_all_supported(
+        &self,
+        connection_id: i64,
+        schema: Option<&str>,
+        keyword: Option<&str>,
+    ) -> ZqlResult<Vec<SchemaObjectSummary>> {
+        let profile = self.store.get_connection(connection_id)?;
+        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let kinds = [
+            SchemaObjectKind::View,
+            SchemaObjectKind::MaterializedView,
+            SchemaObjectKind::Sequence,
+            SchemaObjectKind::Trigger,
+            SchemaObjectKind::Procedure,
+            SchemaObjectKind::Function,
+        ];
+        let supported: Vec<(SchemaObjectKind, &'static str)> = kinds
+            .into_iter()
+            .filter_map(|k| dialect.schema_objects().list_sql(k).map(|sql| (k, sql)))
+            .collect();
+        if supported.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let pooled = self.pools.borrow(connection_id).await?;
+        self.pools.ensure_current(&profile)?;
+        let kw = keyword.unwrap_or("").trim().to_lowercase();
+        let mut all = Vec::new();
+        for (kind, list_sql) in supported {
+            let params = if list_sql.contains('?')
+                || list_sql.contains("$1")
+                || list_sql.contains("@P1")
+            {
+                vec![schema.map(|s| CellValue::String(s.to_string())).unwrap_or(CellValue::Null)]
+            } else {
+                vec![]
+            };
+            let raw = match pooled
+                .session()
+                .execute_query(list_sql, &params, 2000, 30, CancellationToken::new())
+                .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    tracing::debug!(
+                        connection_id,
+                        kind = ?kind,
+                        error = %err.message,
+                        "skipping schema object kind during explorer auto-load"
+                    );
+                    continue;
+                }
+            };
+            for row in raw.rows {
+                let s_name = row
+                    .first()
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.as_display_string());
+                let name = match row.get(1) {
+                    Some(v) if !v.is_null() => v.as_display_string(),
+                    _ => continue,
+                };
+                let status = row
+                    .get(2)
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.as_display_string())
+                    .unwrap_or_else(|| "VALID".into());
+                let subtype = row
+                    .get(3)
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.as_display_string().trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if !kw.is_empty() && !name.to_lowercase().contains(&kw) {
+                    continue;
+                }
+                let object_key =
+                    format!("{:?}:{}:{}", kind, s_name.as_deref().unwrap_or(""), name);
+                all.push(SchemaObjectSummary {
+                    kind,
+                    schema_name: s_name,
+                    name,
+                    status,
+                    object_key,
+                    subtype,
+                });
+            }
+        }
+        Ok(all)
+    }
+
     /// Alias of [`Self::detail`] for callers preferring `get_detail`.
     pub async fn get_detail(
         &self,

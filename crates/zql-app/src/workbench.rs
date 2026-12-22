@@ -319,13 +319,14 @@ impl WorkbenchRootView {
             return true;
         }
 
-        let prompt = ConfirmationPrompt::DangerAction {
-            title: "确认退出 ZQL".to_string(),
+        let prompt = ConfirmationPrompt::NoticeConfirm {
+            title: "确认退出 ZQL？".to_string(),
             description: format!(
-                "检测到以下未完成操作：\n• {}\n\n强制退出将中断正在运行的任务并回滚未提交事务。",
+                "检测到以下未完成操作：\n• {}\n\n退出将中断正在运行的任务并回滚未提交事务。",
                 reasons.join("\n• ")
             ),
-            confirm_text: "QUIT".to_string(),
+            confirm_label: "确认退出".to_string(),
+            danger: true,
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.app_state
@@ -477,17 +478,31 @@ impl WorkbenchRootView {
                             connection_id,
                             active_schema.as_deref(),
                             kw_opt,
-                            None,
+                            Some("TABLE"),
                             page,
                             EXPLORER_PAGE_SIZE,
                         )
                         .await?;
-                    Ok::<_, zql_core::ZqlError>((schemas, active_schema, obj_page))
+                    let schema_objs = if page == 0 {
+                        services
+                            .engine
+                            .schema_objects
+                            .list_all_supported(
+                                connection_id,
+                                active_schema.as_deref(),
+                                kw_opt,
+                            )
+                            .await
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    Ok::<_, zql_core::ZqlError>((schemas, active_schema, obj_page, schema_objs))
                 })
                 .await;
 
             app_state.update(cx, |state, cx| match res {
-                Ok(Ok((schemas, active_schema, obj_page))) => {
+                Ok(Ok((schemas, active_schema, obj_page, schema_objs))) => {
                     let mut cat = if page == 0 {
                         SchemaCatalog {
                             active_schema: active_schema.clone(),
@@ -505,7 +520,7 @@ impl WorkbenchRootView {
                         existing
                     };
 
-                    let items: Vec<CatalogObjectItem> = obj_page
+                    let mut items: Vec<CatalogObjectItem> = obj_page
                         .items
                         .into_iter()
                         .map(|obj| {
@@ -532,6 +547,25 @@ impl WorkbenchRootView {
                             }
                         })
                         .collect();
+
+                    for sobj in schema_objs {
+                        let obj_type = match sobj.kind {
+                            SchemaObjectKind::View => "VIEW",
+                            SchemaObjectKind::MaterializedView => "MATERIALIZED_VIEW",
+                            SchemaObjectKind::Sequence => "SEQUENCE",
+                            SchemaObjectKind::Trigger => "TRIGGER",
+                            SchemaObjectKind::Procedure => "PROCEDURE",
+                            SchemaObjectKind::Function => "FUNCTION",
+                        };
+                        items.push(CatalogObjectItem {
+                            connection_id,
+                            schema: sobj.schema_name.or_else(|| active_schema.clone()),
+                            name: sobj.name,
+                            object_type: obj_type.to_string(),
+                            kind: Some(sobj.kind),
+                            comment: sobj.subtype,
+                        });
+                    }
 
                     cat.merge_page(
                         items,
@@ -596,14 +630,15 @@ impl WorkbenchRootView {
             self.close_confirmed_tabs(ids, cx);
             return;
         }
-        // 每批关闭共用一次确认。取消时连同未修改的标签也保持原样。
-        let prompt = ConfirmationPrompt::DangerAction {
-            title: format!("确认关闭 {} 个标签页", ids.len()),
+        // 每批关闭共用一次轻量确认，无需手动输入确认词。取消时连同未修改的标签也保持原样。
+        let prompt = ConfirmationPrompt::NoticeConfirm {
+            title: format!("关闭 {} 个标签页？", ids.len()),
             description: format!(
-                "• {}\n\n若要先提交修改，请取消关闭并返回标签页提交。",
+                "• {}\n\n若要先提交修改，请取消并返回标签页提交。",
                 reasons.join("\n• ")
             ),
-            confirm_text: "CLOSE".to_string(),
+            confirm_label: "放弃并关闭".to_string(),
+            danger: false,
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.app_state.update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
@@ -1329,9 +1364,15 @@ impl WorkbenchRootView {
                     cx,
                 );
             }
-            WorkbenchEvent::OpenDataSearch { .. } => {
-                self.app_state
-                    .update(cx, |s, cx| s.open_management(ManagementSection::DataSearch, cx));
+            WorkbenchEvent::OpenDataSearch {
+                connection_id,
+                schema,
+                ..
+            } => {
+                self.app_state.update(cx, |s, cx| {
+                    s.pending_data_search_target = Some((*connection_id, schema.clone()));
+                    s.open_management(ManagementSection::DataSearch, cx);
+                });
             }
             WorkbenchEvent::GenerateDdl {
                 connection_id,
@@ -1450,9 +1491,6 @@ impl WorkbenchRootView {
                     .update(cx, |s, cx| s.open_management(ManagementSection::DataTransfer, cx)),
                 "mgmt.migration" => self.app_state.update(cx, |s, cx| {
                     s.open_management(ManagementSection::DatabaseMigration, cx)
-                }),
-                "mgmt.table_relations" => self.app_state.update(cx, |s, cx| {
-                    s.open_management(ManagementSection::TableRelations, cx)
                 }),
                 "mgmt.data_search" => self
                     .app_state

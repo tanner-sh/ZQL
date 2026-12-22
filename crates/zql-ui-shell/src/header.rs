@@ -1,6 +1,6 @@
 use crate::{
     primitives::connection_avatar,
-    state::{AppState, HeaderDockAction, WorkbenchEvent},
+    state::{AppState, HeaderDockAction, WorkbenchEvent, default_sql_delimiter_label},
     theme::{
         BADGE_HEIGHT, CONTROL_SM, FONT_MD, FONT_XS, ICON_XS, SPACE_2XS, SPACE_MD, SPACE_SM,
         SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT,
@@ -165,9 +165,14 @@ impl Render for HeaderDockView {
         let is_wide = viewport_w >= WIDE_DOCK_BREAKPOINT;
         let show_secondary_labels = viewport_w >= 1440.0;
         let show_secondary_keycaps = viewport_w >= 1640.0;
-        let (tokens, header_dock) = {
+        let (tokens, header_dock, active_sql_delim, default_delim_label) = {
             let state = self.app_state.read(cx);
-            (state.tokens(), state.header_dock.clone())
+            (
+                state.tokens(),
+                state.header_dock.clone(),
+                state.active_sql_delimiter.clone(),
+                default_sql_delimiter_label(state.execution_connection().map(|c| c.db_type)),
+            )
         };
 
         let mut dock = div()
@@ -224,75 +229,6 @@ impl Render for HeaderDockView {
                 }
                 current_group_id = Some(group_id);
                 let action_id = action.id.clone();
-
-                if action_id == "sql.more" {
-                    let st_more = self.app_state.clone();
-                    let mut more_btn = Button::new("dock-act-sql-more")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Ellipsis)
-                        .dropdown_caret(true)
-                        .disabled(action.disabled);
-                    if show_secondary_labels {
-                        more_btn = more_btn.label(action.label);
-                    } else {
-                        more_btn = more_btn.tooltip(action.label);
-                    }
-                    let more_el = more_btn.dropdown_menu(move |menu: PopupMenu, _, _| {
-                        let s1 = st_more.clone();
-                        let s2 = st_more.clone();
-                        let s3 = st_more.clone();
-                        let s4 = st_more.clone();
-                        menu.min_w(px(180.0))
-                            .item(
-                                PopupMenuItem::new("SQL 片段库")
-                                    .icon(IconName::BookOpen)
-                                    .on_click(move |_, _, cx| {
-                                        s1.update(cx, |_, cx| {
-                                            cx.emit(WorkbenchEvent::HeaderDockActionClicked(
-                                                "sql.snippets".into(),
-                                            ));
-                                        });
-                                    }),
-                            )
-                            .item(
-                                PopupMenuItem::new("查看执行计划 (EXPLAIN)")
-                                    .icon(IconName::Zap)
-                                    .on_click(move |_, _, cx| {
-                                        s2.update(cx, |_, cx| {
-                                            cx.emit(WorkbenchEvent::HeaderDockActionClicked(
-                                                "sql.explain".into(),
-                                            ));
-                                        });
-                                    }),
-                            )
-                            .separator()
-                            .item(
-                                PopupMenuItem::new("执行本地 SQL 文件…")
-                                    .icon(IconName::FileCode)
-                                    .on_click(move |_, _, cx| {
-                                        s3.update(cx, |_, cx| {
-                                            cx.emit(WorkbenchEvent::HeaderDockActionClicked(
-                                                "sql.files".into(),
-                                            ));
-                                        });
-                                    }),
-                            )
-                            .item(
-                                PopupMenuItem::new("在命令窗口执行")
-                                    .icon(IconName::Terminal)
-                                    .on_click(move |_, _, cx| {
-                                        s4.update(cx, |_, cx| {
-                                            cx.emit(WorkbenchEvent::HeaderDockActionClicked(
-                                                "sql.cmd_window".into(),
-                                            ));
-                                        });
-                                    }),
-                            )
-                    });
-                    current_group_els.push(more_el.into_any_element());
-                    continue;
-                }
 
                 let icon = icon_for_dock_action(&action_id);
                 let show_label =
@@ -386,6 +322,8 @@ impl Render for HeaderDockView {
 
                 if action_id == "sql.run" {
                     let st_exec_menu = self.app_state.clone();
+                    let delim_for_menu = active_sql_delim.clone();
+                    let auto_label = format!("自动识别（默认 {default_delim_label}）");
                     let split_menu = Button::new("dock-act-sql-run-menu")
                         .primary()
                         .small()
@@ -395,25 +333,17 @@ impl Render for HeaderDockView {
                         .disabled(action.disabled)
                         .tooltip("更多执行方式与语句分隔符")
                         .dropdown_menu(move |menu: PopupMenu, _, _| {
-                            let s1 = st_exec_menu.clone();
                             let s2 = st_exec_menu.clone();
                             let s3 = st_exec_menu.clone();
                             let d1 = st_exec_menu.clone();
                             let d2 = st_exec_menu.clone();
                             let d3 = st_exec_menu.clone();
                             let d4 = st_exec_menu.clone();
-                            menu.min_w(px(200.0))
-                                .item(
-                                    PopupMenuItem::new("执行整个脚本")
-                                        .icon(IconName::FileCode)
-                                        .on_click(move |_, _, cx| {
-                                            s1.update(cx, |_, cx| {
-                                                cx.emit(WorkbenchEvent::HeaderDockActionClicked(
-                                                    "sql.script".into(),
-                                                ));
-                                            });
-                                        }),
-                                )
+                            let is_auto = delim_for_menu.is_none();
+                            let is_semi = delim_for_menu.as_deref() == Some(";");
+                            let is_go = delim_for_menu.as_deref() == Some("GO");
+                            let is_slash = delim_for_menu.as_deref() == Some("/");
+                            menu.min_w(px(210.0))
                                 .item(
                                     PopupMenuItem::new("在命令窗口执行")
                                         .icon(IconName::Terminal)
@@ -438,34 +368,50 @@ impl Render for HeaderDockView {
                                 )
                                 .separator()
                                 .label("语句分隔符")
-                                .item(PopupMenuItem::new("自动识别").on_click(move |_, _, cx| {
-                                    d1.update(cx, |_, cx| {
-                                        cx.emit(WorkbenchEvent::HeaderDockActionClicked(
-                                            "sql.delim.auto".into(),
-                                        ));
-                                    });
-                                }))
-                                .item(PopupMenuItem::new("分号 (;)").on_click(move |_, _, cx| {
-                                    d2.update(cx, |_, cx| {
-                                        cx.emit(WorkbenchEvent::HeaderDockActionClicked(
-                                            "sql.delim.semicolon".into(),
-                                        ));
-                                    });
-                                }))
-                                .item(PopupMenuItem::new("T-SQL (GO)").on_click(move |_, _, cx| {
-                                    d3.update(cx, |_, cx| {
-                                        cx.emit(WorkbenchEvent::HeaderDockActionClicked(
-                                            "sql.delim.go".into(),
-                                        ));
-                                    });
-                                }))
-                                .item(PopupMenuItem::new("PL/SQL (/)").on_click(move |_, _, cx| {
-                                    d4.update(cx, |_, cx| {
-                                        cx.emit(WorkbenchEvent::HeaderDockActionClicked(
-                                            "sql.delim.slash".into(),
-                                        ));
-                                    });
-                                }))
+                                .item(
+                                    PopupMenuItem::new(auto_label.clone())
+                                        .checked(is_auto)
+                                        .on_click(move |_, _, cx| {
+                                            d1.update(cx, |_, cx| {
+                                                cx.emit(WorkbenchEvent::HeaderDockActionClicked(
+                                                    "sql.delim.auto".into(),
+                                                ));
+                                            });
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("分号 (;)")
+                                        .checked(is_semi)
+                                        .on_click(move |_, _, cx| {
+                                            d2.update(cx, |_, cx| {
+                                                cx.emit(WorkbenchEvent::HeaderDockActionClicked(
+                                                    "sql.delim.semicolon".into(),
+                                                ));
+                                            });
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("T-SQL (GO)")
+                                        .checked(is_go)
+                                        .on_click(move |_, _, cx| {
+                                            d3.update(cx, |_, cx| {
+                                                cx.emit(WorkbenchEvent::HeaderDockActionClicked(
+                                                    "sql.delim.go".into(),
+                                                ));
+                                            });
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("PL/SQL (/)")
+                                        .checked(is_slash)
+                                        .on_click(move |_, _, cx| {
+                                            d4.update(cx, |_, cx| {
+                                                cx.emit(WorkbenchEvent::HeaderDockActionClicked(
+                                                    "sql.delim.slash".into(),
+                                                ));
+                                            });
+                                        }),
+                                )
                         });
                     current_group_els.push(
                         div()

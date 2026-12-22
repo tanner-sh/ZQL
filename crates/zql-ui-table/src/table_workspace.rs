@@ -15,13 +15,11 @@ use gpui_kit::{
     Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        Disableable as _, Icon, IconName as ComponentIconName, IndexPath, Sizable as _,
+        Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, Input, InputState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
-        searchable_list::SearchableVec,
-        select::{Select, SelectEvent, SelectState},
         switch::Switch,
     },
     div, px,
@@ -180,8 +178,6 @@ struct CommitPreviewModalState {
 
 struct ExportModalState {
     format: ExportFormat,
-    format_select: Entity<SelectState<SearchableVec<SharedString>>>,
-    _format_sub: Subscription,
     csv_bom: bool,
     max_rows_input: Entity<InputState>,
     output_path_input: Entity<InputState>,
@@ -684,10 +680,11 @@ impl TableWorkspaceView {
         }
         let pending = self.editable_table.read(cx).with_store(cx, |s| s.snapshot());
         let app_state = self.app_state.clone();
-        let prompt = ConfirmationPrompt::DangerAction {
+        let prompt = ConfirmationPrompt::NoticeConfirm {
             title: format!("放弃「{}」的暂存修改？", self.table_name),
             description: "继续加载会放弃本页暂存的增删改及撤销记录。要先提交，请取消并使用提交按钮。".into(),
-            confirm_text: "DISCARD".into(),
+            confirm_label: "放弃修改".into(),
+            danger: false,
         };
         cx.spawn_in(window, async move |this, cx| {
             if request_confirmation(app_state, prompt, cx).await.is_some() {
@@ -1272,41 +1269,6 @@ impl TableWorkspaceView {
             .map(|h| PathBuf::from(h).join("Downloads"))
             .unwrap_or_else(|_| std::env::temp_dir());
         let default_path = default_dir.join(format!("{}.csv", self.table_name));
-        let format_items: Vec<SharedString> = ALL_EXPORT_FORMATS
-            .iter()
-            .map(|(_, lbl)| SharedString::from(*lbl))
-            .collect();
-        let format_select = cx.new(|cx| {
-            SelectState::new(
-                SearchableVec::new(format_items),
-                Some(IndexPath::default()),
-                window,
-                cx,
-            )
-        });
-        let _format_sub = cx.subscribe_in(
-            &format_select,
-            window,
-            |this, _, ev: &SelectEvent<SearchableVec<SharedString>>, window, cx| {
-                let SelectEvent::Confirm(Some(selected_label)) = ev else {
-                    return;
-                };
-                if let Some(&(fmt, _)) = ALL_EXPORT_FORMATS
-                    .iter()
-                    .find(|(_, lbl)| *lbl == selected_label.as_ref())
-                    && let Some(ref mut m) = this.export_modal
-                {
-                    m.format = fmt;
-                    let cur = m.output_path_input.read(cx).value().to_string();
-                    let pb = PathBuf::from(&cur);
-                    let updated = pb.with_extension(fmt.extension());
-                    m.output_path_input.update(cx, |inp, cx| {
-                        inp.set_value(updated.display().to_string(), window, cx);
-                    });
-                    cx.notify();
-                }
-            },
-        );
         let max_rows_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("最大行数 (默认 10000)")
@@ -1319,8 +1281,6 @@ impl TableWorkspaceView {
         });
         self.export_modal = Some(ExportModalState {
             format: ExportFormat::Csv,
-            format_select,
-            _format_sub,
             csv_bom: true,
             max_rows_input,
             output_path_input,
@@ -1329,6 +1289,24 @@ impl TableWorkspaceView {
             error: None,
         });
         cx.notify();
+    }
+
+    fn set_export_format(
+        &mut self,
+        fmt: ExportFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ref mut m) = self.export_modal {
+            m.format = fmt;
+            let cur = m.output_path_input.read(cx).value().to_string();
+            let pb = PathBuf::from(&cur);
+            let updated = pb.with_extension(fmt.extension());
+            m.output_path_input.update(cx, |inp, cx| {
+                inp.set_value(updated.display().to_string(), window, cx);
+            });
+            cx.notify();
+        }
     }
 
     fn run_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1859,7 +1837,12 @@ impl TableWorkspaceView {
     ) -> Option<impl IntoElement + use<>> {
         let modal = self.export_modal.as_ref()?;
         let format = modal.format;
-        let format_select = modal.format_select.clone();
+        let format_label = ALL_EXPORT_FORMATS
+            .iter()
+            .find(|(f, _)| *f == format)
+            .map(|(_, lbl)| *lbl)
+            .unwrap_or("CSV (.csv)");
+        let entity = cx.entity().clone();
         let csv_bom = modal.csv_bom;
         let exporting = modal.exporting;
         let status_msg = modal.status_message.clone();
@@ -1872,7 +1855,6 @@ impl TableWorkspaceView {
                 .id("table-export-backdrop")
                 .absolute()
                 .inset_0()
-                .track_focus(&self.focus_handle)
                 .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
                     if this.export_modal.as_ref().is_some_and(|m| !m.exporting) {
                         this.export_modal = None;
@@ -1939,8 +1921,30 @@ impl TableWorkspaceView {
                                     form_row()
                                         .child(labeled_field(
                                             "导出格式",
-                                            Select::new(&format_select)
-                                                .id("exp-format-select")
+                                            Button::new("exp-format-select")
+                                                .outline()
+                                                .w_full()
+                                                .label(format_label)
+                                                .dropdown_caret(true)
+                                                .disabled(exporting)
+                                                .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                                                    menu = menu.min_w(px(220.0));
+                                                    for &(fmt, lbl) in ALL_EXPORT_FORMATS {
+                                                        let e = entity.clone();
+                                                        menu = menu.item(
+                                                            PopupMenuItem::new(lbl)
+                                                                .checked(format == fmt)
+                                                                .on_click(move |_, window, cx| {
+                                                                    e.update(cx, |this, cx| {
+                                                                        this.set_export_format(
+                                                                            fmt, window, cx,
+                                                                        );
+                                                                    });
+                                                                }),
+                                                        );
+                                                    }
+                                                    menu
+                                                })
                                                 .into_any_element(),
                                             None,
                                             tokens,

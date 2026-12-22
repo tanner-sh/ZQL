@@ -1,5 +1,4 @@
 use super::*;
-use axum::http::Method;
 
 #[derive(Deserialize)]
 pub(super) struct Search {
@@ -307,67 +306,4 @@ pub(super) async fn delete_snapshot_target(
     ctx.require_permissions(&state.services.store, cid, &[Perm::ViewMetadata])?;
     state.services.store.delete_snapshot_target(id, cid)?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Relation {
-    left_table: String,
-    left_column: String,
-    right_table: String,
-    right_column: String,
-    status: Option<String>,
-}
-
-pub(super) async fn get_relations(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.require_permissions(&state.services.store, id, &[Perm::Query])?;
-    Ok(Json(json!(state.services.engine.table_relations_view(id)?)))
-}
-pub(super) async fn change_relation(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    method: Method,
-    Path(id): Path<i64>,
-    Json(q): Json<Relation>,
-) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.require_permissions(&state.services.store, id, &[Perm::Query])?;
-    let engine = &state.services.engine;
-    if method == Method::DELETE {
-        let key = zql_store::sql_dev::canonical_relation_key(
-            &q.left_table,
-            &q.left_column,
-            &q.right_table,
-            &q.right_column,
-        );
-        if let Some(row) = state
-            .services
-            .store
-            .list_table_relations(id, None)?
-            .into_iter()
-            .find(|r| r.relation_key == key)
-        {
-            engine.remove_table_relation(id, row.id, &ctx.actor)?;
-        }
-    } else {
-        let status = q.status.as_deref().unwrap_or("CONFIRMED");
-        if !matches!(status, "REJECTED" | "CONFIRMED") {
-            return Err(ZqlError::bad_request("关系状态应为 CONFIRMED 或 REJECTED。").into());
-        }
-        engine.decide_table_relation(
-            id,
-            &q.left_table,
-            &q.left_column,
-            &q.right_table,
-            &q.right_column,
-            status,
-            &ctx.actor,
-        )?;
-    }
-    Ok(Json(json!(engine.table_relations_view(id)?)))
 }

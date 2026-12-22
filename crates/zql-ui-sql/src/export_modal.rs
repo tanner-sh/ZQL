@@ -1,12 +1,12 @@
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, SharedString, Styled as _,
-    Subscription, Window,
+    AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement as _, Render, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        Icon, IconName as ComponentIconName, Sizable as _,
+        Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputState},
+        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     },
     div, px,
 };
@@ -16,14 +16,22 @@ use zql_core::{
 };
 use zql_engine::{EngineHub, QueryExportRequest};
 use zql_ui_shell::{
-    AppState, CONTROL_MD, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, ICON_MD, MODAL_FORM_WIDTH,
-    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, segmented_text_item,
-    segmented_trough, shortcuts::CloseModal,
+    AppState, ConfirmationPrompt, FONT_LG, FONT_SM, ICON_MD, MODAL_FORM_WIDTH, SPACE_LG, SPACE_MD,
+    SPACE_XL, SPACE_XS, ThemeTokens, segmented_text_item, segmented_trough, shortcuts::CloseModal,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
 
 const FULL_EXPORT_LIMIT: usize = 100_000;
+
+const SQL_EXPORT_FORMATS: &[(ExportFormat, &str)] = &[
+    (ExportFormat::Csv, "CSV (.csv)"),
+    (ExportFormat::Json, "JSON (.json)"),
+    (ExportFormat::Sql, "SQL INSERT (.sql)"),
+    (ExportFormat::Xml, "XML (.xml)"),
+    (ExportFormat::Markdown, "Markdown (.md)"),
+    (ExportFormat::Xlsx, "Excel (.xlsx)"),
+];
 
 fn validate_complete_export(truncated: bool, row_limit: Option<usize>) -> Result<(), String> {
     if truncated {
@@ -326,36 +334,6 @@ impl SqlExportModal {
         .detach();
     }
 
-    fn copy_text_export(&mut self, cx: &mut Context<Self>) {
-        let Some(ref res) = self.loaded_result else {
-            return;
-        };
-        if self.format == ExportFormat::Xlsx {
-            self.last_message = Some("XLSX 为二进制格式，请使用「导出到文件」".to_string());
-            cx.notify();
-            return;
-        }
-        let rows = if self.scope == SqlExportScope::SelectedRows && !self.selected_rows.is_empty() {
-            &self.selected_rows
-        } else {
-            &res.rows
-        };
-        let table_name = self.table_input.read(cx).value().trim().to_string();
-        let opts = ExportOptions {
-            target_table: (!table_name.is_empty()).then_some(table_name),
-            csv_bom: false,
-            sheet_name: None,
-        };
-        match export_result(self.format, &res.columns, rows, &opts) {
-            Ok(bytes) => {
-                let text = String::from_utf8_lossy(&bytes).to_string();
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                self.last_message = Some(format!("已复制 {} 行到剪贴板", rows.len()));
-            }
-            Err(e) => self.last_message = Some(format!("复制失败: {}", e.message)),
-        }
-        cx.notify();
-    }
 }
 
 impl Render for SqlExportModal {
@@ -364,59 +342,36 @@ impl Render for SqlExportModal {
             return div().into_any_element();
         }
         let tokens = self.app_state.read(cx).tokens();
-        let formats = [
-            (ExportFormat::Csv, "CSV"),
-            (ExportFormat::Json, "JSON"),
-            (ExportFormat::Sql, "SQL INSERT"),
-            (ExportFormat::Xml, "XML"),
-            (ExportFormat::Markdown, "Markdown"),
-            (ExportFormat::Xlsx, "Excel (.xlsx)"),
-        ];
-
-        let format_pills = formats.into_iter().map(|(fmt, label)| {
-            let active = self.format == fmt;
-            let hover_bg = ThemeTokens::color(tokens.surface_hover);
-            div()
-                .id(SharedString::from(format!("exp-fmt-{label}")))
-                .h(px(CONTROL_MD))
-                .px(px(SPACE_LG))
-                .rounded(ThemeTokens::radius_md())
-                .border_1()
-                .border_color(ThemeTokens::color(if active {
-                    tokens.border_strong
-                } else {
-                    tokens.border
-                }))
-                .bg(ThemeTokens::color(if active {
-                    tokens.surface_active
-                } else {
-                    tokens.surface_subtle
-                }))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(FONT_MD))
-                .font_weight(if active {
-                    gpui_kit::FontWeight::MEDIUM
-                } else {
-                    gpui_kit::FontWeight::NORMAL
-                })
-                .text_color(ThemeTokens::color(if active {
-                    tokens.text
-                } else {
-                    tokens.text_secondary
-                }))
-                .hover(move |s| s.bg(hover_bg))
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.format = fmt;
-                        cx.notify();
-                    }),
-                )
-                .child(label)
-        });
+        let current_format = self.format;
+        let current_format_label = SQL_EXPORT_FORMATS
+            .iter()
+            .find(|(fmt, _)| *fmt == current_format)
+            .map(|(_, lbl)| *lbl)
+            .unwrap_or("CSV (.csv)");
+        let entity = cx.entity().clone();
+        let format_dropdown = Button::new("sql-exp-format-select")
+            .outline()
+            .w_full()
+            .label(current_format_label)
+            .dropdown_caret(true)
+            .disabled(self.exporting)
+            .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                menu = menu.min_w(px(240.0));
+                for &(fmt, lbl) in SQL_EXPORT_FORMATS {
+                    let e = entity.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(lbl)
+                            .checked(current_format == fmt)
+                            .on_click(move |_, _, cx| {
+                                e.update(cx, |this, cx| {
+                                    this.format = fmt;
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                menu
+            });
 
         let selected_count = self.selected_rows.len();
         let mut scope_control = segmented_trough(&tokens).w_full();
@@ -551,13 +506,7 @@ impl Render for SqlExportModal {
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .child("导出格式"),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap(px(SPACE_SM))
-                                    .children(format_pills),
-                            ),
+                            .child(format_dropdown),
                     )
                     .child(
                         div()
@@ -660,29 +609,14 @@ impl Render for SqlExportModal {
                                     .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                             )
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_MD))
-                                    .children((self.format != ExportFormat::Xlsx).then(|| {
-                                        Button::new("exp-copy")
-                                            .secondary()
-                                            .icon(IconName::Copy)
-                                            .label("复制到剪贴板")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.copy_text_export(cx);
-                                            }))
-                                    }))
-                                    .child(
-                                        Button::new("exp-file")
-                                            .primary()
-                                            .icon(IconName::Download)
-                                            .label("导出到文件")
-                                            .loading(self.exporting)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.export_to_file(cx);
-                                            })),
-                                    ),
+                                Button::new("exp-file")
+                                    .primary()
+                                    .icon(IconName::Download)
+                                    .label("导出到文件")
+                                    .loading(self.exporting)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.export_to_file(cx);
+                                    })),
                             ),
                     ),
             )

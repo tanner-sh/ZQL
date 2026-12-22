@@ -732,7 +732,6 @@ pub enum ManagementSection {
     SchemaDiff,
     SchemaSnapshots,
     SchemaExport,
-    TableRelations,
     DataDiff,
     DataSearch,
     DataTransfer,
@@ -883,15 +882,6 @@ pub const MANAGEMENT_SECTIONS: &[ManagementSectionMeta] = &[
         requires_admin: false,
         requires_authentication: false,
         requires_permission: Some(ConnectionPermission::Export),
-    },
-    ManagementSectionMeta {
-        key: ManagementSection::TableRelations,
-        label: "表关系",
-        group: ManagementGroup::Data,
-        requires_connection: false,
-        requires_admin: false,
-        requires_authentication: false,
-        requires_permission: Some(ConnectionPermission::Query),
     },
     ManagementSectionMeta {
         key: ManagementSection::DataSearch,
@@ -1158,7 +1148,7 @@ mod tests {
 
     #[test]
     fn management_sections_complete() {
-        assert_eq!(MANAGEMENT_SECTIONS.len(), 18);
+        assert_eq!(MANAGEMENT_SECTIONS.len(), 17);
         assert_eq!(ManagementSection::Connections.label(), "连接管理");
         assert_eq!(ManagementSection::DatabaseMigration.label(), "数据库转换");
     }

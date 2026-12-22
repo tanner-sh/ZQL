@@ -1,4 +1,4 @@
-//! GPUI Unified 18-Section Management Drawer (4 groups, 1100px workspace tier) and all
+//! GPUI Unified Management Drawer (4 groups, 1100px workspace tier) and all
 //! administration, operational, data/schema, MCP, and governance panels + `AccessTokenModal`.
 
 #![allow(clippy::result_large_err)]
@@ -21,7 +21,6 @@ pub use connections_panel::{
 pub use data_panels::{
     DataDiffPanelView, DataSearchPanelView, DataTransferPanelView, ScheduledExportsPanelView,
     SchemaDiffPanelView, SchemaExportPanelView, SchemaSnapshotsPanelView,
-    TableRelationsPanelView,
 };
 pub use drawer::{
     MANAGEMENT_NAV_GROUPS, ManagementDrawerView, NavEntrySpec, NavGroupSpec,

@@ -1,12 +1,12 @@
 use crate::diff::is_binary_or_lob;
-use zql_core::{CellValue, DbType, ExecutionGuard, ZqlError, ZqlResult};
+use zql_core::{CellValue, DbType, ErrorCode, ExecutionGuard, ZqlError, ZqlResult};
 use zql_dialects::{DialectRegistry, SqlResultPushdown};
 use zql_engine::{uses_postgres_wire_protocol, EngineHub};
 use zql_store::{NewAuditEvent, Store};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio_util::sync::CancellationToken;
+pub use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_SEARCH_MAX_TABLES: usize = 100;
 pub const DEFAULT_SEARCH_ROWS_PER_TABLE: usize = 20;
@@ -14,6 +14,7 @@ pub const DEFAULT_SEARCH_TIME_BUDGET_SECS: u64 = 30;
 pub const MAX_SEARCH_KEYWORD_CHARS: usize = 256;
 pub const DEFAULT_SEARCH_MAX_HIT_TABLES: usize = 50;
 pub const MAX_SEARCH_SAMPLE_VALUE_CHARS: usize = 200;
+const UNBOUNDED_QUERY_TIMEOUT_SECS: u64 = 3600;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -78,10 +79,25 @@ impl DataSearchService {
     }
 
     pub async fn search(&self, req: &DataSearchRequest) -> ZqlResult<DataSearchResponse> {
-        self.search_mode(req, false).await
+        self.search_with_cancel(req, false, CancellationToken::new())
+            .await
     }
 
-    pub async fn search_mode(&self, req: &DataSearchRequest, exact: bool) -> ZqlResult<DataSearchResponse> {
+    pub async fn search_mode(
+        &self,
+        req: &DataSearchRequest,
+        exact: bool,
+    ) -> ZqlResult<DataSearchResponse> {
+        self.search_with_cancel(req, exact, CancellationToken::new())
+            .await
+    }
+
+    pub async fn search_with_cancel(
+        &self,
+        req: &DataSearchRequest,
+        exact: bool,
+        cancel: CancellationToken,
+    ) -> ZqlResult<DataSearchResponse> {
         let needle = req.keyword.trim();
         if needle.is_empty() {
             return Err(ZqlError::bad_request("检索关键字不能为空。"));
@@ -108,16 +124,10 @@ impl DataSearchService {
             .collect();
 
         let total_tables = base_tables.len();
-        let max_tables = req.max_tables.unwrap_or(DEFAULT_SEARCH_MAX_TABLES).clamp(1, 500);
-        let max_rows = req
-            .max_rows_per_table
-            .unwrap_or(DEFAULT_SEARCH_ROWS_PER_TABLE)
-            .clamp(1, 200);
-        let budget = Duration::from_secs(
-            req.time_budget_secs
-                .unwrap_or(DEFAULT_SEARCH_TIME_BUDGET_SECS)
-                .clamp(1, 300),
-        );
+        // `None` or `Some(0)` means unlimited (no cap).
+        let max_tables = req.max_tables.filter(|&v| v > 0);
+        let max_rows = req.max_rows_per_table.filter(|&v| v > 0);
+        let budget = req.time_budget_secs.filter(|&v| v > 0).map(Duration::from_secs);
 
         let started = Instant::now();
         let mut scanned_tables = 0usize;
@@ -133,37 +143,38 @@ impl DataSearchService {
         let pooled = self.engine.pools.borrow(profile.id).await?;
 
         for table in base_tables {
-            if hits.len() >= DEFAULT_SEARCH_MAX_HIT_TABLES {
+            if cancel.is_cancelled() {
                 complete = false;
                 stop_reason = Some(format!(
-                    "命中表数已达到上限（{DEFAULT_SEARCH_MAX_HIT_TABLES} 张），其余表未继续扫描，结果不完整。"
+                    "检索已手动停止（已扫描 {scanned_tables}/{total_tables} 张表），结果不完整。"
                 ));
                 break;
             }
-            if scanned_tables >= max_tables {
+            if let Some(limit) = max_tables
+                && scanned_tables >= limit
+            {
                 complete = false;
                 stop_reason = Some(format!(
-                    "已达到单次检索表数上限（{max_tables}/{total_tables} 张表），结果不完整。"
+                    "已达到单次检索表数上限（{limit}/{total_tables} 张表），结果不完整。"
                 ));
                 break;
             }
-            if started.elapsed() >= budget {
+            if let Some(b) = budget
+                && started.elapsed() >= b
+            {
                 complete = false;
                 stop_reason = Some(format!(
                     "已达到总时间预算（{} 秒），已扫描 {scanned_tables}/{total_tables} 张表，结果不完整。",
-                    budget.as_secs()
+                    b.as_secs()
                 ));
                 break;
             }
 
+            let effective_schema = table.schema_name.as_deref().or(req.schema_name.as_deref());
             let detail = match self
                 .engine
                 .metadata
-                .object_detail(
-                    profile.id,
-                    table.schema_name.as_deref().or(req.schema_name.as_deref()),
-                    &table.name,
-                )
+                .object_detail(profile.id, effective_schema, &table.name)
                 .await
             {
                 Ok(d) => d,
@@ -188,7 +199,7 @@ impl DataSearchService {
                 continue;
             }
 
-            let qualified = dialect.qualified_name(req.schema_name.as_deref(), &table.name);
+            let qualified = dialect.qualified_name(effective_schema, &table.name);
             let mut predicates = Vec::with_capacity(searchable_cols.len());
             let mut drill_predicates = Vec::with_capacity(searchable_cols.len());
             let mut binds = Vec::with_capacity(searchable_cols.len());
@@ -221,27 +232,45 @@ impl DataSearchService {
                 "SELECT {projection} FROM {qualified} WHERE {}",
                 predicates.join(" OR ")
             );
-            let paged = dialect.page_query(&base_select, max_rows + 1, 0);
-            let remaining_secs = budget.saturating_sub(started.elapsed()).as_secs().max(1);
+            let (query_sql, exec_max_rows) = match max_rows {
+                Some(limit) => {
+                    let fetch_limit = limit.saturating_add(1);
+                    (dialect.page_query(&base_select, fetch_limit, 0), fetch_limit)
+                }
+                None => (base_select, 0),
+            };
+            let query_timeout_secs = match budget {
+                Some(b) => b.saturating_sub(started.elapsed()).as_secs().max(1),
+                None => UNBOUNDED_QUERY_TIMEOUT_SECS,
+            };
 
             match pooled
                 .session()
-                .execute_query(&paged, &binds, max_rows + 1, remaining_secs, CancellationToken::new())
+                .execute_query(
+                    &query_sql,
+                    &binds,
+                    exec_max_rows,
+                    query_timeout_secs,
+                    cancel.clone(),
+                )
                 .await
             {
                 Ok(mut raw) => {
                     scanned_tables += 1;
                     if !raw.rows.is_empty() {
-                        let truncated = raw.rows.len() > max_rows;
-                        if truncated {
-                            complete = false;
-                            if stop_reason.is_none() {
-                                stop_reason = Some(format!(
-                                    "部分命中表超过每表取样行数上限（{max_rows} 行），请点开查询查看完整结果。"
-                                ));
+                        let truncated = match max_rows {
+                            Some(limit) if raw.rows.len() > limit => {
+                                complete = false;
+                                if stop_reason.is_none() {
+                                    stop_reason = Some(format!(
+                                        "部分命中表超过每表取样行数上限（{limit} 行），请点开查询查看完整结果。"
+                                    ));
+                                }
+                                raw.rows.truncate(limit);
+                                true
                             }
-                            raw.rows.truncate(max_rows);
-                        }
+                            _ => false,
+                        };
                         let needle_lower = needle.to_lowercase();
                         let mut matched_cols = Vec::new();
                         for (ci, col) in raw.columns.iter().enumerate() {
@@ -276,6 +305,13 @@ impl DataSearchService {
                     }
                 }
                 Err(e) => {
+                    if cancel.is_cancelled() || e.code == ErrorCode::SqlCancelled {
+                        complete = false;
+                        stop_reason = Some(format!(
+                            "检索已手动停止（已扫描 {scanned_tables}/{total_tables} 张表），结果不完整。"
+                        ));
+                        break;
+                    }
                     failed_tables += 1;
                     complete = false;
                     warnings.push(format!("检索表「{}」失败：{}", table.name, e.message));

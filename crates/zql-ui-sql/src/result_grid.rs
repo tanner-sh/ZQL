@@ -4,7 +4,7 @@ use crate::{
     workspace::ResultsPaneMode,
 };
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Edges, Entity, FocusHandle, Focusable as _,
+    App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement as _, Render, SharedString, Stateful, Styled as _,
     Subscription, Window,
@@ -13,7 +13,7 @@ use gpui_kit::{
         ActiveTheme as _, Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, GutterStyle, Input, InputEvent, InputState},
-        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+        menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
         table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState},
     },
@@ -128,6 +128,25 @@ pub enum ResultSubTab {
     ScriptLog,
 }
 
+/// Normalize driver-supplied result set names: strip blank labels and generic driver
+/// placeholders (`ResultSet #2`, `ResultSet#2`, `ResultSet 2`) so multi-result tabs follow
+/// the unified Chinese naming scheme (`结果 1`、`结果 2`), while preserving meaningful cursor names.
+pub fn normalize_result_set_label(name: Option<String>) -> Option<String> {
+    let trimmed = name?.trim().to_string();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("resultset") {
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix('#').unwrap_or(rest).trim();
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+    }
+    Some(trimmed)
+}
+
 /// Flatten a `MultiSqlResult` (primary result + any `extra_result_sets`) into independent
 /// `SqlResult` tabs along with optional display names (e.g., cursor/named result set labels).
 pub fn flatten_multi_sql_result(multi: MultiSqlResult) -> (Vec<SqlResult>, Vec<Option<String>>) {
@@ -138,7 +157,7 @@ pub fn flatten_multi_sql_result(multi: MultiSqlResult) -> (Vec<SqlResult>, Vec<O
     labels.push(None);
     for extra in multi.extra_result_sets {
         let row_count = extra.rows.len();
-        labels.push(extra.name.filter(|n| !n.trim().is_empty()));
+        labels.push(normalize_result_set_label(extra.name));
         results.push(SqlResult {
             columns: extra.columns,
             rows: extra.rows,
@@ -193,6 +212,9 @@ pub struct SqlResultTableDelegate {
     pub pageable: bool,
     pub editable: bool,
     pub pending_edits: HashMap<(usize, usize), CellValue>,
+    /// Currently active inline row editor (`raw_row`) and per-column `InputState` handles.
+    pub editing_row: Option<usize>,
+    pub row_edit_inputs: HashMap<usize, Entity<InputState>>,
     pub filter_text: String,
     pub column_filters: Vec<TableFilterRule>,
     pub column_filter_logic: FilterLogic,
@@ -241,6 +263,8 @@ impl SqlResultTableDelegate {
             pageable: false,
             editable: false,
             pending_edits: HashMap::new(),
+            editing_row: None,
+            row_edit_inputs: HashMap::new(),
             filter_text: String::new(),
             column_filters: Vec::new(),
             column_filter_logic: FilterLogic::And,
@@ -274,6 +298,8 @@ impl SqlResultTableDelegate {
         self.pageable = result.pageable;
         self.editable = result.editable && result.edit_table.is_some();
         self.pending_edits.clear();
+        self.editing_row = None;
+        self.row_edit_inputs.clear();
         self.selected_raw_rows.clear();
         self.selection_anchor = None;
         self.tokens = tokens;
@@ -343,6 +369,16 @@ impl SqlResultTableDelegate {
                 .and_then(|l| l.as_ref())
                 .is_some()
             && self.columns.get(data_col).is_some_and(|c| c.editable)
+    }
+
+    pub fn can_edit_row(&self, raw_row: usize) -> bool {
+        self.editable
+            && self
+                .row_locators
+                .get(raw_row)
+                .and_then(|l| l.as_ref())
+                .is_some()
+            && self.columns.iter().any(|c| c.editable)
     }
 
     pub fn rebuild_visible(&mut self) {
@@ -558,12 +594,7 @@ impl TableDelegate for SqlResultTableDelegate {
             .width(px(148.0))
             .min_width(px(72.0))
             .max_width(px(600.0))
-            .paddings(Edges {
-                top: px(0.0),
-                bottom: px(0.0),
-                left: px(SPACE_MD),
-                right: px(SPACE_MD),
-            })
+            .p_0()
             .sortable()
             .resizable(true);
         if let Some((sc, dir)) = self.sort_col
@@ -610,7 +641,14 @@ impl TableDelegate for SqlResultTableDelegate {
         _cx: &mut Context<TableState<Self>>,
     ) -> Stateful<gpui_kit::Div> {
         let mut tr = div().id(("sql-res-row", row_ix));
-        if self.is_visible_row_selected(row_ix) {
+        let is_editing_row = self
+            .visible_indices
+            .get(row_ix)
+            .is_some_and(|&rr| self.editing_row == Some(rr));
+        if is_editing_row {
+            let alpha = if self.tokens.mode.is_dark() { 0.20 } else { 0.12 };
+            tr = tr.bg(ThemeTokens::color_alpha(self.tokens.primary, alpha));
+        } else if self.is_visible_row_selected(row_ix) {
             let alpha = if self.tokens.mode.is_dark() { 0.16 } else { 0.09 };
             tr = tr.bg(ThemeTokens::color_alpha(self.tokens.primary, alpha));
         }
@@ -695,6 +733,7 @@ impl TableDelegate for SqlResultTableDelegate {
             .w_full()
             .h_full()
             .min_w_0()
+            .px(px(SPACE_MD))
             .flex()
             .items_center()
             .child(
@@ -794,20 +833,36 @@ impl TableDelegate for SqlResultTableDelegate {
                 .into_any_element();
         }
         let data_col = col_ix - 1;
+        if self.editing_row == Some(raw_row)
+            && let Some(inp) = self.row_edit_inputs.get(&data_col)
+        {
+            return div()
+                .id(("sql-res-edit-cell", raw_row * 1024 + data_col))
+                .w_full()
+                .h_full()
+                .px(px(SPACE_2XS))
+                .flex()
+                .items_center()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(Input::new(inp).small().bordered(true))
+                .into_any_element();
+        }
+
         let is_edited = self.pending_edits.contains_key(&(raw_row, data_col));
         let val = self.effective_cell(raw_row, data_col);
 
         let mut cell_wrap = div()
+            .id(("sql-res-cell", raw_row * 1024 + data_col))
             .relative()
             .w_full()
             .h_full()
+            .px(px(SPACE_MD))
             .flex()
             .items_center();
 
         if is_edited {
             cell_wrap = cell_wrap
                 .bg(ThemeTokens::color(self.tokens.row_update_bg))
-                .pl(px(SPACE_SM))
                 .child(
                     div()
                         .absolute()
@@ -819,10 +874,8 @@ impl TableDelegate for SqlResultTableDelegate {
                 );
         }
 
-        if val.is_null() {
-            cell_wrap
-                .child(null_pill(is_edited, &self.tokens))
-                .into_any_element()
+        let cell_content = if val.is_null() {
+            cell_wrap.child(null_pill(is_edited, &self.tokens))
         } else {
             let is_numeric = matches!(val, CellValue::Int(_) | CellValue::Float(_));
             let is_bool = matches!(val, CellValue::Bool(_));
@@ -849,238 +902,271 @@ impl TableDelegate for SqlResultTableDelegate {
             } else if is_bool {
                 el = el.font_weight(gpui_kit::FontWeight::MEDIUM);
             }
-            cell_wrap.child(el.child(text)).into_any_element()
-        }
+            cell_wrap.child(el.child(text))
+        };
+
+        let table_ent = cx.entity().clone();
+        cell_content
+            .context_menu(move |menu: PopupMenu, _window, cx| {
+                table_ent.update(cx, |st, _| {
+                    st.delegate_mut().active_cell = Some((row_ix, col_ix));
+                });
+                let del = table_ent.read(cx).delegate();
+                let col_label = del
+                    .columns
+                    .get(data_col)
+                    .map(|c| c.label.clone())
+                    .unwrap_or_else(|| format!("列 {}", data_col + 1));
+                let row_vals: Vec<CellValue> = (0..del.columns.len())
+                    .map(|ci| del.effective_cell(raw_row, ci))
+                    .collect();
+                let active_cell_text = row_vals
+                    .get(data_col)
+                    .map(|c| {
+                        if c.is_null() {
+                            "NULL".to_string()
+                        } else {
+                            c.as_display_string()
+                        }
+                    })
+                    .unwrap_or_default();
+                let row_tsv = row_vals
+                    .iter()
+                    .map(|c| {
+                        if c.is_null() {
+                            "NULL".to_string()
+                        } else {
+                            c.as_display_string()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\t");
+                let insert_sql = format_sql_inserts(
+                    del.edit_table.as_deref().unwrap_or("query_result"),
+                    &del.columns,
+                    std::slice::from_ref(&row_vals),
+                );
+                let col_values = del
+                    .visible_indices
+                    .iter()
+                    .map(|&r| {
+                        let c = del.effective_cell(r, data_col);
+                        if c.is_null() {
+                            "NULL".to_string()
+                        } else {
+                            c.as_display_string()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+
+                let selected_raw = del.ordered_selected_raw_rows();
+                let selected_count = selected_raw.len();
+                let on_view = del.on_request_view_cell.clone();
+                let on_edit = del.on_request_edit_cell.clone();
+                let can_edit_row = del.can_edit_row(raw_row);
+                let can_edit_cell = del.can_edit_cell(raw_row, data_col);
+                let has_pending_cell = del.pending_edits.contains_key(&(raw_row, data_col));
+                let row_in_selection = del.selected_raw_rows.contains(&raw_row);
+
+                let sel_copy_payload = if selected_count > 0 {
+                    let sel_rows_vals: Vec<Vec<CellValue>> = selected_raw
+                        .iter()
+                        .map(|&r| {
+                            (0..del.columns.len())
+                                .map(|ci| del.effective_cell(r, ci))
+                                .collect()
+                        })
+                        .collect();
+                    let sel_tsv = sel_rows_vals
+                        .iter()
+                        .map(|vals| {
+                            vals.iter()
+                                .map(|c| {
+                                    if c.is_null() {
+                                        "NULL".to_string()
+                                    } else {
+                                        c.as_display_string()
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\t")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let sel_sql = format_sql_inserts(
+                        del.edit_table.as_deref().unwrap_or("query_result"),
+                        &del.columns,
+                        &sel_rows_vals,
+                    );
+                    Some((sel_tsv, sel_sql))
+                } else {
+                    None
+                };
+
+                let mut menu = menu
+                    .item(
+                        PopupMenuItem::new(format!("查看完整内容 / JSON ({col_label})"))
+                            .icon(IconName::Braces)
+                            .on_click(move |_, window, cx| {
+                                if let Some(ref cb) = on_view {
+                                    cb(raw_row, data_col, window, cx);
+                                }
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(format!("复制单元格 ({col_label})"))
+                            .icon(IconName::Copy)
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    active_cell_text.clone(),
+                                ));
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("复制整行 (TSV)")
+                            .icon(IconName::Copy)
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(row_tsv.clone()));
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("复制为 INSERT")
+                            .icon(IconName::FileCode)
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    insert_sql.clone(),
+                                ));
+                            }),
+                    );
+
+                if let Some((sel_tsv, sel_sql)) = sel_copy_payload {
+                    menu = menu
+                        .separator()
+                        .item(
+                            PopupMenuItem::new(format!("复制已选 {selected_count} 行 (TSV)"))
+                                .icon(IconName::Copy)
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        sel_tsv.clone(),
+                                    ));
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(format!("复制已选 {selected_count} 行为 INSERT"))
+                                .icon(IconName::FileCode)
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        sel_sql.clone(),
+                                    ));
+                                }),
+                        );
+                }
+
+                menu = menu.item(
+                    PopupMenuItem::new(format!("复制列「{col_label}」全部值"))
+                        .icon(IconName::Copy)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(col_values.clone()));
+                        }),
+                );
+
+                if can_edit_row {
+                    menu = menu.separator().item(
+                        PopupMenuItem::new("编辑此行")
+                            .icon(IconName::Pencil)
+                            .on_click(move |_, window, cx| {
+                                if let Some(ref cb) = on_edit {
+                                    cb(raw_row, data_col, window, cx);
+                                }
+                            }),
+                    );
+                }
+
+                if can_edit_cell {
+                    let t_null = table_ent.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("设为 NULL")
+                            .icon(IconName::CircleSlash)
+                            .on_click(move |_, _, cx| {
+                                t_null.update(cx, |st, cx| {
+                                    st.delegate_mut()
+                                        .pending_edits
+                                        .insert((raw_row, data_col), CellValue::Null);
+                                    st.refresh(cx);
+                                });
+                            }),
+                    );
+
+                    if selected_count > 1 && row_in_selection {
+                        let t_batch_null = table_ent.clone();
+                        let batch_rows = selected_raw.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(format!(
+                                "将已选 {selected_count} 行「{col_label}」设为 NULL"
+                            ))
+                            .icon(IconName::CircleSlash)
+                            .on_click(move |_, _, cx| {
+                                t_batch_null.update(cx, |st, cx| {
+                                    for &r in &batch_rows {
+                                        if st.delegate().can_edit_cell(r, data_col) {
+                                            st.delegate_mut()
+                                                .pending_edits
+                                                .insert((r, data_col), CellValue::Null);
+                                        }
+                                    }
+                                    st.refresh(cx);
+                                });
+                            }),
+                        );
+                    }
+
+                    let t_empty = table_ent.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("设为空字符串")
+                            .icon(IconName::Minus)
+                            .on_click(move |_, _, cx| {
+                                t_empty.update(cx, |st, cx| {
+                                    st.delegate_mut().pending_edits.insert(
+                                        (raw_row, data_col),
+                                        CellValue::String(String::new()),
+                                    );
+                                    st.refresh(cx);
+                                });
+                            }),
+                    );
+
+                    if has_pending_cell {
+                        let t_undo = table_ent.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new("撤销此单元格修改")
+                                .icon(IconName::Undo2)
+                                .on_click(move |_, _, cx| {
+                                    t_undo.update(cx, |st, cx| {
+                                        st.delegate_mut()
+                                            .pending_edits
+                                            .remove(&(raw_row, data_col));
+                                        st.refresh(cx);
+                                    });
+                                }),
+                        );
+                    }
+                }
+
+                menu
+            })
+            .into_any_element()
     }
 
     fn context_menu(
         &mut self,
-        row_ix: usize,
+        _row_ix: usize,
         menu: PopupMenu,
         _window: &mut Window,
-        cx: &mut Context<TableState<Self>>,
+        _cx: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
-        let Some(&raw_row) = self.visible_indices.get(row_ix) else {
-            return menu;
-        };
-        let data_col = self.active_data_col_for_row(row_ix);
-        let col_label = self
-            .columns
-            .get(data_col)
-            .map(|c| c.label.clone())
-            .unwrap_or_else(|| format!("列 {}", data_col + 1));
-        let row_vals: Vec<CellValue> = (0..self.columns.len())
-            .map(|ci| self.effective_cell(raw_row, ci))
-            .collect();
-        let active_cell_text = row_vals
-            .get(data_col)
-            .map(|c| {
-                if c.is_null() {
-                    "NULL".to_string()
-                } else {
-                    c.as_display_string()
-                }
-            })
-            .unwrap_or_default();
-        let row_tsv = row_vals
-            .iter()
-            .map(|c| {
-                if c.is_null() {
-                    "NULL".to_string()
-                } else {
-                    c.as_display_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\t");
-        let insert_sql = format_sql_inserts(
-            self.edit_table.as_deref().unwrap_or("query_result"),
-            &self.columns,
-            std::slice::from_ref(&row_vals),
-        );
-        let col_values = self
-            .visible_indices
-            .iter()
-            .map(|&r| {
-                let c = self.effective_cell(r, data_col);
-                if c.is_null() {
-                    "NULL".to_string()
-                } else {
-                    c.as_display_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        let selected_raw = self.ordered_selected_raw_rows();
-        let selected_count = selected_raw.len();
-        let on_view = self.on_request_view_cell.clone();
-        let mut menu = menu
-            .item(
-                PopupMenuItem::new(format!("查看完整内容 / JSON ({col_label})"))
-                    .icon(IconName::Braces)
-                    .on_click(move |_, window, cx| {
-                        if let Some(ref cb) = on_view {
-                            cb(raw_row, data_col, window, cx);
-                        }
-                    }),
-            )
-            .item(
-                PopupMenuItem::new(format!("复制单元格 ({col_label})"))
-                    .icon(IconName::Copy)
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(active_cell_text.clone()));
-                    }),
-            )
-            .item(
-                PopupMenuItem::new("复制整行 (TSV)")
-                    .icon(IconName::Copy)
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(row_tsv.clone()));
-                    }),
-            )
-            .item(
-                PopupMenuItem::new("复制为 INSERT")
-                    .icon(IconName::FileCode)
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(insert_sql.clone()));
-                    }),
-            );
-
-        if selected_count > 0 {
-            let sel_rows_vals: Vec<Vec<CellValue>> = selected_raw
-                .iter()
-                .map(|&r| {
-                    (0..self.columns.len())
-                        .map(|ci| self.effective_cell(r, ci))
-                        .collect()
-                })
-                .collect();
-            let sel_tsv = sel_rows_vals
-                .iter()
-                .map(|vals| {
-                    vals.iter()
-                        .map(|c| {
-                            if c.is_null() {
-                                "NULL".to_string()
-                            } else {
-                                c.as_display_string()
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\t")
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            let sel_sql = format_sql_inserts(
-                self.edit_table.as_deref().unwrap_or("query_result"),
-                &self.columns,
-                &sel_rows_vals,
-            );
-            menu = menu
-                .separator()
-                .item(
-                    PopupMenuItem::new(format!("复制已选 {selected_count} 行 (TSV)"))
-                        .icon(IconName::Copy)
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(sel_tsv.clone()));
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new(format!("复制已选 {selected_count} 行为 INSERT"))
-                        .icon(IconName::FileCode)
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(sel_sql.clone()));
-                        }),
-                );
-        }
-
-        menu = menu.item(
-            PopupMenuItem::new(format!("复制列「{col_label}」全部值"))
-                .icon(IconName::Copy)
-                .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(col_values.clone()));
-                }),
-        );
-
-        if self.can_edit_cell(raw_row, data_col) {
-            let table_ent = cx.entity().clone();
-            let on_edit = self.on_request_edit_cell.clone();
-            menu = menu.separator().item(
-                PopupMenuItem::new(format!("编辑单元格 ({col_label})"))
-                    .icon(IconName::Pencil)
-                    .on_click(move |_, window, cx| {
-                        if let Some(ref cb) = on_edit {
-                            cb(raw_row, data_col, window, cx);
-                        }
-                    }),
-            );
-
-            let t_null = table_ent.clone();
-            menu = menu.item(
-                PopupMenuItem::new("设为 NULL")
-                    .icon(IconName::CircleSlash)
-                    .on_click(move |_, _, cx| {
-                        t_null.update(cx, |st, cx| {
-                            st.delegate_mut()
-                                .pending_edits
-                                .insert((raw_row, data_col), CellValue::Null);
-                            st.refresh(cx);
-                        });
-                    }),
-            );
-
-            if selected_count > 1 && self.selected_raw_rows.contains(&raw_row) {
-                let t_batch_null = table_ent.clone();
-                let batch_rows = selected_raw.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(format!(
-                        "将已选 {selected_count} 行「{col_label}」设为 NULL"
-                    ))
-                    .icon(IconName::CircleSlash)
-                    .on_click(move |_, _, cx| {
-                        t_batch_null.update(cx, |st, cx| {
-                            for &r in &batch_rows {
-                                if st.delegate().can_edit_cell(r, data_col) {
-                                    st.delegate_mut()
-                                        .pending_edits
-                                        .insert((r, data_col), CellValue::Null);
-                                }
-                            }
-                            st.refresh(cx);
-                        });
-                    }),
-                );
-            }
-
-            let t_empty = table_ent.clone();
-            menu = menu.item(
-                PopupMenuItem::new("设为空字符串")
-                    .icon(IconName::Minus)
-                    .on_click(move |_, _, cx| {
-                        t_empty.update(cx, |st, cx| {
-                            st.delegate_mut()
-                                .pending_edits
-                                .insert((raw_row, data_col), CellValue::String(String::new()));
-                            st.refresh(cx);
-                        });
-                    }),
-            );
-
-            if self.pending_edits.contains_key(&(raw_row, data_col)) {
-                menu = menu.item(
-                    PopupMenuItem::new("撤销此单元格修改")
-                        .icon(IconName::Undo2)
-                        .on_click(move |_, _, cx| {
-                            table_ent.update(cx, |st, cx| {
-                                st.delegate_mut().pending_edits.remove(&(raw_row, data_col));
-                                st.refresh(cx);
-                            });
-                        }),
-                );
-            }
-        }
-
+        // Cell-level `.context_menu(...)` inside `render_td` owns all right-click actions so
+        // `TableState::on_cell_right_click`'s `stop_propagation()` cannot block menu opening.
         menu
     }
 }
@@ -1113,7 +1199,6 @@ pub struct ResultGridView {
     app_state: Entity<AppState>,
     table_state: Entity<TableState<SqlResultTableDelegate>>,
     filter_input: Entity<InputState>,
-    cell_edit_input: Entity<InputState>,
     // Per-column independent filter builder state
     show_filter_builder: bool,
     draft_filter_col: usize,
@@ -1129,13 +1214,20 @@ pub struct ResultGridView {
     conflict_focus: FocusHandle,
     conflict_focused: bool,
     pub conflict_modal: Option<ResultConflictState>,
-    /// Currently open inline cell editor target in raw `(row_ix, data_col)` coordinates.
-    pub editing_cell: Option<(usize, usize)>,
+    /// Currently open inline row editor target (`raw_row`), editable columns, inputs and snapshots.
+    pub editing_row: Option<usize>,
+    row_edit_cols: Vec<usize>,
+    row_edit_inputs: HashMap<usize, Entity<InputState>>,
+    row_edit_initial: HashMap<usize, (String, CellValue)>,
+    row_edit_subs: Vec<Subscription>,
+    editing_focus_col: Option<usize>,
     pub explain_view: Entity<ExplainInsightsView>,
     pub explain_loading: bool,
     pub sub_tab: ResultSubTab,
     pub results: Vec<SqlResult>,
     pub result_labels: Vec<Option<String>>,
+    pub result_sqls: Vec<Option<String>>,
+    pub result_shared_elapsed: Vec<bool>,
     pub active_result_idx: usize,
     pub committing: bool,
     pub script_log: Vec<SqlStatementResult>,
@@ -1165,7 +1257,7 @@ impl ResultGridView {
             let w_edit = this_weak.clone();
             delegate.on_request_edit_cell = Some(Rc::new(move |raw_row, data_col, window, cx| {
                 let _ = w_edit.update(cx, |this, cx| {
-                    this.begin_cell_edit(raw_row, data_col, window, cx);
+                    this.begin_row_edit(raw_row, data_col, window, cx);
                 });
             }));
             let w_view = this_weak.clone();
@@ -1210,11 +1302,6 @@ impl ResultGridView {
         let filter_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("筛选结果（回车查询）")
-                .clean_on_escape()
-        });
-        let cell_edit_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("输入新值后按 Enter 应用...")
                 .clean_on_escape()
         });
         let draft_filter_val_input = cx.new(|cx| {
@@ -1280,31 +1367,20 @@ impl ResultGridView {
                         cx.notify();
                     }
                     TableEvent::RightClickedCell(row_ix, col_ix) => {
-                        st.update(cx, |st, cx| {
+                        st.update(cx, |st, _| {
                             st.delegate_mut().active_cell = Some((row_ix, col_ix));
-                            // Ensure TableState opens delegate.context_menu for cell right-clicks
-                            st.set_right_clicked_row(Some(row_ix), cx);
                         });
                     }
                     TableEvent::DoubleClickedCell(row_ix, col_ix) if col_ix >= 1 => {
                         let raw_row = st.read(cx).delegate().visible_indices.get(row_ix).copied();
                         if let Some(rr) = raw_row {
-                            this.begin_cell_edit(rr, col_ix - 1, window, cx);
+                            this.begin_row_edit(rr, col_ix - 1, window, cx);
                         }
                     }
                     _ => {}
                 }
             });
 
-        let cell_edit_sub = cx.subscribe_in(
-            &cell_edit_input,
-            window,
-            |this, _, ev: &InputEvent, _, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) {
-                    this.apply_inline_cell_edit(cx);
-                }
-            },
-        );
         let draft_filter_sub = cx.subscribe_in(
             &draft_filter_val_input,
             window,
@@ -1328,7 +1404,6 @@ impl ResultGridView {
             app_state,
             table_state,
             filter_input,
-            cell_edit_input,
             show_filter_builder: false,
             draft_filter_col: 0,
             draft_filter_op: FilterOperator::Contains,
@@ -1341,12 +1416,19 @@ impl ResultGridView {
             conflict_focus: cx.focus_handle(),
             conflict_focused: false,
             conflict_modal: None,
-            editing_cell: None,
+            editing_row: None,
+            row_edit_cols: Vec::new(),
+            row_edit_inputs: HashMap::new(),
+            row_edit_initial: HashMap::new(),
+            row_edit_subs: Vec::new(),
+            editing_focus_col: None,
             explain_view,
             explain_loading: false,
             sub_tab: ResultSubTab::Grid,
             results: Vec::new(),
             result_labels: Vec::new(),
+            result_sqls: Vec::new(),
+            result_shared_elapsed: Vec::new(),
             active_result_idx: 0,
             committing: false,
             script_log: Vec::new(),
@@ -1359,12 +1441,13 @@ impl ResultGridView {
             on_export: None,
             pane_mode: ResultsPaneMode::Normal,
             on_pane_mode: None,
-            _subscriptions: vec![filter_sub, table_sub, cell_edit_sub, draft_filter_sub, app_obs],
+            _subscriptions: vec![filter_sub, table_sub, draft_filter_sub, app_obs],
         }
     }
 
     pub fn has_pending_edits(&self, cx: &App) -> bool {
-        self.committing || self.editing_cell.is_some()
+        self.committing
+            || self.editing_row.is_some()
             || !self.table_state.read(cx).delegate().pending_edits.is_empty()
     }
 
@@ -1384,6 +1467,19 @@ impl ResultGridView {
 
     pub fn active_result(&self) -> Option<&SqlResult> {
         self.results.get(self.active_result_idx)
+    }
+
+    pub fn active_result_sql(&self) -> Option<&str> {
+        self.result_sqls
+            .get(self.active_result_idx)
+            .and_then(|s| s.as_deref())
+    }
+
+    fn active_result_is_shared_elapsed(&self) -> bool {
+        self.result_shared_elapsed
+            .get(self.active_result_idx)
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Return effective cell values of all currently selected rows in visible display order.
@@ -1665,53 +1761,245 @@ impl ResultGridView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (can_edit, cur_val) = {
-            let del = self.table_state.read(cx).delegate();
-            if !del.can_edit_cell(raw_row, data_col) {
-                (false, CellValue::Null)
-            } else {
-                (true, del.effective_cell(raw_row, data_col))
+        self.begin_row_edit(raw_row, data_col, window, cx);
+    }
+
+    /// Enter inline row-editing mode for `raw_row`: every editable column in the row turns into
+    /// an inline `Input` directly inside its cell, focusing `target_col` (or the first editable
+    /// column if `target_col` is a primary key / read-only column).
+    pub fn begin_row_edit(
+        &mut self,
+        raw_row: usize,
+        target_col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editing_row == Some(raw_row) {
+            if let Some(inp) = self.row_edit_inputs.get(&target_col).cloned() {
+                self.editing_focus_col = Some(target_col);
+                inp.update(cx, |i, cx| i.focus(window, cx));
+                cx.notify();
             }
-        };
-        if !can_edit {
             return;
         }
-        let initial = if cur_val.is_null() {
-            String::new()
-        } else {
-            cur_val.as_display_string()
+        if self.editing_row.is_some() {
+            self.apply_inline_row_edit(cx);
+        }
+
+        let (can_edit_row, editable_cols, clicked_editable) = {
+            let del = self.table_state.read(cx).delegate();
+            if !del.can_edit_row(raw_row) {
+                (false, Vec::new(), false)
+            } else {
+                let cols: Vec<(usize, CellValue)> = (0..del.columns.len())
+                    .filter(|&c| del.can_edit_cell(raw_row, c))
+                    .map(|c| (c, del.effective_cell(raw_row, c)))
+                    .collect();
+                let clicked_ok = del.can_edit_cell(raw_row, target_col);
+                (true, cols, clicked_ok)
+            }
         };
-        self.editing_cell = Some((raw_row, data_col));
-        self.cell_edit_input.update(cx, |inp, cx| {
-            inp.set_value(initial, window, cx);
-            inp.focus(window, cx);
+
+        if !can_edit_row || editable_cols.is_empty() {
+            let is_readonly = self
+                .app_state
+                .read(cx)
+                .connection_by_id(self.connection_id)
+                .is_some_and(|c| c.readonly);
+            let msg = if is_readonly {
+                "当前连接为只读模式，无法编辑查询结果"
+            } else {
+                "当前查询结果不可编辑（仅支持包含主键的单表查询）"
+            };
+            self.app_state.update(cx, |s, cx| {
+                s.set_status(
+                    WorkspaceStatus {
+                        kind: StatusKind::Info,
+                        text: msg.into(),
+                        detail: None,
+                    },
+                    cx,
+                );
+            });
+            return;
+        }
+
+        let focus_col = if clicked_editable {
+            target_col
+        } else {
+            self.app_state.update(cx, |s, cx| {
+                s.set_status(
+                    WorkspaceStatus {
+                        kind: StatusKind::Info,
+                        text: "主键或只读列不可修改，已进入该行可编辑字段".into(),
+                        detail: None,
+                    },
+                    cx,
+                );
+            });
+            editable_cols[0].0
+        };
+
+        let mut inputs = HashMap::with_capacity(editable_cols.len());
+        let mut initial_map = HashMap::with_capacity(editable_cols.len());
+        let mut cols_order = Vec::with_capacity(editable_cols.len());
+        let mut subs = Vec::with_capacity(editable_cols.len());
+
+        for (col_ix, cur_val) in editable_cols {
+            let initial_text = if cur_val.is_null() {
+                String::new()
+            } else {
+                cur_val.as_display_string()
+            };
+            let placeholder = if cur_val.is_null() { "NULL" } else { "" };
+            let inp = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .default_value(initial_text.clone())
+            });
+            let sub = cx.subscribe_in(&inp, window, move |this, _, ev: &InputEvent, _, cx| {
+                match ev {
+                    InputEvent::PressEnter { .. } => {
+                        this.apply_inline_row_edit(cx);
+                    }
+                    InputEvent::Focus => {
+                        this.editing_focus_col = Some(col_ix);
+                    }
+                    _ => {}
+                }
+            });
+            cols_order.push(col_ix);
+            initial_map.insert(col_ix, (initial_text, cur_val));
+            inputs.insert(col_ix, inp);
+            subs.push(sub);
+        }
+
+        let focus_input = inputs.get(&focus_col).cloned();
+        self.editing_row = Some(raw_row);
+        self.row_edit_cols = cols_order;
+        self.row_edit_inputs = inputs.clone();
+        self.row_edit_initial = initial_map;
+        self.row_edit_subs = subs;
+        self.editing_focus_col = Some(focus_col);
+
+        self.table_state.update(cx, |st, cx| {
+            let del = st.delegate_mut();
+            del.editing_row = Some(raw_row);
+            del.row_edit_inputs = inputs;
+            st.refresh(cx);
         });
+        if let Some(inp) = focus_input {
+            inp.update(cx, |i, cx| i.focus(window, cx));
+        }
         cx.notify();
     }
 
-    pub fn apply_inline_cell_edit(&mut self, cx: &mut Context<Self>) {
-        let Some((raw_row, data_col)) = self.editing_cell.take() else {
+    fn clear_row_edit_state(&mut self, cx: &mut Context<Self>) {
+        self.editing_row = None;
+        self.row_edit_cols.clear();
+        self.row_edit_inputs.clear();
+        self.row_edit_initial.clear();
+        self.row_edit_subs.clear();
+        self.editing_focus_col = None;
+        self.table_state.update(cx, |st, cx| {
+            let del = st.delegate_mut();
+            del.editing_row = None;
+            del.row_edit_inputs.clear();
+            st.refresh(cx);
+        });
+    }
+
+    pub fn apply_inline_row_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(raw_row) = self.editing_row else {
             return;
         };
-        let raw_text = self.cell_edit_input.read(cx).value().to_string();
-        self.table_state.update(cx, |st, cx| {
-            let orig = st
+        let mut staged: Vec<(usize, CellValue)> = Vec::new();
+        for &col_ix in &self.row_edit_cols {
+            let Some(inp) = self.row_edit_inputs.get(&col_ix) else {
+                continue;
+            };
+            let raw_text = inp.read(cx).value().to_string();
+            let Some((init_text, _)) = self.row_edit_initial.get(&col_ix) else {
+                continue;
+            };
+            if &raw_text == init_text {
+                continue;
+            }
+            let orig = self
+                .table_state
+                .read(cx)
                 .delegate()
                 .all_rows
                 .get(raw_row)
-                .and_then(|r| r.get(data_col))
+                .and_then(|r| r.get(col_ix))
                 .cloned();
             let parsed = parse_edited_cell_value(&raw_text, orig.as_ref());
-            st.delegate_mut()
-                .pending_edits
-                .insert((raw_row, data_col), parsed);
-            st.refresh(cx);
-        });
+            staged.push((col_ix, parsed));
+        }
+        self.clear_row_edit_state(cx);
+        if !staged.is_empty() {
+            self.table_state.update(cx, |st, cx| {
+                let del = st.delegate_mut();
+                for (col_ix, parsed) in staged {
+                    let orig = del
+                        .all_rows
+                        .get(raw_row)
+                        .and_then(|r| r.get(col_ix));
+                    if orig == Some(&parsed) {
+                        del.pending_edits.remove(&(raw_row, col_ix));
+                    } else {
+                        del.pending_edits.insert((raw_row, col_ix), parsed);
+                    }
+                }
+                st.refresh(cx);
+            });
+        }
         cx.notify();
     }
 
-    pub fn stage_cell_value(&mut self, raw_row: usize, data_col: usize, val: CellValue, cx: &mut Context<Self>) {
-        self.editing_cell = None;
+    pub fn cancel_inline_row_edit(&mut self, cx: &mut Context<Self>) {
+        if self.editing_row.is_none() {
+            return;
+        }
+        self.clear_row_edit_state(cx);
+        cx.notify();
+    }
+
+    fn focus_next_edit_col(
+        &mut self,
+        reverse: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.row_edit_cols.is_empty() {
+            return;
+        }
+        let cur_idx = self
+            .editing_focus_col
+            .and_then(|c| self.row_edit_cols.iter().position(|&x| x == c))
+            .unwrap_or(0);
+        let len = self.row_edit_cols.len();
+        let next_idx = if reverse {
+            (cur_idx + len - 1) % len
+        } else {
+            (cur_idx + 1) % len
+        };
+        let next_col = self.row_edit_cols[next_idx];
+        self.editing_focus_col = Some(next_col);
+        if let Some(inp) = self.row_edit_inputs.get(&next_col).cloned() {
+            inp.update(cx, |i, cx| i.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn stage_cell_value(
+        &mut self,
+        raw_row: usize,
+        data_col: usize,
+        val: CellValue,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_row_edit_state(cx);
         self.table_state.update(cx, |st, cx| {
             st.delegate_mut()
                 .pending_edits
@@ -1739,15 +2027,34 @@ impl ResultGridView {
         multi: MultiSqlResult,
         cx: &mut Context<Self>,
     ) {
+        self.set_multi_result_with_sql(connection_id, schema_name, None, multi, cx);
+    }
+
+    /// Display a single statement's primary result plus all `extra_result_sets` and track source SQL.
+    pub fn set_multi_result_with_sql(
+        &mut self,
+        connection_id: i64,
+        schema_name: Option<String>,
+        source_sql: Option<String>,
+        multi: MultiSqlResult,
+        cx: &mut Context<Self>,
+    ) {
         self.connection_id = connection_id;
         self.schema_name = schema_name;
         self.stale_error = None;
         self.loading = false;
         self.explain_loading = false;
-        self.editing_cell = None;
+        self.clear_row_edit_state(cx);
         self.script_log.clear();
         self.explain_view.update(cx, |v, cx| v.set_response(None, cx));
         let (results, labels) = flatten_multi_sql_result(multi);
+        let shared = results.len() > 1;
+        let mut sqls = vec![None; results.len()];
+        if let Some(first) = sqls.first_mut() {
+            *first = source_sql;
+        }
+        self.result_shared_elapsed = vec![shared; results.len()];
+        self.result_sqls = sqls;
         self.results = results;
         self.result_labels = labels;
         self.active_result_idx = 0;
@@ -1769,12 +2076,17 @@ impl ResultGridView {
         self.schema_name = schema_name;
         self.stale_error = None;
         self.loading = false;
-        self.editing_cell = None;
+        self.clear_row_edit_state(cx);
         if let Some(slot) = self.results.get_mut(self.active_result_idx) {
             *slot = result;
+            if let Some(shared) = self.result_shared_elapsed.get_mut(self.active_result_idx) {
+                *shared = false;
+            }
         } else {
             self.results = vec![result];
             self.result_labels = vec![None];
+            self.result_sqls = vec![None];
+            self.result_shared_elapsed = vec![false];
             self.active_result_idx = 0;
         }
         self.sub_tab = ResultSubTab::Grid;
@@ -1794,10 +2106,21 @@ impl ResultGridView {
         self.stale_error = None;
         self.loading = false;
         self.explain_loading = false;
-        self.editing_cell = None;
+        self.clear_row_edit_state(cx);
         self.explain_view.update(cx, |v, cx| v.set_response(None, cx));
-        self.results = stmts.iter().filter_map(|s| s.result.clone()).collect();
-        self.result_labels = vec![None; self.results.len()];
+        let mut results = Vec::new();
+        let mut sqls = Vec::new();
+        for stmt in &stmts {
+            if let Some(res) = stmt.result.clone() {
+                results.push(res);
+                sqls.push(Some(stmt.sql.clone()));
+            }
+        }
+        let len = results.len();
+        self.results = results;
+        self.result_labels = vec![None; len];
+        self.result_sqls = sqls;
+        self.result_shared_elapsed = vec![false; len];
         self.script_log = stmts;
         self.active_result_idx = 0;
         self.sub_tab = if self.results.is_empty()
@@ -2358,7 +2681,7 @@ impl Render for ResultGridView {
                                 this.sync_active_result_to_views(false, cx);
                             }
                             this.sub_tab = ResultSubTab::Grid;
-                            this.editing_cell = None;
+                            this.clear_row_edit_state(cx);
                             cx.notify();
                         }),
                         cx,
@@ -2398,10 +2721,18 @@ impl Render for ResultGridView {
             if let Some(ref res) = active_res
                 && self.sub_tab == ResultSubTab::Grid
             {
-                let summary = if res.columns.is_empty() {
-                    format!("影响 {} 行 · {} ms", res.affected_rows, res.elapsed_ms)
+                let elapsed_prefix = if self.active_result_is_shared_elapsed() {
+                    "总耗时"
                 } else {
-                    format!("耗时 {} ms", res.elapsed_ms)
+                    "耗时"
+                };
+                let summary = if res.columns.is_empty() {
+                    format!(
+                        "影响 {} 行 · {elapsed_prefix} {} ms",
+                        res.affected_rows, res.elapsed_ms
+                    )
+                } else {
+                    format!("{elapsed_prefix} {} ms", res.elapsed_ms)
                 };
                 left_tabs = left_tabs
                     .child(hairline_v(14.0, &tokens))
@@ -2454,15 +2785,6 @@ impl Render for ResultGridView {
                     cx.notify();
                 })),
             );
-            if can_pushdown {
-                right_tools = right_tools.child(
-                    tool_button("res-pushdown-filter", IconName::Search, None)
-                        .tooltip("应用服务端筛选与排序")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.trigger_pushdown(window, cx);
-                        })),
-                );
-            }
 
             if selected_row_count > 0 {
                 let grid_ent = cx.entity().clone();
@@ -2513,25 +2835,17 @@ impl Render for ResultGridView {
                 );
             }
 
-            if let Some((raw_row, data_col)) = selected_any_cell {
-                right_tools = right_tools.child(
-                    tool_button("res-view-cell-btn", IconName::Braces, None)
-                        .tooltip("查看完整单元格 / JSON 格式化")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_cell_viewer(raw_row, data_col, window, cx);
-                        })),
-                );
-            }
-
-            if let Some((raw_row, data_col)) = selected_editable_cell {
+            if self.editing_row.is_none()
+                && let Some((raw_row, data_col)) = selected_editable_cell
+            {
                 right_tools = right_tools.child(
                     tool_button(
                         "res-inline-edit-btn",
                         IconName::Pencil,
-                        Some("编辑".into()),
+                        Some("编辑行".into()),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.begin_cell_edit(raw_row, data_col, window, cx);
+                        this.begin_row_edit(raw_row, data_col, window, cx);
                     })),
                 );
             }
@@ -2545,7 +2859,7 @@ impl Render for ResultGridView {
                             .label("放弃")
                             .disabled(self.committing)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.editing_cell = None;
+                                this.clear_row_edit_state(cx);
                                 this.table_state.update(cx, |st, cx| {
                                     st.delegate_mut().pending_edits.clear();
                                     st.refresh(cx);
@@ -2611,11 +2925,16 @@ impl Render for ResultGridView {
             let page_num = res.offset / page_size + 1;
             let disable_prev = res.offset == 0;
             let disable_next = !res.has_more;
+            let elapsed_prefix = if self.active_result_is_shared_elapsed() {
+                "总耗时"
+            } else {
+                "耗时"
+            };
             let range_text = if res.rows.is_empty() {
-                format!("0 行 · 耗时 {} ms", res.elapsed_ms)
+                format!("0 行 · {elapsed_prefix} {} ms", res.elapsed_ms)
             } else {
                 format!(
-                    "第 {}–{} 行（本页 {} 行）· 耗时 {} ms",
+                    "第 {}–{} 行（本页 {} 行）· {elapsed_prefix} {} ms",
                     res.offset + 1,
                     res.offset + res.rows.len(),
                     res.rows.len(),
@@ -2738,16 +3057,29 @@ impl Render for ResultGridView {
             ))
         });
 
-        // Inline cell editor strip when user double-clicks or clicks "编辑单元格"
-        let edit_strip = self.editing_cell.map(|(raw_row, data_col)| {
-            let col_label = self
-                .table_state
-                .read(cx)
-                .delegate()
-                .columns
-                .get(data_col)
-                .map(|c| c.label.clone())
-                .unwrap_or_else(|| format!("列 {}", data_col + 1));
+        // Compact inline row-edit status bar while a row is in inline editing mode
+        let edit_strip = self.editing_row.map(|raw_row| {
+            let focus_col = self
+                .editing_focus_col
+                .or_else(|| self.row_edit_cols.first().copied());
+            let col_hint = focus_col.and_then(|c| {
+                self.table_state
+                    .read(cx)
+                    .delegate()
+                    .columns
+                    .get(c)
+                    .map(|col| col.label.clone())
+            });
+            let heading = match col_hint {
+                Some(col_label) => format!(
+                    "正在编辑第 {} 行 · 当前字段「{col_label}」（Tab 切换列 · Enter 完成 · Esc 取消）",
+                    raw_row + 1
+                ),
+                None => format!(
+                    "正在编辑第 {} 行（Tab 切换列 · Enter 完成 · Esc 取消）",
+                    raw_row + 1
+                ),
+            };
             div()
                 .w_full()
                 .flex_shrink_0()
@@ -2758,62 +3090,66 @@ impl Render for ResultGridView {
                 .border_color(ThemeTokens::color(tokens.border))
                 .flex()
                 .items_center()
+                .justify_between()
                 .gap(px(SPACE_SM))
                 .child(
                     div()
-                        .flex_shrink_0()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(FONT_SM))
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(tokens.primary))
-                        .child(format!("编辑 第 {} 行 · {col_label}:", raw_row + 1)),
+                        .child(heading),
                 )
                 .child(
                     div()
-                        .flex_1()
-                        .min_w(px(160.0))
-                        .child(Input::new(&self.cell_edit_input).small()),
-                )
-                .child(
-                    Button::new("res-cell-edit-apply")
-                        .primary()
-                        .small()
-                        .label("应用")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.apply_inline_cell_edit(cx);
-                        })),
-                )
-                .child(
-                    Button::new("res-cell-edit-null")
-                        .ghost()
-                        .small()
-                        .label("设为 NULL")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.stage_cell_value(raw_row, data_col, CellValue::Null, cx);
-                        })),
-                )
-                .child(
-                    Button::new("res-cell-edit-empty")
-                        .ghost()
-                        .small()
-                        .label("空字符串")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.stage_cell_value(
-                                raw_row,
-                                data_col,
-                                CellValue::String(String::new()),
-                                cx,
-                            );
-                        })),
-                )
-                .child(
-                    Button::new("res-cell-edit-cancel")
-                        .ghost()
-                        .small()
-                        .label("取消")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.editing_cell = None;
-                            cx.notify();
-                        })),
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_SM))
+                        .flex_shrink_0()
+                        .children(focus_col.map(|dc| {
+                            Button::new("res-row-edit-null")
+                                .ghost()
+                                .small()
+                                .label("当前格设为 NULL")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.apply_inline_row_edit(cx);
+                                    this.stage_cell_value(raw_row, dc, CellValue::Null, cx);
+                                }))
+                        }))
+                        .children(focus_col.map(|dc| {
+                            Button::new("res-row-edit-empty")
+                                .ghost()
+                                .small()
+                                .label("空字符串")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.apply_inline_row_edit(cx);
+                                    this.stage_cell_value(
+                                        raw_row,
+                                        dc,
+                                        CellValue::String(String::new()),
+                                        cx,
+                                    );
+                                }))
+                        }))
+                        .child(
+                            Button::new("res-row-edit-apply")
+                                .primary()
+                                .small()
+                                .label("完成编辑")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.apply_inline_row_edit(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("res-row-edit-cancel")
+                                .ghost()
+                                .small()
+                                .label("取消")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_inline_row_edit(cx);
+                                })),
+                        ),
                 )
         });
 
@@ -3566,7 +3902,7 @@ impl Render for ResultGridView {
                                                         move |this, _, window, cx| {
                                                             this.conflict_modal = None;
                                                             this.conflict_focused = false;
-                                                            this.editing_cell = None;
+                                                            this.clear_row_edit_state(cx);
                                                             this.table_state.update(cx, |st, cx| {
                                                                 st.delegate_mut()
                                                                     .pending_edits
@@ -3976,9 +4312,27 @@ impl Render for ResultGridView {
             .bg(ThemeTokens::color(tokens.surface))
             .flex()
             .flex_col()
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.editing_row.is_none()
+                    || this.cell_viewer.is_some()
+                    || this.conflict_modal.is_some()
+                {
+                    return;
+                }
+                let key = ev.keystroke.key.as_str();
+                if key == "escape" {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    this.cancel_inline_row_edit(cx);
+                } else if key == "tab" {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    this.focus_next_edit_col(ev.keystroke.modifiers.shift, window, cx);
+                }
+            }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let text_entry_focused = this.filter_input.read(cx).focus_handle(cx).is_focused(window)
-                    || this.cell_edit_input.read(cx).focus_handle(cx).is_focused(window)
+                    || this.editing_row.is_some()
                     || this
                         .draft_filter_val_input
                         .read(cx)
@@ -4100,6 +4454,18 @@ mod multi_result_tests {
         assert_eq!(pending.len(), 2);
         assert_eq!(pending[&(0, 0)], CellValue::Int(4));
         assert_eq!(pending[&(0, 2)], CellValue::Int(5));
+    }
+
+    #[test]
+    fn normalizes_generic_driver_result_set_placeholder_labels() {
+        assert_eq!(normalize_result_set_label(Some("ResultSet #2".into())), None);
+        assert_eq!(normalize_result_set_label(Some("ResultSet#3".into())), None);
+        assert_eq!(normalize_result_set_label(Some("resultset 4".into())), None);
+        assert_eq!(normalize_result_set_label(Some("   ".into())), None);
+        assert_eq!(
+            normalize_result_set_label(Some("cursor_orders".into())).as_deref(),
+            Some("cursor_orders")
+        );
     }
 
     #[test]

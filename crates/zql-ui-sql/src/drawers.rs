@@ -544,6 +544,11 @@ impl SqlSnippetDrawer {
                 this.reload(cx);
             }
         });
+        let name_sub = cx.subscribe_in(&name_input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.save_snippet(window, cx);
+            }
+        });
         let app_obs = cx.observe(&app_state, |_, _, cx| cx.notify());
         Self {
             engine,
@@ -559,13 +564,30 @@ impl SqlSnippetDrawer {
             editing_id: None,
             error_msg: None,
             on_insert_sql: None,
-            _subscriptions: vec![input_sub, app_obs],
+            _subscriptions: vec![input_sub, name_sub, app_obs],
         }
     }
 
     pub fn open(&mut self, cx: &mut Context<Self>) {
         self.open = true;
         self.error_msg = None;
+        self.reload(cx);
+    }
+
+    /// Open the snippet drawer pre-populated with SQL selected from the editor,
+    /// suggesting an editable name from the first SQL line and focusing the name field.
+    pub fn open_with_sql(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
+        let suggested = suggest_snippet_name(&sql);
+        self.open = true;
+        self.was_open = true;
+        self.editing_id = None;
+        self.error_msg = None;
+        self.name_input.update(cx, |i, cx| {
+            i.set_value(suggested, window, cx);
+            i.focus(window, cx);
+        });
+        self.tags_input.update(cx, |i, cx| i.set_value("", window, cx));
+        self.sql_input.update(cx, |i, cx| i.set_value(sql, window, cx));
         self.reload(cx);
     }
 
@@ -1958,4 +1980,44 @@ fn drawer_shell(
                 )
                 .child(div().flex_1().min_h_0().w_full().child(body)),
         )
+}
+
+/// Suggest a short, readable snippet name from the first meaningful line of SQL.
+pub fn suggest_snippet_name(sql: &str) -> String {
+    let meaningful = sql
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("--"))
+        .or_else(|| sql.lines().map(str::trim).find(|line| !line.is_empty()))
+        .unwrap_or("");
+    let collapsed: String = meaningful.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim_end_matches(';').trim();
+    if trimmed.is_empty() {
+        return "新建 SQL 片段".to_string();
+    }
+    let char_count = trimmed.chars().count();
+    if char_count <= 36 {
+        trimmed.to_string()
+    } else {
+        let prefix: String = trimmed.chars().take(35).collect();
+        format!("{prefix}…")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::suggest_snippet_name;
+
+    #[test]
+    fn suggest_snippet_name_skips_leading_comments_and_truncates() {
+        assert_eq!(
+            suggest_snippet_name("-- daily check\n  SELECT   *  FROM orders;  "),
+            "SELECT * FROM orders"
+        );
+        let long = format!("SELECT {} FROM t", "col_a, ".repeat(10));
+        let suggested = suggest_snippet_name(&long);
+        assert!(suggested.ends_with('…'));
+        assert!(suggested.chars().count() <= 36);
+        assert_eq!(suggest_snippet_name("   \n  "), "新建 SQL 片段");
+    }
 }

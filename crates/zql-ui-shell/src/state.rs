@@ -171,7 +171,6 @@ pub fn management_tab_title(section: ManagementSection) -> String {
         ManagementSection::ScheduledExports => "定时导出",
         ManagementSection::DataTransfer => "跨连接传输",
         ManagementSection::DatabaseMigration => "异构迁移",
-        ManagementSection::TableRelations => "表关系",
         ManagementSection::DataSearch => "数据检索",
         ManagementSection::Mcp => "MCP Server",
         ManagementSection::Audit => "审计日志",
@@ -437,6 +436,13 @@ pub enum ConfirmationPrompt {
         description: String,
         confirm_text: String,
     },
+    /// Lightweight confirmation dialog requiring only a button click / Enter (no typed text).
+    NoticeConfirm {
+        title: String,
+        description: String,
+        confirm_label: String,
+        danger: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -506,9 +512,6 @@ pub enum WorkbenchEvent {
         keyword: String,
         page: usize,
     },
-    TableRelationsChanged {
-        connection_id: i64,
-    },
     OpenSqlWithScript {
         connection_id: i64,
         schema: Option<String>,
@@ -567,6 +570,14 @@ pub enum WorkbenchEvent {
     RestoreFocus,
 }
 
+pub fn default_sql_delimiter_label(db_type: Option<DbType>) -> &'static str {
+    match db_type {
+        Some(DbType::SqlServer) => "GO",
+        Some(DbType::Oracle | DbType::OceanBaseOracle) => "; /",
+        _ => ";",
+    }
+}
+
 /// Central shared GPUI state entity across `zql-ui-shell`, `zql-ui-sql`, `zql-ui-table`, `zql-ui-mgmt`, and `zql-app`.
 pub struct AppState {
     pub theme_mode: ThemeMode,
@@ -596,6 +607,8 @@ pub struct AppState {
     pub trailing_status: Option<String>,
     pub editor_cursor: Option<EditorCursorStatus>,
     pub active_tx_badge: Option<ActiveTxStatus>,
+    /// Active SQL tab's statement delimiter override (`None` = auto-detect by dialect).
+    pub active_sql_delimiter: Option<String>,
     pub explorer_table_columns: HashMap<TableColumnCacheKey, TableColumnsEntry>,
     pub error_logs: Vec<ErrorLogEntry>,
 
@@ -609,6 +622,8 @@ pub struct AppState {
     pub error_center_open: bool,
     pub bg_tasks_open: bool,
     pub pending_confirmation: Option<PendingConfirmation>,
+    /// Optional pre-selected `(connection_id, schema)` forwarded into `DataSearchPanelView`.
+    pub pending_data_search_target: Option<(i64, Option<String>)>,
 
     prefs_store: Option<PreferencesStore>,
     session_save_pending: std::cell::Cell<bool>,
@@ -697,6 +712,7 @@ impl AppState {
             trailing_status: None,
             editor_cursor: None,
             active_tx_badge: None,
+            active_sql_delimiter: None,
             explorer_table_columns: HashMap::new(),
             error_logs: Vec::new(),
             management_open: false,
@@ -707,6 +723,7 @@ impl AppState {
             error_center_open: false,
             bg_tasks_open: false,
             pending_confirmation: None,
+            pending_data_search_target: None,
             prefs_store,
             session_save_pending: std::cell::Cell::new(false),
             session_save_task: None,

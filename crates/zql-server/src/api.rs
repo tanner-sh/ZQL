@@ -193,7 +193,6 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/schema-snapshots/{id}/drift", get(snapshot_drift))
         .route("/api/schema-snapshots/targets", get(snapshot_targets).post(save_snapshot_target))
         .route("/api/schema-snapshots/targets/{id}", delete(delete_snapshot_target))
-        .route("/api/metadata/{conn_id}/table-relations", get(get_relations).put(change_relation).delete(change_relation))
         .route("/api/schema-diff", post(post_schema_diff))
         .route(
             "/api/schema-snapshots",
