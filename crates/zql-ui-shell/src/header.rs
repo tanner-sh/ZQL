@@ -1,11 +1,12 @@
 use crate::{
     primitives::{
-        connection_avatar, db_type_monogram, inline_kbd_chip, is_staging_tags, tinted_badge,
+        connection_avatar, connection_env_badge, inline_kbd_chip, is_staging_tags,
+        readonly_short_badge, tinted_badge,
     },
     state::{AppState, HeaderDockAction, WorkbenchEvent, default_sql_delimiter_label},
     theme::{
-        CONTROL_SM, FONT_MD, ICON_XS, SPACE_2XS, SPACE_MD, SPACE_SM, ThemeTokens,
-        WIDE_DOCK_BREAKPOINT,
+        CONTROL_SM, FONT_MD, FONT_SM, ICON_SM, ICON_XS, SPACE_2XS, SPACE_MD, SPACE_SM, SPACE_XS,
+        ThemeMode, ThemeTokens, WIDE_DOCK_BREAKPOINT,
     },
 };
 use gpui_kit::{
@@ -13,7 +14,7 @@ use gpui_kit::{
     Subscription, Window,
     assets::IconName,
     component::{
-        Disableable as _, Icon, Sizable as _,
+        Disableable as _, Icon, Side, Sizable as _, Theme,
         button::{Button, ButtonVariants as _},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     },
@@ -481,6 +482,158 @@ impl Render for HeaderDockView {
 /// Callback invoked when a connection is picked from a connection dropdown menu.
 pub type ConnectionSelectCallback = std::rc::Rc<dyn Fn(i64, &mut Window, &mut App)>;
 
+fn tokens_from_app(cx: &App) -> ThemeTokens {
+    let mode = if Theme::global(cx).mode.is_dark() {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    ThemeTokens::for_mode(mode)
+}
+
+fn aligned_icon_menu_item(
+    icon: IconName,
+    accent_warning: bool,
+    label: impl Into<SharedString>,
+) -> PopupMenuItem {
+    let label_str: SharedString = label.into();
+    let a11y = label_str.clone();
+    PopupMenuItem::element(move |_window, cx| {
+        let tokens = tokens_from_app(cx);
+        let icon_fg = if accent_warning {
+            tokens.warning
+        } else {
+            tokens.text_secondary
+        };
+        div()
+            .flex_1()
+            .min_w_0()
+            .py(px(SPACE_2XS))
+            .flex()
+            .items_center()
+            .gap(px(SPACE_SM))
+            .child(
+                div()
+                    .size(px(18.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new(icon)
+                            .size(px(ICON_SM))
+                            .text_color(ThemeTokens::color(icon_fg)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .truncate()
+                    .text_size(px(FONT_MD))
+                    .text_color(ThemeTokens::color(tokens.text))
+                    .child(label_str.clone()),
+            )
+    })
+    .accessibility_label(a11y)
+}
+
+/// Build a connection picker `PopupMenuItem` rendered with the database product vector icon avatar,
+/// connection name, dialect product label, and semantic `PROD` / `STAGING` / `TEST` / `RO` badges
+/// (without `[MY]` / `[OR]` text prefixes).
+pub fn connection_menu_item(
+    conn: &zql_core::ConnectionProfile,
+    is_favorite: bool,
+    selected: bool,
+) -> PopupMenuItem {
+    let db_type = conn.db_type;
+    let env = conn.environment;
+    let readonly = conn.readonly;
+    let tags = conn.tags.clone();
+    let name = conn.name.clone();
+    let show_env_badge = env != Environment::Dev || is_staging_tags(&tags);
+    let env_a11y = if env == Environment::Prod {
+        " PROD"
+    } else if is_staging_tags(&tags) {
+        " STAGING"
+    } else if env == Environment::Test {
+        " TEST"
+    } else {
+        ""
+    };
+    let ro_a11y = if readonly { " 只读" } else { "" };
+    let a11y_label = format!("{} · {}{}{}", name, db_type.label(), env_a11y, ro_a11y);
+
+    PopupMenuItem::element(move |_window, cx| {
+        let tokens = tokens_from_app(cx);
+        let mut left = div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_SM))
+            .child(connection_avatar(Some(db_type), Some(env), 18.0, &tokens));
+        if is_favorite {
+            left = left.child(
+                Icon::new(IconName::Star)
+                    .size(px(ICON_XS))
+                    .flex_shrink_0()
+                    .text_color(ThemeTokens::color(tokens.warning)),
+            );
+        }
+        left = left.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .max_w(px(196.0))
+                .overflow_hidden()
+                .truncate()
+                .text_size(px(FONT_MD))
+                .font_weight(if selected {
+                    gpui_kit::FontWeight::MEDIUM
+                } else {
+                    gpui_kit::FontWeight::NORMAL
+                })
+                .text_color(ThemeTokens::color(tokens.text))
+                .child(name.clone()),
+        );
+
+        let mut right = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_XS))
+            .child(
+                div()
+                    .text_size(px(FONT_SM))
+                    .text_color(ThemeTokens::color(tokens.text_muted))
+                    .child(db_type.label()),
+            );
+        if show_env_badge {
+            right = right.child(connection_env_badge(env, &tags, &tokens));
+        }
+        if readonly {
+            right = right.child(readonly_short_badge(&tokens));
+        }
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .py(px(SPACE_2XS))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(SPACE_SM))
+            .child(left)
+            .child(right)
+    })
+    .accessibility_label(a11y_label)
+    .checked(selected)
+}
+
 /// Populate a grouped (收藏 / PROD / TEST / DEV) connection selection `PopupMenu`.
 pub fn populate_connection_menu(
     mut menu: PopupMenu,
@@ -490,7 +643,11 @@ pub fn populate_connection_menu(
     on_select: ConnectionSelectCallback,
     manage_state: Option<Entity<AppState>>,
 ) -> PopupMenu {
-    menu = menu.min_w(px(296.0)).max_h(px(380.0)).scrollable(true);
+    menu = menu
+        .min_w(px(304.0))
+        .max_h(px(380.0))
+        .scrollable(true)
+        .check_side(Side::Right);
     if sorted_conns.is_empty() {
         menu = menu.item(PopupMenuItem::new("暂无连接 — 打开连接管理新建").disabled(true));
     } else {
@@ -508,31 +665,9 @@ pub fn populate_connection_menu(
                 let cid = c.id;
                 let selected = selected_conn_id == Some(cid);
                 let is_fav = fav_conns.contains(&cid);
-                let prefix = if is_fav { "★ " } else { "" };
-                let monogram = db_type_monogram(c.db_type);
-                let env_suffix = if c.environment == Environment::Prod {
-                    " [PROD]"
-                } else if is_staging_tags(&c.tags) {
-                    " [STAGING]"
-                } else if c.environment == Environment::Test {
-                    " [TEST]"
-                } else {
-                    ""
-                };
-                let ro_suffix = if c.readonly { " [RO]" } else { "" };
-                let label = format!(
-                    "{}[{}] {} · {}{}{}",
-                    prefix,
-                    monogram,
-                    c.name,
-                    c.db_type.label(),
-                    env_suffix,
-                    ro_suffix
-                );
                 let cb = on_select.clone();
                 m = m.item(
-                    PopupMenuItem::new(label)
-                        .checked(selected)
+                    connection_menu_item(c, is_fav, selected)
                         .on_click(move |_, window, cx| cb(cid, window, cx)),
                 );
             }
@@ -575,19 +710,19 @@ pub fn populate_connection_menu(
     }
     if let Some(state_mgmt) = manage_state {
         menu = menu.separator().item(
-            PopupMenuItem::new("管理数据库连接…")
-                .icon(IconName::Settings)
-                .on_click(move |_, _, cx| {
+            aligned_icon_menu_item(IconName::Settings, false, "管理数据库连接…").on_click(
+                move |_, _, cx| {
                     state_mgmt.update(cx, |s, cx| {
                         s.open_management(ManagementSection::Connections, cx);
                     });
-                }),
+                },
+            ),
         );
     }
     menu
 }
 
-/// Sidebar connection switcher: dialect-branded monogram avatar + connection name + caret, opening
+/// Sidebar connection switcher: dialect product vector icon avatar + connection name + caret, opening
 /// the grouped (收藏 / PROD / TEST / DEV) connection menu.
 pub fn connection_switcher(
     id: impl Into<gpui_kit::ElementId>,
@@ -746,7 +881,11 @@ pub fn favorite_connections_button(
         .text_color(ThemeTokens::color(icon_color))
         .tooltip(tip)
         .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
-            menu = menu.min_w(px(276.0)).max_h(px(360.0)).scrollable(true);
+            menu = menu
+                .min_w(px(296.0))
+                .max_h(px(360.0))
+                .scrollable(true)
+                .check_side(Side::Right);
             if let Some(ref cur) = active_conn {
                 let cur_id = cur.id;
                 let st_toggle = app_state.clone();
@@ -757,8 +896,7 @@ pub fn favorite_connections_button(
                 };
                 menu = menu
                     .item(
-                        PopupMenuItem::new(toggle_label)
-                            .icon(IconName::Star)
+                        aligned_icon_menu_item(IconName::Star, active_is_fav, toggle_label)
                             .on_click(move |_, _, cx| {
                                 st_toggle.update(cx, |s, cx| {
                                     s.toggle_favorite_connection(cur_id, cx);
@@ -778,45 +916,24 @@ pub fn favorite_connections_button(
                 for c in &fav_list {
                     let cid = c.id;
                     let selected = active_conn_id == Some(cid);
-                    let monogram = db_type_monogram(c.db_type);
-                    let env_suffix = if c.environment == Environment::Prod {
-                        " [PROD]"
-                    } else if is_staging_tags(&c.tags) {
-                        " [STAGING]"
-                    } else if c.environment == Environment::Test {
-                        " [TEST]"
-                    } else {
-                        ""
-                    };
-                    let ro_suffix = if c.readonly { " [RO]" } else { "" };
-                    let label = format!(
-                        "★ [{}] {} · {}{}{}",
-                        monogram,
-                        c.name,
-                        c.db_type.label(),
-                        env_suffix,
-                        ro_suffix
-                    );
                     let st_sel = app_state.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(label)
-                            .checked(selected)
-                            .on_click(move |_, _, cx| {
-                                st_sel.update(cx, |s, cx| s.select_connection(cid, cx));
-                            }),
-                    );
+                    menu = menu.item(connection_menu_item(c, true, selected).on_click(
+                        move |_, _, cx| {
+                            st_sel.update(cx, |s, cx| s.select_connection(cid, cx));
+                        },
+                    ));
                 }
             }
 
             let st_mgmt = app_state.clone();
             menu.separator().item(
-                PopupMenuItem::new("管理数据库连接…")
-                    .icon(IconName::Settings)
-                    .on_click(move |_, _, cx| {
+                aligned_icon_menu_item(IconName::Settings, false, "管理数据库连接…").on_click(
+                    move |_, _, cx| {
                         st_mgmt.update(cx, |s, cx| {
                             s.open_management(ManagementSection::Connections, cx);
                         });
-                    }),
+                    },
+                ),
             )
         })
 }

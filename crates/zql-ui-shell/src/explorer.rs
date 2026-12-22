@@ -238,7 +238,7 @@ fn active_object_tab_key(tab_id: Option<&DocumentTabId>) -> Option<(i64, Option<
 
 /// Winc floating sidebar panel content:
 /// - Row 1: traffic-light safe area + sidebar toggle + window drag region + explorer actions
-/// - Row 2: full-width connection monogram switcher
+/// - Row 2: full-width database product vector icon connection switcher
 /// - Body: filter + schema chip & virtualized collapsible object tree (`uniform_list`)
 pub struct ResourceExplorerView {
     app_state: Entity<AppState>,

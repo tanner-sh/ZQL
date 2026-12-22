@@ -24,8 +24,8 @@ pub use db_icons::{db_type_icon, db_type_svg_bytes};
 pub use explorer::{ExplorerFilterTab, ExplorerObjectKind, ResourceExplorerView};
 pub use gpui_kit;
 pub use header::{
-    ConnectionSelectCallback, HeaderDockView, connection_switcher, favorite_connections_button,
-    populate_connection_menu,
+    ConnectionSelectCallback, HeaderDockView, connection_menu_item, connection_switcher,
+    favorite_connections_button, populate_connection_menu,
 };
 pub use zql_core;
 pub use zql_store;
@@ -65,7 +65,7 @@ pub use state::{
     resolve_configured_default_schema, resolve_effective_default_schema,
 };
 pub use status_bar::{BackgroundTasksPopoverView, WorkspaceStatusBarView};
-pub use tab_strip::DocumentTabStripView;
+pub use tab_strip::{DocumentTabStripView, can_close_tab};
 pub use theme::{
     BREADCRUMB_HEIGHT, BADGE_HEIGHT, CONTROL_MD, CONTROL_SM, DRAWER_BROWSE_WIDTH, DRAWER_FORM_WIDTH,
     DRAWER_WORKSPACE_WIDTH, FONT_GRID, FONT_LG, FONT_MD, FONT_MONO, FONT_SM, FONT_XL, FONT_XS,
@@ -1053,5 +1053,49 @@ mod tests {
             // so Select/PopupMenu dropdowns and Tooltips inside modals never get occluded.
             assert!(OVERLAY_CONFIRM_PRIORITY < 100);
         }
+    }
+
+    #[test]
+    fn unpinned_tabs_are_always_closable_even_when_single_sql_tab_remains() {
+        assert!(can_close_tab(false));
+        assert!(!can_close_tab(true));
+
+        let mut state = AppState::new(None);
+        let sole_sql = DocumentTabId::Sql("sql-only".into());
+        state.tabs.push(DocumentTab {
+            id: sole_sql.clone(),
+            title: "SQL 1".into(),
+            connection_id: 1,
+            execution_schema: None,
+            dirty: false,
+            initial_sql: Some("SELECT 1".into()),
+        });
+        state.active_tab_id = Some(sole_sql.clone());
+        assert!(!state.is_tab_pinned(&sole_sql));
+        assert!(can_close_tab(state.is_tab_pinned(&sole_sql)));
+
+        let events = state.apply_close_tab(&sole_sql);
+        assert!(state.tabs.is_empty());
+        assert!(state.active_tab_id.is_none());
+        assert_eq!(state.closed_tabs.len(), 1);
+        assert_eq!(state.closed_tabs[0].id, sole_sql);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, WorkbenchEvent::CloseTab(id) if id == &sole_sql))
+        );
+    }
+
+    #[test]
+    fn connection_switchers_do_not_render_bracketed_db_monograms() {
+        let header_src = include_str!("header.rs");
+        assert!(
+            !header_src.contains("db_type_monogram"),
+            "header.rs connection menus must render product vector icons instead of monogram codes"
+        );
+        assert!(
+            header_src.contains("connection_menu_item"),
+            "header.rs connection menus must use icon-based connection_menu_item"
+        );
     }
 }

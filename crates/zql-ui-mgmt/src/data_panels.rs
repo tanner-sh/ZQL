@@ -15,7 +15,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        Disableable as _, Icon, Sizable as _,
+        Disableable as _, Icon, Side, Sizable as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         input::{Editor, EditorState, Input, InputEvent, InputState},
@@ -29,8 +29,8 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use zql_core::{
-    ConnectionProfile, DbType, Environment, ErrorCode, ExportFormat, ImportConflictMode,
-    StatusKind, WorkspaceStatus,
+    ConnectionProfile, DbType, ErrorCode, ExportFormat, ImportConflictMode, StatusKind,
+    WorkspaceStatus,
 };
 use zql_ops::{
     AppServices, CancellationToken, DataDiffRequest, DataDiffResponse, DataSearchRequest,
@@ -46,7 +46,8 @@ use zql_ui_shell::{
     AppState, CONTROL_SM, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, ICON_LG, ICON_SM,
     ROW_LIST, ROW_LIST_TWO_LINE, ROW_MENU, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
     SPACE_XS, ThemeTokens, WorkbenchEvent, active_mono_font, connection_avatar,
-    connection_env_badge, inline_feedback_banner, null_pill, readonly_badge, segmented_text_item,
+    connection_env_badge, connection_menu_item, inline_feedback_banner, null_pill, readonly_badge,
+    segmented_text_item,
     segmented_trough, type_chip,
 };
 
@@ -217,31 +218,20 @@ fn conn_select_control<V: 'static>(
         .dropdown_caret(true)
         .child(trigger)
         .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-            menu = menu.min_w(px(280.0)).max_h(px(320.0)).scrollable(true);
+            menu = menu
+                .min_w(px(296.0))
+                .max_h(px(320.0))
+                .scrollable(true)
+                .check_side(Side::Right);
             if list.is_empty() {
                 menu = menu.item(PopupMenuItem::new("暂无可用连接").disabled(true));
             } else {
                 for c in &list {
                     let cid = c.id;
                     let checked = selected_id == Some(cid);
-                    let is_staging = c.environment == Environment::Test
-                        && c.tags.iter().any(|t| {
-                            matches!(
-                                t.trim().to_ascii_lowercase().as_str(),
-                                "staging" | "stage" | "pre" | "preprod" | "pre-prod" | "uat"
-                            )
-                        });
-                    let env_tag = match c.environment {
-                        Environment::Prod => " [PROD]",
-                        Environment::Test if is_staging => " [STAGING]",
-                        Environment::Test => " [TEST]",
-                        Environment::Dev => "",
-                    };
-                    let ro_tag = if c.readonly { " [只读]" } else { "" };
-                    let lbl = format!("{} · {}{}{}", c.name, c.db_type.label(), env_tag, ro_tag);
                     let ent = entity.clone();
                     let cb = on_pick.clone();
-                    menu = menu.item(PopupMenuItem::new(lbl).checked(checked).on_click(
+                    menu = menu.item(connection_menu_item(c, false, checked).on_click(
                         move |_, window, cx| {
                             ent.update(cx, |this, cx| {
                                 cb(cid, this, window, cx);

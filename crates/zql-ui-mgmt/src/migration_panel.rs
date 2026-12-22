@@ -11,7 +11,7 @@ use gpui_kit::{
     Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Icon, Sizable as _,
+        ActiveTheme as _, Icon, Side, Sizable as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         input::{Editor, EditorState, Input, InputState},
@@ -33,8 +33,8 @@ use zql_store::{MigrationArtifactRecord, MigrationItemRecord, MigrationJobRecord
 use zql_ui_shell::{
     AppState, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_LG, ICON_SM, ICON_XS, ROW_MENU, SPACE_2XL,
     SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens, connection_avatar,
-    connection_env_badge, db_type_badge, inline_feedback_banner, readonly_badge,
-    segmented_text_item, segmented_trough,
+    connection_env_badge, connection_menu_item, db_type_badge, inline_feedback_banner,
+    readonly_badge, segmented_text_item, segmented_trough,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,22 +156,19 @@ fn mig_conn_dropdown(
         .dropdown_caret(true)
         .child(trigger)
         .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-            menu = menu.min_w(px(280.0)).max_h(px(320.0)).scrollable(true);
+            menu = menu
+                .min_w(px(296.0))
+                .max_h(px(320.0))
+                .scrollable(true)
+                .check_side(Side::Right);
             if list.is_empty() {
                 menu = menu.item(PopupMenuItem::new("暂无可用连接").disabled(true));
             } else {
                 for c in &list {
                     let cid = c.id;
                     let checked = selected_id == Some(cid);
-                    let env_tag = match c.environment {
-                        Environment::Prod => " [PROD]",
-                        Environment::Test => " [TEST]",
-                        Environment::Dev => "",
-                    };
-                    let ro_tag = if c.readonly { " [只读]" } else { "" };
-                    let lbl = format!("{} · {}{}{}", c.name, c.db_type.label(), env_tag, ro_tag);
                     let ent = entity.clone();
-                    menu = menu.item(PopupMenuItem::new(lbl).checked(checked).on_click(
+                    menu = menu.item(connection_menu_item(c, false, checked).on_click(
                         move |_, _, cx| {
                             ent.update(cx, |this, cx| {
                                 if is_source {

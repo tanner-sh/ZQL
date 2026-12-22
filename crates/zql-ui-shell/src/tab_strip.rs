@@ -24,6 +24,14 @@ use gpui_kit::{
 use std::{cell::Cell, rc::Rc};
 use zql_core::Environment;
 
+/// Every unpinned workbench tab can be closed (including the last remaining tab,
+/// which returns the main panel to the welcome empty state). Pinned tabs hide their
+/// close affordances until unpinned to prevent accidental dismissal.
+#[inline]
+pub const fn can_close_tab(is_pinned: bool) -> bool {
+    !is_pinned
+}
+
 /// Winc tab row at the top of the floating main panel (`TAB_STRIP_HEIGHT`, aligned with the traffic lights):
 /// - Crisp semantic-tinted tab icons across all 7 workspace document types
 /// - Elevated active pill (`surface_raised` / `surface_active` + hairline border + left semantic accent bar)
@@ -175,10 +183,6 @@ impl Render for DocumentTabStripView {
         let total_tabs = tabs.len();
         let has_any_tabs = total_tabs > 0;
         let has_menu_entries = has_any_tabs || !closed_tabs.is_empty();
-        let sql_tab_count = tabs
-            .iter()
-            .filter(|t| matches!(t.id, DocumentTabId::Sql(_)))
-            .count();
         let show_overflow_arrows = f32::from(self.scroll_handle.max_offset().x) > 1.0;
 
         let tabs_for_menu = tabs.clone();
@@ -216,7 +220,7 @@ impl Render for DocumentTabStripView {
                 }
                 _ => display_title.clone(),
             };
-            let can_close = !is_pinned && !(is_sql && sql_tab_count <= 1);
+            let can_close = can_close_tab(is_pinned);
             let has_others = total_tabs > 1;
             let has_right = ix + 1 < total_tabs;
             let tab_env = tab

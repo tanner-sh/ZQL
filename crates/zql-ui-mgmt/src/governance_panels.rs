@@ -15,7 +15,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, IconName as ComponentIconName, Side, Sizable as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         input::{Input, InputState},
@@ -37,8 +37,8 @@ use zql_ui_shell::{
     AppState, FONT_LG, FONT_MD, FONT_MONO, FONT_SM, ICON_LG, ICON_MD, ICON_SM, MODAL_FORM_WIDTH,
     OVERLAY_WORKSPACE_PRIORITY, ROW_LIST_TWO_LINE, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD,
     SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, animate_modal_card, connection_avatar,
-    connection_env_badge, inline_feedback_banner, readonly_badge, segmented_text_item,
-    segmented_trough, shortcuts::CloseModal, window_overlay,
+    connection_env_badge, connection_menu_item, inline_feedback_banner, readonly_badge,
+    segmented_text_item, segmented_trough, shortcuts::CloseModal, window_overlay,
 };
 
 pub const ALL_USER_ROLES: &[&str] = &["VIEWER", "OPERATOR", "ADMIN"];
@@ -2375,25 +2375,19 @@ impl Render for AccessManagementPanelView {
                                                     .dropdown_menu(
                                                         move |mut menu: PopupMenu, _, _| {
                                                             menu = menu
-                                                                .min_w(px(260.0))
+                                                                .min_w(px(296.0))
                                                                 .max_h(px(300.0))
-                                                                .scrollable(true);
+                                                                .scrollable(true)
+                                                                .check_side(Side::Right);
                                                             for c in &conns_menu {
                                                                 let cid = c.id;
-                                                                let env_tag = match c.environment {
-                                                                    Environment::Prod => " [PROD]",
-                                                                    Environment::Test => " [TEST]",
-                                                                    Environment::Dev => "",
-                                                                };
                                                                 let ent = ent_conn.clone();
                                                                 menu = menu.item(
-                                                                    PopupMenuItem::new(format!(
-                                                                        "{} · {}{}",
-                                                                        c.name,
-                                                                        c.db_type.label(),
-                                                                        env_tag
-                                                                    ))
-                                                                    .checked(sel_cid == Some(cid))
+                                                                    connection_menu_item(
+                                                                        c,
+                                                                        false,
+                                                                        sel_cid == Some(cid),
+                                                                    )
                                                                     .on_click(move |_, _, cx| {
                                                                         ent.update(
                                                                             cx,

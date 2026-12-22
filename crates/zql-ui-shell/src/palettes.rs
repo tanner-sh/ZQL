@@ -1,7 +1,7 @@
 use crate::{
     primitives::{
-        OVERLAY_ROOT_PRIORITY, PanelEmpty, animate_modal_card, kbd_chip, matched_text,
-        object_type_badge, tinted_badge, window_overlay,
+        OVERLAY_ROOT_PRIORITY, PanelEmpty, animate_modal_card, connection_avatar, kbd_chip,
+        matched_text, object_type_badge, tinted_badge, window_overlay,
     },
     shortcuts::{ALL_SHORTCUT_DESCRIPTORS, CloseModal},
     state::{AppState, CatalogObjectItem, DocumentTab, DocumentTabId, WorkbenchEvent},
@@ -731,12 +731,18 @@ impl CommandPaletteModal {
 
 impl Render for CommandPaletteModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (open, tokens, recent_ids) = {
+        let (open, tokens, recent_ids, conn_icons) = {
             let state = self.app_state.read(cx);
+            let conn_icons = state
+                .connections
+                .iter()
+                .map(|c| (c.id, (c.db_type, c.environment)))
+                .collect::<std::collections::HashMap<_, _>>();
             (
                 state.command_palette_open,
                 state.tokens(),
                 state.recent_commands.clone(),
+                conn_icons,
             )
         };
         if !open {
@@ -805,6 +811,28 @@ impl Render for CommandPaletteModal {
                         let hover_bg = ThemeTokens::color(tokens.surface_hover);
                         let cmd_icon = icon_for_palette_command(&cmd.id);
                         let cmd_accent = palette_command_accent(&cmd.id, &tokens);
+                        let switch_conn_meta = cmd
+                            .id
+                            .strip_prefix("conn.switch.")
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .and_then(|id| conn_icons.get(&id).copied());
+                        let leading_visual = match switch_conn_meta {
+                            Some((dt, env)) => {
+                                connection_avatar(Some(dt), Some(env), 18.0, &tokens)
+                                    .into_any_element()
+                            }
+                            None => Icon::new(cmd_icon)
+                                .size(px(ICON_SM))
+                                .flex_shrink_0()
+                                .text_color(if disabled {
+                                    ThemeTokens::color(tokens.text_disabled)
+                                } else if is_sel {
+                                    ThemeTokens::color(cmd_accent)
+                                } else {
+                                    ThemeTokens::color_alpha(cmd_accent, 0.84)
+                                })
+                                .into_any_element(),
+                        };
                         let sel_bg = ThemeTokens::color_alpha(
                             tokens.primary,
                             if tokens.mode.is_dark() { 0.16 } else { 0.09 },
@@ -859,18 +887,7 @@ impl Render for CommandPaletteModal {
                                     .min_w_0()
                                     .flex_1()
                                     .overflow_hidden()
-                                    .child(
-                                        Icon::new(cmd_icon)
-                                            .size(px(ICON_SM))
-                                            .flex_shrink_0()
-                                            .text_color(if disabled {
-                                                ThemeTokens::color(tokens.text_disabled)
-                                            } else if is_sel {
-                                                ThemeTokens::color(cmd_accent)
-                                            } else {
-                                                ThemeTokens::color_alpha(cmd_accent, 0.84)
-                                            }),
-                                    )
+                                    .child(leading_visual)
                                     .child(matched_text(
                                         &cmd.title,
                                         &query_str,

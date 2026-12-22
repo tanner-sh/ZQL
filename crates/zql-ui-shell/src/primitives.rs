@@ -1077,12 +1077,12 @@ pub fn icon_button(id: impl Into<ElementId>, icon: IconName, tokens: &ThemeToken
         .child(Icon::new(icon).size(px(ICON_MD)))
 }
 
-/// Short database-type monogram for connection avatars (`PG`, `MY`, `SL`, `OB·M`, `OB·O` …).
+/// Short database-type code used for keyword search matching (`PG`, `MY`, `SL`, `OB·M`, `OB·O` …).
 pub fn db_type_monogram(db_type: DbType) -> &'static str {
     ThemeTokens::dialect_monogram(db_type)
 }
 
-/// Dialect-branded monogram avatar with optional corner status dot (`PROD` solid danger alert,
+/// Dialect-branded product vector icon avatar with optional corner status dot (`PROD` solid danger alert,
 /// `DEV`/`TEST` dialect-tinted fill + environment/online corner dot).
 pub fn connection_avatar(
     db_type: Option<DbType>,
