@@ -8,7 +8,8 @@ use crate::{
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement as _, Render, Styled as _, Subscription, Window,
+    KeyDownEvent, MouseButton, ParentElement as _, Render, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
@@ -28,11 +29,12 @@ use zql_engine::{
 };
 use zql_ui_shell::{
     AppState, ConfirmationPrompt, DocumentTabId, ErrorBanner, FONT_MD, FONT_SM, FONT_XS,
-    HeaderDockAction, HeaderDockState, ICON_SM, MODAL_FORM_WIDTH, PanelEmpty, PanelLoading,
-    ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
-    WIDE_DOCK_BREAKPOINT, WorkbenchEvent, db_type_badge, hairline_v, inline_feedback_banner,
-    key_badge, matched_text, object_type_badge, segmented_trough, shortcuts::CloseModal,
-    status_dot, tinted_badge, type_chip,
+    HeaderDockAction, HeaderDockState, ICON_SM, MODAL_FORM_WIDTH, OVERLAY_WORKSPACE_PRIORITY,
+    PanelEmpty, PanelLoading, ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
+    SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, active_mono_font,
+    animate_modal_card, db_type_badge, hairline_v, inline_feedback_banner, key_badge, matched_text,
+    object_type_badge, segmented_trough, shortcuts::CloseModal, status_dot, tinted_badge,
+    type_chip, window_overlay,
 };
 use std::sync::Arc;
 
@@ -775,6 +777,7 @@ impl SchemaObjectManagerView {
 
     fn render_preview_modal(
         &self,
+        window: &Window,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
@@ -786,56 +789,54 @@ impl SchemaObjectManagerView {
         let err = modal.error.clone();
         let is_drop = modal.operation == SchemaObjectOperation::Drop;
 
-        Some(
-            div()
-                .id("so-preview-backdrop")
-                .absolute()
-                .inset_0()
-                .track_focus(&self.preview_focus)
-                .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
-                    if this.app_state.read(cx).pending_confirmation.is_some() {
-                        cx.propagate();
-                    } else if this.preview_modal.as_ref().is_some_and(|m| !m.executing) {
-                        this.preview_modal = None;
-                        cx.notify();
-                    }
-                }))
-                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                    if ev.keystroke.key == "escape"
-                        && this.app_state.read(cx).pending_confirmation.is_none()
-                        && this.preview_modal.as_ref().is_some_and(|m| !m.executing)
-                    {
-                        cx.stop_propagation();
-                        this.preview_modal = None;
-                        cx.notify();
-                    }
-                }))
-                .bg(tokens.overlay_scrim())
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        if this.preview_modal.as_ref().is_some_and(|m| !m.executing) {
-                            this.preview_modal = None;
-                            cx.notify();
-                        }
-                    }),
-                )
-                .child(
-                    div()
-                        .id("so-preview-card")
-                        .w(px(MODAL_FORM_WIDTH))
-                        .h(px(440.0))
-                        .rounded(ThemeTokens::radius_lg())
-                        .bg(ThemeTokens::color(tokens.surface_raised))
-                        .border_1()
-                        .border_color(ThemeTokens::color(tokens.border))
-                        .shadow(tokens.popover_shadow())
-                        .flex()
-                        .flex_col()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        let backdrop = div()
+            .id("so-preview-backdrop")
+            .absolute()
+            .inset_0()
+            .track_focus(&self.preview_focus)
+            .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+                if this.app_state.read(cx).pending_confirmation.is_some() {
+                    cx.propagate();
+                } else if this.preview_modal.as_ref().is_some_and(|m| !m.executing) {
+                    this.preview_modal = None;
+                    cx.notify();
+                }
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape"
+                    && this.app_state.read(cx).pending_confirmation.is_none()
+                    && this.preview_modal.as_ref().is_some_and(|m| !m.executing)
+                {
+                    cx.stop_propagation();
+                    this.preview_modal = None;
+                    cx.notify();
+                }
+            }))
+            .bg(tokens.overlay_scrim())
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.preview_modal.as_ref().is_some_and(|m| !m.executing) {
+                    this.preview_modal = None;
+                    cx.notify();
+                }
+            }))
+            .child(animate_modal_card(
+                "so-preview-anim",
+                div()
+                    .id("so-preview-card")
+                    .w(px(MODAL_FORM_WIDTH))
+                    .h(px(440.0))
+                    .rounded(ThemeTokens::radius_lg())
+                    .bg(ThemeTokens::color(tokens.surface_raised))
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.border))
+                    .shadow(tokens.popover_shadow())
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
                         .child(modal_header(
                             IconName::FileCode,
                             format!("SQL 预览 — {title}（{stmt_cnt} 条）"),
@@ -910,8 +911,8 @@ impl SchemaObjectManagerView {
                                         ),
                                 ),
                         ),
-                ),
-        )
+            ));
+        Some(window_overlay(window, OVERLAY_WORKSPACE_PRIORITY, backdrop))
     }
 }
 
@@ -1268,7 +1269,7 @@ impl Render for SchemaObjectManagerView {
                                         .child(tinted_badge(m_lbl, m_accent, &tokens))
                                         .child(
                                             div()
-                                                .font_family("monospace")
+                                                .font_family(active_mono_font())
                                                 .text_size(px(FONT_MD))
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(ThemeTokens::color(tokens.text))
@@ -1279,7 +1280,7 @@ impl Render for SchemaObjectManagerView {
                                         .when_some(p.default_value, |d, dv| {
                                             d.child(
                                                 div()
-                                                    .font_family("monospace")
+                                                    .font_family(active_mono_font())
                                                     .text_size(px(FONT_SM))
                                                     .text_color(ThemeTokens::color(
                                                         tokens.code_string,
@@ -1335,7 +1336,7 @@ impl Render for SchemaObjectManagerView {
                                         .child(tinted_badge(m_lbl, m_accent, &tokens))
                                         .child(
                                             div()
-                                                .font_family("monospace")
+                                                .font_family(active_mono_font())
                                                 .text_size(px(FONT_MD))
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(ThemeTokens::color(tokens.text))
@@ -1368,14 +1369,14 @@ impl Render for SchemaObjectManagerView {
                                     )
                                     .child(
                                         div()
-                                            .font_family("monospace")
+                                            .font_family(active_mono_font())
                                             .text_size(px(FONT_XS))
                                             .text_color(ThemeTokens::color(tokens.text_muted))
                                             .child(format!("#{}", ix + 1)),
                                     )
                                     .child(
                                         div()
-                                            .font_family("monospace")
+                                            .font_family(active_mono_font())
                                             .text_color(ThemeTokens::color(tokens.text))
                                             .child(dep.clone()),
                                     )
@@ -1717,7 +1718,7 @@ impl Render for SchemaObjectManagerView {
             })
             .when_some(diagnostics_panel, |d, panel| d.child(panel));
 
-        let preview_modal = self.render_preview_modal(&tokens, cx);
+        let preview_modal = self.render_preview_modal(window, &tokens, cx);
 
         div()
             .relative()

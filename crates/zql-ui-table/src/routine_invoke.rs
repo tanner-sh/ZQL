@@ -7,8 +7,8 @@ use crate::{
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, Styled as _, Subscription,
-    Window,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
@@ -27,9 +27,10 @@ use zql_engine::{
 };
 use zql_ui_shell::{
     AppState, CONTROL_SM, DocumentTab, DocumentTabId, FONT_GRID, FONT_SM, FONT_XS, ICON_SM,
-    MODAL_WIDE_WIDTH, ROW_GRID, ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
-    SPACE_XS, ThemeTokens, db_type_badge, inline_feedback_banner, null_pill, object_type_badge,
-    segmented_trough, shortcuts::CloseModal, status_dot, tinted_badge, type_chip,
+    MODAL_WIDE_WIDTH, OVERLAY_WORKSPACE_PRIORITY, ROW_GRID, ROW_LIST, SPACE_2XS, SPACE_LG,
+    SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, active_mono_font, animate_modal_card,
+    db_type_badge, inline_feedback_banner, null_pill, object_type_badge, segmented_trough,
+    shortcuts::CloseModal, status_dot, tinted_badge, type_chip, window_overlay,
 };
 
 /// Directional label and semantic accent for `IN` (cobalt), `OUT` (emerald), and `INOUT` (violet) parameters.
@@ -599,7 +600,7 @@ impl RoutineInvokeModal {
                 div()
                     .w(px(36.0))
                     .flex_shrink_0()
-                    .font_family("monospace")
+                    .font_family(active_mono_font())
                     .text_color(ThemeTokens::color(tokens.text_disabled))
                     .child("#"),
             )
@@ -638,7 +639,7 @@ impl RoutineInvokeModal {
                     div()
                         .w(px(36.0))
                         .flex_shrink_0()
-                        .font_family("monospace")
+                        .font_family(active_mono_font())
                         .text_size(px(FONT_XS))
                         .text_color(ThemeTokens::color(tokens.text_disabled))
                         .child(format!("{}", r_idx + 1)),
@@ -690,7 +691,7 @@ impl RoutineInvokeModal {
                             .truncate()
                             .text_color(ThemeTokens::color(fg));
                         if is_num || fg != tokens.text {
-                            cell_el = cell_el.font_family("monospace");
+                            cell_el = cell_el.font_family(active_mono_font());
                         }
                         if is_num {
                             cell_el = cell_el.text_right();
@@ -998,7 +999,7 @@ impl Render for RoutineInvokeModal {
                             .min_w_0()
                             .flex_1()
                             .truncate()
-                            .font_family("monospace")
+                            .font_family(active_mono_font())
                             .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.code_keyword))
                             .child(live_call_sql),
@@ -1043,7 +1044,7 @@ impl Render for RoutineInvokeModal {
                                 .flex()
                                 .items_center()
                                 .gap(px(SPACE_XS))
-                                .font_family("monospace")
+                                .font_family(active_mono_font())
                                 .text_size(px(FONT_XS))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(ThemeTokens::color(tokens.success))
@@ -1128,7 +1129,7 @@ impl Render for RoutineInvokeModal {
                                     .flex()
                                     .items_center()
                                     .gap(px(SPACE_XS))
-                                    .font_family("monospace")
+                                    .font_family(active_mono_font())
                                     .text_size(px(FONT_SM))
                                     .child(
                                         div()
@@ -1239,7 +1240,7 @@ impl Render for RoutineInvokeModal {
                                 .border_1()
                                 .border_color(ThemeTokens::color(tokens.border_subtle))
                                 .overflow_y_scrollbar()
-                                .font_family("monospace")
+                                .font_family(active_mono_font())
                                 .text_size(px(FONT_SM))
                                 .text_color(ThemeTokens::color(if console_text.is_empty() {
                                     tokens.text_muted
@@ -1255,7 +1256,7 @@ impl Render for RoutineInvokeModal {
                 )
         });
 
-        div()
+        let backdrop = div()
             .id("routine-invoke-backdrop")
             .absolute()
             .inset_0()
@@ -1275,15 +1276,13 @@ impl Render for RoutineInvokeModal {
             .flex()
             .items_center()
             .justify_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if !this.running {
-                        this.close(cx);
-                    }
-                }),
-            )
-            .child(
+            .on_click(cx.listener(|this, _, _, cx| {
+                if !this.running {
+                    this.close(cx);
+                }
+            }))
+            .child(animate_modal_card(
+                "routine-invoke-anim",
                 div()
                     .id("routine-invoke-card")
                     .w(px(MODAL_WIDE_WIDTH))
@@ -1296,6 +1295,7 @@ impl Render for RoutineInvokeModal {
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(modal_header(
                         IconName::Play,
                         format!("调用{} — {}", self.kind.label(), self.routine_name),
@@ -1426,8 +1426,9 @@ impl Render for RoutineInvokeModal {
                                     ),
                             ),
                     ),
-            )
-            .into_any_element()
+            ));
+
+        window_overlay(window, OVERLAY_WORKSPACE_PRIORITY, backdrop).into_any_element()
     }
 }
 

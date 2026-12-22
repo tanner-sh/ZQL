@@ -1,6 +1,7 @@
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement as _, Render, Styled as _, Subscription, Window,
+    KeyDownEvent, MouseButton, ParentElement as _, Render, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
@@ -17,8 +18,9 @@ use zql_core::{
 use zql_engine::{EngineHub, QueryExportRequest};
 use zql_ui_shell::{
     AppState, ConfirmationPrompt, FONT_LG, FONT_SM, ICON_MD, MODAL_FORM_WIDTH, NotificationKind,
-    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, inline_feedback_banner,
-    shortcuts::CloseModal, status_beacon,
+    OVERLAY_WORKSPACE_PRIORITY, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
+    animate_modal_card, inline_feedback_banner, shortcuts::CloseModal, status_beacon,
+    window_overlay,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -372,7 +374,7 @@ impl SqlExportModal {
 }
 
 impl Render for SqlExportModal {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.open {
             return div().into_any_element();
         }
@@ -500,7 +502,7 @@ impl Render for SqlExportModal {
                     )
             });
 
-        div()
+        let backdrop = div()
             .id("sql-export-backdrop")
             .absolute()
             .inset_0()
@@ -516,11 +518,9 @@ impl Render for SqlExportModal {
             .flex()
             .items_center()
             .justify_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.close(cx)),
-            )
-            .child(
+            .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
+            .child(animate_modal_card(
+                "sql-export-anim",
                 div()
                     .id("sql-export-card")
                     .w(px(MODAL_FORM_WIDTH))
@@ -534,6 +534,7 @@ impl Render for SqlExportModal {
                     .flex_col()
                     .gap(px(SPACE_LG))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .flex()
@@ -667,8 +668,9 @@ impl Render for SqlExportModal {
                                     })),
                             ),
                     ),
-            )
-            .into_any_element()
+            ));
+
+        window_overlay(window, OVERLAY_WORKSPACE_PRIORITY, backdrop).into_any_element()
     }
 }
 

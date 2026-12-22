@@ -1,9 +1,11 @@
 use crate::{
-    primitives::{connection_avatar, db_type_monogram, is_staging_tags, tinted_badge},
+    primitives::{
+        connection_avatar, db_type_monogram, inline_kbd_chip, is_staging_tags, tinted_badge,
+    },
     state::{AppState, HeaderDockAction, WorkbenchEvent, default_sql_delimiter_label},
     theme::{
-        CONTROL_SM, FONT_MD, FONT_XS, ICON_XS, SPACE_2XS, SPACE_MD, SPACE_SM, SPACE_XS,
-        ThemeTokens, WIDE_DOCK_BREAKPOINT,
+        CONTROL_SM, FONT_MD, ICON_XS, SPACE_2XS, SPACE_MD, SPACE_SM, ThemeTokens,
+        WIDE_DOCK_BREAKPOINT,
     },
 };
 use gpui_kit::{
@@ -301,26 +303,18 @@ impl Render for HeaderDockView {
 
                 if show_label && show_keycap {
                     let keycap = resolved_shortcut.clone().unwrap_or_default();
-                    let label_fg = if action.primary {
-                        ThemeTokens::color(tokens.primary_foreground())
+                    let (label_fg, accent_fg) = if action.primary {
+                        (
+                            ThemeTokens::color(tokens.primary_foreground()),
+                            Some(tokens.primary_foreground()),
+                        )
                     } else if action.danger {
-                        ThemeTokens::color(tokens.danger_foreground())
+                        (
+                            ThemeTokens::color(tokens.danger_foreground()),
+                            Some(tokens.danger_foreground()),
+                        )
                     } else {
-                        ThemeTokens::color(tokens.text)
-                    };
-                    let kbd_bg = if action.primary {
-                        ThemeTokens::color_alpha(tokens.primary_foreground(), 0.18)
-                    } else if action.danger {
-                        ThemeTokens::color_alpha(tokens.danger_foreground(), 0.18)
-                    } else {
-                        ThemeTokens::color(tokens.kbd_bg)
-                    };
-                    let kbd_fg = if action.primary {
-                        ThemeTokens::color_alpha(tokens.primary_foreground(), 0.92)
-                    } else if action.danger {
-                        ThemeTokens::color_alpha(tokens.danger_foreground(), 0.92)
-                    } else {
-                        ThemeTokens::color(tokens.text_secondary)
+                        (ThemeTokens::color(tokens.text), None)
                     };
                     btn = btn.child(
                         div()
@@ -333,18 +327,7 @@ impl Render for HeaderDockView {
                                     .text_color(label_fg)
                                     .child(action.label.clone()),
                             )
-                            .child(
-                                div()
-                                    .px(px(SPACE_XS))
-                                    .py(px(1.0))
-                                    .rounded(ThemeTokens::radius_sm())
-                                    .bg(kbd_bg)
-                                    .font_family("monospace")
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_size(px(FONT_XS))
-                                    .text_color(kbd_fg)
-                                    .child(keycap),
-                            ),
+                            .child(inline_kbd_chip(keycap, accent_fg, &tokens)),
                     );
                 } else if show_label {
                     btn = btn.label(action.label.clone());

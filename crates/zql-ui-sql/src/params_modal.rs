@@ -1,7 +1,7 @@
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement as _, Render, SharedString, Styled as _, Subscription,
-    Window,
+    KeyDownEvent, MouseButton, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Icon, IconName as ComponentIconName, Sizable as _,
@@ -14,8 +14,9 @@ use gpui_kit::{
 };
 use zql_core::CellValue;
 use zql_ui_shell::{
-    AppState, CONTROL_MD, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_MD, MODAL_FORM_WIDTH, SPACE_LG,
-    SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, null_pill, shortcuts::CloseModal,
+    AppState, CONTROL_MD, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_MD, MODAL_FORM_WIDTH,
+    OVERLAY_WORKSPACE_PRIORITY, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
+    animate_modal_card, null_pill, shortcuts::CloseModal, window_overlay,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -185,7 +186,7 @@ impl SqlParameterModal {
 }
 
 impl Render for SqlParameterModal {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.open {
             return div().into_any_element();
         }
@@ -337,7 +338,7 @@ impl Render for SqlParameterModal {
                 })
         });
 
-        div()
+        let backdrop = div()
             .id("sql-param-modal-backdrop")
             .absolute()
             .inset_0()
@@ -353,11 +354,9 @@ impl Render for SqlParameterModal {
             .flex()
             .items_center()
             .justify_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.close(cx)),
-            )
-            .child(
+            .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
+            .child(animate_modal_card(
+                "sql-param-modal-anim",
                 div()
                     .id("sql-param-modal-card")
                     .w(px(MODAL_FORM_WIDTH))
@@ -371,6 +370,7 @@ impl Render for SqlParameterModal {
                     .flex_col()
                     .gap(px(SPACE_LG))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .flex()
@@ -447,7 +447,8 @@ impl Render for SqlParameterModal {
                                     })),
                             ),
                     ),
-            )
-            .into_any_element()
+            ));
+
+        window_overlay(window, OVERLAY_WORKSPACE_PRIORITY, backdrop).into_any_element()
     }
 }

@@ -17,7 +17,8 @@ use crate::{
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Render, Styled as _, Subscription, Window,
+    MouseButton, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window,
     assets::IconName,
     component::{
         Icon,
@@ -309,12 +310,19 @@ impl Render for ManagementDrawerView {
                                     s.bg(ThemeTokens::color(tokens.surface_hover))
                                 }
                             })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.select_settings_section(sec, cx);
-                                }),
-                            );
+                            .active({
+                                let press_bg = ThemeTokens::color(tokens.surface_active);
+                                move |s| {
+                                    if is_active {
+                                        s
+                                    } else {
+                                        s.bg(press_bg)
+                                    }
+                                }
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_settings_section(sec, cx);
+                            }));
                         if is_active {
                             row = row
                                 .border_1()

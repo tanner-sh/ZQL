@@ -2,7 +2,7 @@ use crate::style::{small_segmented_item, tool_button};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     KeyDownEvent, MouseButton, ParentElement as _, PathPromptOptions, Render, SharedString,
-    Styled as _, Subscription, Window,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
@@ -22,10 +22,11 @@ use zql_store::{
 };
 use zql_ui_shell::{
     AppState, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, FONT_LG, FONT_MD, FONT_SM, FONT_XL,
-    FONT_XS, ICON_MD, ICON_XS, PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
-    SPACE_XS, ThemeTokens, connection_avatar, connection_env_badge, db_type_badge,
-    inline_feedback_banner, readonly_badge, segmented_text_item, segmented_trough,
-    shortcuts::CloseModal, status_beacon, tinted_badge,
+    FONT_XS, ICON_MD, ICON_XS, OVERLAY_WORKSPACE_PRIORITY, PanelEmpty, SPACE_2XS, SPACE_LG,
+    SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, active_mono_font, animate_drawer_panel,
+    connection_avatar, connection_env_badge, db_type_badge, inline_feedback_banner, readonly_badge,
+    segmented_text_item, segmented_trough, shortcuts::CloseModal, status_beacon, status_dot,
+    tinted_badge, window_overlay,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -235,32 +236,53 @@ impl Render for SqlHistoryDrawer {
                                                     div()
                                                         .flex()
                                                         .items_center()
-                                                        .gap(px(SPACE_XS))
+                                                        .gap(px(SPACE_SM))
                                                         .min_w_0()
                                                         .overflow_hidden()
-                                                        .child(tinted_badge(
-                                                            rec.status.clone(),
-                                                            if ok {
-                                                                tokens.success
-                                                            } else {
-                                                                tokens.danger
-                                                            },
-                                                            &tokens,
-                                                        ))
-                                                        .child(tinted_badge(
-                                                            verb_lbl,
-                                                            verb_accent,
-                                                            &tokens,
-                                                        ))
-                                                        .child(tinted_badge(
-                                                            format!("{} ms", rec.elapsed_ms),
-                                                            if rec.elapsed_ms >= 1000 {
-                                                                tokens.warning
-                                                            } else {
-                                                                tokens.code_type
-                                                            },
-                                                            &tokens,
-                                                        ))
+                                                        .child(status_dot(if ok {
+                                                            tokens.success
+                                                        } else {
+                                                            tokens.danger
+                                                        }))
+                                                        .children((!ok).then(|| {
+                                                            tinted_badge(
+                                                                rec.status.clone(),
+                                                                tokens.danger,
+                                                                &tokens,
+                                                            )
+                                                        }))
+                                                        .child(
+                                                            div()
+                                                                .font_family(mono_font.clone())
+                                                                .text_size(px(FONT_XS))
+                                                                .font_weight(
+                                                                    gpui_kit::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(ThemeTokens::color(
+                                                                    verb_accent,
+                                                                ))
+                                                                .child(verb_lbl),
+                                                        )
+                                                        .child(if rec.elapsed_ms >= 1000 {
+                                                            tinted_badge(
+                                                                format!("{} ms", rec.elapsed_ms),
+                                                                tokens.warning,
+                                                                &tokens,
+                                                            )
+                                                            .into_any_element()
+                                                        } else {
+                                                            div()
+                                                                .font_family(mono_font.clone())
+                                                                .text_size(px(FONT_SM))
+                                                                .text_color(ThemeTokens::color(
+                                                                    tokens.text_secondary,
+                                                                ))
+                                                                .child(format!(
+                                                                    "{} ms",
+                                                                    rec.elapsed_ms
+                                                                ))
+                                                                .into_any_element()
+                                                        })
                                                         .child(
                                                             div()
                                                                 .truncate()
@@ -269,9 +291,9 @@ impl Render for SqlHistoryDrawer {
                                                                     tokens.text_muted,
                                                                 ))
                                                                 .child(if stamp.is_empty() {
-                                                                    rec.actor.clone()
+                                                                    format!("· {}", rec.actor)
                                                                 } else {
-                                                                    format!("{stamp} · {}", rec.actor)
+                                                                    format!("· {stamp} · {}", rec.actor)
                                                                 }),
                                                         ),
                                                 )
@@ -496,6 +518,7 @@ impl Render for SqlHistoryDrawer {
 
         let close_weak = cx.weak_entity();
         drawer_shell(
+            window,
             "sql-history-drawer",
             "SQL 执行历史与统计",
             IconName::Clock,
@@ -1175,6 +1198,7 @@ impl Render for SqlSnippetDrawer {
 
         let close_weak = cx.weak_entity();
         drawer_shell(
+            window,
             "sql-snippet-drawer",
             "SQL 片段与参数模板",
             IconName::BookOpen,
@@ -2112,7 +2136,7 @@ impl Render for SqlFileExecutionDrawer {
                                                 ))
                                                 .child(
                                                     div()
-                                                        .font_family("monospace")
+                                                        .font_family(active_mono_font())
                                                         .text_size(px(FONT_SM))
                                                         .text_color(ThemeTokens::color(
                                                             tokens.text_secondary,
@@ -2168,6 +2192,7 @@ impl Render for SqlFileExecutionDrawer {
 
         let close_weak = cx.weak_entity();
         drawer_shell(
+            window,
             "sql-file-drawer",
             "大 SQL 文件执行",
             IconName::FileCode,
@@ -2219,7 +2244,7 @@ fn stat_card(label: &str, value: i64, accent: u32, tokens: &ThemeTokens) -> impl
         )
         .child(
             div()
-                .font_family("monospace")
+                .font_family(active_mono_font())
                 .text_size(px(FONT_XL))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(ThemeTokens::color(accent))
@@ -2231,6 +2256,7 @@ type DrawerCloseCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
 #[allow(clippy::too_many_arguments)]
 fn drawer_shell(
+    window: &Window,
     id: &'static str,
     title: &'static str,
     icon: IconName,
@@ -2243,7 +2269,7 @@ fn drawer_shell(
     let close_backdrop = on_close.clone();
     let close_action = on_close.clone();
     let close_key = on_close.clone();
-    div()
+    let backdrop = div()
         .id(SharedString::from(format!("{id}-backdrop")))
         .absolute()
         .inset_0()
@@ -2259,10 +2285,11 @@ fn drawer_shell(
         .p(px(SPACE_SM))
         .flex()
         .justify_end()
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+        .on_click(move |_, window, cx| {
             close_backdrop(window, cx);
         })
-        .child(
+        .child(animate_drawer_panel(
+            SharedString::from(format!("{id}-anim")),
             div()
                 .id(SharedString::from(id))
                 .w(px(width))
@@ -2277,6 +2304,7 @@ fn drawer_shell(
                 .flex_col()
                 .gap(px(SPACE_LG))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .flex()
@@ -2309,7 +2337,8 @@ fn drawer_shell(
                         ),
                 )
                 .child(div().flex_1().min_h_0().w_full().child(body)),
-        )
+        ));
+    window_overlay(window, OVERLAY_WORKSPACE_PRIORITY, backdrop)
 }
 
 /// Suggest a short, readable snippet name from the first meaningful line of SQL.

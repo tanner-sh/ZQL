@@ -35,9 +35,10 @@ use zql_store::{
 };
 use zql_ui_shell::{
     AppState, FONT_LG, FONT_MD, FONT_MONO, FONT_SM, ICON_LG, ICON_MD, ICON_SM, MODAL_FORM_WIDTH,
-    ROW_LIST_TWO_LINE, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
-    ThemeTokens, connection_avatar, connection_env_badge, inline_feedback_banner, readonly_badge,
-    segmented_text_item, segmented_trough, shortcuts::CloseModal,
+    OVERLAY_WORKSPACE_PRIORITY, ROW_LIST_TWO_LINE, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD,
+    SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, animate_modal_card, connection_avatar,
+    connection_env_badge, inline_feedback_banner, readonly_badge, segmented_text_item,
+    segmented_trough, shortcuts::CloseModal, window_overlay,
 };
 
 pub const ALL_USER_ROLES: &[&str] = &["VIEWER", "OPERATOR", "ADMIN"];
@@ -1565,7 +1566,7 @@ impl Render for AccessTokenModal {
         let sel_uid = self.selected_user_id;
         let entity = cx.entity().clone();
 
-        div()
+        let backdrop = div()
             .id("pat-modal-backdrop")
             .absolute()
             .inset_0()
@@ -1581,11 +1582,9 @@ impl Render for AccessTokenModal {
             .flex()
             .items_center()
             .justify_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.close(cx)),
-            )
-            .child(
+            .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
+            .child(animate_modal_card(
+                "pat-modal-anim",
                 div()
                     .id("pat-modal-card")
                     .w(px(MODAL_FORM_WIDTH))
@@ -1599,6 +1598,7 @@ impl Render for AccessTokenModal {
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     // Modal header
                     .child(
                         div()
@@ -1999,8 +1999,9 @@ impl Render for AccessTokenModal {
                                     ),
                             ),
                     ),
-            )
-            .into_any_element()
+            ));
+
+        window_overlay(window, OVERLAY_WORKSPACE_PRIORITY, backdrop).into_any_element()
     }
 }
 

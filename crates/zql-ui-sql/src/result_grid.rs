@@ -6,7 +6,8 @@ use crate::{
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement as _, Render, SharedString, Stateful, Styled as _, Subscription, Window,
+    ParentElement as _, Render, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
@@ -28,10 +29,11 @@ use zql_engine::{
 };
 use zql_ui_shell::{
     AppState, CONTROL_SM, CellViewerRequest, ConfirmationPrompt, ErrorBanner, FONT_GRID, FONT_LG,
-    FONT_MD, FONT_SM, FONT_XS, ICON_LG, ICON_MD, ICON_SM, ICON_XS, MODAL_WIDE_WIDTH, PanelLoading,
-    ROW_GRID, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
-    TOOLBAR_HEIGHT, ThemeTokens, hairline_v, null_pill, shortcuts::CloseModal, status_dot,
-    tinted_badge, workspace_footer_bar,
+    FONT_MD, FONT_SM, FONT_XS, ICON_LG, ICON_MD, ICON_SM, ICON_XS, MODAL_WIDE_WIDTH,
+    OVERLAY_WORKSPACE_PRIORITY, PanelLoading, ROW_GRID, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD,
+    SPACE_SM, SPACE_XL, SPACE_XS, TOOLBAR_HEIGHT, ThemeTokens, active_mono_font,
+    animate_modal_card, hairline_v, null_pill, shortcuts::CloseModal, status_dot, tinted_badge,
+    window_overlay, workspace_footer_bar,
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -225,28 +227,27 @@ pub(crate) fn classify_string_cell_accent(
 }
 
 fn render_bool_pill(val: bool, edited: bool, mono_font: SharedString, tokens: &ThemeTokens) -> gpui_kit::Div {
-    let (fg, bg, border) = if edited {
-        tokens.badge_tint(tokens.warning)
+    let (fg, bg) = if edited {
+        let (f, b, _) = tokens.badge_tint(tokens.warning);
+        (f, b)
     } else if val {
-        tokens.badge_tint(tokens.success)
+        let (f, b, _) = tokens.badge_tint(tokens.success);
+        (f, b)
     } else {
         (
-            ThemeTokens::color(tokens.text_secondary),
+            ThemeTokens::color(tokens.text_muted),
             ThemeTokens::color(tokens.surface_inset),
-            ThemeTokens::color(tokens.border_subtle),
         )
     };
     div()
         .px(px(SPACE_XS + 1.0))
-        .py(px(0.5))
+        .py(px(1.0))
         .rounded(ThemeTokens::radius_xs())
         .bg(bg)
-        .border_1()
-        .border_color(border)
         .flex_shrink_0()
         .font_family(mono_font)
         .text_size(px(FONT_XS))
-        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
         .text_color(fg)
         .child(if val { "true" } else { "false" })
 }
@@ -388,8 +389,9 @@ pub struct SqlResultTableDelegate {
     pub pageable: bool,
     pub editable: bool,
     pub pending_edits: HashMap<(usize, usize), CellValue>,
-    /// Currently active inline row editor (`raw_row`) and per-column `InputState` handles.
+    /// Currently active inline row editor (`raw_row`), focused column, and per-column `InputState` handles.
     pub editing_row: Option<usize>,
+    pub editing_focus_col: Option<usize>,
     pub row_edit_inputs: HashMap<usize, Entity<InputState>>,
     pub filter_text: String,
     pub column_filters: Vec<TableFilterRule>,
@@ -440,6 +442,7 @@ impl SqlResultTableDelegate {
             editable: false,
             pending_edits: HashMap::new(),
             editing_row: None,
+            editing_focus_col: None,
             row_edit_inputs: HashMap::new(),
             filter_text: String::new(),
             column_filters: Vec::new(),
@@ -475,6 +478,7 @@ impl SqlResultTableDelegate {
         self.editable = result.editable && result.edit_table.is_some();
         self.pending_edits.clear();
         self.editing_row = None;
+        self.editing_focus_col = None;
         self.row_edit_inputs.clear();
         self.selected_raw_rows.clear();
         self.selection_anchor = None;
@@ -765,9 +769,9 @@ impl TableDelegate for SqlResultTableDelegate {
     fn column(&self, col_ix: usize, _cx: &App) -> Column {
         if col_ix == 0 {
             return Column::new("__row_num__", "#")
-                .width(px(68.0))
-                .min_width(px(60.0))
-                .max_width(px(96.0))
+                .width(px(52.0))
+                .min_width(px(46.0))
+                .max_width(px(84.0))
                 .p_0()
                 .fixed_left()
                 .resizable(false)
@@ -825,13 +829,15 @@ impl TableDelegate for SqlResultTableDelegate {
         _window: &mut Window,
         _cx: &mut Context<TableState<Self>>,
     ) -> Stateful<gpui_kit::Div> {
-        let mut tr = div().id(("sql-res-row", row_ix));
+        let mut tr = div()
+            .id(("sql-res-row", row_ix))
+            .group(SharedString::from(format!("sql-res-tr-{row_ix}")));
         let is_editing_row = self
             .visible_indices
             .get(row_ix)
             .is_some_and(|&rr| self.editing_row == Some(rr));
         if is_editing_row {
-            let alpha = if self.tokens.mode.is_dark() { 0.20 } else { 0.12 };
+            let alpha = if self.tokens.mode.is_dark() { 0.16 } else { 0.08 };
             tr = tr.bg(ThemeTokens::color_alpha(self.tokens.primary, alpha));
         } else if self.is_visible_row_selected(row_ix) {
             let alpha = if self.tokens.mode.is_dark() { 0.16 } else { 0.09 };
@@ -854,15 +860,19 @@ impl TableDelegate for SqlResultTableDelegate {
             let active_box = all_sel || partial_sel;
             let tokens = self.tokens.clone();
             let on_toggle_all = self.on_toggle_all_rows.clone();
+            let th_group = SharedString::from("sql-res-th-0");
             return div()
                 .id("res-select-all-th")
+                .group(th_group.clone())
+                .relative()
                 .w_full()
                 .h_full()
-                .px(px(SPACE_MD))
+                .px(px(SPACE_SM))
+                .border_r_1()
+                .border_color(ThemeTokens::color(tokens.border))
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(px(SPACE_XS))
+                .justify_end()
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
@@ -870,55 +880,78 @@ impl TableDelegate for SqlResultTableDelegate {
                         cb(window, cx);
                     }
                 })
-                .child(
+                .child(if active_box {
                     div()
-                        .w(px(ICON_SM))
-                        .h(px(ICON_SM))
-                        .flex_shrink_0()
-                        .rounded(ThemeTokens::radius_xs())
-                        .border_1()
-                        .border_color(ThemeTokens::color(if active_box {
-                            tokens.primary
-                        } else {
-                            tokens.border_strong
-                        }))
-                        .bg(if active_box {
-                            ThemeTokens::color(tokens.primary)
-                        } else {
-                            ThemeTokens::color(tokens.surface)
-                        })
+                        .w_full()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .children(active_box.then(|| {
-                            Icon::new(if all_sel {
-                                IconName::Check
-                            } else {
-                                IconName::Minus
-                            })
-                            .size(px(ICON_XS))
-                            .text_color(ThemeTokens::color(tokens.primary_foreground()))
-                        })),
-                )
-                .child(
+                        .child(
+                            div()
+                                .w(px(ICON_SM))
+                                .h(px(ICON_SM))
+                                .flex_shrink_0()
+                                .rounded(ThemeTokens::radius_xs())
+                                .bg(ThemeTokens::color(tokens.primary))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Icon::new(if all_sel {
+                                        IconName::Check
+                                    } else {
+                                        IconName::Minus
+                                    })
+                                    .size(px(ICON_XS))
+                                    .text_color(ThemeTokens::color(tokens.primary_foreground())),
+                                ),
+                        )
+                        .into_any_element()
+                } else {
                     div()
-                        .text_size(px(FONT_SM))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(ThemeTokens::color(tokens.text_disabled))
-                        .child("#"),
-                )
+                        .relative()
+                        .w_full()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .child(
+                            div()
+                                .text_size(px(FONT_SM))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_disabled))
+                                .group_hover(th_group.clone(), |s| s.opacity(0.0))
+                                .child("#"),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(0.0)
+                                .group_hover(th_group, |s| s.opacity(1.0))
+                                .child(
+                                    div()
+                                        .w(px(ICON_SM))
+                                        .h(px(ICON_SM))
+                                        .rounded(ThemeTokens::radius_xs())
+                                        .border_1()
+                                        .border_color(ThemeTokens::color(tokens.border_strong))
+                                        .bg(ThemeTokens::color(tokens.surface_raised)),
+                                ),
+                        )
+                        .into_any_element()
+                })
                 .into_any_element();
         }
         let col_meta = self.columns.get(col_ix - 1);
         let label = col_meta.map(|c| c.label.clone()).unwrap_or_default();
-        let type_badge = col_meta
+        let type_tag = col_meta
             .and_then(|c| c.type_name.as_deref())
-            .map(|raw| {
-                let short = compact_column_type_tag(raw);
-                let accent = self.tokens.sql_type_accent(raw);
-                (short, accent)
-            })
-            .filter(|(short, _)| !short.is_empty());
+            .map(compact_column_type_tag)
+            .filter(|short| !short.is_empty());
         let is_readonly_col = self.editable && col_meta.is_some_and(|c| !c.editable);
 
         let mut th = div()
@@ -926,6 +959,8 @@ impl TableDelegate for SqlResultTableDelegate {
             .h_full()
             .min_w_0()
             .px(px(SPACE_MD))
+            .border_r_1()
+            .border_color(ThemeTokens::color(self.tokens.border_subtle))
             .flex()
             .items_center()
             .justify_between()
@@ -940,7 +975,7 @@ impl TableDelegate for SqlResultTableDelegate {
                     .text_color(ThemeTokens::color(self.tokens.text))
                     .child(label),
             );
-        if is_readonly_col || type_badge.is_some() {
+        if is_readonly_col || type_tag.is_some() {
             let mut trail = div().flex().items_center().gap(px(SPACE_2XS)).flex_shrink_0();
             if is_readonly_col {
                 trail = trail.child(
@@ -949,18 +984,12 @@ impl TableDelegate for SqlResultTableDelegate {
                         .text_color(ThemeTokens::color(self.tokens.readonly_accent)),
                 );
             }
-            if let Some((short, accent)) = type_badge {
+            if let Some(short) = type_tag {
                 trail = trail.child(
                     div()
-                        .px(px(SPACE_XS))
-                        .rounded(ThemeTokens::radius_xs())
-                        .bg(ThemeTokens::color_alpha(
-                            accent,
-                            if self.tokens.mode.is_dark() { 0.14 } else { 0.09 },
-                        ))
-                        .font_family("monospace")
+                        .font_family(active_mono_font())
                         .text_size(px(FONT_XS))
-                        .text_color(ThemeTokens::color(accent))
+                        .text_color(ThemeTokens::color(self.tokens.text_muted))
                         .child(short),
                 );
             }
@@ -984,16 +1013,18 @@ impl TableDelegate for SqlResultTableDelegate {
             let selected = self.selected_raw_rows.contains(&raw_row);
             let tokens = self.tokens.clone();
             let on_toggle_row = self.on_toggle_row.clone();
-            let mut lead = div()
+            let tr_group = SharedString::from(format!("sql-res-tr-{row_ix}"));
+            let lead = div()
                 .id(("res-sel-cell", row_ix))
                 .relative()
                 .w_full()
                 .h_full()
-                .px(px(SPACE_MD))
+                .px(px(SPACE_SM))
+                .border_r_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(px(SPACE_XS))
+                .justify_end()
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
@@ -1002,70 +1033,108 @@ impl TableDelegate for SqlResultTableDelegate {
                     }
                 });
             if selected {
-                lead = lead.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .bottom_0()
-                        .w(px(3.0))
-                        .bg(ThemeTokens::color(tokens.primary)),
-                );
+                return lead
+                    .justify_center()
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(2.5))
+                            .bg(ThemeTokens::color(tokens.primary)),
+                    )
+                    .child(
+                        div()
+                            .w(px(ICON_SM))
+                            .h(px(ICON_SM))
+                            .flex_shrink_0()
+                            .rounded(ThemeTokens::radius_xs())
+                            .bg(ThemeTokens::color(tokens.primary))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(IconName::Check)
+                                    .size(px(ICON_XS))
+                                    .text_color(ThemeTokens::color(tokens.primary_foreground())),
+                            ),
+                    )
+                    .into_any_element();
             }
             return lead
                 .child(
                     div()
-                        .w(px(ICON_SM))
-                        .h(px(ICON_SM))
-                        .flex_shrink_0()
-                        .rounded(ThemeTokens::radius_xs())
-                        .border_1()
-                        .border_color(ThemeTokens::color(if selected {
-                            tokens.primary
-                        } else {
-                            tokens.border_strong
-                        }))
-                        .bg(if selected {
-                            ThemeTokens::color(tokens.primary)
-                        } else {
-                            ThemeTokens::color(tokens.surface)
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .children(selected.then(|| {
-                            Icon::new(IconName::Check)
-                                .size(px(ICON_XS))
-                                .text_color(ThemeTokens::color(tokens.primary_foreground()))
-                        })),
+                        .text_right()
+                        .font_family(mono_font)
+                        .text_size(px(FONT_XS))
+                        .text_color(ThemeTokens::color(tokens.text_disabled))
+                        .group_hover(tr_group.clone(), |s| s.opacity(0.0))
+                        .child(format!("{}", raw_row + 1)),
                 )
                 .child(
                     div()
-                        .text_right()
-                        .font_family(mono_font)
-                        .text_size(px(FONT_SM))
-                        .text_color(ThemeTokens::color(if selected {
-                            tokens.primary
-                        } else {
-                            tokens.text_disabled
-                        }))
-                        .child(format!("{}", raw_row + 1)),
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .opacity(0.0)
+                        .group_hover(tr_group, |s| s.opacity(1.0))
+                        .child(
+                            div()
+                                .w(px(ICON_SM))
+                                .h(px(ICON_SM))
+                                .rounded(ThemeTokens::radius_xs())
+                                .border_1()
+                                .border_color(ThemeTokens::color(tokens.border_strong))
+                                .bg(ThemeTokens::color(tokens.surface_raised)),
+                        ),
                 )
                 .into_any_element();
         }
         let data_col = col_ix - 1;
         if self.editing_row == Some(raw_row)
-            && let Some(inp) = self.row_edit_inputs.get(&data_col)
+            && let Some(inp) = self.row_edit_inputs.get(&data_col).cloned()
         {
+            let is_focused_col = self.editing_focus_col == Some(data_col);
+            if is_focused_col {
+                return div()
+                    .id(("sql-res-edit-cell", raw_row * 1024 + data_col))
+                    .w_full()
+                    .h_full()
+                    .px(px(SPACE_2XS))
+                    .border_r_1()
+                    .border_color(ThemeTokens::color(self.tokens.border_subtle))
+                    .flex()
+                    .items_center()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(Input::new(&inp).small().bordered(true))
+                    .into_any_element();
+            }
+            let draft_txt = inp.read(cx).value().to_string();
             return div()
-                .id(("sql-res-edit-cell", raw_row * 1024 + data_col))
+                .id(("sql-res-edit-peer", raw_row * 1024 + data_col))
                 .w_full()
                 .h_full()
-                .px(px(SPACE_2XS))
+                .px(px(SPACE_MD))
+                .border_r_1()
+                .border_color(ThemeTokens::color(self.tokens.border_subtle))
                 .flex()
                 .items_center()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(Input::new(inp).small().bordered(true))
+                .cursor_text()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    inp.update(cx, |i, cx| i.focus(window, cx));
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_size(px(FONT_GRID))
+                        .text_color(ThemeTokens::color(self.tokens.text))
+                        .child(draft_txt),
+                )
                 .into_any_element();
         }
 
@@ -1082,6 +1151,8 @@ impl TableDelegate for SqlResultTableDelegate {
             .w_full()
             .h_full()
             .px(px(SPACE_MD))
+            .border_r_1()
+            .border_color(ThemeTokens::color(self.tokens.border_subtle))
             .flex()
             .items_center();
 
@@ -1091,10 +1162,10 @@ impl TableDelegate for SqlResultTableDelegate {
                 .child(
                     div()
                         .absolute()
-                        .right(px(1.0))
-                        .top(px(1.0))
+                        .right(px(2.0))
+                        .top(px(2.0))
                         .size(px(5.0))
-                        .rounded(px(1.5))
+                        .rounded(px(1.0))
                         .bg(ThemeTokens::color(self.tokens.cell_dirty_corner)),
                 );
         }
@@ -1109,31 +1180,40 @@ impl TableDelegate for SqlResultTableDelegate {
             if !is_numeric && text.is_empty() {
                 cell_wrap.child(
                     div()
+                        .px(px(SPACE_XS))
+                        .rounded(ThemeTokens::radius_xs())
+                        .bg(ThemeTokens::color(self.tokens.surface_inset))
                         .font_family(mono_font)
                         .text_size(px(FONT_XS))
                         .text_color(ThemeTokens::color(if is_edited {
                             self.tokens.warning
                         } else {
-                            self.tokens.text_disabled
+                            self.tokens.text_muted
                         }))
                         .child("\"\""),
                 )
             } else {
-                let text_color = if is_edited {
-                    self.tokens.warning
-                } else if is_numeric {
+                let semantic_color = if is_numeric {
                     self.tokens.code_number
                 } else {
                     classify_string_cell_accent(&text, col_type, &self.tokens)
                 };
+                let use_mono = is_numeric || semantic_color != self.tokens.text;
+                let text_color = if is_edited {
+                    self.tokens.warning
+                } else {
+                    semantic_color
+                };
                 let mut el = div()
                     .w_full()
                     .truncate()
-                    .font_family(mono_font)
                     .text_size(px(FONT_GRID))
                     .text_color(ThemeTokens::color(text_color));
+                if use_mono {
+                    el = el.font_family(mono_font);
+                }
                 if is_numeric {
-                    el = el.text_right().font_weight(gpui_kit::FontWeight::MEDIUM);
+                    el = el.text_right();
                 }
                 cell_wrap.child(el.child(text))
             }
@@ -2058,6 +2138,11 @@ impl ResultGridView {
                     }
                     InputEvent::Focus => {
                         this.editing_focus_col = Some(col_ix);
+                        this.table_state.update(cx, |st, cx| {
+                            st.delegate_mut().editing_focus_col = Some(col_ix);
+                            st.refresh(cx);
+                        });
+                        cx.notify();
                     }
                     _ => {}
                 }
@@ -2079,6 +2164,7 @@ impl ResultGridView {
         self.table_state.update(cx, |st, cx| {
             let del = st.delegate_mut();
             del.editing_row = Some(raw_row);
+            del.editing_focus_col = Some(focus_col);
             del.row_edit_inputs = inputs;
             st.refresh(cx);
         });
@@ -2098,6 +2184,7 @@ impl ResultGridView {
         self.table_state.update(cx, |st, cx| {
             let del = st.delegate_mut();
             del.editing_row = None;
+            del.editing_focus_col = None;
             del.row_edit_inputs.clear();
             st.refresh(cx);
         });
@@ -2180,6 +2267,10 @@ impl ResultGridView {
         };
         let next_col = self.row_edit_cols[next_idx];
         self.editing_focus_col = Some(next_col);
+        self.table_state.update(cx, |st, cx| {
+            st.delegate_mut().editing_focus_col = Some(next_col);
+            st.refresh(cx);
+        });
         if let Some(inp) = self.row_edit_inputs.get(&next_col).cloned() {
             inp.update(cx, |i, cx| i.focus(window, cx));
         }
@@ -2755,15 +2846,15 @@ impl Render for ResultGridView {
                 }),
             );
 
-        // Winc light-capsule result sub-tab bar (TOOLBAR_HEIGHT, CONTROL_SM controls, ICON_MD icons)
+        // Winc light-capsule result sub-tab bar (TOOLBAR_HEIGHT, clean `surface` canvas)
         let mut tab_row = div()
             .w_full()
             .h(px(TOOLBAR_HEIGHT))
             .flex_shrink_0()
             .px(px(SPACE_LG))
-            .bg(ThemeTokens::color(tokens.surface_subtle))
+            .bg(ThemeTokens::color(tokens.surface))
             .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border))
+            .border_color(ThemeTokens::color(tokens.border_subtle))
             .flex()
             .items_center()
             .justify_between()
@@ -2798,13 +2889,13 @@ impl Render for ResultGridView {
                 .px(px(SPACE_MD))
                 .rounded(ThemeTokens::radius_md())
                 .bg(if active {
-                    ThemeTokens::color(tokens.surface_raised)
+                    ThemeTokens::color(tokens.surface_subtle)
                 } else {
                     ThemeTokens::transparent()
                 })
                 .border_1()
                 .border_color(if active {
-                    ThemeTokens::color(tokens.border)
+                    ThemeTokens::color(tokens.border_subtle)
                 } else {
                     ThemeTokens::transparent()
                 })
@@ -3166,15 +3257,21 @@ impl Render for ResultGridView {
                 .text_color(ThemeTokens::color(tokens.text_secondary))
                 .child(status_dot(speed_dot))
                 .child(range_text)
-                .child(tinted_badge(
-                    format!("{elapsed_prefix}{} ms", res.elapsed_ms),
-                    if res.elapsed_ms >= 1000 {
-                        tokens.warning
-                    } else {
-                        tokens.code_type
-                    },
-                    &tokens,
-                ));
+                .child(if res.elapsed_ms >= 1000 {
+                    tinted_badge(
+                        format!("{elapsed_prefix}{} ms", res.elapsed_ms),
+                        tokens.warning,
+                        &tokens,
+                    )
+                    .into_any_element()
+                } else {
+                    div()
+                        .font_family(mono_font.clone())
+                        .text_size(px(FONT_SM))
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .child(format!("· {elapsed_prefix}{} ms", res.elapsed_ms))
+                        .into_any_element()
+                });
             if is_local_fallback {
                 left_meta = left_meta.child(tinted_badge(
                     "本地筛选/排序",
@@ -3291,8 +3388,8 @@ impl Render for ResultGridView {
             ))
         });
 
-        // Compact inline row-edit status bar while a row is in inline editing mode
-        let edit_strip = self.editing_row.map(|raw_row| {
+        // Zero-jump 32px bottom footer bar: hosts inline cell-edit actions while editing, or pagination/summary at rest
+        let footer_bar = if let Some(raw_row) = self.editing_row {
             let focus_col = self
                 .editing_focus_col
                 .or_else(|| self.row_edit_cols.first().copied());
@@ -3306,26 +3403,21 @@ impl Render for ResultGridView {
             });
             let heading = match col_hint {
                 Some(col_label) => format!(
-                    "正在编辑第 {} 行 · 当前字段「{col_label}」（Tab 切换列 · Enter 完成 · Esc 取消）",
+                    "编辑第 {} 行 · 字段「{col_label}」（Tab 切列 · Enter 完成 · Esc 取消）",
                     raw_row + 1
                 ),
                 None => format!(
-                    "正在编辑第 {} 行（Tab 切换列 · Enter 完成 · Esc 取消）",
+                    "编辑第 {} 行（Tab 切列 · Enter 完成 · Esc 取消）",
                     raw_row + 1
                 ),
             };
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .px(px(SPACE_LG))
-                .py(px(SPACE_SM))
-                .bg(ThemeTokens::color(tokens.surface_subtle))
-                .border_b_1()
-                .border_color(ThemeTokens::color(tokens.border))
+            let edit_left = div()
+                .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .items_center()
-                .justify_between()
                 .gap(px(SPACE_SM))
+                .child(status_dot(tokens.primary))
                 .child(
                     div()
                         .min_w_0()
@@ -3334,58 +3426,63 @@ impl Render for ResultGridView {
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(tokens.primary))
                         .child(heading),
+                );
+            let edit_right = div()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_XS))
+                .flex_shrink_0()
+                .children(focus_col.map(|dc| {
+                    Button::new("res-row-edit-null")
+                        .ghost()
+                        .small()
+                        .label("设为 NULL")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.apply_inline_row_edit(cx);
+                            this.stage_cell_value(raw_row, dc, CellValue::Null, cx);
+                        }))
+                }))
+                .children(focus_col.map(|dc| {
+                    Button::new("res-row-edit-empty")
+                        .ghost()
+                        .small()
+                        .label("空字符串")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.apply_inline_row_edit(cx);
+                            this.stage_cell_value(
+                                raw_row,
+                                dc,
+                                CellValue::String(String::new()),
+                                cx,
+                            );
+                        }))
+                }))
+                .child(
+                    Button::new("res-row-edit-cancel")
+                        .ghost()
+                        .small()
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_inline_row_edit(cx);
+                        })),
                 )
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_SM))
-                        .flex_shrink_0()
-                        .children(focus_col.map(|dc| {
-                            Button::new("res-row-edit-null")
-                                .ghost()
-                                .small()
-                                .label("当前格设为 NULL")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.apply_inline_row_edit(cx);
-                                    this.stage_cell_value(raw_row, dc, CellValue::Null, cx);
-                                }))
-                        }))
-                        .children(focus_col.map(|dc| {
-                            Button::new("res-row-edit-empty")
-                                .ghost()
-                                .small()
-                                .label("空字符串")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.apply_inline_row_edit(cx);
-                                    this.stage_cell_value(
-                                        raw_row,
-                                        dc,
-                                        CellValue::String(String::new()),
-                                        cx,
-                                    );
-                                }))
-                        }))
-                        .child(
-                            Button::new("res-row-edit-apply")
-                                .primary()
-                                .small()
-                                .label("完成编辑")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.apply_inline_row_edit(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("res-row-edit-cancel")
-                                .ghost()
-                                .small()
-                                .label("取消")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.cancel_inline_row_edit(cx);
-                                })),
-                        ),
-                )
-        });
+                    Button::new("res-row-edit-apply")
+                        .primary()
+                        .small()
+                        .label("完成")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.apply_inline_row_edit(cx);
+                        })),
+                );
+            Some(workspace_footer_bar(
+                edit_left.into_any_element(),
+                edit_right.into_any_element(),
+                &tokens,
+            ))
+        } else {
+            pagination_bar
+        };
 
         // Error overlay banner above stale results
         let error_strip = self.stale_error.clone().map(|err_msg| {
@@ -3741,51 +3838,49 @@ impl Render for ResultGridView {
                 .collect();
 
             let retry_cb = self.on_retry.clone();
-            Some(
-                div()
-                    .id("res-conflict-backdrop")
-                    .absolute()
-                    .inset_0()
-                    .track_focus(&self.conflict_focus)
-                    .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+            let backdrop = div()
+                .id("res-conflict-backdrop")
+                .absolute()
+                .inset_0()
+                .track_focus(&self.conflict_focus)
+                .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+                    this.conflict_modal = None;
+                    this.conflict_focused = false;
+                    cx.notify();
+                }))
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    if ev.keystroke.key == "escape" {
+                        cx.stop_propagation();
                         this.conflict_modal = None;
                         this.conflict_focused = false;
                         cx.notify();
-                    }))
-                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                        if ev.keystroke.key == "escape" {
-                            cx.stop_propagation();
-                            this.conflict_modal = None;
-                            this.conflict_focused = false;
-                            cx.notify();
-                        }
-                    }))
-                    .bg(tokens.overlay_scrim())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.conflict_modal = None;
-                            this.conflict_focused = false;
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .id("res-conflict-card")
-                            .w(px(MODAL_WIDE_WIDTH))
-                            .max_h(px(560.0))
-                            .rounded(ThemeTokens::radius_lg())
-                            .bg(ThemeTokens::color(tokens.surface_raised))
-                            .border_1()
-                            .border_color(ThemeTokens::color_alpha(tokens.danger, 0.55))
-                            .shadow(tokens.popover_shadow())
-                            .overflow_hidden()
-                            .flex()
-                            .flex_col()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    }
+                }))
+                .bg(tokens.overlay_scrim())
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.conflict_modal = None;
+                    this.conflict_focused = false;
+                    cx.notify();
+                }))
+                .child(animate_modal_card(
+                    "res-conflict-anim",
+                    div()
+                        .id("res-conflict-card")
+                        .w(px(MODAL_WIDE_WIDTH))
+                        .max_h(px(560.0))
+                        .rounded(ThemeTokens::radius_lg())
+                        .bg(ThemeTokens::color(tokens.surface_raised))
+                        .border_1()
+                        .border_color(ThemeTokens::color_alpha(tokens.danger, 0.55))
+                        .shadow(tokens.popover_shadow())
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(|_, _, cx| cx.stop_propagation())
                             .child(
                                 div()
                                     .w_full()
@@ -3935,8 +4030,8 @@ impl Render for ResultGridView {
                                             ),
                                     ),
                             ),
-                    ),
-            )
+                ));
+            Some(window_overlay(window, OVERLAY_WORKSPACE_PRIORITY, backdrop))
         } else {
             self.conflict_focused = false;
             None
@@ -4232,10 +4327,9 @@ impl Render for ResultGridView {
             }))
             .child(tab_row)
             .children(col_filter_strip)
-            .children(edit_strip)
             .children(error_strip)
             .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(content))
-            .children(pagination_bar)
+            .children(footer_bar)
             .children(conflict_overlay)
     }
 }

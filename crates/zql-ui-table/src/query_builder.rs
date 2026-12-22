@@ -3,8 +3,8 @@ use crate::style::{
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, SharedString, Styled as _,
-    Subscription, Window,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Disableable as _, IconName as ComponentIconName, Sizable as _,
@@ -20,8 +20,9 @@ use zql_core::{
     TableSortRule,
 };
 use zql_ui_shell::{
-    AppState, DRAWER_FORM_WIDTH, FONT_SM, FONT_XS, SPACE_MD, SPACE_SM, SPACE_XL,
-    SPACE_XS, ThemeTokens, segmented_trough, shortcuts::CloseModal, tinted_badge,
+    AppState, DRAWER_FORM_WIDTH, FONT_SM, FONT_XS, OVERLAY_WORKSPACE_PRIORITY, SPACE_MD, SPACE_SM,
+    SPACE_XL, SPACE_XS, ThemeTokens, active_mono_font, animate_drawer_panel, segmented_trough,
+    shortcuts::CloseModal, tinted_badge, window_overlay,
 };
 use std::sync::Arc;
 
@@ -959,7 +960,7 @@ impl Render for TableQueryBuilderDrawer {
                     .px(px(SPACE_MD))
                     .py(px(SPACE_SM))
                     .overflow_y_scrollbar()
-                    .font_family("monospace")
+                    .font_family(active_mono_font())
                     .text_size(px(FONT_SM))
                     .text_color(ThemeTokens::color(if has_sql_preview {
                         tokens.code_keyword
@@ -973,7 +974,7 @@ impl Render for TableQueryBuilderDrawer {
                     }),
             );
 
-        div()
+        let backdrop = div()
             .id("table-query-builder-backdrop")
             .absolute()
             .inset_0()
@@ -988,11 +989,9 @@ impl Render for TableQueryBuilderDrawer {
             .bg(tokens.overlay_scrim())
             .flex()
             .justify_end()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close(window, cx)),
-            )
-            .child(
+            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
+            .child(animate_drawer_panel(
+                "table-query-builder-anim",
                 div()
                     .id("table-query-builder-drawer")
                     .w(px(DRAWER_FORM_WIDTH))
@@ -1004,6 +1003,7 @@ impl Render for TableQueryBuilderDrawer {
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     // Header
                     .child(modal_header(
                         IconName::ListFilter,
@@ -1126,8 +1126,9 @@ impl Render for TableQueryBuilderDrawer {
                                     ),
                             ),
                     ),
-            )
-            .into_any_element()
+            ));
+
+        window_overlay(window, OVERLAY_WORKSPACE_PRIORITY, backdrop).into_any_element()
     }
 }
 

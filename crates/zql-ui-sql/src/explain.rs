@@ -9,7 +9,7 @@ use zql_core::{CellValue, ResultColumn};
 use zql_engine::ExplainResponse;
 use zql_ui_shell::{
     AppState, FONT_GRID, FONT_MD, FONT_SM, FONT_XS, ICON_MD, PanelEmpty, ROW_GRID, SPACE_2XS,
-    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens, null_pill, tinted_badge,
+    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens, active_mono_font, null_pill, tinted_badge,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -458,7 +458,7 @@ impl Render for ExplainInsightsView {
                             .border_1()
                             .border_color(b_border)
                             .flex_shrink_0()
-                            .font_family("monospace")
+                            .font_family(active_mono_font())
                             .text_size(px(FONT_XS))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(fg)

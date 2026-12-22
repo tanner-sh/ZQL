@@ -2,7 +2,7 @@
 
 use gpui_kit::{
     AnyElement, Div, ElementId, InteractiveElement as _, ParentElement as _, SharedString,
-    Stateful, Styled as _,
+    Stateful, StatefulInteractiveElement as _, Styled as _,
     assets::IconName,
     component::Icon,
     div, px,
@@ -10,7 +10,7 @@ use gpui_kit::{
 use zql_ui_shell::{
     BADGE_HEIGHT, CONTROL_MD, CONTROL_SM, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_MD, ICON_SM,
     ICON_XS, PAGE_HEADER_HEIGHT, ROW_GRID, ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
-    SPACE_XL, SPACE_XS, TOOLBAR_HEIGHT, ThemeTokens, tinted_badge,
+    SPACE_XL, SPACE_XS, TOOLBAR_HEIGHT, ThemeTokens, active_mono_font, tinted_badge,
 };
 
 /// Inline workspace toolbar (`TOOLBAR_HEIGHT = 36px`) used when viewport `< WIDE_DOCK_BREAKPOINT`
@@ -87,6 +87,9 @@ pub fn segmented_sm_item(
         if danger {
             item = item.text_color(ThemeTokens::color(tokens.danger));
         }
+    } else {
+        let active_bg = ThemeTokens::color(tokens.surface_active);
+        item = item.active(move |s| s.bg(active_bg).text_color(hover_fg));
     }
     item
 }
@@ -138,6 +141,9 @@ pub fn segmented_sm_tinted_item(
             let (_, _, border) = tokens.badge_tint(hex);
             item = item.border_1().border_color(border);
         }
+    } else {
+        let active_bg = ThemeTokens::color(tokens.surface_active);
+        item = item.active(move |s| s.bg(active_bg).text_color(hover_fg));
     }
     item
 }
@@ -199,7 +205,11 @@ pub fn accent_sub_tab_pill(
         } else {
             ThemeTokens::color(tokens.text_secondary)
         })
-        .hover(move |s| s.bg(if active { active_bg } else { hover_bg }));
+        .hover(move |s| s.bg(if active { active_bg } else { hover_bg }))
+        .active({
+            let press_bg = ThemeTokens::color(tokens.surface_active);
+            move |s| s.bg(if active { active_bg } else { press_bg })
+        });
 
     if let Some(ic) = icon {
         pill = pill.child(
@@ -227,7 +237,7 @@ pub fn accent_sub_tab_pill(
                 })
                 .flex()
                 .items_center()
-                .font_family("monospace")
+                .font_family(active_mono_font())
                 .text_size(px(FONT_XS))
                 .line_height(px(BADGE_HEIGHT - SPACE_2XS))
                 .text_color(if active {
@@ -320,9 +330,11 @@ pub fn constraint_toggle_pill(
     if disabled {
         el = el.opacity(0.55).cursor_default();
     } else {
+        let press_bg = ThemeTokens::color(tokens.surface_active);
         el = el
             .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg).text_color(hover_fg));
+            .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+            .active(move |s| s.bg(press_bg).text_color(hover_fg));
     }
 
     if let Some(ic) = icon {
@@ -433,7 +445,7 @@ pub fn diff_line_row(
         .flex()
         .items_center()
         .gap(px(SPACE_SM))
-        .font_family("monospace")
+        .font_family(active_mono_font())
         .text_size(px(FONT_SM));
 
     if let Some(rc) = rail {

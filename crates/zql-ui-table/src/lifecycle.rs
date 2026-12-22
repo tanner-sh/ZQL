@@ -9,8 +9,8 @@ use crate::{
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, Styled as _, Subscription,
-    Window,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Icon, IconName as ComponentIconName, Sizable as _,
@@ -23,9 +23,10 @@ use gpui_kit::{
 use zql_core::{DbType, StatusKind, WorkspaceStatus};
 use zql_engine::{EngineHub, TableLifecycleAction};
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, FONT_MD, FONT_SM, ICON_MD, ROW_LIST,
-    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WorkbenchEvent,
-    inline_feedback_banner, segmented_text_item, segmented_trough, shortcuts::CloseModal,
+    AppState, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, FONT_MD, FONT_SM, ICON_MD,
+    OVERLAY_WORKSPACE_PRIORITY, ROW_LIST, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
+    ThemeTokens, WorkbenchEvent, animate_drawer_panel, inline_feedback_banner,
+    segmented_text_item, segmented_trough, shortcuts::CloseModal, window_overlay,
 };
 use std::sync::Arc;
 
@@ -930,7 +931,7 @@ impl Render for TableLifecyclePanel {
                 .into_any_element(),
         };
 
-        div()
+        let backdrop = div()
             .id("table-lifecycle-backdrop")
             .absolute()
             .inset_0()
@@ -953,11 +954,9 @@ impl Render for TableLifecyclePanel {
             .bg(tokens.overlay_scrim())
             .flex()
             .justify_end()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.close(cx)),
-            )
-            .child(
+            .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
+            .child(animate_drawer_panel(
+                "table-lifecycle-anim",
                 div()
                     .id("table-lifecycle-drawer")
                     .w(px(DRAWER_BROWSE_WIDTH))
@@ -969,6 +968,7 @@ impl Render for TableLifecyclePanel {
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(modal_header(
                         IconName::Table,
                         title,
@@ -1126,8 +1126,9 @@ impl Render for TableLifecyclePanel {
                                     ),
                             ),
                     ),
-            )
-            .into_any_element()
+            ));
+
+        window_overlay(window, OVERLAY_WORKSPACE_PRIORITY, backdrop).into_any_element()
     }
 }
 

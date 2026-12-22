@@ -724,9 +724,35 @@ pub fn apply_highlight_theme_tokens(
     }
 }
 
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 static DEFAULT_MONO_FONT_FAMILY: OnceLock<String> = OnceLock::new();
+static ACTIVE_MONO_FONT_FAMILY: OnceLock<RwLock<gpui_kit::SharedString>> = OnceLock::new();
+
+const fn platform_default_mono_font() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "Menlo"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Cascadia Mono"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "DejaVu Sans Mono"
+    }
+}
+
+/// Active theme monospace font family synchronized with `Theme::mono_font_family` (honoring user
+/// `Appearance` font overrides without requiring `&App` in stateless badge/cell helpers).
+pub fn active_mono_font() -> gpui_kit::SharedString {
+    let lock = ACTIVE_MONO_FONT_FAMILY
+        .get_or_init(|| RwLock::new(gpui_kit::SharedString::from(platform_default_mono_font())));
+    lock.read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| gpui_kit::SharedString::from(platform_default_mono_font()))
+}
 
 /// Synchronize `gpui-kit`'s global `Theme` with ZQL's Chromatic-Slate Light/Dark palette.
 pub fn sync_gpui_theme(mode: ThemeMode, cx: &mut App) {
@@ -785,9 +811,16 @@ pub fn sync_gpui_theme_with_typography(
         // explicitly on the workbench root via `FONT_MD`.
         theme.font_size = px(REM_BASE);
         theme.mono_font_size = px(clamped_mono_size);
-        theme.mono_font_family = custom_mono_family
+        let resolved_mono = custom_mono_family
             .clone()
             .unwrap_or_else(|| gpui_kit::SharedString::from(default_mono));
+        theme.mono_font_family = resolved_mono.clone();
+        if let Ok(mut guard) = ACTIVE_MONO_FONT_FAMILY
+            .get_or_init(|| RwLock::new(gpui_kit::SharedString::from(platform_default_mono_font())))
+            .write()
+        {
+            *guard = resolved_mono;
+        }
         theme.radius = ThemeTokens::radius_md();
         theme.radius_lg = ThemeTokens::radius_lg();
 

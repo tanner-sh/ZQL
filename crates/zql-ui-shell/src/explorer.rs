@@ -9,9 +9,9 @@ use crate::{
         TableColumnCacheKey, WorkbenchEvent, is_system_schema,
     },
     theme::{
-        BADGE_HEIGHT, CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_SM, ICON_XS, ROW_LIST,
-        ROW_TREE, SIDEBAR_CONN_ROW_HEIGHT, SIDEBAR_HEAD_HEIGHT, SPACE_2XL, SPACE_2XS, SPACE_LG,
-        SPACE_MD, SPACE_SM, SPACE_XS, TRAFFIC_LIGHT_SAFE_WIDTH, ThemeTokens,
+        CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_SM, ICON_XS, ROW_LIST, ROW_TREE,
+        SIDEBAR_CONN_ROW_HEIGHT, SIDEBAR_HEAD_HEIGHT, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
+        SPACE_XS, TRAFFIC_LIGHT_SAFE_WIDTH, ThemeTokens, active_mono_font,
     },
 };
 use gpui_kit::{
@@ -567,14 +567,15 @@ impl ResourceExplorerView {
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover_bg))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.app_state.update(cx, |s, cx| {
-                                    s.open_management(ManagementSection::Connections, cx);
-                                });
-                            }),
-                        )
+                        .active({
+                            let press_bg = ThemeTokens::color(tokens.surface_active);
+                            move |s| s.bg(press_bg)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.app_state.update(cx, |s, cx| {
+                                s.open_management(ManagementSection::Connections, cx);
+                            });
+                        }))
                         .child(
                             Icon::new(IconName::Plus)
                                 .size(px(ICON_SM))
@@ -627,11 +628,12 @@ impl ResourceExplorerView {
                     )
                     .child(
                         div()
-                            .max_w(px(74.0))
+                            .max_w(px(108.0))
                             .min_w_0()
                             .overflow_hidden()
                             .truncate()
-                            .text_size(px(FONT_MD))
+                            .text_size(px(FONT_SM))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
                             .text_color(ThemeTokens::color(if schema_is_system {
                                 tokens.text_disabled
                             } else {
@@ -814,13 +816,14 @@ impl ResourceExplorerView {
                     .justify_between()
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.favorites_expanded = !this.favorites_expanded;
-                            cx.notify();
-                        }),
-                    )
+                    .active({
+                        let press_bg = ThemeTokens::color(tokens.surface_active);
+                        move |s| s.bg(press_bg)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.favorites_expanded = !this.favorites_expanded;
+                        cx.notify();
+                    }))
                     .child(
                         div()
                             .flex()
@@ -837,25 +840,21 @@ impl ResourceExplorerView {
                             )
                             .child(
                                 Icon::new(IconName::Star)
-                                    .size(px(ICON_SM))
+                                    .size(px(ICON_XS))
                                     .text_color(ThemeTokens::color(tokens.warning)),
                             )
                             .child(
                                 div()
-                                    .text_size(px(FONT_MD))
-                                    .text_color(ThemeTokens::color(tokens.text))
+                                    .text_size(px(FONT_SM))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .child("收藏"),
                             ),
                     )
                     .child(
                         div()
-                            .h(px(BADGE_HEIGHT - SPACE_2XS))
-                            .px(px(SPACE_XS + 1.0))
-                            .rounded(ThemeTokens::radius_xs())
-                            .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
-                            .flex()
-                            .items_center()
-                            .font_family("monospace")
+                            .px(px(SPACE_XS))
+                            .font_family(active_mono_font())
                             .text_size(px(FONT_XS))
                             .text_color(ThemeTokens::color(tokens.warning))
                             .child(format!("{}", fav_items.len())),
@@ -946,12 +945,13 @@ impl ResourceExplorerView {
                 .justify_between()
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.toggle_kind_group(kind, cx);
-                    }),
-                )
+                .active({
+                    let press_bg = ThemeTokens::color(tokens.surface_active);
+                    move |s| s.bg(press_bg)
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_kind_group(kind, cx);
+                }))
                 .child(
                     div()
                         .flex()
@@ -968,25 +968,24 @@ impl ResourceExplorerView {
                         )
                         .child(
                             Icon::new(kind.icon())
-                                .size(px(ICON_SM))
-                                .text_color(ThemeTokens::color(kind_icon_color(kind, tokens))),
+                                .size(px(ICON_XS))
+                                .text_color(ThemeTokens::color_alpha(
+                                    kind_icon_color(kind, tokens),
+                                    0.82,
+                                )),
                         )
                         .child(
                             div()
-                                .text_size(px(FONT_MD))
-                                .text_color(ThemeTokens::color(tokens.text))
+                                .text_size(px(FONT_SM))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
                                 .child(kind.label()),
                         ),
                 )
                 .child(
                     div()
-                        .h(px(BADGE_HEIGHT - SPACE_2XS))
-                        .px(px(SPACE_XS + 1.0))
-                        .rounded(ThemeTokens::radius_xs())
-                        .bg(ThemeTokens::color(tokens.surface_inset))
-                        .flex()
-                        .items_center()
-                        .font_family("monospace")
+                        .px(px(SPACE_XS))
+                        .font_family(active_mono_font())
                         .text_size(px(FONT_XS))
                         .text_color(ThemeTokens::color(tokens.text_muted))
                         .child(format!("{}", matched.len())),
@@ -1099,26 +1098,25 @@ impl ResourceExplorerView {
                             )
                             .child(div().min_w_0().truncate().child(label));
                         if !loading_more {
+                            let more_press = ThemeTokens::color(tokens.surface_active);
                             load_more_row = load_more_row
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(more_hover))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.app_state.update(cx, |s, cx| {
-                                            if let Some(c) = s.catalogs.get_mut(&connection_id) {
-                                                c.loading_more = true;
-                                            }
-                                            cx.emit(WorkbenchEvent::LoadMoreExplorerObjects {
-                                                connection_id,
-                                                schema: sc_more.clone(),
-                                                keyword: loaded_kw.clone(),
-                                                page: next_page,
-                                            });
-                                            cx.notify();
+                                .active(move |s| s.bg(more_press))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.app_state.update(cx, |s, cx| {
+                                        if let Some(c) = s.catalogs.get_mut(&connection_id) {
+                                            c.loading_more = true;
+                                        }
+                                        cx.emit(WorkbenchEvent::LoadMoreExplorerObjects {
+                                            connection_id,
+                                            schema: sc_more.clone(),
+                                            keyword: loaded_kw.clone(),
+                                            page: next_page,
                                         });
-                                    }),
-                                );
+                                        cx.notify();
+                                    });
+                                }));
                         }
                         group_rows = group_rows.child(load_more_row);
                     }
@@ -1144,21 +1142,22 @@ impl ResourceExplorerView {
                     .gap(px(SPACE_SM))
                     .cursor_pointer()
                     .hover(move |s| s.bg(search_hover))
+                    .active({
+                        let press_bg = ThemeTokens::color(tokens.surface_active);
+                        move |s| s.bg(press_bg)
+                    })
                     .text_size(px(FONT_SM))
                     .text_color(ThemeTokens::color(tokens.primary))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.app_state.update(cx, |_, cx| {
-                                cx.emit(WorkbenchEvent::LoadMoreExplorerObjects {
-                                    connection_id,
-                                    schema: sc_search.clone(),
-                                    keyword: kw_search.clone(),
-                                    page: 0,
-                                });
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.app_state.update(cx, |_, cx| {
+                            cx.emit(WorkbenchEvent::LoadMoreExplorerObjects {
+                                connection_id,
+                                schema: sc_search.clone(),
+                                keyword: kw_search.clone(),
+                                page: 0,
                             });
-                        }),
-                    )
+                        });
+                    }))
                     .child(
                         Icon::new(IconName::Search)
                             .size(px(ICON_XS))
@@ -1288,13 +1287,11 @@ impl ResourceExplorerView {
                     .items_center()
                     .justify_center()
                     .hover(move |s| s.bg(chev_hover))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.toggle_table_columns(cid_exp, sc_exp.clone(), &tbl_exp, cx);
-                        }),
-                    )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_table_columns(cid_exp, sc_exp.clone(), &tbl_exp, cx);
+                    }))
                     .child(
                         Icon::new(if is_expanded {
                             IconName::ChevronDown
@@ -1371,12 +1368,17 @@ impl ResourceExplorerView {
             .cursor_pointer()
             .tooltip(move |window, cx| Tooltip::new(row_tooltip.clone()).build(window, cx))
             .hover(move |s| s.bg(hover_bg))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.open_item_primary(&item_click, cx);
-                }),
-            )
+            .active({
+                let press_bg = if is_active {
+                    active_bg
+                } else {
+                    ThemeTokens::color(tokens.surface_active)
+                };
+                move |s| s.bg(press_bg)
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_item_primary(&item_click, cx);
+            }))
             .child(left_content);
 
         // Compact indicator for starred rows when not hovered (zero width for non-starred rows).
@@ -1667,9 +1669,17 @@ impl ResourceExplorerView {
             return div().child(row_with_menu);
         };
 
-        // Expanded lightweight table columns sub-tree (click column to insert into active SQL)
+        // Expanded lightweight table columns sub-tree with vertical indent guide hairline
         let mut cols_box = div()
-            .ml(px(if indented { SPACE_2XL + SPACE_LG } else { SPACE_2XL + SPACE_XS }))
+            .ml(px(if indented {
+                SPACE_LG + SPACE_MD + 3.0
+            } else {
+                SPACE_LG + 1.0
+            }))
+            .pl(px(SPACE_SM))
+            .my(px(SPACE_2XS))
+            .border_l_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
             .flex()
             .flex_col();
 
@@ -1726,16 +1736,17 @@ impl ResourceExplorerView {
                     .gap(px(SPACE_SM))
                     .cursor_pointer()
                     .hover(move |s| s.bg(col_hover))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            let name = col_insert.clone();
-                            this.app_state.update(cx, |_, cx| {
-                                cx.emit(WorkbenchEvent::InsertTextIntoActiveSql(name));
-                            });
-                        }),
-                    );
+                    .active({
+                        let press_bg = ThemeTokens::color(tokens.surface_active);
+                        move |s| s.bg(press_bg)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        let name = col_insert.clone();
+                        this.app_state.update(cx, |_, cx| {
+                            cx.emit(WorkbenchEvent::InsertTextIntoActiveSql(name));
+                        });
+                    }));
 
                 let mut col_left = div()
                     .flex()
@@ -1780,7 +1791,7 @@ impl ResourceExplorerView {
                         .max_w(px(88.0))
                         .truncate()
                         .flex_shrink_0()
-                        .font_family("monospace")
+                        .font_family(active_mono_font())
                         .text_size(px(FONT_XS))
                         .text_color(ThemeTokens::color(type_accent))
                         .child(col.type_name),

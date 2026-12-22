@@ -21,7 +21,9 @@ use gpui_kit::{
         },
         menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     },
-    div, px,
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -42,9 +44,10 @@ use zql_dialects::{SqlFormatter, SqlSplitter};
 use zql_engine::EngineHub;
 use zql_ui_shell::{
     AppState, BREADCRUMB_HEIGHT, CONTROL_SM, CatalogObjectItem, ConnectionSelectCallback,
-    DocumentTab, DocumentTabId, EditorCursorStatus, FONT_SM, ICON_SM, ICON_XS, SPACE_LG,
-    SPACE_MD, SPACE_SM, SPACE_XS, SchemaCatalog, ThemeTokens, WorkbenchEvent, connection_avatar,
-    connection_env_badge, db_type_badge, populate_connection_menu, readonly_badge,
+    DocumentTab, DocumentTabId, EditorCursorStatus, FONT_SM, ICON_SM, ICON_XS, SPACE_MD,
+    SPACE_SM, SPACE_XS, SchemaCatalog, ThemeTokens, WorkbenchEvent, active_mono_font,
+    connection_avatar, connection_env_badge, is_staging_tags, populate_connection_menu,
+    readonly_badge,
     shortcuts::{ExecuteScript, ExecuteSql, GoToDefinition, TriggerCompletion},
     status_beacon, tinted_badge,
 };
@@ -2200,12 +2203,13 @@ impl Render for SqlEditorView {
                 .small()
                 .h(px(CONTROL_SM))
                 .px(px(SPACE_SM))
-                .bg(ThemeTokens::color(tokens.surface_raised))
-                .border_1()
-                .border_color(if is_prod_conn {
-                    ThemeTokens::color_alpha(tokens.danger, 0.45)
-                } else {
-                    ThemeTokens::color(tokens.border)
+                .when(is_prod_conn, |b| {
+                    b.bg(ThemeTokens::color_alpha(
+                        tokens.danger,
+                        if tokens.mode.is_dark() { 0.12 } else { 0.06 },
+                    ))
+                    .border_1()
+                    .border_color(ThemeTokens::color_alpha(tokens.danger, 0.38))
                 })
                 .dropdown_caret(true)
                 .tooltip(conn_tip)
@@ -2265,12 +2269,13 @@ impl Render for SqlEditorView {
                 .small()
                 .h(px(CONTROL_SM))
                 .px(px(SPACE_SM))
-                .bg(ThemeTokens::color(tokens.surface_raised))
-                .border_1()
-                .border_color(if tx_locked {
-                    ThemeTokens::color_alpha(tokens.warning, 0.42)
-                } else {
-                    ThemeTokens::color(tokens.border)
+                .when(tx_locked, |b| {
+                    b.bg(ThemeTokens::color_alpha(
+                        tokens.warning,
+                        if tokens.mode.is_dark() { 0.14 } else { 0.08 },
+                    ))
+                    .border_1()
+                    .border_color(ThemeTokens::color_alpha(tokens.warning, 0.42))
                 })
                 .dropdown_caret(true)
                 .tooltip(schema_tip)
@@ -2317,11 +2322,8 @@ impl Render for SqlEditorView {
         } else {
             div()
                 .h(px(CONTROL_SM))
-                .px(px(SPACE_SM))
+                .px(px(SPACE_XS))
                 .rounded(ThemeTokens::radius_md())
-                .bg(ThemeTokens::color(tokens.surface_raised))
-                .border_1()
-                .border_color(ThemeTokens::color(tokens.border_subtle))
                 .flex()
                 .items_center()
                 .gap(px(SPACE_XS))
@@ -2346,7 +2348,7 @@ impl Render for SqlEditorView {
         let mut crumb_left = div()
             .flex()
             .items_center()
-            .gap(px(SPACE_SM))
+            .gap(px(SPACE_XS))
             .min_w_0()
             .overflow_hidden()
             .text_size(px(FONT_SM))
@@ -2354,14 +2356,17 @@ impl Render for SqlEditorView {
             .child(
                 div()
                     .text_color(ThemeTokens::color(tokens.text_disabled))
-                    .child("›"),
+                    .child("/"),
             )
             .child(schema_crumb_el);
         if let Some(ref conn) = conn_opt {
-            crumb_left = crumb_left
-                .child(connection_env_badge(conn.environment, &conn.tags, &tokens))
-                .children(conn.readonly.then(|| readonly_badge(&tokens)))
-                .child(db_type_badge(conn.db_type, &tokens));
+            if conn.environment != Environment::Dev || is_staging_tags(&conn.tags) {
+                crumb_left =
+                    crumb_left.child(connection_env_badge(conn.environment, &conn.tags, &tokens));
+            }
+            if conn.readonly {
+                crumb_left = crumb_left.child(readonly_badge(&tokens));
+            }
         }
 
         let mut crumb_right = div()
@@ -2388,7 +2393,7 @@ impl Render for SqlEditorView {
                     .child(status_beacon(tokens.primary, 12.0, &tokens))
                     .child(
                         div()
-                            .font_family("monospace")
+                            .font_family(active_mono_font())
                             .text_size(px(FONT_SM))
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                             .text_color(run_fg)
@@ -2437,21 +2442,22 @@ impl Render for SqlEditorView {
                     ))),
             );
         }
-        let default_delim = zql_ui_shell::default_sql_delimiter_label(Some(self.db_type(cx)));
-        let (delim_badge, delim_accent) = match &self.delimiter {
-            Some(delim) => (format!("分隔符: {delim}"), tokens.code_keyword),
-            None => (format!("分隔符: 自动 ({default_delim})"), tokens.text_secondary),
-        };
-        crumb_right = crumb_right.child(tinted_badge(delim_badge, delim_accent, &tokens));
+        if let Some(ref delim) = self.delimiter {
+            crumb_right = crumb_right.child(tinted_badge(
+                format!("分隔符 {delim}"),
+                tokens.code_keyword,
+                &tokens,
+            ));
+        }
 
         let breadcrumb_bar = div()
             .w_full()
             .h(px(BREADCRUMB_HEIGHT))
             .flex_shrink_0()
-            .px(px(SPACE_LG))
-            .bg(ThemeTokens::color(tokens.surface_subtle))
+            .px(px(SPACE_MD))
+            .bg(ThemeTokens::color(tokens.surface))
             .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border))
+            .border_color(ThemeTokens::color(tokens.border_subtle))
             .flex()
             .items_center()
             .justify_between()

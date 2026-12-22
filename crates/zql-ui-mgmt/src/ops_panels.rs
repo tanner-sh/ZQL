@@ -25,8 +25,8 @@ use zql_engine::{CapabilityReport, ConnectionPoolOverview, SessionOverview};
 use zql_ops::AppServices;
 use zql_ui_shell::{
     AppState, ConfirmationPrompt, ErrorBanner, FONT_MD, FONT_SM, PanelEmpty, PanelLoading,
-    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, db_type_badge,
-    inline_feedback_banner,
+    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, active_mono_font,
+    db_type_badge, inline_feedback_banner,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,7 +281,7 @@ impl SessionsPanelView {
                                         .flex_1()
                                         .overflow_hidden()
                                         .truncate()
-                                        .font_family("monospace")
+                                        .font_family(active_mono_font())
                                         .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.code_keyword))
                                         .child(sql_txt),
@@ -506,7 +506,7 @@ impl Render for SessionsPanelView {
                                                                 .min_w_0()
                                                                 .overflow_hidden()
                                                                 .truncate()
-                                                                .font_family("monospace")
+                                                                .font_family(active_mono_font())
                                                                 .text_size(px(FONT_SM))
                                                                 .text_color(ThemeTokens::color(
                                                                     if long_run {

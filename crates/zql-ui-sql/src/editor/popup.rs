@@ -14,7 +14,7 @@ use gpui_kit::{
 use std::rc::Rc;
 use zql_ui_shell::{
     FONT_MD, FONT_SM, FONT_XS, ICON_SM, ROW_LIST, ROW_MENU, SPACE_2XS, SPACE_LG, SPACE_MD,
-    SPACE_SM, SPACE_XS, ThemeTokens, matched_text,
+    SPACE_SM, SPACE_XS, ThemeTokens, active_mono_font, matched_text,
 };
 
 const POPUP_WIDTH: Pixels = px(520.);
@@ -139,7 +139,7 @@ pub(super) fn completion_popover(
                                     )
                                     .child(
                                         div()
-                                            .font_family("monospace")
+                                            .font_family(active_mono_font())
                                             .text_color(ThemeTokens::color(tokens.text_muted))
                                             .child(format!("{}/{}", selected_ix + 1, count)),
                                     ),
@@ -227,7 +227,7 @@ fn completion_row(
                 .flex()
                 .items_center()
                 .gap(px(SPACE_XS))
-                .font_family("monospace")
+                .font_family(active_mono_font())
                 .text_size(px(FONT_SM));
             if !tbl_part.is_empty() {
                 wrap = wrap.child(
@@ -316,7 +316,7 @@ fn completion_row(
             .border_color(tag_border)
             .flex_shrink_0()
             .text_center()
-            .font_family("monospace")
+            .font_family(active_mono_font())
             .text_size(px(FONT_XS))
             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
             .text_color(tag_fg)

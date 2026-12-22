@@ -1,7 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
-  <!-- OceanBase (MySQL mode): ocean wave-ring + M corner mark -->
-  <path fill="currentColor" fill-rule="evenodd" d="M10.8 3.2C6.4 3.2 2.8 6.8 2.8 11.2C2.8 15.6 6.4 19.2 10.8 19.2C11.4 19.2 12.0 19.1 12.6 19.0V15.9C12.0 16.2 11.4 16.3 10.8 16.3C8.0 16.3 5.7 14.0 5.7 11.2C5.7 8.4 8.0 6.1 10.8 6.1C13.6 6.1 15.9 8.4 15.9 11.2C15.9 11.5 15.9 11.8 15.8 12.1H18.7C18.8 11.8 18.8 11.5 18.8 11.2C18.8 6.8 15.2 3.2 10.8 3.2Z"/>
-  <path fill="currentColor" fill-opacity="0.65" d="M7.6 11.2C7.6 9.4 9.0 8.0 10.8 8.0C12.6 8.0 14.0 9.4 14.0 11.2C14.0 13.0 12.6 14.4 10.8 14.4C9.0 14.4 7.6 13.0 7.6 11.2Z"/>
-  <!-- Corner M glyph -->
-  <path fill="currentColor" d="M14.2 21.0V14.2H16.0L17.6 17.5L19.2 14.2H21.0V21.0H19.4V17.1L18.1 19.7H17.1L15.8 17.1V21.0H14.2Z"/>
+  <!-- OceanBase (MySQL mode): crisp ocean ring + bold high-legibility corner M -->
+  <path fill="currentColor" fill-rule="evenodd" d="M10.4 3.0C6.1 3.0 2.6 6.5 2.6 10.8C2.6 15.1 6.1 18.6 10.4 18.6C11.0 18.6 11.6 18.5 12.2 18.4V15.2C11.6 15.5 11.0 15.6 10.4 15.6C7.7 15.6 5.6 13.5 5.6 10.8C5.6 8.1 7.7 6.0 10.4 6.0C13.1 6.0 15.2 8.1 15.2 10.8C15.2 11.2 15.1 11.6 15.0 12.0H18.1C18.2 11.6 18.2 11.2 18.2 10.8C18.2 6.5 14.7 3.0 10.4 3.0Z"/>
+  <circle fill="currentColor" fill-opacity="0.72" cx="10.4" cy="10.8" r="2.9"/>
+  <path fill="currentColor" d="M13.6 21.2V13.8H15.8L17.5 17.0L19.2 13.8H21.4V21.2H19.4V17.4L17.9 20.0H17.1L15.6 17.4V21.2H13.6Z"/>
 </svg>

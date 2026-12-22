@@ -22,10 +22,11 @@ use zql_core::{
 use zql_engine::{DataChangeBatch, RowDeleteChange, RowUpdateChange};
 use zql_ui_shell::{
     AppState, FONT_GRID, FONT_SM, FONT_XS, ICON_SM, ICON_XS, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH,
-    PanelEmpty, ROW_GRID, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
-    TOOLBAR_HEIGHT, ThemeTokens, hairline_v, key_badge, null_pill, pill_badge,
+    OVERLAY_WORKSPACE_PRIORITY, PanelEmpty, ROW_GRID, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
+    SPACE_XL, SPACE_XS, TOOLBAR_HEIGHT, ThemeTokens, active_mono_font, animate_modal_card,
+    hairline_v, key_badge, null_pill, pill_badge,
     shortcuts::{CloseModal, TableRedo, TableUndo},
-    tinted_badge,
+    tinted_badge, window_overlay,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -1694,9 +1695,9 @@ impl TableDelegate for EditableTableDelegate {
     fn column(&self, col_ix: usize, _cx: &App) -> Column {
         if col_ix == 0 {
             return Column::new("__select__", "#")
-                .width(px(68.0))
-                .min_width(px(60.0))
-                .max_width(px(84.0))
+                .width(px(54.0))
+                .min_width(px(48.0))
+                .max_width(px(80.0))
                 .p_0()
                 .resizable(false)
                 .movable(false)
@@ -1727,7 +1728,9 @@ impl TableDelegate for EditableTableDelegate {
         _window: &mut Window,
         _cx: &mut Context<TableState<Self>>,
     ) -> Stateful<gpui_kit::Div> {
-        let mut tr = div().id(("et-row", row_ix));
+        let mut tr = div()
+            .id(("et-row", row_ix))
+            .group(gpui_kit::SharedString::from(format!("et-tr-{row_ix}")));
         if self.store.is_row_deleted(row_ix) {
             tr = tr.bg(ThemeTokens::color(self.tokens.row_delete_bg));
         } else if self.store.is_row_inserted(row_ix) {
@@ -1750,56 +1753,92 @@ impl TableDelegate for EditableTableDelegate {
         let tokens = self.tokens.clone();
         if col_ix == 0 {
             let total = self.store.total_visual_rows();
-            let all_sel = total > 0 && self.store.selected_rows.len() == total;
+            let sel_count = self.store.selected_rows.len();
+            let all_sel = total > 0 && sel_count == total;
+            let partial_sel = sel_count > 0 && !all_sel;
+            let active_box = all_sel || partial_sel;
             let parent = self.parent.clone();
+            let th_group = gpui_kit::SharedString::from("et-th-0");
             return div()
                 .id("et-select-all-th")
+                .group(th_group.clone())
+                .relative()
                 .w_full()
                 .h_full()
-                .px(px(SPACE_MD))
+                .px(px(SPACE_SM))
+                .border_r_1()
+                .border_color(ThemeTokens::color(tokens.border))
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(px(SPACE_XS))
+                .justify_end()
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     let _ = parent.update(cx, |view, cx| view.toggle_select_all(cx));
                 })
-                .child(
+                .child(if active_box {
                     div()
-                        .w(px(ICON_SM))
-                        .h(px(ICON_SM))
-                        .flex_shrink_0()
-                        .rounded(ThemeTokens::radius_xs())
-                        .border_1()
-                        .border_color(ThemeTokens::color(if all_sel {
-                            tokens.primary
-                        } else {
-                            tokens.border_strong
-                        }))
-                        .bg(if all_sel {
-                            ThemeTokens::color(tokens.primary)
-                        } else {
-                            ThemeTokens::color(tokens.surface)
-                        })
+                        .w_full()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .when(all_sel, |d| {
-                            d.child(
-                                Icon::new(IconName::Check)
+                        .child(
+                            div()
+                                .w(px(ICON_SM))
+                                .h(px(ICON_SM))
+                                .flex_shrink_0()
+                                .rounded(ThemeTokens::radius_xs())
+                                .bg(ThemeTokens::color(tokens.primary))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Icon::new(if all_sel {
+                                        IconName::Check
+                                    } else {
+                                        IconName::Minus
+                                    })
                                     .size(px(ICON_XS))
                                     .text_color(ThemeTokens::color(tokens.primary_foreground())),
-                            )
-                        }),
-                )
-                .child(
+                                ),
+                        )
+                        .into_any_element()
+                } else {
                     div()
-                        .text_size(px(FONT_SM))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(ThemeTokens::color(tokens.text_disabled))
-                        .child("#"),
-                )
+                        .relative()
+                        .w_full()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .child(
+                            div()
+                                .text_size(px(FONT_SM))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_disabled))
+                                .group_hover(th_group.clone(), |s| s.opacity(0.0))
+                                .child("#"),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(0.0)
+                                .group_hover(th_group, |s| s.opacity(1.0))
+                                .child(
+                                    div()
+                                        .w(px(ICON_SM))
+                                        .h(px(ICON_SM))
+                                        .rounded(ThemeTokens::radius_xs())
+                                        .border_1()
+                                        .border_color(ThemeTokens::color(tokens.border_strong))
+                                        .bg(ThemeTokens::color(tokens.surface_raised)),
+                                ),
+                        )
+                        .into_any_element()
+                })
                 .into_any_element();
         }
         let Some(data_idx) = Self::data_col_idx(col_ix) else {
@@ -1812,7 +1851,6 @@ impl TableDelegate for EditableTableDelegate {
         let is_fk = fk_info.is_some();
         let tip_text = format_column_header_tooltip(col, fk_info);
         let short_ty = compact_grid_type_tag(&col.type_name);
-        let ty_accent = tokens.sql_type_accent(&col.type_name);
 
         let mut name_group = div()
             .flex_1()
@@ -1847,7 +1885,9 @@ impl TableDelegate for EditableTableDelegate {
             .h_full()
             .min_w_0()
             .pl(px(SPACE_MD))
-            .pr(px(SPACE_XS))
+            .pr(px(SPACE_SM))
+            .border_r_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
             .flex()
             .items_center()
             .gap(px(SPACE_XS))
@@ -1863,15 +1903,9 @@ impl TableDelegate for EditableTableDelegate {
         if !short_ty.is_empty() {
             header = header.child(
                 div()
-                    .px(px(SPACE_XS))
-                    .rounded(ThemeTokens::radius_xs())
-                    .bg(ThemeTokens::color_alpha(
-                        ty_accent,
-                        if tokens.mode.is_dark() { 0.14 } else { 0.09 },
-                    ))
-                    .font_family("monospace")
+                    .font_family(active_mono_font())
                     .text_size(px(FONT_XS))
-                    .text_color(ThemeTokens::color(ty_accent))
+                    .text_color(ThemeTokens::color(tokens.text_muted))
                     .flex_shrink_0()
                     .child(short_ty),
             );
@@ -1936,22 +1970,26 @@ impl TableDelegate for EditableTableDelegate {
                 ("", tokens.text_disabled)
             };
             let parent = self.parent.clone();
+            let tr_group = gpui_kit::SharedString::from(format!("et-tr-{row_ix}"));
             let mut row_lead = div()
                 .id(("et-sel-cell", row_ix))
                 .relative()
                 .w_full()
                 .h_full()
-                .px(px(SPACE_MD))
+                .px(px(SPACE_SM))
+                .border_r_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(px(SPACE_XS))
+                .justify_end()
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     let _ = parent.update(cx, |view, cx| view.toggle_select_row(row_ix, cx));
                 });
-            if is_inserted || is_deleted || is_modified {
-                let rail_color = if is_inserted {
+            if is_inserted || is_deleted || is_modified || selected {
+                let rail_color = if selected {
+                    tokens.primary
+                } else if is_inserted {
                     tokens.success
                 } else if is_deleted {
                     tokens.danger
@@ -1964,70 +2002,83 @@ impl TableDelegate for EditableTableDelegate {
                         .left_0()
                         .top_0()
                         .bottom_0()
-                        .w(px(3.0))
+                        .w(px(2.5))
                         .bg(ThemeTokens::color(rail_color)),
                 );
             }
-            row_lead = row_lead.child(
+            if selected {
+                return row_lead
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(ICON_SM))
+                            .h(px(ICON_SM))
+                            .flex_shrink_0()
+                            .rounded(ThemeTokens::radius_xs())
+                            .bg(ThemeTokens::color(tokens.primary))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(IconName::Check)
+                                    .size(px(ICON_XS))
+                                    .text_color(ThemeTokens::color(tokens.primary_foreground())),
+                            ),
+                    )
+                    .into_any_element();
+            }
+
+            let resting_mark = if !badge.0.is_empty() {
+                let (bfg, bbg, bborder) = tokens.badge_tint(badge.1);
                 div()
-                    .w(px(ICON_SM))
-                    .h(px(ICON_SM))
-                    .flex_shrink_0()
+                    .size(px(16.0))
                     .rounded(ThemeTokens::radius_xs())
+                    .bg(bbg)
                     .border_1()
-                    .border_color(ThemeTokens::color(if selected {
-                        tokens.primary
-                    } else {
-                        tokens.border_strong
-                    }))
-                    .bg(if selected {
-                        ThemeTokens::color(tokens.primary)
-                    } else {
-                        ThemeTokens::color(tokens.surface)
-                    })
+                    .border_color(bborder)
                     .flex()
                     .items_center()
                     .justify_center()
-                    .when(selected, |d| {
-                        d.child(
-                            Icon::new(IconName::Check)
-                                .size(px(ICON_XS))
-                                .text_color(ThemeTokens::color(tokens.primary_foreground())),
-                        )
-                    }),
-            );
-
-            if !badge.0.is_empty() {
-                let (bfg, bbg, bborder) = tokens.badge_tint(badge.1);
-                row_lead = row_lead.child(
+                    .font_family(active_mono_font())
+                    .text_size(px(FONT_XS))
+                    .line_height(px(16.0))
+                    .font_weight(gpui_kit::FontWeight::BOLD)
+                    .text_color(bfg)
+                    .group_hover(tr_group.clone(), |s| s.opacity(0.0))
+                    .child(badge.0)
+                    .into_any_element()
+            } else {
+                div()
+                    .text_right()
+                    .font_family(active_mono_font())
+                    .text_size(px(FONT_XS))
+                    .text_color(ThemeTokens::color(tokens.text_disabled))
+                    .group_hover(tr_group.clone(), |s| s.opacity(0.0))
+                    .child(format!("{}", row_ix + 1))
+                    .into_any_element()
+            };
+            return row_lead
+                .child(resting_mark)
+                .child(
                     div()
-                        .size(px(16.0))
-                        .rounded(ThemeTokens::radius_xs())
-                        .bg(bbg)
-                        .border_1()
-                        .border_color(bborder)
+                        .absolute()
+                        .inset_0()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .font_family("monospace")
-                        .text_size(px(FONT_XS))
-                        .line_height(px(16.0))
-                        .font_weight(gpui_kit::FontWeight::BOLD)
-                        .text_color(bfg)
-                        .child(badge.0),
-                );
-            } else {
-                row_lead = row_lead.child(
-                    div()
-                        .text_right()
-                        .font_family("monospace")
-                        .text_size(px(FONT_SM))
-                        .line_height(px(FONT_SM))
-                        .text_color(ThemeTokens::color(tokens.text_disabled))
-                        .child(format!("{}", row_ix + 1)),
-                );
-            }
-            return row_lead.into_any_element();
+                        .opacity(0.0)
+                        .group_hover(tr_group, |s| s.opacity(1.0))
+                        .child(
+                            div()
+                                .w(px(ICON_SM))
+                                .h(px(ICON_SM))
+                                .rounded(ThemeTokens::radius_xs())
+                                .border_1()
+                                .border_color(ThemeTokens::color(tokens.border_strong))
+                                .bg(ThemeTokens::color(tokens.surface_raised)),
+                        ),
+                )
+                .into_any_element();
         }
 
         let Some(data_idx) = Self::data_col_idx(col_ix) else {
@@ -2040,6 +2091,8 @@ impl TableDelegate for EditableTableDelegate {
                 .w_full()
                 .h_full()
                 .px(px(SPACE_2XS))
+                .border_r_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
                 .flex()
                 .items_center()
                 .child(Input::new(&self.inline_input).small().bordered(true))
@@ -2074,10 +2127,14 @@ impl TableDelegate for EditableTableDelegate {
                 .px(px(SPACE_XS))
                 .py(px(1.0))
                 .rounded(ThemeTokens::radius_xs())
-                .bg(ThemeTokens::color_alpha(tokens.primary, 0.12))
-                .font_family("monospace")
+                .bg(ThemeTokens::color(tokens.surface_inset))
+                .font_family(active_mono_font())
                 .text_size(px(FONT_XS))
-                .text_color(ThemeTokens::color(tokens.primary))
+                .text_color(ThemeTokens::color(if dirty {
+                    tokens.warning
+                } else {
+                    tokens.text_muted
+                }))
                 .child(if oracle_hint {
                     "\"\" (Oracle=NULL)"
                 } else {
@@ -2085,24 +2142,25 @@ impl TableDelegate for EditableTableDelegate {
                 })
                 .into_any_element(),
             CellValue::Bool(b) if !is_deleted => {
-                let (bfg, bbg, bborder) = if *b {
-                    tokens.badge_tint(tokens.success)
+                let (bfg, bbg) = if dirty {
+                    let (f, bg, _) = tokens.badge_tint(tokens.warning);
+                    (f, bg)
+                } else if *b {
+                    let (f, bg, _) = tokens.badge_tint(tokens.success);
+                    (f, bg)
                 } else {
                     (
-                        ThemeTokens::color(tokens.text_secondary),
+                        ThemeTokens::color(tokens.text_muted),
                         ThemeTokens::color(tokens.surface_inset),
-                        ThemeTokens::color(tokens.border_subtle),
                     )
                 };
                 div()
-                    .px(px(SPACE_XS))
+                    .px(px(SPACE_XS + 1.0))
                     .py(px(1.0))
                     .rounded(ThemeTokens::radius_xs())
                     .bg(bbg)
-                    .border_1()
-                    .border_color(bborder)
-                    .font_family("monospace")
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .font_family(active_mono_font())
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .text_size(px(FONT_XS))
                     .text_color(bfg)
                     .child(if *b { "true" } else { "false" })
@@ -2122,7 +2180,7 @@ impl TableDelegate for EditableTableDelegate {
                         sem_fg
                     }));
                 if use_mono {
-                    el = el.font_family("monospace");
+                    el = el.font_family(active_mono_font());
                 }
                 if align_right {
                     el = el.text_right();
@@ -2144,6 +2202,8 @@ impl TableDelegate for EditableTableDelegate {
             .w_full()
             .h_full()
             .px(px(SPACE_MD))
+            .border_r_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
             .flex()
             .items_center()
             .justify_between()
@@ -3011,6 +3071,7 @@ impl EditableTableView {
 
     fn render_cell_modal(
         &mut self,
+        window: &Window,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
@@ -3025,47 +3086,45 @@ impl EditableTableView {
         let json_error = modal.json_error.clone();
         let editor = modal.editor.clone();
 
-        Some(
-            div()
-                .id("cell-editor-modal-backdrop")
-                .absolute()
-                .inset_0()
-                .track_focus(&self.cell_modal_focus)
-                .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+        let backdrop = div()
+            .id("cell-editor-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .track_focus(&self.cell_modal_focus)
+            .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+                this.cell_modal = None;
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    cx.stop_propagation();
                     this.cell_modal = None;
                     cx.notify();
-                }))
-                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                    if ev.keystroke.key == "escape" {
-                        cx.stop_propagation();
-                        this.cell_modal = None;
-                        cx.notify();
-                    }
-                }))
-                .bg(tokens.overlay_scrim())
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.cell_modal = None;
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    div()
-                        .id("cell-editor-modal-card")
-                        .w(px(MODAL_FORM_WIDTH))
-                        .h(px(480.0))
-                        .rounded(ThemeTokens::radius_lg())
-                        .bg(ThemeTokens::color(tokens.surface_raised))
-                        .border_1()
-                        .border_color(ThemeTokens::color(tokens.border))
-                        .shadow(tokens.popover_shadow())
-                        .flex()
-                        .flex_col()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                }
+            }))
+            .bg(tokens.overlay_scrim())
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.cell_modal = None;
+                cx.notify();
+            }))
+            .child(animate_modal_card(
+                "cell-editor-modal-anim",
+                div()
+                    .id("cell-editor-modal-card")
+                    .w(px(MODAL_FORM_WIDTH))
+                    .h(px(480.0))
+                    .rounded(ThemeTokens::radius_lg())
+                    .bg(ThemeTokens::color(tokens.surface_raised))
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.border))
+                    .shadow(tokens.popover_shadow())
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
                         .child(modal_header(
                             IconName::Braces,
                             format!("单元格编辑 — {col_name} (第 {} 行)", row_ix + 1),
@@ -3234,20 +3293,20 @@ impl EditableTableView {
                                         ),
                                 ),
                         ),
-                ),
-        )
+            ));
+        Some(window_overlay(window, OVERLAY_WORKSPACE_PRIORITY, backdrop))
     }
 }
 
 impl Render for EditableTableView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
         self.table_state.update(cx, |state, _| {
             state.delegate_mut().tokens = tokens.clone();
         });
 
         let batch_bar = self.render_batch_bar(&tokens, cx);
-        let cell_modal = self.render_cell_modal(&tokens, cx);
+        let cell_modal = self.render_cell_modal(window, &tokens, cx);
         let first_validation_err = self.with_store(cx, |s| {
             let count = s.validation_errors.len();
             s.validation_errors
@@ -3359,7 +3418,7 @@ pub fn render_conflict_resolution_modal(
             div()
                 .min_w_0()
                 .truncate()
-                .font_family("monospace")
+                .font_family(active_mono_font())
                 .text_color(ThemeTokens::color(fg))
                 .child(format_cell_copy(v))
                 .into_any_element()
@@ -3535,10 +3594,11 @@ pub fn render_conflict_resolution_modal(
         .flex()
         .items_center()
         .justify_center()
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+        .on_click(move |_, window, cx| {
             cancel_backdrop(window, cx);
         })
-        .child(
+        .child(animate_modal_card(
+            "conflict-resolution-anim",
             div()
                 .id("conflict-resolution-card")
                 .w(px(MODAL_WIDE_WIDTH))
@@ -3552,6 +3612,7 @@ pub fn render_conflict_resolution_modal(
                 .flex()
                 .flex_col()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
                 // Top 3px optimistic-concurrency warning rail
                 .child(
                     div()
@@ -3686,7 +3747,7 @@ pub fn render_conflict_resolution_modal(
                                 ),
                         ),
                 ),
-        )
+        ))
 }
 
 trait DivWhenExt: Sized {

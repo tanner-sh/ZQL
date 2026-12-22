@@ -29,9 +29,9 @@ use zql_engine::{
 use zql_ui_shell::{
     AppState, DocumentTab, DocumentTabId, ErrorBanner, FONT_MD, FONT_SM, FONT_XS, HeaderDockAction,
     HeaderDockState, ICON_SM, PanelEmpty, PanelLoading, SPACE_LG, SPACE_MD, SPACE_SM,
-    SPACE_XL, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, db_type_badge,
-    hairline_v, inline_feedback_banner, key_badge, object_type_badge, pill_badge, tinted_badge,
-    type_chip,
+    SPACE_XL, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, active_mono_font,
+    db_type_badge, hairline_v, inline_feedback_banner, key_badge, object_type_badge, pill_badge,
+    tinted_badge, type_chip,
 };
 use std::sync::Arc;
 
@@ -788,7 +788,7 @@ impl ObjectDetailWorkspaceView {
                     div()
                         .w(px(72.0))
                         .flex_shrink_0()
-                        .font_family("monospace")
+                        .font_family(active_mono_font())
                         .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(size_text),
@@ -813,7 +813,7 @@ impl ObjectDetailWorkspaceView {
                     div()
                         .w(px(130.0))
                         .flex_shrink_0()
-                        .font_family("monospace")
+                        .font_family(active_mono_font())
                         .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(if c.default_value.is_some() {
                             tokens.code_string
@@ -899,7 +899,7 @@ impl ObjectDetailWorkspaceView {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .font_family("monospace")
+                        .font_family(active_mono_font())
                         .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text))
                         .child(idx.columns.join(", ")),
@@ -1111,7 +1111,7 @@ impl ObjectDetailWorkspaceView {
                     .child(tinted_badge("TABLESPACE", tokens.object_table, tokens))
                     .child(
                         div()
-                            .font_family("monospace")
+                            .font_family(active_mono_font())
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_size(px(FONT_MD))
                             .text_color(ThemeTokens::color(tokens.text))
@@ -1126,7 +1126,7 @@ impl ObjectDetailWorkspaceView {
                     .child(tinted_badge("NUM_ROWS", tokens.code_number, tokens))
                     .child(
                         div()
-                            .font_family("monospace")
+                            .font_family(active_mono_font())
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_size(px(FONT_MD))
                             .text_color(ThemeTokens::color(tokens.code_number))
@@ -1153,7 +1153,7 @@ impl ObjectDetailWorkspaceView {
                     ))
                     .child(
                         div()
-                            .font_family("monospace")
+                            .font_family(active_mono_font())
                             .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.text_secondary))
                             .child(format!("{} 分区", st.partitions.len())),
@@ -1209,7 +1209,7 @@ impl ObjectDetailWorkspaceView {
                                     )
                                     .child(
                                         div()
-                                            .font_family("monospace")
+                                            .font_family(active_mono_font())
                                             .text_size(px(FONT_SM))
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(ThemeTokens::color(tokens.text))
@@ -1467,7 +1467,7 @@ impl ObjectDetailWorkspaceView {
                                     .child(
                                         div()
                                             .truncate()
-                                            .font_family("monospace")
+                                            .font_family(active_mono_font())
                                             .text_size(px(FONT_MD))
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(ThemeTokens::color(tokens.primary))
@@ -1483,7 +1483,7 @@ impl ObjectDetailWorkspaceView {
                                     .child(
                                         div()
                                             .truncate()
-                                            .font_family("monospace")
+                                            .font_family(active_mono_font())
                                             .text_size(px(FONT_MD))
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(ThemeTokens::color(tokens.warning))
@@ -1501,7 +1501,7 @@ impl ObjectDetailWorkspaceView {
                                                 .px(px(SPACE_XS))
                                                 .rounded(ThemeTokens::radius_xs())
                                                 .bg(ThemeTokens::color(tokens.kbd_bg))
-                                                .font_family("monospace")
+                                                .font_family(active_mono_font())
                                                 .text_size(px(FONT_XS))
                                                 .text_color(ThemeTokens::color(
                                                     tokens.text_secondary,
@@ -1662,7 +1662,7 @@ impl ObjectDetailWorkspaceView {
                             .when(line_cnt > 0, |d| {
                                 d.child(
                                     div()
-                                        .font_family("monospace")
+                                        .font_family(active_mono_font())
                                         .text_size(px(FONT_XS))
                                         .text_color(ThemeTokens::color(tokens.text_muted))
                                         .child(format!("{line_cnt} lines")),

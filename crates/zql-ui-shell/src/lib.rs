@@ -16,7 +16,9 @@ pub mod status_bar;
 pub mod tab_strip;
 pub mod theme;
 
-pub use brand::{ZQL_BRAND_GLYPH_SVG, ZQL_BRAND_MARK_PNG, zql_brand_glyph, zql_brand_icon};
+pub use brand::{
+    ZQL_BRAND_GLYPH_SVG, ZQL_BRAND_MARK_PNG, zql_brand_emblem, zql_brand_glyph, zql_brand_icon,
+};
 pub use db_icons::{db_type_icon, db_type_svg_bytes};
 pub use explorer::{ExplorerFilterTab, ExplorerObjectKind, ResourceExplorerView};
 pub use gpui_kit;
@@ -34,12 +36,14 @@ pub use palettes::{
     default_workbench_commands,
 };
 pub use primitives::{
-    ErrorBanner, PaneResizer, PanelEmpty, PanelLoading, SectionHeader, connection_avatar,
-    connection_avatar_with_dot, connection_env_badge, db_type_badge, db_type_monogram, env_badge,
-    hairline_v, icon_button, inline_feedback_banner, is_staging_tags, kbd_chip, key_badge,
-    matched_text, null_pill, object_type_badge, pill_badge, readonly_badge, readonly_short_badge,
-    segmented_icon_item, segmented_text_item, segmented_trough, staging_badge, status_beacon,
-    status_dot, tinted_badge, type_chip, window_drag_area, workspace_footer_bar,
+    ErrorBanner, OVERLAY_CONFIRM_PRIORITY, OVERLAY_ROOT_PRIORITY, OVERLAY_WORKSPACE_PRIORITY,
+    PaneResizer, PanelEmpty, PanelLoading, SectionHeader, animate_drawer_panel, animate_modal_card,
+    animate_popover_card, connection_avatar, connection_avatar_with_dot, connection_env_badge,
+    db_type_badge, db_type_monogram, env_badge, hairline_v, icon_button, inline_feedback_banner,
+    inline_kbd_chip, is_staging_tags, kbd_chip, key_badge, matched_text, null_pill,
+    object_type_badge, pill_badge, readonly_badge, readonly_short_badge, segmented_icon_item,
+    segmented_text_item, segmented_trough, staging_badge, status_beacon, status_dot, tinted_badge,
+    type_chip, window_drag_area, window_overlay, workspace_footer_bar,
 };
 pub use shortcuts::{
     ALL_SHORTCUT_DESCRIPTORS, ShortcutDescriptor, effective_shortcut_raw, find_shortcut_conflict,
@@ -65,8 +69,8 @@ pub use theme::{
     SHELL_INSET, SHELL_VERTICAL_CHROME, SIDEBAR_CONN_ROW_HEIGHT, SIDEBAR_HEAD_HEIGHT, SPACE_2XL,
     SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, STATUS_BAR_HEIGHT,
     TAB_PILL_HEIGHT, TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, TRAFFIC_LIGHT_SAFE_WIDTH, TRAFFIC_LIGHT_X, TRAFFIC_LIGHT_Y,
-    ThemeMode, ThemeTokens, WIDE_DOCK_BREAKPOINT, apply_highlight_theme_tokens, sync_gpui_theme,
-    sync_gpui_theme_with_typography,
+    ThemeMode, ThemeTokens, WIDE_DOCK_BREAKPOINT, active_mono_font, apply_highlight_theme_tokens,
+    sync_gpui_theme, sync_gpui_theme_with_typography,
 };
 
 #[cfg(test)]
@@ -844,6 +848,37 @@ mod tests {
         assert!(offenders.is_empty(), "retired control size found:\n{}", offenders.join("\n"));
     }
 
+    /// 等宽字体统一守卫：禁止在 UI crate 中硬编码通用 `"monospace"` 回退族，必须统一读取主题等宽字体或 `active_mono_font()`。
+    #[test]
+    fn ui_crates_do_not_hardcode_generic_monospace_font() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut offenders = Vec::new();
+        let needle = ["font_family(\"", "monospace", "\")"].concat();
+        for krate in ["zql-ui-shell", "zql-ui-sql", "zql-ui-table", "zql-ui-mgmt", "zql-app"] {
+            let mut stack = vec![root.join(krate).join("src")];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(&dir).expect("read src dir").flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.extension().is_some_and(|e| e == "rs") {
+                        let text = std::fs::read_to_string(&path).expect("read source");
+                        for (i, line) in text.lines().enumerate() {
+                            if line.contains(&needle) {
+                                offenders.push(format!("{}:{}", path.display(), i + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "hardcoded generic monospace font found:\n{}",
+            offenders.join("\n")
+        );
+    }
+
     #[test]
     fn default_schema_resolution_prefers_explicit_then_url_db_then_dialect_and_skips_system() {
         // 1. Explicit default_schema wins and normalizes case against discovered schemas
@@ -1001,5 +1036,17 @@ mod tests {
         let reloaded = AppState::new(Some(prefs_store));
         assert_eq!(reloaded.default_export_dir(), export_dir);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlay_priority_hierarchy_keeps_confirm_above_modals_and_below_popups() {
+        const {
+            assert!(OVERLAY_WORKSPACE_PRIORITY > 0);
+            assert!(OVERLAY_ROOT_PRIORITY > OVERLAY_WORKSPACE_PRIORITY);
+            assert!(OVERLAY_CONFIRM_PRIORITY > OVERLAY_ROOT_PRIORITY);
+            // Must remain below gpui-kit POPUP_PRIORITY (100) and TOOLTIP_PRIORITY (200)
+            // so Select/PopupMenu dropdowns and Tooltips inside modals never get occluded.
+            assert!(OVERLAY_CONFIRM_PRIORITY < 100);
+        }
     }
 }

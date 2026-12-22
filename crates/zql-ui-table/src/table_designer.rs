@@ -24,8 +24,8 @@ use zql_core::{
 use zql_engine::EngineHub;
 use zql_ui_shell::{
     AppState, FONT_MD, FONT_SM, ICON_SM, PanelEmpty, ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD,
-    SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, hairline_v, inline_feedback_banner, key_badge,
-    segmented_trough, tinted_badge,
+    SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, active_mono_font, hairline_v,
+    inline_feedback_banner, key_badge, segmented_trough, tinted_badge,
 };
 use std::sync::Arc;
 
@@ -1409,7 +1409,7 @@ impl Render for TableDefinitionEditor {
                                             .child(key_badge("FK", &tokens))
                                             .child(
                                                 div()
-                                                    .font_family("monospace")
+                                                    .font_family(active_mono_font())
                                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                     .text_color(ThemeTokens::color(tokens.primary))
                                                     .child(format!(
@@ -1426,7 +1426,7 @@ impl Render for TableDefinitionEditor {
                                             )
                                             .child(
                                                 div()
-                                                    .font_family("monospace")
+                                                    .font_family(active_mono_font())
                                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                     .text_color(ThemeTokens::color(tokens.warning))
                                                     .child(format!(

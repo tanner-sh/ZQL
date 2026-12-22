@@ -2,22 +2,97 @@ use crate::db_icons::db_type_icon;
 use crate::theme::{
     BADGE_HEIGHT, CONTROL_MD, CONTROL_SM, FONT_LG, FONT_MD, FONT_SM, FONT_XS, FOOTER_BAR_HEIGHT,
     ICON_LG, ICON_MD, ICON_SM, KBD_HEIGHT, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
-    SPACE_XS, ThemeTokens,
+    SPACE_XS, ThemeTokens, active_mono_font,
 };
 use gpui_kit::{
-    AnyElement, App, ClickEvent, CursorStyle, Div, ElementId, InteractiveElement as _,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea,
+    Animation, AnimationExt as _, AnyElement, App, ClickEvent, CursorStyle, Deferred, Div,
+    ElementId, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled, Window,
+    WindowControlArea, anchored,
     assets::IconName,
     component::{
         Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         spinner::Spinner,
     },
-    div, px,
+    deferred, div, ease_out_quint, point, px,
 };
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, time::Duration};
 use zql_core::{DbType, Environment, SchemaObjectKind};
+
+/// 顶层延迟渲染层级：工作区子视图抽屉与弹窗（高于编辑器补全浮层 `0`，低于全局面板与安全确认）。
+pub const OVERLAY_WORKSPACE_PRIORITY: usize = 4;
+
+/// 顶层延迟渲染层级：工作台级全局弹窗与通知浮层（命令面板、对象跳转、单元格查看器、错误中心、通知中心）。
+pub const OVERLAY_ROOT_PRIORITY: usize = 6;
+
+/// 顶层延迟渲染层级：`TypedConfirmationModal` 安全确认门禁（压在所有业务抽屉/弹窗之上，同时 `< 100` 以保证内部下拉菜单与 Tooltip 正常浮出）。
+pub const OVERLAY_CONFIRM_PRIORITY: usize = 9;
+
+/// 将遮罩弹层或抽屉提升至整个窗口视口顶层渲染，避免被分栏容器、标签栏或局部 `overflow_hidden` 裁切。
+pub fn window_overlay(
+    window: &Window,
+    priority: usize,
+    content: impl IntoElement,
+) -> Deferred {
+    let vp = window.viewport_size();
+    deferred(
+        anchored().position(point(px(0.0), px(0.0))).child(
+            div()
+                .w(vp.width)
+                .h(vp.height)
+                .relative()
+                .overflow_hidden()
+                .child(content),
+        ),
+    )
+    .with_priority(priority)
+}
+
+/// 居中弹窗 / 命令面板卡片的 125ms `ease_out_quint` 轻盈入场过渡（自动遵循系统减少动态效果偏好）。
+pub fn animate_modal_card<E: Styled + IntoElement + 'static>(
+    id: impl Into<ElementId>,
+    card: E,
+) -> impl IntoElement {
+    card.with_animation(
+        id,
+        Animation::new(Duration::from_millis(125)).with_easing(ease_out_quint()),
+        |el, delta| {
+            el.opacity(0.25 + 0.75 * delta)
+                .mt(px((1.0 - delta) * -8.0))
+        },
+    )
+}
+
+/// 右侧滑出抽屉面板的 125ms `ease_out_quint` 入场过渡。
+pub fn animate_drawer_panel<E: Styled + IntoElement + 'static>(
+    id: impl Into<ElementId>,
+    panel: E,
+) -> impl IntoElement {
+    panel.with_animation(
+        id,
+        Animation::new(Duration::from_millis(125)).with_easing(ease_out_quint()),
+        |el, delta| {
+            el.opacity(0.35 + 0.65 * delta)
+                .mr(px((1.0 - delta) * -20.0))
+        },
+    )
+}
+
+/// 底部状态栏锚定浮层的 125ms `ease_out_quint` 入场过渡。
+pub fn animate_popover_card<E: Styled + IntoElement + 'static>(
+    id: impl Into<ElementId>,
+    card: E,
+) -> impl IntoElement {
+    card.with_animation(
+        id,
+        Animation::new(Duration::from_millis(125)).with_easing(ease_out_quint()),
+        |el, delta| {
+            el.opacity(0.25 + 0.75 * delta)
+                .mb(px((1.0 - delta) * -6.0))
+        },
+    )
+}
 
 /// Shared badge frame: `BADGE_HEIGHT` tall, `FONT_XS` text vertically centred, 3px corners.
 fn badge_frame() -> Div {
@@ -203,7 +278,8 @@ pub fn object_type_badge(
     tinted_badge(label, tokens.object_accent(kind), tokens)
 }
 
-/// Borderless Winc keycap (`⌘K`, `⌘↵`, `Esc`): cool-slate `kbd_bg` fill, 4px corners, crisp monospace weight
+/// Borderless Winc keycap (`⌘K`, `⌘↵`, `Esc`): cool-slate `kbd_bg` fill, 4px corners, system UI font
+/// so macOS modifier glyphs (`⌘`, `⇧`, `⌥`, `↵`) and Latin letters share identical optical baseline
 /// (strictly borderless per `docs/agents/gpui.md`).
 pub fn kbd_chip(label: impl Into<SharedString>, tokens: &ThemeTokens) -> Div {
     div()
@@ -216,11 +292,45 @@ pub fn kbd_chip(label: impl Into<SharedString>, tokens: &ThemeTokens) -> Div {
         .items_center()
         .justify_center()
         .whitespace_nowrap()
-        .font_family("monospace")
-        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
         .text_size(px(FONT_XS))
         .line_height(px(KBD_HEIGHT))
         .text_color(ThemeTokens::color(tokens.text_secondary))
+        .flex_shrink_0()
+        .child(label.into())
+}
+
+/// Compact inline keycap used inside buttons, headers, and guide strips (`FONT_XS`, system UI font
+/// for uniform modifier-symbol baseline). When `accent_fg_hex` is `Some(fg)` (e.g. on a primary or
+/// danger button), renders a calibrated translucent keycap against that foreground color.
+pub fn inline_kbd_chip(
+    label: impl Into<SharedString>,
+    accent_fg_hex: Option<u32>,
+    tokens: &ThemeTokens,
+) -> Div {
+    let (bg, fg) = match accent_fg_hex {
+        Some(hex) => (
+            ThemeTokens::color_alpha(hex, 0.18),
+            ThemeTokens::color_alpha(hex, 0.92),
+        ),
+        None => (
+            ThemeTokens::color(tokens.kbd_bg),
+            ThemeTokens::color(tokens.text_secondary),
+        ),
+    };
+    div()
+        .h(px(BADGE_HEIGHT))
+        .px(px(SPACE_XS + 1.0))
+        .rounded(ThemeTokens::radius_sm())
+        .bg(bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .whitespace_nowrap()
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .text_size(px(FONT_XS))
+        .line_height(px(BADGE_HEIGHT))
+        .text_color(fg)
         .flex_shrink_0()
         .child(label.into())
 }
@@ -241,7 +351,7 @@ pub fn null_pill(edited: bool, tokens: &ThemeTokens) -> Div {
     };
     mark_frame()
         .bg(bg)
-        .font_family("monospace")
+        .font_family(active_mono_font())
         .font_weight(gpui_kit::FontWeight::MEDIUM)
         .italic()
         .text_color(fg)
@@ -272,7 +382,7 @@ pub fn key_badge(kind: &str, tokens: &ThemeTokens) -> Div {
         .bg(bg)
         .border_1()
         .border_color(border)
-        .font_family("monospace")
+        .font_family(active_mono_font())
         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
         .text_color(fg)
         .child(SharedString::from(kind.to_string()))
@@ -287,7 +397,7 @@ pub fn type_chip(label: impl Into<SharedString>, tokens: &ThemeTokens) -> Div {
         .bg(bg)
         .border_1()
         .border_color(border)
-        .font_family("monospace")
+        .font_family(active_mono_font())
         .font_weight(gpui_kit::FontWeight::MEDIUM)
         .text_color(fg)
         .child(text)
@@ -737,12 +847,7 @@ impl PaneResizer {
         let line = if active {
             ThemeTokens::color(tokens.primary)
         } else {
-            ThemeTokens::color(tokens.border)
-        };
-        let grip = if active {
-            ThemeTokens::color(tokens.primary)
-        } else {
-            ThemeTokens::color(tokens.border_strong)
+            ThemeTokens::color(tokens.border_subtle)
         };
         let hover_line = ThemeTokens::color(tokens.primary);
         div()
@@ -766,15 +871,6 @@ impl PaneResizer {
                     .bg(line)
                     .group_hover("pane-resizer-v", move |s| s.w(px(2.0)).bg(hover_line)),
             )
-            .child(
-                div()
-                    .absolute()
-                    .w(px(3.0))
-                    .h(px(20.0))
-                    .rounded(px(1.5))
-                    .bg(grip)
-                    .group_hover("pane-resizer-v", move |s| s.bg(hover_line)),
-            )
     }
 
     pub fn horizontal(
@@ -794,12 +890,7 @@ impl PaneResizer {
         let line = if active {
             ThemeTokens::color(tokens.primary)
         } else {
-            ThemeTokens::color(tokens.border)
-        };
-        let grip = if active {
-            ThemeTokens::color(tokens.primary)
-        } else {
-            ThemeTokens::color(tokens.border_strong)
+            ThemeTokens::color(tokens.border_subtle)
         };
         let hover_line = ThemeTokens::color(tokens.primary);
         div()
@@ -822,15 +913,6 @@ impl PaneResizer {
                     .w_full()
                     .bg(line)
                     .group_hover("pane-resizer-h", move |s| s.h(px(2.0)).bg(hover_line)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .w(px(20.0))
-                    .h(px(3.0))
-                    .rounded(px(1.5))
-                    .bg(grip)
-                    .group_hover("pane-resizer-h", move |s| s.bg(hover_line)),
             )
     }
 }
@@ -894,6 +976,7 @@ pub fn segmented_icon_item(
     } else {
         tokens.text
     });
+    let active_bg = ThemeTokens::color(tokens.surface_active);
     let mut item = div()
         .id(id)
         .w(px(CONTROL_SM + SPACE_SM))
@@ -916,6 +999,8 @@ pub fn segmented_icon_item(
             .border_1()
             .border_color(ThemeTokens::color(tokens.border_subtle))
             .shadow(tokens.thumb_shadow());
+    } else {
+        item = item.active(move |s| s.bg(active_bg).text_color(hover_fg));
     }
     item
 }
@@ -931,6 +1016,7 @@ pub fn segmented_text_item(
     tokens: &ThemeTokens,
 ) -> Stateful<Div> {
     let hover_fg = ThemeTokens::color(tokens.text);
+    let active_bg = ThemeTokens::color(tokens.surface_active);
     let mut item = div()
         .id(id)
         .h(px(CONTROL_MD - SPACE_XS))
@@ -965,6 +1051,8 @@ pub fn segmented_text_item(
         if danger {
             item = item.text_color(ThemeTokens::color(tokens.danger));
         }
+    } else {
+        item = item.active(move |s| s.bg(active_bg).text_color(hover_fg));
     }
     item
 }
@@ -972,6 +1060,7 @@ pub fn segmented_text_item(
 /// Square ghost icon button (`CONTROL_SM`, `ICON_MD`) used across the floating shell chrome.
 pub fn icon_button(id: impl Into<ElementId>, icon: IconName, tokens: &ThemeTokens) -> Stateful<Div> {
     let hover_bg = ThemeTokens::color(tokens.surface_hover);
+    let active_bg = ThemeTokens::color(tokens.surface_active);
     let hover_fg = ThemeTokens::color(tokens.text);
     div()
         .id(id)
@@ -984,6 +1073,7 @@ pub fn icon_button(id: impl Into<ElementId>, icon: IconName, tokens: &ThemeToken
         .cursor_pointer()
         .text_color(ThemeTokens::color(tokens.text_secondary))
         .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+        .active(move |s| s.bg(active_bg).text_color(hover_fg))
         .child(Icon::new(icon).size(px(ICON_MD)))
 }
 

@@ -2,7 +2,8 @@
 
 use gpui_kit::{
     AnyElement, App, ClickEvent, Div, ElementId, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, Stateful, Styled as _, Window,
+    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Window,
     assets::IconName,
     component::{
         Icon, Sizable as _,
@@ -11,8 +12,8 @@ use gpui_kit::{
     div, px,
 };
 use zql_ui_shell::{
-    AppState, CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_MD, ICON_SM, SPACE_MD, SPACE_XS,
-    ThemeTokens, WorkbenchEvent,
+    AppState, CONTROL_SM, FONT_MD, FONT_SM, ICON_MD, ICON_SM, SPACE_MD, SPACE_XS, ThemeTokens,
+    WorkbenchEvent, inline_kbd_chip,
 };
 
 /// 工具栏 / 行内按钮：`.small()`（`CONTROL_SM` 高）+ `ICON_MD` 图标，可选文字。
@@ -39,30 +40,10 @@ pub fn tool_button(
     }
 }
 
-/// 按钮内的快捷键键帽（`FONT_XS` 仅用于键帽）；`on_primary` 时按主按钮前景色半透明绘制。
+/// 按钮内的快捷键键帽（统一委托至 `zql_ui_shell::inline_kbd_chip`，保证修饰符符号与字母光学基线对齐）。
 pub fn keycap(label: impl Into<SharedString>, on_primary: bool, tokens: &ThemeTokens) -> AnyElement {
-    let (bg, fg) = if on_primary {
-        (
-            ThemeTokens::color_alpha(tokens.primary_foreground(), 0.16),
-            ThemeTokens::color_alpha(tokens.primary_foreground(), 0.88),
-        )
-    } else {
-        (
-            ThemeTokens::color(tokens.kbd_bg),
-            ThemeTokens::color(tokens.text_secondary),
-        )
-    };
-    div()
-        .px(px(SPACE_XS))
-        .rounded(ThemeTokens::radius_sm())
-        .bg(bg)
-        .font_family("monospace")
-        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-        .text_size(px(FONT_XS))
-        .text_color(fg)
-        .flex_shrink_0()
-        .child(label.into())
-        .into_any_element()
+    let accent_fg = on_primary.then(|| tokens.primary_foreground());
+    inline_kbd_chip(label, accent_fg, tokens).into_any_element()
 }
 
 /// 一行紧凑引导：`ICON_SM` 微底图标 + `FONT_MD` 主文案 + `FONT_SM` 次文案（自动将 `⌘↵` 渲染为无边框键帽）。
@@ -149,6 +130,7 @@ pub fn small_segmented_item(
     tokens: &ThemeTokens,
 ) -> Stateful<Div> {
     let hover_fg = ThemeTokens::color(tokens.text);
+    let active_bg = ThemeTokens::color(tokens.surface_active);
     let mut item = div()
         .id(id)
         .h(px(CONTROL_SM - SPACE_XS))
@@ -173,6 +155,8 @@ pub fn small_segmented_item(
             .font_weight(gpui_kit::FontWeight::MEDIUM)
             .bg(ThemeTokens::color(tokens.surface_raised))
             .shadow(tokens.thumb_shadow());
+    } else {
+        item = item.active(move |s| s.bg(active_bg).text_color(hover_fg));
     }
     item
 }

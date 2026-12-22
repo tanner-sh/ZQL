@@ -2,14 +2,14 @@
 
 use gpui_kit::{
     AnyElement, Div, ElementId, InteractiveElement as _, ParentElement as _, SharedString,
-    Stateful, Styled as _,
+    Stateful, StatefulInteractiveElement as _, Styled as _,
     assets::IconName,
     component::Icon,
     div, px,
 };
 use zql_ui_shell::{
     CONTROL_MD, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_SM, PAGE_HEADER_HEIGHT, ROW_LIST, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD,
-    SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
+    SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, active_mono_font,
 };
 
 /// Maximum readable width for form/detail management panels (Winc §4.10).
@@ -147,6 +147,7 @@ pub fn list_row(
     } else {
         ThemeTokens::color(tokens.surface_raised)
     };
+    let active_bg = ThemeTokens::color(tokens.surface_active);
     div()
         .id(id)
         .w_full()
@@ -163,6 +164,7 @@ pub fn list_row(
         .border_b_1()
         .border_color(ThemeTokens::color(tokens.border))
         .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(active_bg))
         .flex()
         .items_center()
         .justify_between()
@@ -251,7 +253,7 @@ pub fn mono_code_pill(label: impl Into<SharedString>, tokens: &ThemeTokens) -> D
         .bg(control_well_bg(tokens))
         .border_1()
         .border_color(ThemeTokens::color(tokens.border))
-        .font_family("monospace")
+        .font_family(active_mono_font())
         .text_color(ThemeTokens::color(tokens.text_secondary))
         .text_size(px(FONT_XS))
         .font_weight(gpui_kit::FontWeight::MEDIUM)
@@ -322,6 +324,9 @@ pub fn segmented_tone_item(
                 .border_color(ThemeTokens::color(tokens.border))
                 .shadow(tokens.thumb_shadow());
         }
+    } else {
+        let active_bg = ThemeTokens::color(tokens.surface_active);
+        item = item.active(move |s| s.bg(active_bg).text_color(hover_fg));
     }
     item.child(label.into())
 }

@@ -39,7 +39,8 @@ use zql_store::{
 use zql_ui_shell::{
     AppState, CONTROL_MD, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, FONT_XS, PanelEmpty,
     PanelLoading, ROW_MENU, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
-    ThemeTokens, inline_feedback_banner, segmented_text_item, segmented_trough, status_beacon,
+    ThemeTokens, active_mono_font, inline_feedback_banner, segmented_text_item, segmented_trough,
+    status_beacon,
 };
 
 /// Map a remote storage protocol (+ FTP TLS mode) to a semantic label and accent color.
@@ -2416,7 +2417,7 @@ impl BackupPanelView {
                                 )
                                 .child(
                                     div()
-                                        .font_family("monospace")
+                                        .font_family(active_mono_font())
                                         .text_size(px(FONT_LG))
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(ThemeTokens::color(val_color))

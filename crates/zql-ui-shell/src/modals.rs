@@ -1,5 +1,8 @@
 use crate::{
-    primitives::{PanelEmpty, tinted_badge},
+    primitives::{
+        OVERLAY_CONFIRM_PRIORITY, OVERLAY_ROOT_PRIORITY, PanelEmpty, animate_modal_card,
+        tinted_badge, window_overlay,
+    },
     shortcuts::CloseModal,
     state::{
         AppState, CellViewerRequest, ConfirmationPrompt, ConfirmationResult, PendingConfirmation,
@@ -8,12 +11,13 @@ use crate::{
     theme::{
         BADGE_HEIGHT, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_MD, ICON_SM, MODAL_FORM_WIDTH,
         MODAL_WIDE_WIDTH, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
+        active_mono_font,
     },
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Div, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, Styled as _, Subscription,
-    Window,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
@@ -37,7 +41,7 @@ fn render_high_risk_sql_line(sql: &str, tokens: &ThemeTokens) -> Div {
         .gap_y(px(2.0))
         .flex_1()
         .min_w_0()
-        .font_family("monospace")
+        .font_family(active_mono_font())
         .text_size(px(FONT_SM));
 
     for tok in sql.split_whitespace() {
@@ -392,7 +396,7 @@ impl Render for TypedConfirmationModal {
                                                     .w(px(24.0))
                                                     .flex_shrink_0()
                                                     .text_right()
-                                                    .font_family("monospace")
+                                                    .font_family(active_mono_font())
                                                     .text_size(px(FONT_SM))
                                                     .text_color(ThemeTokens::color(
                                                         tokens.text_disabled,
@@ -475,7 +479,7 @@ impl Render for TypedConfirmationModal {
                                                 tokens.danger,
                                                 0.36,
                                             ))
-                                            .font_family("monospace")
+                                            .font_family(active_mono_font())
                                             .text_size(px(FONT_SM))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(ThemeTokens::color(tokens.danger))
@@ -510,7 +514,7 @@ impl Render for TypedConfirmationModal {
             }
         };
 
-        div()
+        let backdrop = div()
             .id("typed-confirm-backdrop")
             .absolute()
             .inset_0()
@@ -529,11 +533,9 @@ impl Render for TypedConfirmationModal {
             .flex()
             .items_center()
             .justify_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.cancel(cx)),
-            )
-            .child(
+            .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
+            .child(animate_modal_card(
+                "typed-confirm-anim",
                 div()
                     .id("typed-confirm-card")
                     .w(px(MODAL_FORM_WIDTH.min(548.0)))
@@ -546,6 +548,7 @@ impl Render for TypedConfirmationModal {
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .w_full()
@@ -632,8 +635,9 @@ impl Render for TypedConfirmationModal {
                             )
                             .child(ok_btn),
                     ),
-            )
-            .into_any_element()
+            ));
+
+        window_overlay(window, OVERLAY_CONFIRM_PRIORITY, backdrop).into_any_element()
     }
 }
 
@@ -771,7 +775,7 @@ impl Render for ErrorCenterModal {
                                                 .child(
                                                     div()
                                                         .flex_shrink_0()
-                                                        .font_family("monospace")
+                                                        .font_family(active_mono_font())
                                                         .text_size(px(FONT_SM))
                                                         .text_color(ThemeTokens::color(
                                                             tokens.text_muted,
@@ -808,7 +812,7 @@ impl Render for ErrorCenterModal {
                 .into_any_element()
         };
 
-        div()
+        let backdrop = div()
             .id("error-center-backdrop")
             .absolute()
             .inset_0()
@@ -824,11 +828,9 @@ impl Render for ErrorCenterModal {
             .flex()
             .items_center()
             .justify_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.close(cx)),
-            )
-            .child(
+            .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
+            .child(animate_modal_card(
+                "error-center-anim",
                 div()
                     .id("error-center-card")
                     .w(px(MODAL_FORM_WIDTH))
@@ -842,6 +844,7 @@ impl Render for ErrorCenterModal {
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .px(px(SPACE_XL))
@@ -919,8 +922,9 @@ impl Render for ErrorCenterModal {
                             ),
                     )
                     .child(list_body),
-            )
-            .into_any_element()
+            ));
+
+        window_overlay(window, OVERLAY_ROOT_PRIORITY, backdrop).into_any_element()
     }
 }
 
@@ -1062,7 +1066,7 @@ impl Render for CellViewerModal {
         let json_err = self.json_error.clone();
         let soft_wrap = self.soft_wrap;
 
-        div()
+        let backdrop = div()
             .id("res-cell-viewer-backdrop")
             .absolute()
             .inset_0()
@@ -1078,11 +1082,9 @@ impl Render for CellViewerModal {
             .flex()
             .items_center()
             .justify_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.close(cx)),
-            )
-            .child(
+            .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
+            .child(animate_modal_card(
+                "res-cell-viewer-anim",
                 div()
                     .id("res-cell-viewer-card")
                     .w(px(card_w))
@@ -1096,6 +1098,7 @@ impl Render for CellViewerModal {
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .px(px(SPACE_XL))
@@ -1290,8 +1293,9 @@ impl Render for CellViewerModal {
                                     }),
                             ),
                     ),
-            )
-            .into_any_element()
+            ));
+
+        window_overlay(window, OVERLAY_ROOT_PRIORITY, backdrop).into_any_element()
     }
 }
 

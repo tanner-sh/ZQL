@@ -12,7 +12,7 @@ use crate::{
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     KeyDownEvent, MouseButton, ParentElement as _, PathPromptOptions, Render, SharedString,
-    Styled as _, Subscription, Window,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
@@ -35,11 +35,12 @@ use zql_engine::{
 use zql_ui_shell::{
     AppState, CONTROL_SM, ConfirmationPrompt, DocumentTab, DocumentTabId, ErrorBanner, FONT_SM,
     FONT_XS, HeaderDockAction, HeaderDockState, ICON_XS, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH,
-    PanelLoading, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
-    WIDE_DOCK_BREAKPOINT, WorkbenchEvent, hairline_v, inline_feedback_banner, kbd_chip,
-    segmented_text_item, segmented_trough,
+    OVERLAY_WORKSPACE_PRIORITY, PanelLoading, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
+    SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, active_mono_font,
+    animate_modal_card, hairline_v, inline_feedback_banner, kbd_chip, segmented_text_item,
+    segmented_trough,
     shortcuts::{CloseModal, SaveActiveTab, TableRedo, TableUndo},
-    status_dot, tinted_badge, workspace_footer_bar,
+    status_dot, tinted_badge, window_overlay, workspace_footer_bar,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -1708,6 +1709,7 @@ impl TableWorkspaceView {
 
     fn render_commit_modal(
         &self,
+        window: &Window,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
@@ -1720,53 +1722,51 @@ impl TableWorkspaceView {
         let committing = modal.committing;
         let err = modal.error.clone();
 
-        Some(
-            div()
-                .id("table-commit-preview-backdrop")
-                .absolute()
-                .inset_0()
-                .track_focus(&self.focus_handle)
-                .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
-                    if this.commit_modal.as_ref().is_some_and(|m| !m.committing) {
-                        this.commit_modal = None;
-                        cx.notify();
-                    }
-                }))
-                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                    if ev.keystroke.key == "escape"
-                        && this.commit_modal.as_ref().is_some_and(|m| !m.committing)
-                    {
-                        cx.stop_propagation();
-                        this.commit_modal = None;
-                        cx.notify();
-                    }
-                }))
-                .bg(tokens.overlay_scrim())
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        if this.commit_modal.as_ref().is_some_and(|m| !m.committing) {
-                            this.commit_modal = None;
-                            cx.notify();
-                        }
-                    }),
-                )
-                .child(
-                    div()
-                        .id("table-commit-preview-card")
-                        .w(px(MODAL_FORM_WIDTH))
-                        .h(px(480.0))
-                        .rounded(ThemeTokens::radius_lg())
-                        .bg(ThemeTokens::color(tokens.surface_raised))
-                        .border_1()
-                        .border_color(ThemeTokens::color(tokens.border))
-                        .shadow(tokens.popover_shadow())
-                        .flex()
-                        .flex_col()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        let backdrop = div()
+            .id("table-commit-preview-backdrop")
+            .absolute()
+            .inset_0()
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+                if this.commit_modal.as_ref().is_some_and(|m| !m.committing) {
+                    this.commit_modal = None;
+                    cx.notify();
+                }
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape"
+                    && this.commit_modal.as_ref().is_some_and(|m| !m.committing)
+                {
+                    cx.stop_propagation();
+                    this.commit_modal = None;
+                    cx.notify();
+                }
+            }))
+            .bg(tokens.overlay_scrim())
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.commit_modal.as_ref().is_some_and(|m| !m.committing) {
+                    this.commit_modal = None;
+                    cx.notify();
+                }
+            }))
+            .child(animate_modal_card(
+                "table-commit-preview-anim",
+                div()
+                    .id("table-commit-preview-card")
+                    .w(px(MODAL_FORM_WIDTH))
+                    .h(px(480.0))
+                    .rounded(ThemeTokens::radius_lg())
+                    .bg(ThemeTokens::color(tokens.surface_raised))
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.border))
+                    .shadow(tokens.popover_shadow())
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
                         .child(modal_header(
                             IconName::Save,
                             "SQL 变更预览与提交",
@@ -1869,12 +1869,13 @@ impl TableWorkspaceView {
                                         ),
                                 ),
                         ),
-                ),
-        )
+            ));
+        Some(window_overlay(window, OVERLAY_WORKSPACE_PRIORITY, backdrop))
     }
 
     fn render_export_modal(
         &self,
+        window: &Window,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
@@ -1898,52 +1899,50 @@ impl TableWorkspaceView {
         let err = modal.error.clone();
         let max_rows_inp = modal.max_rows_input.clone();
 
-        Some(
-            div()
-                .id("table-export-backdrop")
-                .absolute()
-                .inset_0()
-                .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
-                    if this.export_modal.as_ref().is_some_and(|m| !m.exporting) {
-                        this.export_modal = None;
-                        cx.notify();
-                    }
-                }))
-                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                    if ev.keystroke.key == "escape"
-                        && this.export_modal.as_ref().is_some_and(|m| !m.exporting)
-                    {
-                        cx.stop_propagation();
-                        this.export_modal = None;
-                        cx.notify();
-                    }
-                }))
-                .bg(tokens.overlay_scrim())
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        if this.export_modal.as_ref().is_some_and(|m| !m.exporting) {
-                            this.export_modal = None;
-                            cx.notify();
-                        }
-                    }),
-                )
-                .child(
-                    div()
-                        .id("table-export-card")
-                        .w(px(MODAL_FORM_WIDTH))
-                        .rounded(ThemeTokens::radius_lg())
-                        .bg(ThemeTokens::color(tokens.surface_raised))
-                        .border_1()
-                        .border_color(ThemeTokens::color(tokens.border))
-                        .shadow(tokens.popover_shadow())
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        let backdrop = div()
+            .id("table-export-backdrop")
+            .absolute()
+            .inset_0()
+            .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+                if this.export_modal.as_ref().is_some_and(|m| !m.exporting) {
+                    this.export_modal = None;
+                    cx.notify();
+                }
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape"
+                    && this.export_modal.as_ref().is_some_and(|m| !m.exporting)
+                {
+                    cx.stop_propagation();
+                    this.export_modal = None;
+                    cx.notify();
+                }
+            }))
+            .bg(tokens.overlay_scrim())
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.export_modal.as_ref().is_some_and(|m| !m.exporting) {
+                    this.export_modal = None;
+                    cx.notify();
+                }
+            }))
+            .child(animate_modal_card(
+                "table-export-anim",
+                div()
+                    .id("table-export-card")
+                    .w(px(MODAL_FORM_WIDTH))
+                    .rounded(ThemeTokens::radius_lg())
+                    .bg(ThemeTokens::color(tokens.surface_raised))
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.border))
+                    .shadow(tokens.popover_shadow())
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
                         .child(modal_header(
                             IconName::Download,
                             format!("导出表数据 — {}", self.table_name),
@@ -2096,12 +2095,13 @@ impl TableWorkspaceView {
                                         ),
                                 ),
                         ),
-                ),
-        )
+            ));
+        Some(window_overlay(window, OVERLAY_WORKSPACE_PRIORITY, backdrop))
     }
 
     fn render_import_modal(
         &self,
+        window: &Window,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
@@ -2218,54 +2218,52 @@ impl TableWorkspaceView {
                     })),
             );
 
-        Some(
-            div()
-                .id("table-import-backdrop")
-                .absolute()
-                .inset_0()
-                .track_focus(&self.focus_handle)
-                .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
-                    if this.import_modal.as_ref().is_some_and(|m| !m.importing) {
-                        this.import_modal = None;
-                        cx.notify();
-                    }
-                }))
-                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                    if ev.keystroke.key == "escape"
-                        && this.import_modal.as_ref().is_some_and(|m| !m.importing)
-                    {
-                        cx.stop_propagation();
-                        this.import_modal = None;
-                        cx.notify();
-                    }
-                }))
-                .bg(tokens.overlay_scrim())
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        if this.import_modal.as_ref().is_some_and(|m| !m.importing) {
-                            this.import_modal = None;
-                            cx.notify();
-                        }
-                    }),
-                )
-                .child(
-                    div()
-                        .id("table-import-card")
-                        .w(px(MODAL_WIDE_WIDTH))
-                        .max_h(px(640.0))
-                        .rounded(ThemeTokens::radius_lg())
-                        .bg(ThemeTokens::color(tokens.surface_raised))
-                        .border_1()
-                        .border_color(ThemeTokens::color(tokens.border))
-                        .shadow(tokens.popover_shadow())
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        let backdrop = div()
+            .id("table-import-backdrop")
+            .absolute()
+            .inset_0()
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+                if this.import_modal.as_ref().is_some_and(|m| !m.importing) {
+                    this.import_modal = None;
+                    cx.notify();
+                }
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape"
+                    && this.import_modal.as_ref().is_some_and(|m| !m.importing)
+                {
+                    cx.stop_propagation();
+                    this.import_modal = None;
+                    cx.notify();
+                }
+            }))
+            .bg(tokens.overlay_scrim())
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.import_modal.as_ref().is_some_and(|m| !m.importing) {
+                    this.import_modal = None;
+                    cx.notify();
+                }
+            }))
+            .child(animate_modal_card(
+                "table-import-anim",
+                div()
+                    .id("table-import-card")
+                    .w(px(MODAL_WIDE_WIDTH))
+                    .max_h(px(640.0))
+                    .rounded(ThemeTokens::radius_lg())
+                    .bg(ThemeTokens::color(tokens.surface_raised))
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.border))
+                    .shadow(tokens.popover_shadow())
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
                         .child(modal_header(
                             IconName::Upload,
                             format!("导入数据 — {}", self.table_name),
@@ -2443,8 +2441,8 @@ impl TableWorkspaceView {
                                         ),
                                 ),
                         ),
-                ),
-        )
+            ));
+        Some(window_overlay(window, OVERLAY_WORKSPACE_PRIORITY, backdrop))
     }
 }
 
@@ -2694,7 +2692,7 @@ impl Render for TableWorkspaceView {
                                 .flex()
                                 .items_center()
                                 .gap(px(SPACE_XS))
-                                .font_family("monospace")
+                                .font_family(active_mono_font())
                                 .text_size(px(FONT_XS))
                                 .text_color(ThemeTokens::color(tokens.text_secondary))
                                 .child(status_dot(elapsed_dot_color))
@@ -2912,7 +2910,7 @@ impl Render for TableWorkspaceView {
                         .child({
                             let mut op_el = div()
                                 .flex_shrink_0()
-                                .font_family("monospace")
+                                .font_family(active_mono_font())
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(ThemeTokens::color(if is_null_op {
                                     tokens.warning
@@ -2931,7 +2929,7 @@ impl Render for TableWorkspaceView {
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .font_family("monospace")
+                                .font_family(active_mono_font())
                                 .text_color(ThemeTokens::color(if is_num {
                                     tokens.code_number
                                 } else {
@@ -3029,7 +3027,7 @@ impl Render for TableWorkspaceView {
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .font_family("monospace")
+                                            .font_family(active_mono_font())
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(dfg)
                                             .child(dir_str),
@@ -3121,23 +3119,27 @@ impl Render for TableWorkspaceView {
                 .into_any_element()
         };
 
-        let commit_modal = self.render_commit_modal(&tokens, cx);
-        let export_modal = self.render_export_modal(&tokens, cx);
-        let import_modal = self.render_import_modal(&tokens, cx);
+        let commit_modal = self.render_commit_modal(window, &tokens, cx);
+        let export_modal = self.render_export_modal(window, &tokens, cx);
+        let import_modal = self.render_import_modal(window, &tokens, cx);
         let conflict_modal = self.conflict_modal.as_ref().map(|c| {
             let weak_cancel = cx.weak_entity();
-            render_conflict_resolution_modal(
-                c,
-                &self.focus_handle,
-                &tokens,
-                cx.listener(|this, _, window, cx| this.resolve_conflict(true, window, cx)),
-                cx.listener(|this, _, window, cx| this.resolve_conflict(false, window, cx)),
-                Rc::new(move |_, cx| {
-                    let _ = weak_cancel.update(cx, |this, cx| {
-                        this.conflict_modal = None;
-                        cx.notify();
-                    });
-                }),
+            window_overlay(
+                window,
+                OVERLAY_WORKSPACE_PRIORITY,
+                render_conflict_resolution_modal(
+                    c,
+                    &self.focus_handle,
+                    &tokens,
+                    cx.listener(|this, _, window, cx| this.resolve_conflict(true, window, cx)),
+                    cx.listener(|this, _, window, cx| this.resolve_conflict(false, window, cx)),
+                    Rc::new(move |_, cx| {
+                        let _ = weak_cancel.update(cx, |this, cx| {
+                            this.conflict_modal = None;
+                            cx.notify();
+                        });
+                    }),
+                ),
             )
         });
 

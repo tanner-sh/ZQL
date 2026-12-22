@@ -3,8 +3,10 @@
 //! 图标资源由 `scripts/generate_icons.py` 统一生成，静态内嵌至二进制，
 //! 不依赖任何外部原生库或运行时文件路径。
 
+use crate::theme::ThemeTokens;
 use gpui_kit::{
-    Hsla, Image, ImageFormat, ImageSource, IntoElement, Styled as _, img, px, svg,
+    Div, Hsla, Image, ImageFormat, ImageSource, IntoElement, ParentElement as _, Styled as _, div,
+    img, px, svg,
 };
 use std::sync::{Arc, OnceLock};
 
@@ -37,6 +39,27 @@ pub fn zql_brand_glyph(size_px: f32, color: Hsla) -> impl IntoElement {
         .h(px(size_px))
         .text_color(color)
         .flex_shrink_0()
+}
+
+/// 渲染高锐度纯矢量钴蓝圆角品牌徽章（`primary_button_bg` 底色 + 微高光描边 + `zql_brand_glyph` 矢量图元），
+/// 专为 28px–48px 欢迎页等中小尺寸场景设计，避免 128×128 烘焙投影 PNG 缩小后的边缘发灰。
+pub fn zql_brand_emblem(size_px: f32, tokens: &ThemeTokens) -> Div {
+    let radius = (size_px * 0.24).clamp(6.0, 14.0);
+    let glyph_size = (size_px * 0.64).round().max(14.0);
+    let fg = ThemeTokens::color(tokens.primary_foreground());
+    let border = ThemeTokens::color_alpha(tokens.primary_foreground(), 0.20);
+    div()
+        .size(px(size_px))
+        .flex_shrink_0()
+        .rounded(px(radius))
+        .bg(ThemeTokens::color(tokens.primary_button_bg()))
+        .border_1()
+        .border_color(border)
+        .shadow(tokens.thumb_shadow())
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(zql_brand_glyph(glyph_size, fg))
 }
 
 #[cfg(test)]

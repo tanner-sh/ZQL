@@ -1,5 +1,8 @@
 use crate::{
-    primitives::{PanelEmpty, kbd_chip, matched_text, object_type_badge, tinted_badge},
+    primitives::{
+        OVERLAY_ROOT_PRIORITY, PanelEmpty, animate_modal_card, kbd_chip, matched_text,
+        object_type_badge, tinted_badge, window_overlay,
+    },
     shortcuts::{ALL_SHORTCUT_DESCRIPTORS, CloseModal},
     state::{AppState, CatalogObjectItem, DocumentTab, DocumentTabId, WorkbenchEvent},
     theme::{
@@ -840,14 +843,13 @@ impl Render for CommandPaletteModal {
                             .justify_between()
                             .gap(px(SPACE_MD))
                             .when(!disabled, |d| {
+                                let press_bg = ThemeTokens::color(tokens.surface_active);
                                 d.cursor_pointer()
                                     .hover(move |s| if is_sel { s } else { s.bg(hover_bg) })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.run_command(&cid, cx);
-                                        }),
-                                    )
+                                    .active(move |s| if is_sel { s } else { s.bg(press_bg) })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.run_command(&cid, cx);
+                                    }))
                             })
                             .child(
                                 div()
@@ -908,7 +910,7 @@ impl Render for CommandPaletteModal {
             }
         };
 
-        div()
+        let backdrop = div()
             .id("cmd-palette-backdrop")
             .absolute()
             .inset_0()
@@ -917,10 +919,7 @@ impl Render for CommandPaletteModal {
             .flex()
             .justify_center()
             .pt(px(PALETTE_TOP_OFFSET))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.close(cx)),
-            )
+            .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 match ev.keystroke.key.as_str() {
                     "escape" => {
@@ -940,7 +939,8 @@ impl Render for CommandPaletteModal {
                     _ => {}
                 }
             }))
-            .child(
+            .child(animate_modal_card(
+                "cmd-palette-anim",
                 div()
                     .id("cmd-palette-card")
                     .w(px(PALETTE_WIDTH))
@@ -954,6 +954,7 @@ impl Render for CommandPaletteModal {
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .h(px(PALETTE_INPUT_HEIGHT))
@@ -1019,8 +1020,9 @@ impl Render for CommandPaletteModal {
                             )
                             .child(palette_footer_hint("⌘P", "对象检索", &tokens)),
                     ),
-            )
-            .into_any_element()
+            ));
+
+        window_overlay(window, OVERLAY_ROOT_PRIORITY, backdrop).into_any_element()
     }
 }
 
@@ -1290,12 +1292,13 @@ impl Render for ObjectSearchModal {
                         .gap(px(SPACE_MD))
                         .cursor_pointer()
                         .hover(move |s| if is_sel { s } else { s.bg(hover_bg) })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.open_item(&it_open, false, cx);
-                            }),
-                        )
+                        .active({
+                            let press_bg = ThemeTokens::color(tokens.surface_active);
+                            move |s| if is_sel { s } else { s.bg(press_bg) }
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_item(&it_open, false, cx);
+                        }))
                         .child(
                             div()
                                 .flex()
@@ -1387,14 +1390,15 @@ impl Render for ObjectSearchModal {
                 }))
                 .cursor_pointer()
                 .hover(move |s| if active { s } else { s.bg(hover_bg) })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.kind_filter = kind;
-                        this.selected_idx = 0;
-                        cx.notify();
-                    }),
-                )
+                .active({
+                    let press_bg = ThemeTokens::color(tokens.surface_active);
+                    move |s| if active { s } else { s.bg(press_bg) }
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.kind_filter = kind;
+                    this.selected_idx = 0;
+                    cx.notify();
+                }))
                 .child(label)
         };
 
@@ -1454,7 +1458,7 @@ impl Render for ObjectSearchModal {
                     .child(format!("{} 项", items.len())),
             );
 
-        div()
+        let backdrop = div()
             .id("obj-search-backdrop")
             .absolute()
             .inset_0()
@@ -1463,10 +1467,7 @@ impl Render for ObjectSearchModal {
             .flex()
             .justify_center()
             .pt(px(PALETTE_TOP_OFFSET))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.close(cx)),
-            )
+            .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 let len = this.matches(cx).len();
                 match ev.keystroke.key.as_str() {
@@ -1493,7 +1494,8 @@ impl Render for ObjectSearchModal {
                     _ => {}
                 }
             }))
-            .child(
+            .child(animate_modal_card(
+                "obj-search-anim",
                 div()
                     .id("obj-search-card")
                     .w(px(PALETTE_WIDTH))
@@ -1507,6 +1509,7 @@ impl Render for ObjectSearchModal {
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .h(px(PALETTE_INPUT_HEIGHT))
@@ -1556,7 +1559,8 @@ impl Render for ObjectSearchModal {
                             )
                             .child(palette_footer_hint("Esc", "关闭", &tokens)),
                     ),
-            )
-            .into_any_element()
+            ));
+
+        window_overlay(window, OVERLAY_ROOT_PRIORITY, backdrop).into_any_element()
     }
 }

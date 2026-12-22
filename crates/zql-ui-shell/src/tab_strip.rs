@@ -105,7 +105,7 @@ impl DocumentTabStripView {
 
     fn tab_icon_color(id: &DocumentTabId, is_active: bool, tokens: &ThemeTokens) -> Hsla {
         let hex = Self::tab_semantic_hex(id, is_active, tokens);
-        ThemeTokens::color_alpha(hex, if is_active { 1.0 } else { 0.78 })
+        ThemeTokens::color_alpha(hex, if is_active { 1.0 } else { 0.66 })
     }
 
     fn scroll_by(&self, delta_x: f32) {
@@ -226,11 +226,7 @@ impl Render for DocumentTabStripView {
                 .flatten();
             let is_prod_tab = tab_env == Some(Environment::Prod);
 
-            let active_bg = if tokens.mode.is_dark() {
-                ThemeTokens::color(tokens.surface_active)
-            } else {
-                ThemeTokens::color(tokens.surface_raised)
-            };
+            let active_bg = ThemeTokens::color(tokens.surface_raised);
             let bg = if is_active {
                 active_bg
             } else {
@@ -254,11 +250,6 @@ impl Render for DocumentTabStripView {
                 ThemeTokens::color(tokens.text_secondary)
             };
             let icon_color = Self::tab_icon_color(&tab.id, is_active, &tokens);
-            let accent_bar_hex = if is_prod_tab {
-                tokens.danger
-            } else {
-                Self::tab_semantic_hex(&tab.id, true, &tokens)
-            };
             let group_name = SharedString::from(format!("doc-tab-g-{ix}"));
 
             let mut item = div()
@@ -268,7 +259,7 @@ impl Render for DocumentTabStripView {
                 .h(px(TAB_PILL_HEIGHT))
                 .min_w(px(if is_pinned { 64.0 } else { 84.0 }))
                 .max_w(px(224.0))
-                .pl(px(SPACE_MD + 3.0))
+                .pl(px(SPACE_MD))
                 .pr(px(SPACE_XS))
                 .rounded(ThemeTokens::radius_md())
                 .bg(bg)
@@ -284,13 +275,18 @@ impl Render for DocumentTabStripView {
                 .cursor_pointer()
                 .tooltip(move |window, cx| Tooltip::new(tip_title.clone()).build(window, cx))
                 .hover(move |s| s.bg(hover_bg))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.app_state
-                            .update(cx, |s, cx| s.activate_tab(&tid_activate, cx));
-                    }),
-                )
+                .active({
+                    let press_bg = if is_active {
+                        active_bg
+                    } else {
+                        ThemeTokens::color(tokens.surface_active)
+                    };
+                    move |s| s.bg(press_bg)
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.app_state
+                        .update(cx, |s, cx| s.activate_tab(&tid_activate, cx));
+                }))
                 .on_mouse_down(
                     MouseButton::Middle,
                     cx.listener(move |this, _, _, cx| {
@@ -313,22 +309,9 @@ impl Render for DocumentTabStripView {
                     .text_color(icon_color),
                 );
 
-            // Active pill semantic left accent rail (`danger` on PROD, tab semantic color otherwise);
-            // inactive PROD tabs also keep their high-visibility red dot.
+            // High-visibility PROD indicator dot without inner-corner straight rail collision.
             if is_prod_tab {
                 item = item.child(status_dot(tokens.danger));
-            }
-            if is_active {
-                item = item.child(
-                    div()
-                        .absolute()
-                        .left(px(1.0))
-                        .top(px(SPACE_SM))
-                        .bottom(px(SPACE_SM))
-                        .w(px(2.0))
-                        .rounded(px(1.0))
-                        .bg(ThemeTokens::color(accent_bar_hex)),
-                );
             }
 
             // Compact connection prefix only when tabs span >1 connection

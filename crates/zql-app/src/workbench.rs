@@ -27,9 +27,9 @@ use zql_ui_shell::{
     HeaderDockState, HeaderDockView, ICON_MD, NotificationTab, ObjectSearchModal, ROW_LIST,
     ResourceExplorerView, SHELL_INSET, SPACE_2XL, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
     SchemaCatalog, SettingsSection, TAB_STRIP_HEIGHT, ThemeTokens, TypedConfirmationModal,
-    WorkbenchEvent, WorkspaceStatusBarView, connection_avatar, connection_env_badge, db_type_badge,
+    WorkbenchEvent, WorkspaceStatusBarView, connection_avatar, connection_env_badge,
     is_staging_tags, is_system_schema, kbd_chip, readonly_badge,
-    resolve_effective_default_schema, zql_brand_icon,
+    resolve_effective_default_schema, zql_brand_emblem,
     shortcuts::{
         ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
         ActivateTab7, ActivateTab8, ActivateTab9, CloseActiveTab, CloseModal, ExecuteScript,
@@ -1658,6 +1658,16 @@ impl WorkbenchRootView {
                         s.bg(hover_bg)
                     }
                 })
+                .active({
+                    let press_bg = ThemeTokens::color(tokens.surface_active);
+                    move |s| {
+                        if emphasize {
+                            s.bg(emph_hover_bg)
+                        } else {
+                            s.bg(press_bg)
+                        }
+                    }
+                })
                 .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
                 .child(
                     div()
@@ -1712,7 +1722,7 @@ impl WorkbenchRootView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(zql_brand_icon(48.0)),
+                        .child(zql_brand_emblem(44.0, tokens)),
                 )
                 .child(
                     div()
@@ -1810,7 +1820,12 @@ impl WorkbenchRootView {
                     .items_center()
                     .gap(px(SPACE_XS))
                     .flex_shrink_0()
-                    .child(db_type_badge(conn.db_type, tokens));
+                    .child(
+                        div()
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child(conn.db_type.label()),
+                    );
                 if conn.environment != Environment::Dev || is_staging_tags(&conn.tags) {
                     badges = badges.child(connection_env_badge(
                         conn.environment,
@@ -1835,6 +1850,10 @@ impl WorkbenchRootView {
                         .cursor_pointer()
                         .tooltip(move |window, cx| Tooltip::new(conn_tip.clone()).build(window, cx))
                         .hover(move |s| s.bg(hover_bg))
+                        .active({
+                            let press_bg = ThemeTokens::color(tokens.surface_active);
+                            move |s| s.bg(press_bg)
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.app_state
                                 .update(cx, |s, cx| s.select_connection(cid, cx));
@@ -1878,7 +1897,7 @@ impl WorkbenchRootView {
             .flex()
             .items_center()
             .gap(px(SPACE_MD))
-            .child(zql_brand_icon(28.0))
+            .child(zql_brand_emblem(30.0, tokens))
             .child(
                 div()
                     .flex()
@@ -2107,11 +2126,6 @@ impl Render for WorkbenchRootView {
                 .overflow_hidden()
                 .child(self.explorer.clone());
 
-            let gutter_grip = if resizing {
-                primary
-            } else {
-                ThemeTokens::color_alpha(tokens.border_strong, 0.72)
-            };
             let gutter_resizer = div()
                 .id("workbench-explorer-resizer")
                 .group("shell-gutter-resizer")
@@ -2134,23 +2148,22 @@ impl Render for WorkbenchRootView {
                     div()
                         .w(px(2.0))
                         .h_full()
-                        .my(px(10.0))
+                        .my(px(12.0))
                         .rounded(px(1.0))
                         .bg(resizer_line)
-                        .group_hover("shell-gutter-resizer", move |s| s.bg(primary)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .w(px(2.0))
-                        .h(px(24.0))
-                        .rounded(px(1.0))
-                        .bg(gutter_grip)
                         .group_hover("shell-gutter-resizer", move |s| s.bg(primary)),
                 );
 
             body_row = body_row.child(sidebar_panel).child(gutter_resizer);
         }
+
+        let has_dock_items = {
+            let hd = &self.app_state.read(cx).header_dock;
+            !hd.actions.is_empty() || hd.badge_text.is_some()
+        };
+        let is_wide_viewport: f32 = window.viewport_size().width.into();
+        let show_dock_divider =
+            has_tabs && has_dock_items && is_wide_viewport >= zql_ui_shell::WIDE_DOCK_BREAKPOINT;
 
         let main_top_row = div()
             .w_full()
@@ -2159,7 +2172,9 @@ impl Render for WorkbenchRootView {
             .flex()
             .items_center()
             .when(has_tabs, |d| {
-                d.border_b_1().border_color(ThemeTokens::color(tokens.border))
+                d.bg(ThemeTokens::color(tokens.surface_subtle))
+                    .border_b_1()
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
             })
             .child(
                 div()
@@ -2169,6 +2184,15 @@ impl Render for WorkbenchRootView {
                     .overflow_hidden()
                     .child(self.tab_strip.clone()),
             )
+            .when(show_dock_divider, |d| {
+                d.child(
+                    div()
+                        .w(px(1.0))
+                        .h(px(16.0))
+                        .bg(ThemeTokens::color(tokens.border))
+                        .flex_shrink_0(),
+                )
+            })
             .children(has_tabs.then(|| self.header_dock.clone()));
 
         let mut main_pane = div()

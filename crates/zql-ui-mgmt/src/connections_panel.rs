@@ -40,8 +40,8 @@ use zql_ui_shell::{
     PanelEmpty, PanelLoading, ROW_LIST_TWO_LINE, SHELL_INSET, SPACE_2XS, SPACE_LG, SPACE_MD,
     SPACE_SM, SPACE_XL, SPACE_XS, SettingsSection, ThemeMode, ThemeTokens, connection_avatar,
     connection_avatar_with_dot, connection_env_badge, db_type_badge, db_type_icon,
-    db_type_monogram, inline_feedback_banner, matched_text, readonly_badge, segmented_text_item,
-    segmented_trough,
+    db_type_monogram, inline_feedback_banner, is_staging_tags, matched_text, readonly_badge,
+    segmented_text_item, segmented_trough,
 };
 
 const MASTER_LIST_PANE_WIDTH: f32 = 312.0;
@@ -1574,17 +1574,19 @@ impl ConnectionsPanelView {
         let busy = self.busy;
         let entity = cx.entity().clone();
 
+        let has_tls = jdbc_url_has_tls(&conn.jdbc_url);
         let endpoint_summary = summarize_connection_endpoint(conn.db_type, &conn.jdbc_url);
-        let second_line = if !compact_pane && !conn.username.trim().is_empty() {
-            format!(
-                "{} · {} · {}",
-                conn.db_type.label(),
-                endpoint_summary,
-                conn.username.trim()
-            )
-        } else {
-            format!("{} · {}", conn.db_type.label(), endpoint_summary)
-        };
+        let mut second_parts = vec![conn.db_type.label().to_string(), endpoint_summary];
+        if !compact_pane && !conn.username.trim().is_empty() {
+            second_parts.push(conn.username.trim().to_string());
+        }
+        if conn.ssh.enabled {
+            second_parts.push("SSH".to_string());
+        }
+        if has_tls {
+            second_parts.push("TLS".to_string());
+        }
+        let second_line = second_parts.join(" · ");
 
         let more_menu = Button::new(("conn-row-more", cid as usize))
             .ghost()
@@ -1664,7 +1666,6 @@ impl ConnectionsPanelView {
         } else {
             None
         };
-        let has_tls = jdbc_url_has_tls(&conn.jdbc_url);
         let selected_bg = ThemeTokens::color_alpha(
             tokens.primary,
             if tokens.mode.is_dark() { 0.14 } else { 0.08 },
@@ -1748,26 +1749,21 @@ impl ConnectionsPanelView {
                             .items_center()
                             .gap(px(SPACE_XS))
                             .flex_shrink_0()
-                            .when(is_online && !is_active, |d| {
-                                d.child(
-                                    div()
-                                        .size(px(6.0))
-                                        .rounded(px(99.0))
-                                        .bg(ThemeTokens::color(tokens.success))
-                                        .flex_shrink_0(),
-                                )
-                            })
                             .when(is_active, |d| {
                                 d.child(soft_pill("当前", tokens.primary, tokens))
                             })
-                            .child(connection_env_badge(conn.environment, &conn.tags, tokens))
+                            .when(
+                                conn.environment != Environment::Dev
+                                    || is_staging_tags(&conn.tags),
+                                |d| {
+                                    d.child(connection_env_badge(
+                                        conn.environment,
+                                        &conn.tags,
+                                        tokens,
+                                    ))
+                                },
+                            )
                             .when(conn.readonly, |d| d.child(readonly_badge(tokens)))
-                            .when(conn.ssh.enabled, |d| {
-                                d.child(soft_pill("SSH", tokens.primary, tokens))
-                            })
-                            .when(has_tls, |d| {
-                                d.child(soft_pill("TLS", tokens.success, tokens))
-                            })
                             .when(!compact_pane, |d| {
                                 d.when_some(conn.group_name.clone(), |d2, g| {
                                     d2.child(neutral_pill(g, tokens))

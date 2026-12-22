@@ -1,8 +1,9 @@
 use crate::{
     header::management_section_for_task_kind,
     primitives::{
-        PanelEmpty, icon_button, is_staging_tags, readonly_short_badge, segmented_text_item,
-        segmented_trough, staging_badge, status_beacon, status_dot, tinted_badge,
+        OVERLAY_ROOT_PRIORITY, PanelEmpty, animate_popover_card, icon_button, is_staging_tags,
+        readonly_short_badge, segmented_text_item, segmented_trough, staging_badge, status_beacon,
+        status_dot, tinted_badge, window_overlay,
     },
     shortcuts::CloseModal,
     state::{
@@ -11,6 +12,7 @@ use crate::{
     theme::{
         BADGE_HEIGHT, CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_SM, SHELL_INSET,
         SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, STATUS_BAR_HEIGHT, ThemeTokens,
+        active_mono_font,
     },
 };
 use gpui_kit::{
@@ -204,15 +206,16 @@ impl Render for WorkspaceStatusBarView {
                         .child("TEST"),
                 );
             } else {
+                let dev_hover = ThemeTokens::color_alpha(
+                    tokens.text_secondary,
+                    if tokens.mode.is_dark() { 0.14 } else { 0.10 },
+                );
                 left = left.child(
                     div()
                         .id("status-env-dev")
                         .h(px(BADGE_HEIGHT))
-                        .px(px(SPACE_SM))
+                        .px(px(SPACE_XS + 1.0))
                         .rounded(ThemeTokens::radius_sm())
-                        .bg(ThemeTokens::color(tokens.surface_raised))
-                        .border_1()
-                        .border_color(ThemeTokens::color(tokens.border))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .text_size(px(FONT_XS))
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
@@ -221,6 +224,7 @@ impl Render for WorkspaceStatusBarView {
                         .gap(px(SPACE_XS))
                         .flex_shrink_0()
                         .cursor_pointer()
+                        .hover(move |s| s.bg(dev_hover))
                         .tooltip(|window, cx| {
                             Tooltip::new("开发环境连接已就绪 (DEV) — 点击管理连接")
                                 .build(window, cx)
@@ -392,7 +396,7 @@ impl Render for WorkspaceStatusBarView {
                 msg_row = msg_row.child(
                     div()
                         .truncate()
-                        .font_family("monospace")
+                        .font_family(active_mono_font())
                         .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(detail),
@@ -455,7 +459,7 @@ impl Render for WorkspaceStatusBarView {
                     )
                     .child(
                         div()
-                            .font_family("monospace")
+                            .font_family(active_mono_font())
                             .text_size(px(FONT_SM))
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                             .text_color(fg)
@@ -677,14 +681,11 @@ impl Render for BackgroundTasksPopoverView {
                             &tokens,
                         )
                         .flex_1()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.app_state.update(cx, |s, cx| {
-                                    s.set_notification_tab(NotificationTab::All, cx);
-                                });
-                            }),
-                        ),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.app_state.update(cx, |s, cx| {
+                                s.set_notification_tab(NotificationTab::All, cx);
+                            });
+                        })),
                     )
                     .child(
                         segmented_text_item(
@@ -699,14 +700,11 @@ impl Render for BackgroundTasksPopoverView {
                             &tokens,
                         )
                         .flex_1()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.app_state.update(cx, |s, cx| {
-                                    s.set_notification_tab(NotificationTab::Tasks, cx);
-                                });
-                            }),
-                        ),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.app_state.update(cx, |s, cx| {
+                                s.set_notification_tab(NotificationTab::Tasks, cx);
+                            });
+                        })),
                     )
                     .child(
                         segmented_text_item(
@@ -721,14 +719,11 @@ impl Render for BackgroundTasksPopoverView {
                             &tokens,
                         )
                         .flex_1()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.app_state.update(cx, |s, cx| {
-                                    s.set_notification_tab(NotificationTab::Errors, cx);
-                                });
-                            }),
-                        ),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.app_state.update(cx, |s, cx| {
+                                s.set_notification_tab(NotificationTab::Errors, cx);
+                            });
+                        })),
                     )
                     .child(
                         segmented_text_item(
@@ -743,14 +738,11 @@ impl Render for BackgroundTasksPopoverView {
                             &tokens,
                         )
                         .flex_1()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.app_state.update(cx, |s, cx| {
-                                    s.set_notification_tab(NotificationTab::System, cx);
-                                });
-                            }),
-                        ),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.app_state.update(cx, |s, cx| {
+                                s.set_notification_tab(NotificationTab::System, cx);
+                            });
+                        })),
                     ),
             );
 
@@ -822,7 +814,7 @@ impl Render for BackgroundTasksPopoverView {
                                 )
                                 .child(
                                     div()
-                                        .font_family("monospace")
+                                        .font_family(active_mono_font())
                                         .text_size(px(FONT_SM))
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(ThemeTokens::color(bar_hex))
@@ -973,7 +965,7 @@ impl Render for BackgroundTasksPopoverView {
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .font_family("monospace")
+                                        .font_family(active_mono_font())
                                         .text_size(px(FONT_XS))
                                         .text_color(ThemeTokens::color(tokens.text_muted))
                                         .child(entry.timestamp.clone()),
@@ -1194,7 +1186,7 @@ impl Render for BackgroundTasksPopoverView {
                                 .py(px(1.0))
                                 .rounded(ThemeTokens::radius_xs())
                                 .bg(ThemeTokens::color(tokens.surface_inset))
-                                .font_family("monospace")
+                                .font_family(active_mono_font())
                                 .text_size(px(FONT_XS))
                                 .text_color(ThemeTokens::color(tokens.text))
                                 .child(url),
@@ -1227,7 +1219,7 @@ impl Render for BackgroundTasksPopoverView {
             NotificationTab::All | NotificationTab::Tasks => !notifications.is_empty(),
         };
 
-        div()
+        let backdrop = div()
             .id("bg-tasks-popover-backdrop")
             .absolute()
             .inset_0()
@@ -1238,11 +1230,9 @@ impl Render for BackgroundTasksPopoverView {
                     this.close(cx);
                 }
             }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.close(cx)),
-            )
-            .child(
+            .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
+            .child(animate_popover_card(
+                "bg-tasks-popover-anim",
                 div()
                     .id("bg-tasks-popover-card")
                     .absolute()
@@ -1259,6 +1249,7 @@ impl Render for BackgroundTasksPopoverView {
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .h(px(38.0))
@@ -1344,7 +1335,8 @@ impl Render for BackgroundTasksPopoverView {
                     .child(tab_bar)
                     .child(body)
                     .children(mcp_footer),
-            )
-            .into_any_element()
+            ));
+
+        window_overlay(window, OVERLAY_ROOT_PRIORITY, backdrop).into_any_element()
     }
 }

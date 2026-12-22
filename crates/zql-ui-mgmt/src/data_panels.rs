@@ -45,9 +45,9 @@ use zql_store::{
 use zql_ui_shell::{
     AppState, CONTROL_SM, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, ICON_LG, ICON_SM,
     ROW_LIST, ROW_LIST_TWO_LINE, ROW_MENU, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
-    SPACE_XS, ThemeTokens, WorkbenchEvent, connection_avatar, connection_env_badge,
-    inline_feedback_banner, null_pill, readonly_badge, segmented_text_item, segmented_trough,
-    type_chip,
+    SPACE_XS, ThemeTokens, WorkbenchEvent, active_mono_font, connection_avatar,
+    connection_env_badge, inline_feedback_banner, null_pill, readonly_badge, segmented_text_item,
+    segmented_trough, type_chip,
 };
 
 fn export_format_accent(raw: &str, tokens: &ThemeTokens) -> u32 {
@@ -2241,7 +2241,7 @@ impl Render for DataDiffPanelView {
                                                                                                     .px(px(SPACE_XS))
                                                                                                     .rounded(ThemeTokens::radius_xs())
                                                                                                     .bg(ThemeTokens::color(tokens.diff_del_bg))
-                                                                                                    .font_family("monospace")
+                                                                                                    .font_family(active_mono_font())
                                                                                                     .text_color(ThemeTokens::color(tokens.danger))
                                                                                                     .child(s),
                                                                                             )
@@ -2255,7 +2255,7 @@ impl Render for DataDiffPanelView {
                                                                                                     .px(px(SPACE_XS))
                                                                                                     .rounded(ThemeTokens::radius_xs())
                                                                                                     .bg(ThemeTokens::color(tokens.diff_add_bg))
-                                                                                                    .font_family("monospace")
+                                                                                                    .font_family(active_mono_font())
                                                                                                     .text_color(ThemeTokens::color(tokens.success))
                                                                                                     .child(t),
                                                                                             )
@@ -2272,7 +2272,7 @@ impl Render for DataDiffPanelView {
                                                                                                     .px(px(SPACE_XS))
                                                                                                     .rounded(ThemeTokens::radius_xs())
                                                                                                     .bg(ThemeTokens::color(tokens.diff_add_bg))
-                                                                                                    .font_family("monospace")
+                                                                                                    .font_family(active_mono_font())
                                                                                                     .text_color(ThemeTokens::color(tokens.success))
                                                                                                     .child(s),
                                                                                             )
@@ -2289,7 +2289,7 @@ impl Render for DataDiffPanelView {
                                                                                                     .px(px(SPACE_XS))
                                                                                                     .rounded(ThemeTokens::radius_xs())
                                                                                                     .bg(ThemeTokens::color(tokens.diff_del_bg))
-                                                                                                    .font_family("monospace")
+                                                                                                    .font_family(active_mono_font())
                                                                                                     .text_color(ThemeTokens::color(tokens.danger))
                                                                                                     .child(t),
                                                                                             )
@@ -3555,7 +3555,7 @@ impl Render for ScheduledExportsPanelView {
                                                                 div()
                                                                     .min_w_0()
                                                                     .truncate()
-                                                                    .font_family("monospace")
+                                                                    .font_family(active_mono_font())
                                                                     .text_size(px(FONT_SM))
                                                                     .text_color(ThemeTokens::color(
                                                                         tokens.text_secondary,
@@ -3707,7 +3707,7 @@ impl Render for ScheduledExportsPanelView {
                                                         .min_w_0()
                                                         .flex_1()
                                                         .truncate()
-                                                        .font_family("monospace")
+                                                        .font_family(active_mono_font())
                                                         .text_size(px(FONT_SM))
                                                         .text_color(ThemeTokens::color(
                                                             tokens.text_secondary,
@@ -4833,7 +4833,7 @@ impl Render for DataTransferPanelView {
                                 )
                                 .child(
                                     div()
-                                        .font_family("monospace")
+                                        .font_family(active_mono_font())
                                         .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
                                         .truncate()
