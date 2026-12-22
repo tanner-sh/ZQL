@@ -42,7 +42,6 @@ use zql_ui_shell::{
     status_dot, tinted_badge, workspace_footer_bar,
 };
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -180,7 +179,6 @@ struct ExportModalState {
     format: ExportFormat,
     csv_bom: bool,
     max_rows_input: Entity<InputState>,
-    output_path_input: Entity<InputState>,
     exporting: bool,
     status_message: Option<String>,
     error: Option<String>,
@@ -1280,25 +1278,15 @@ impl TableWorkspaceView {
     // ------------------------------------------------------------------------
 
     fn open_export_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let default_dir = std::env::var("HOME")
-            .map(|h| PathBuf::from(h).join("Downloads"))
-            .unwrap_or_else(|_| std::env::temp_dir());
-        let default_path = default_dir.join(format!("{}.csv", self.table_name));
         let max_rows_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("最大行数 (默认 10000)")
                 .default_value("10000")
         });
-        let output_path_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("导出文件保存路径...")
-                .default_value(default_path.display().to_string())
-        });
         self.export_modal = Some(ExportModalState {
             format: ExportFormat::Csv,
             csv_bom: true,
             max_rows_input,
-            output_path_input,
             exporting: false,
             status_message: None,
             error: None,
@@ -1306,28 +1294,20 @@ impl TableWorkspaceView {
         cx.notify();
     }
 
-    fn set_export_format(
-        &mut self,
-        fmt: ExportFormat,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn set_export_format(&mut self, fmt: ExportFormat, cx: &mut Context<Self>) {
         if let Some(ref mut m) = self.export_modal {
             m.format = fmt;
-            let cur = m.output_path_input.read(cx).value().to_string();
-            let pb = PathBuf::from(&cur);
-            let updated = pb.with_extension(fmt.extension());
-            m.output_path_input.update(cx, |inp, cx| {
-                inp.set_value(updated.display().to_string(), window, cx);
-            });
             cx.notify();
         }
     }
 
     fn run_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ref mut modal) = self.export_modal else {
+        let Some(ref modal) = self.export_modal else {
             return;
         };
+        if modal.exporting {
+            return;
+        }
         let format = modal.format;
         let csv_bom = modal.csv_bom;
         let max_rows = modal
@@ -1337,16 +1317,10 @@ impl TableWorkspaceView {
             .trim()
             .parse::<usize>()
             .ok();
-        let output_path = modal.output_path_input.read(cx).value().trim().to_string();
-        if output_path.is_empty() {
-            modal.error = Some("请填写导出文件保存路径。".into());
-            cx.notify();
-            return;
-        }
-        modal.exporting = true;
-        modal.error = None;
-        modal.status_message = None;
-        cx.notify();
+
+        let default_dir = self.app_state.read(cx).default_export_dir();
+        let suggested = format!("{}.{}", self.table_name, format.extension());
+        let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
 
         let profile = self
             .app_state
@@ -1362,6 +1336,20 @@ impl TableWorkspaceView {
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
+            let Ok(Ok(Some(output_path))) = rx.await else {
+                return;
+            };
+            update_weak(&weak, cx, |this, _, cx| {
+                this.app_state
+                    .update(cx, |s, cx| s.remember_export_dir(&output_path, cx));
+                if let Some(ref mut m) = this.export_modal {
+                    m.exporting = true;
+                    m.error = None;
+                    m.status_message = None;
+                }
+                cx.notify();
+            });
+
             let prod_confirm = match ensure_production_confirmation(
                 app_state,
                 profile,
@@ -1398,13 +1386,18 @@ impl TableWorkspaceView {
                         actor: Some("desktop".into()),
                     })
                     .await?;
-                if let Some(parent) = PathBuf::from(&output_path).parent() {
+                if let Some(parent) = output_path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
                 std::fs::write(&output_path, &artifact.bytes)
                     .map_err(|e| zql_core::ZqlError::internal(format!("写入导出文件失败：{e}")))?;
-                Ok::<_, zql_core::ZqlError>((artifact.row_count, artifact.bytes.len(), output_path,
-                    artifact.truncated, artifact.row_limit))
+                Ok::<_, zql_core::ZqlError>((
+                    artifact.row_count,
+                    artifact.bytes.len(),
+                    output_path.display().to_string(),
+                    artifact.truncated,
+                    artifact.row_limit,
+                ))
             })
             .await;
 
@@ -1413,14 +1406,33 @@ impl TableWorkspaceView {
                     m.exporting = false;
                     match res {
                         Ok((rows, _, path, true, limit)) => {
-                            let msg = format!("导出已截断，仅保存前 {rows} 行（上限 {} 行）→ {path}", limit.unwrap_or(rows));
+                            let msg = format!(
+                                "导出已截断，仅保存前 {rows} 行（上限 {} 行）→ {path}",
+                                limit.unwrap_or(rows)
+                            );
                             m.error = Some(msg.clone());
-                            this.set_status(StatusKind::Info, msg, cx);
+                            this.app_state.update(cx, |s, cx| {
+                                s.push_notification(
+                                    zql_ui_shell::NotificationKind::Warning,
+                                    "导出表数据",
+                                    msg,
+                                    Some(path),
+                                    cx,
+                                );
+                            });
                         }
                         Ok((rows, bytes, path, false, _)) => {
                             let msg = format!("导出成功：共 {rows} 行（{bytes} 字节）→ {path}");
                             m.status_message = Some(msg.clone());
-                            this.set_status(StatusKind::Success, msg, cx);
+                            this.app_state.update(cx, |s, cx| {
+                                s.push_notification(
+                                    zql_ui_shell::NotificationKind::Success,
+                                    "导出表数据",
+                                    msg,
+                                    Some(path),
+                                    cx,
+                                );
+                            });
                         }
                         Err(err) => {
                             m.error = Some(err.message);
@@ -1874,12 +1886,17 @@ impl TableWorkspaceView {
             .map(|(_, lbl)| *lbl)
             .unwrap_or("CSV (.csv)");
         let entity = cx.entity().clone();
+        let entity_bom = cx.entity().clone();
         let csv_bom = modal.csv_bom;
+        let bom_label = if csv_bom {
+            "UTF-8 + BOM（Excel 兼容）"
+        } else {
+            "纯 UTF-8（无 BOM）"
+        };
         let exporting = modal.exporting;
         let status_msg = modal.status_message.clone();
         let err = modal.error.clone();
         let max_rows_inp = modal.max_rows_input.clone();
-        let path_inp = modal.output_path_input.clone();
 
         Some(
             div()
@@ -1965,10 +1982,10 @@ impl TableWorkspaceView {
                                                         menu = menu.item(
                                                             PopupMenuItem::new(lbl)
                                                                 .checked(format == fmt)
-                                                                .on_click(move |_, window, cx| {
+                                                                .on_click(move |_, _, cx| {
                                                                     e.update(cx, |this, cx| {
                                                                         this.set_export_format(
-                                                                            fmt, window, cx,
+                                                                            fmt, cx,
                                                                         );
                                                                     });
                                                                 }),
@@ -1987,24 +2004,54 @@ impl TableWorkspaceView {
                                             tokens,
                                         )),
                                 )
-                                .child(labeled_field(
-                                    "保存文件路径 *",
-                                    Input::new(&path_inp).into_any_element(),
-                                    None,
-                                    tokens,
-                                ))
                                 .when(format == ExportFormat::Csv, |d| {
-                                    d.child(
-                                        Switch::new("exp-csv-bom")
-                                            .checked(csv_bom)
-                                            .label("写入 UTF-8 BOM（兼容 Excel 打开中文 CSV）")
-                                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                                if let Some(ref mut m) = this.export_modal {
-                                                    m.csv_bom = *checked;
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    )
+                                    d.child(labeled_field(
+                                        "字符编码",
+                                        Button::new("exp-csv-bom-select")
+                                            .outline()
+                                            .w_full()
+                                            .label(bom_label)
+                                            .dropdown_caret(true)
+                                            .disabled(exporting)
+                                            .dropdown_menu(move |menu: PopupMenu, _, _| {
+                                                let e_on = entity_bom.clone();
+                                                let e_off = entity_bom.clone();
+                                                menu.min_w(px(260.0))
+                                                    .item(
+                                                        PopupMenuItem::new(
+                                                            "UTF-8 + BOM（Excel 兼容）",
+                                                        )
+                                                        .checked(csv_bom)
+                                                        .on_click(move |_, _, cx| {
+                                                            e_on.update(cx, |this, cx| {
+                                                                if let Some(ref mut m) =
+                                                                    this.export_modal
+                                                                {
+                                                                    m.csv_bom = true;
+                                                                    cx.notify();
+                                                                }
+                                                            });
+                                                        }),
+                                                    )
+                                                    .item(
+                                                        PopupMenuItem::new("纯 UTF-8（无 BOM）")
+                                                            .checked(!csv_bom)
+                                                            .on_click(move |_, _, cx| {
+                                                                e_off.update(cx, |this, cx| {
+                                                                    if let Some(ref mut m) =
+                                                                        this.export_modal
+                                                                    {
+                                                                        m.csv_bom = false;
+                                                                        cx.notify();
+                                                                    }
+                                                                });
+                                                            }),
+                                                    )
+                                            })
+                                            .into_any_element(),
+                                        None,
+                                        tokens,
+                                    ))
                                 })
                                 .when_some(status_msg, |d, msg| {
                                     d.child(inline_feedback_banner(true, msg, tokens))
@@ -2040,7 +2087,7 @@ impl TableWorkspaceView {
                                             Button::new("exp-go")
                                                 .primary()
                                                 .icon(IconName::Download)
-                                                .label("开始导出")
+                                                .label("选择路径并导出…")
                                                 .loading(exporting)
                                                 .disabled(exporting)
                                                 .on_click(cx.listener(|this, _, window, cx| {

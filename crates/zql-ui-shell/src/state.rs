@@ -8,6 +8,7 @@ use zql_store::{
     MAX_RECENT_COMMANDS, MAX_RECENT_OBJECTS, ObjectRef, PreferencesStore, SqlSessionTab,
 };
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 
@@ -120,6 +121,87 @@ pub fn resolve_effective_default_schema(
         .or_else(|| schemas.first().cloned())
 }
 
+/// Independent first-class workbench tool tabs (decoupled from System Settings).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WorkspaceToolKind {
+    Connections,
+    Backups,
+    Diagnostics,
+    Compare,
+    ExportTransfer,
+    DataSearch,
+}
+
+impl WorkspaceToolKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Connections => "连接管理",
+            Self::Backups => "备份与恢复",
+            Self::Diagnostics => "运行诊断",
+            Self::Compare => "对比与漂移",
+            Self::ExportTransfer => "导出与迁移",
+            Self::DataSearch => "数据检索",
+        }
+    }
+
+    pub fn default_section(self) -> ManagementSection {
+        match self {
+            Self::Connections => ManagementSection::Connections,
+            Self::Backups => ManagementSection::Backups,
+            Self::Diagnostics => ManagementSection::Sessions,
+            Self::Compare => ManagementSection::SchemaDiff,
+            Self::ExportTransfer => ManagementSection::SchemaExport,
+            Self::DataSearch => ManagementSection::DataSearch,
+        }
+    }
+
+    pub fn sections(self) -> &'static [ManagementSection] {
+        match self {
+            Self::Connections => &[ManagementSection::Connections],
+            Self::Backups => &[ManagementSection::Backups],
+            Self::Diagnostics => &[ManagementSection::Sessions, ManagementSection::ServerInfo],
+            Self::Compare => &[
+                ManagementSection::SchemaDiff,
+                ManagementSection::SchemaSnapshots,
+                ManagementSection::DataDiff,
+            ],
+            Self::ExportTransfer => &[
+                ManagementSection::SchemaExport,
+                ManagementSection::ScheduledExports,
+                ManagementSection::DataTransfer,
+                ManagementSection::DatabaseMigration,
+            ],
+            Self::DataSearch => &[ManagementSection::DataSearch],
+        }
+    }
+
+    pub fn from_section(section: ManagementSection) -> Option<Self> {
+        match section {
+            ManagementSection::Connections => Some(Self::Connections),
+            ManagementSection::Backups => Some(Self::Backups),
+            ManagementSection::Sessions | ManagementSection::ServerInfo => Some(Self::Diagnostics),
+            ManagementSection::SchemaDiff
+            | ManagementSection::SchemaSnapshots
+            | ManagementSection::DataDiff => Some(Self::Compare),
+            ManagementSection::SchemaExport
+            | ManagementSection::ScheduledExports
+            | ManagementSection::DataTransfer
+            | ManagementSection::DatabaseMigration => Some(Self::ExportTransfer),
+            ManagementSection::DataSearch => Some(Self::DataSearch),
+            ManagementSection::Pool
+            | ManagementSection::Mcp
+            | ManagementSection::Audit
+            | ManagementSection::Users
+            | ManagementSection::Access => None,
+        }
+    }
+}
+
+/// Returns true when a section belongs to System Settings rather than a standalone workbench tool.
+pub fn is_settings_section(section: ManagementSection) -> bool {
+    WorkspaceToolKind::from_section(section).is_none()
+}
+
 /// Unique identifier for a flat multi-connection workbench document tab.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DocumentTabId {
@@ -146,17 +228,19 @@ pub enum DocumentTabId {
         connection_id: i64,
         schema: Option<String>,
     },
-    /// Native in-workbench management tab (replaces the heavy modal drawer).
+    /// First-class standalone workbench tool / connections tab (parallel with SQL tabs).
+    Tool(WorkspaceToolKind),
+    /// Native in-workbench System Settings tab (appearance, pool, MCP, audit).
     Management,
 }
 
 impl DocumentTabId {
     pub fn is_connection_scoped(&self) -> bool {
-        !matches!(self, Self::Management)
+        !matches!(self, Self::Management | Self::Tool(_))
     }
 }
 
-/// Management tab title: the section name only (the tab icon already marks it as a management page).
+/// Tab title for a `ManagementSection` (Settings tab itself shows "系统设置" in the tab strip).
 pub fn management_tab_title(section: ManagementSection) -> String {
     let label = match section {
         ManagementSection::Connections => "连接管理",
@@ -406,7 +490,7 @@ pub struct TableColumnsEntry {
     pub columns: Vec<ExplorerColumnItem>,
 }
 
-/// Aggregated error entry displayed in `ErrorCenterModal`.
+/// Aggregated error entry displayed in the Notification Center (`Errors` tab).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ErrorLogEntry {
     pub id: String,
@@ -414,6 +498,46 @@ pub struct ErrorLogEntry {
     pub source: String,
     pub code: Option<String>,
     pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotificationKind {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum NotificationTab {
+    #[default]
+    All,
+    Tasks,
+    Errors,
+    System,
+}
+
+/// Unified entry hosted in the bottom-right Notification Center (errors, export/DDL receipts,
+/// system notices).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotificationEntry {
+    pub id: String,
+    pub timestamp: String,
+    pub kind: NotificationKind,
+    pub source: String,
+    pub code: Option<String>,
+    pub message: String,
+    /// Optional local file path (e.g. export output) enabling "Reveal in OS / Copy path".
+    pub action_path: Option<String>,
+}
+
+/// Payload for the top-level dynamic cell full-content / JSON viewer modal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellViewerRequest {
+    pub row_num: usize,
+    pub col_label: String,
+    pub raw_text: String,
+    pub is_null: bool,
 }
 
 /// Prompt payload for `TypedConfirmationModal`.
@@ -612,16 +736,23 @@ pub struct AppState {
     pub active_tx_badge: Option<ActiveTxStatus>,
     pub explorer_table_columns: HashMap<TableColumnCacheKey, TableColumnsEntry>,
     pub error_logs: Vec<ErrorLogEntry>,
+    pub notifications: Vec<NotificationEntry>,
+    pub notification_tab: NotificationTab,
+    pub unread_notifications: usize,
+    pub last_export_dir: Option<PathBuf>,
 
     pub management_open: bool,
     pub management_section: ManagementSection,
-    /// Sidebar state to restore when leaving the management tab (`Some` while the management tab
-    /// is active). Entering management temporarily collapses the sidebar without persisting it.
+    /// Per-tool active sub-section when a `DocumentTabId::Tool` hosts multiple merged sub-tabs.
+    pub tool_sections: HashMap<WorkspaceToolKind, ManagementSection>,
+    /// Sidebar state to restore when leaving full-width settings/tool tabs (`Some` while active).
+    /// Entering temporarily collapses the sidebar without persisting it.
     management_sidebar_restore: Option<bool>,
     pub command_palette_open: bool,
     pub object_search_open: bool,
     pub error_center_open: bool,
     pub bg_tasks_open: bool,
+    pub cell_viewer: Option<CellViewerRequest>,
     pub pending_confirmation: Option<PendingConfirmation>,
     /// Optional pre-selected `(connection_id, schema)` forwarded into `DataSearchPanelView`.
     pub pending_data_search_target: Option<(i64, Option<String>)>,
@@ -716,13 +847,24 @@ impl AppState {
             active_tx_badge: None,
             explorer_table_columns: HashMap::new(),
             error_logs: Vec::new(),
+            notifications: Vec::new(),
+            notification_tab: NotificationTab::All,
+            unread_notifications: 0,
+            last_export_dir: prefs
+                .last_export_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
             management_open: false,
-            management_section: ManagementSection::Connections,
+            management_section: ManagementSection::Mcp,
+            tool_sections: HashMap::new(),
             management_sidebar_restore: None,
             command_palette_open: false,
             object_search_open: false,
             error_center_open: false,
             bg_tasks_open: false,
+            cell_viewer: None,
             pending_confirmation: None,
             pending_data_search_target: None,
             prefs_store,
@@ -987,12 +1129,15 @@ impl AppState {
         cx.notify();
     }
 
-    /// Sync the temporary "management page collapses the sidebar" behaviour with the active tab:
-    /// entering the management tab remembers the user's sidebar state and collapses it; leaving
-    /// restores it. Manual `⌘B` toggles while on the management tab are honoured until leaving.
+    /// Sync the temporary "full-page settings/tool collapses the sidebar" behaviour with the active tab:
+    /// entering settings or a workbench tool tab remembers the user's sidebar state and collapses it;
+    /// leaving restores it. Manual `⌘B` toggles while on that tab are honoured until leaving.
     /// Returns `true` when `explorer_collapsed` changed.
     pub fn sync_management_sidebar(&mut self) -> bool {
-        let on_management = matches!(self.active_tab_id, Some(DocumentTabId::Management));
+        let on_management = matches!(
+            self.active_tab_id,
+            Some(DocumentTabId::Management | DocumentTabId::Tool(_))
+        );
         let before = self.explorer_collapsed;
         match (on_management, self.management_sidebar_restore) {
             (true, None) => {
@@ -1240,7 +1385,7 @@ impl AppState {
         self.saved_sql_baselines.remove(id);
         if matches!(removed.id, DocumentTabId::Management) {
             self.management_open = false;
-        } else {
+        } else if !matches!(removed.id, DocumentTabId::Tool(_)) {
             self.closed_tabs.insert(0, removed);
             self.closed_tabs.truncate(20);
         }
@@ -1483,8 +1628,118 @@ impl AppState {
     }
 
     pub fn set_status(&mut self, status: WorkspaceStatus, cx: &mut Context<Self>) {
+        let text_trimmed = status.text.trim();
+        if status.kind == StatusKind::Success
+            && !text_trimmed.is_empty()
+            && text_trimmed != "就绪"
+        {
+            let should_record = self
+                .notifications
+                .first()
+                .is_none_or(|last| last.message != status.text || last.kind != NotificationKind::Success);
+            if should_record {
+                self.record_notification_internal(
+                    NotificationKind::Success,
+                    "工作台",
+                    None,
+                    status.text.clone(),
+                    None,
+                );
+            }
+        }
         self.status = status.clone();
         cx.emit(WorkbenchEvent::NotifyStatus(status));
+        cx.notify();
+    }
+
+    fn record_notification_internal(
+        &mut self,
+        kind: NotificationKind,
+        source: impl Into<String>,
+        code: Option<String>,
+        message: String,
+        action_path: Option<String>,
+    ) {
+        self.notifications.insert(
+            0,
+            NotificationEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                timestamp: Utc::now().format("%H:%M:%S").to_string(),
+                kind,
+                source: source.into(),
+                code,
+                message,
+                action_path,
+            },
+        );
+        self.notifications.truncate(100);
+        if !self.bg_tasks_open {
+            self.unread_notifications = self.unread_notifications.saturating_add(1).min(99);
+        }
+    }
+
+    pub fn push_notification(
+        &mut self,
+        kind: NotificationKind,
+        source: impl Into<String>,
+        message: impl Into<String>,
+        action_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let msg = message.into();
+        self.record_notification_internal(kind, source, None, msg.clone(), action_path);
+        let status_kind = match kind {
+            NotificationKind::Error => StatusKind::Error,
+            NotificationKind::Success => StatusKind::Success,
+            NotificationKind::Info | NotificationKind::Warning => StatusKind::Info,
+        };
+        self.status = WorkspaceStatus {
+            kind: status_kind,
+            text: msg,
+            detail: None,
+        };
+        cx.notify();
+    }
+
+    pub fn open_notification_center(&mut self, tab: NotificationTab, cx: &mut Context<Self>) {
+        self.notification_tab = tab;
+        self.bg_tasks_open = true;
+        self.error_center_open = false;
+        self.unread_notifications = 0;
+        cx.notify();
+    }
+
+    pub fn toggle_notification_center(&mut self, cx: &mut Context<Self>) {
+        self.bg_tasks_open = !self.bg_tasks_open;
+        if self.bg_tasks_open {
+            self.error_center_open = false;
+            self.unread_notifications = 0;
+        }
+        cx.notify();
+    }
+
+    pub fn set_notification_tab(&mut self, tab: NotificationTab, cx: &mut Context<Self>) {
+        self.notification_tab = tab;
+        cx.notify();
+    }
+
+    pub fn clear_notifications(&mut self, tab: NotificationTab, cx: &mut Context<Self>) {
+        match tab {
+            NotificationTab::Errors => {
+                self.error_logs.clear();
+                self.notifications
+                    .retain(|n| n.kind != NotificationKind::Error);
+            }
+            NotificationTab::System => {
+                self.notifications
+                    .retain(|n| n.kind == NotificationKind::Error);
+            }
+            NotificationTab::All | NotificationTab::Tasks => {
+                self.error_logs.clear();
+                self.notifications.clear();
+            }
+        }
+        self.unread_notifications = 0;
         cx.notify();
     }
 
@@ -1495,18 +1750,37 @@ impl AppState {
         message: impl Into<String>,
         cx: &mut Context<Self>,
     ) {
+        let src = source.into();
         let msg = message.into();
+        let ts = Utc::now().format("%H:%M:%S").to_string();
+        let id = uuid::Uuid::new_v4().to_string();
         self.error_logs.insert(
             0,
             ErrorLogEntry {
-                id: uuid::Uuid::new_v4().to_string(),
-                timestamp: Utc::now().format("%H:%M:%S").to_string(),
-                source: source.into(),
-                code,
+                id: id.clone(),
+                timestamp: ts.clone(),
+                source: src.clone(),
+                code: code.clone(),
                 message: msg.clone(),
             },
         );
         self.error_logs.truncate(100);
+        self.notifications.insert(
+            0,
+            NotificationEntry {
+                id,
+                timestamp: ts,
+                kind: NotificationKind::Error,
+                source: src,
+                code,
+                message: msg.clone(),
+                action_path: None,
+            },
+        );
+        self.notifications.truncate(100);
+        if !self.bg_tasks_open {
+            self.unread_notifications = self.unread_notifications.saturating_add(1).min(99);
+        }
         self.status = WorkspaceStatus {
             kind: StatusKind::Error,
             text: msg,
@@ -1517,7 +1791,56 @@ impl AppState {
 
     pub fn clear_errors(&mut self, cx: &mut Context<Self>) {
         self.error_logs.clear();
+        self.notifications
+            .retain(|n| n.kind != NotificationKind::Error);
         cx.notify();
+    }
+
+    /// Resolve the initial directory for interactive "Save As" export dialogs:
+    /// last remembered user export directory (if it still exists) -> `~/Downloads` -> OS temp dir.
+    pub fn default_export_dir(&self) -> PathBuf {
+        if let Some(ref saved) = self.last_export_dir
+            && saved.is_dir()
+        {
+            return saved.clone();
+        }
+        std::env::var("HOME")
+            .map(|h| PathBuf::from(h).join("Downloads"))
+            .ok()
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| {
+                std::env::var("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| std::env::temp_dir())
+            })
+    }
+
+    /// Remember the parent directory of the user's chosen export file path across sessions.
+    pub fn remember_export_dir(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let dir = if path.is_dir() {
+            Some(path.to_path_buf())
+        } else {
+            path.parent().map(Path::to_path_buf)
+        };
+        if let Some(d) = dir
+            && self.last_export_dir.as_ref() != Some(&d)
+        {
+            self.last_export_dir = Some(d);
+            self.persist_preferences();
+            cx.notify();
+        }
+    }
+
+    pub fn open_cell_viewer(&mut self, req: CellViewerRequest, cx: &mut Context<Self>) {
+        self.cell_viewer = Some(req);
+        cx.notify();
+    }
+
+    pub fn close_cell_viewer(&mut self, cx: &mut Context<Self>) {
+        if self.cell_viewer.take().is_some() {
+            cx.emit(WorkbenchEvent::RestoreFocus);
+            cx.notify();
+        }
     }
 
     pub fn set_header_dock(&mut self, dock: HeaderDockState, cx: &mut Context<Self>) {
@@ -1539,26 +1862,86 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn open_management(&mut self, section: ManagementSection, cx: &mut Context<Self>) {
-        // 桌面端为无认证模式，不暴露用户管理与访问控制分区
-        let section = match section {
-            ManagementSection::Users | ManagementSection::Access => ManagementSection::Audit,
-            other => other,
-        };
-        self.management_open = true;
-        self.management_section = section;
+    pub fn active_tool_section(&self, kind: WorkspaceToolKind) -> ManagementSection {
+        self.tool_sections
+            .get(&kind)
+            .copied()
+            .filter(|s| kind.sections().contains(s))
+            .unwrap_or_else(|| kind.default_section())
+    }
+
+    pub fn set_tool_section(
+        &mut self,
+        kind: WorkspaceToolKind,
+        section: ManagementSection,
+        cx: &mut Context<Self>,
+    ) {
+        if kind.sections().contains(&section) {
+            self.tool_sections.insert(kind, section);
+            cx.notify();
+        }
+    }
+
+    /// Open a standalone workbench tool tab (Connections, Backups, Diagnostics, Compare,
+    /// ExportTransfer, or DataSearch) parallel to SQL tabs.
+    pub fn open_tool(
+        &mut self,
+        kind: WorkspaceToolKind,
+        section: Option<ManagementSection>,
+        cx: &mut Context<Self>,
+    ) {
+        let target_sec = section
+            .filter(|s| kind.sections().contains(s))
+            .unwrap_or_else(|| self.active_tool_section(kind));
+        self.tool_sections.insert(kind, target_sec);
         self.header_dock = HeaderDockState::default();
         let tab = DocumentTab {
-            id: DocumentTabId::Management,
-            title: management_tab_title(section),
+            id: DocumentTabId::Tool(kind),
+            title: kind.label().to_string(),
             connection_id: 0,
             execution_schema: None,
             dirty: false,
             initial_sql: None,
         };
         self.open_or_activate_tab(tab, cx);
-        cx.emit(WorkbenchEvent::OpenManagement(section));
+        cx.emit(WorkbenchEvent::OpenManagement(target_sec));
         cx.notify();
+    }
+
+    /// Open System Settings (`DocumentTabId::Management`), restricted to system-level settings
+    /// (Pool / MCP / Audit + Appearance & Export preferences).
+    pub fn open_settings(&mut self, section: Option<ManagementSection>, cx: &mut Context<Self>) {
+        let normalized = match section.unwrap_or(self.management_section) {
+            ManagementSection::Pool => ManagementSection::Pool,
+            ManagementSection::Audit | ManagementSection::Users | ManagementSection::Access => {
+                ManagementSection::Audit
+            }
+            _ => ManagementSection::Mcp,
+        };
+        self.management_open = true;
+        self.management_section = normalized;
+        self.header_dock = HeaderDockState::default();
+        let tab = DocumentTab {
+            id: DocumentTabId::Management,
+            title: "系统设置".to_string(),
+            connection_id: 0,
+            execution_schema: None,
+            dirty: false,
+            initial_sql: None,
+        };
+        self.open_or_activate_tab(tab, cx);
+        cx.emit(WorkbenchEvent::OpenManagement(normalized));
+        cx.notify();
+    }
+
+    /// Route any `ManagementSection` to either its standalone workbench tool tab (`DocumentTabId::Tool`)
+    /// or System Settings (`DocumentTabId::Management`).
+    pub fn open_management(&mut self, section: ManagementSection, cx: &mut Context<Self>) {
+        if let Some(tool_kind) = WorkspaceToolKind::from_section(section) {
+            self.open_tool(tool_kind, Some(section), cx);
+        } else {
+            self.open_settings(Some(section), cx);
+        }
     }
 
     pub fn close_management(&mut self, cx: &mut Context<Self>) {
@@ -1620,6 +2003,7 @@ impl AppState {
         self.object_search_open = false;
         self.error_center_open = false;
         self.bg_tasks_open = false;
+        self.cell_viewer = None;
         if let Some(pending) = self.pending_confirmation.take() {
             pending.resolve(None);
         }
@@ -1640,6 +2024,10 @@ impl AppState {
         prefs.favorite_objects = self.favorite_objects.clone();
         prefs.recent_objects = self.recent_objects.clone();
         prefs.recent_commands = self.recent_commands.clone();
+        prefs.last_export_dir = self
+            .last_export_dir
+            .as_ref()
+            .map(|p| p.display().to_string());
         prefs.sql_session_tabs = self
             .tabs
             .iter()

@@ -1,6 +1,6 @@
 use crate::{
     primitives::{icon_button, status_dot, window_drag_area},
-    state::{AppState, DocumentTabId, WorkbenchEvent, management_tab_title},
+    state::{AppState, DocumentTabId, WorkbenchEvent, WorkspaceToolKind},
     theme::{
         CONTROL_SM, FONT_MD, FONT_SM, ICON_SM, SPACE_2XS, SPACE_MD, SPACE_SM, SPACE_XS,
         TAB_PILL_HEIGHT, TAB_STRIP_HEIGHT, TRAFFIC_LIGHT_SAFE_WIDTH, ThemeTokens,
@@ -65,6 +65,14 @@ impl DocumentTabStripView {
             DocumentTabId::ObjectDetail { .. } => IconName::Layers,
             DocumentTabId::SchemaObject { .. } => IconName::Code,
             DocumentTabId::ErDiagram { .. } => IconName::Sparkles,
+            DocumentTabId::Tool(kind) => match kind {
+                WorkspaceToolKind::Connections => IconName::Database,
+                WorkspaceToolKind::Backups => IconName::HardDrive,
+                WorkspaceToolKind::Diagnostics => IconName::Server,
+                WorkspaceToolKind::Compare => IconName::Layers,
+                WorkspaceToolKind::ExportTransfer => IconName::Download,
+                WorkspaceToolKind::DataSearch => IconName::Search,
+            },
             DocumentTabId::Management => IconName::SlidersHorizontal,
         }
     }
@@ -77,6 +85,14 @@ impl DocumentTabStripView {
             DocumentTabId::ObjectDetail { .. } => tokens.warning,
             DocumentTabId::SchemaObject { kind, .. } => tokens.object_accent(Some(*kind)),
             DocumentTabId::ErDiagram { .. } => tokens.object_routine,
+            DocumentTabId::Tool(kind) => match kind {
+                WorkspaceToolKind::Connections => tokens.primary,
+                WorkspaceToolKind::Backups => tokens.success,
+                WorkspaceToolKind::Diagnostics => tokens.env_test,
+                WorkspaceToolKind::Compare => tokens.object_matview,
+                WorkspaceToolKind::ExportTransfer => tokens.object_routine,
+                WorkspaceToolKind::DataSearch => tokens.object_view,
+            },
             DocumentTabId::Management => {
                 if is_active {
                     tokens.primary
@@ -112,7 +128,6 @@ impl Render for DocumentTabStripView {
             active_conn_id,
             conn_map,
             explorer_collapsed,
-            mgmt_section,
         ) = {
             let state = self.app_state.read(cx);
             let conn_map = state
@@ -130,7 +145,6 @@ impl Render for DocumentTabStripView {
                 state.active_connection_id,
                 conn_map,
                 state.explorer_collapsed,
-                state.management_section,
             )
         };
 
@@ -179,10 +193,10 @@ impl Render for DocumentTabStripView {
             let tid_middle = tab.id.clone();
             let tid_close = tab.id.clone();
             let tid_ctx = tab.id.clone();
-            let display_title = if matches!(tab.id, DocumentTabId::Management) {
-                management_tab_title(mgmt_section)
-            } else {
-                tab.title.clone()
+            let display_title = match &tab.id {
+                DocumentTabId::Management => "系统设置".to_string(),
+                DocumentTabId::Tool(kind) => kind.label().to_string(),
+                _ => tab.title.clone(),
             };
             let title_ctx = display_title.clone();
             let tip_title = match conn_map.get(&tab.connection_id) {
@@ -564,6 +578,8 @@ impl Render for DocumentTabStripView {
             );
         }
 
+        let st_tools = self.app_state.clone();
+        let has_conn = active_conn_id.is_some();
         bar.child(
             icon_button("tab-new-sql", IconName::Plus, &tokens)
                 .tooltip(|window, cx| Tooltip::new("新建 SQL 标签页 (⌥N)").build(window, cx))
@@ -574,10 +590,101 @@ impl Render for DocumentTabStripView {
                         });
                     } else {
                         this.app_state.update(cx, |s, cx| {
-                            s.open_management(zql_core::ManagementSection::Connections, cx);
+                            s.open_tool(WorkspaceToolKind::Connections, None, cx);
                         });
                     }
                 })),
+        )
+        .child(
+            Button::new("tab-tools-menu")
+                .ghost()
+                .small()
+                .compact()
+                .h(px(CONTROL_SM))
+                .w(px(CONTROL_SM))
+                .icon(IconName::LayoutGrid)
+                .tooltip("工作区工具与连接")
+                .dropdown_menu(move |menu: PopupMenu, _, _| {
+                    let s_cmd = st_tools.clone();
+                    let s_conn = st_tools.clone();
+                    let s_search = st_tools.clone();
+                    let s_cmp = st_tools.clone();
+                    let s_exp = st_tools.clone();
+                    let s_bkp = st_tools.clone();
+                    let s_diag = st_tools.clone();
+                    menu.min_w(px(208.0))
+                        .label("工作区与连接")
+                        .item(
+                            PopupMenuItem::new("连接管理")
+                                .icon(IconName::Database)
+                                .on_click(move |_, _, cx| {
+                                    s_conn.update(cx, |s, cx| {
+                                        s.open_tool(WorkspaceToolKind::Connections, None, cx);
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("新建命令窗口")
+                                .icon(IconName::Terminal)
+                                .disabled(!has_conn)
+                                .on_click(move |_, _, cx| {
+                                    s_cmd.update(cx, |_, cx| {
+                                        cx.emit(WorkbenchEvent::ExecuteCommand(
+                                            "sql.new_cmd_window".into(),
+                                        ));
+                                    });
+                                }),
+                        )
+                        .separator()
+                        .label("数据与运维工具")
+                        .item(
+                            PopupMenuItem::new("全库数据检索")
+                                .icon(IconName::Search)
+                                .on_click(move |_, _, cx| {
+                                    s_search.update(cx, |s, cx| {
+                                        s.open_tool(WorkspaceToolKind::DataSearch, None, cx);
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("对比与漂移")
+                                .icon(IconName::Layers)
+                                .on_click(move |_, _, cx| {
+                                    s_cmp.update(cx, |s, cx| {
+                                        s.open_tool(WorkspaceToolKind::Compare, None, cx);
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("导出与迁移")
+                                .icon(IconName::Download)
+                                .on_click(move |_, _, cx| {
+                                    s_exp.update(cx, |s, cx| {
+                                        s.open_tool(WorkspaceToolKind::ExportTransfer, None, cx);
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("备份与恢复")
+                                .icon(IconName::HardDrive)
+                                .disabled(!has_conn)
+                                .on_click(move |_, _, cx| {
+                                    s_bkp.update(cx, |s, cx| {
+                                        s.open_tool(WorkspaceToolKind::Backups, None, cx);
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("运行诊断")
+                                .icon(IconName::Server)
+                                .disabled(!has_conn)
+                                .on_click(move |_, _, cx| {
+                                    s_diag.update(cx, |s, cx| {
+                                        s.open_tool(WorkspaceToolKind::Diagnostics, None, cx);
+                                    });
+                                }),
+                        )
+                }),
         )
         .children(has_menu_entries.then(|| {
             Button::new("tab-list-menu")
@@ -598,10 +705,10 @@ impl Render for DocumentTabStripView {
                             let tid = t.id.clone();
                             let ic = Self::tab_icon(&t.id);
                             let st = state_for_menu.clone();
-                            let menu_title = if matches!(t.id, DocumentTabId::Management) {
-                                management_tab_title(mgmt_section)
-                            } else {
-                                t.title.clone()
+                            let menu_title = match &t.id {
+                                DocumentTabId::Management => "系统设置".to_string(),
+                                DocumentTabId::Tool(kind) => kind.label().to_string(),
+                                _ => t.title.clone(),
                             };
                             menu = menu.item(
                                 PopupMenuItem::new(menu_title)

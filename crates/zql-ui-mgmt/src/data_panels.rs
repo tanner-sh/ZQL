@@ -2622,13 +2622,10 @@ impl Render for SchemaExportPanelView {
                                                         } else {
                                                             format!("{sc_name}-schema.sql")
                                                         };
-                                                        let default_dir = std::env::var("HOME")
-                                                            .map(|h| {
-                                                                PathBuf::from(h).join("Downloads")
-                                                            })
-                                                            .unwrap_or_else(|_| {
-                                                                std::env::temp_dir()
-                                                            });
+                                                        let default_dir =
+                                                            this.app_state
+                                                                .read(cx)
+                                                                .default_export_dir();
                                                         let rx = cx.prompt_for_new_path(
                                                             &default_dir,
                                                             Some(&suggested),
@@ -2659,13 +2656,19 @@ impl Render for SchemaExportPanelView {
                                                                 |this, _, cx| {
                                                                     match res {
                                                                         Ok(p) => {
-                                                                            this.status_msg = Some((
-                                                                                true,
-                                                                                format!(
-                                                                                    "已保存至 {}",
-                                                                                    p.display()
-                                                                                ),
-                                                                            ))
+                                                                            let ps = p.display().to_string();
+                                                                            let msg = format!("已保存至 {ps}");
+                                                                            this.status_msg = Some((true, msg.clone()));
+                                                                            this.app_state.update(cx, |s, cx| {
+                                                                                s.remember_export_dir(&p, cx);
+                                                                                s.push_notification(
+                                                                                    zql_ui_shell::NotificationKind::Success,
+                                                                                    "导出 Schema DDL",
+                                                                                    msg,
+                                                                                    Some(ps),
+                                                                                    cx,
+                                                                                );
+                                                                            });
                                                                         }
                                                                         Err(e) => {
                                                                             this.status_msg = Some((
@@ -3738,18 +3741,13 @@ impl Render for ScheduledExportsPanelView {
                                                             .icon(IconName::Download)
                                                             .label("下载另存")
                                                             .on_click(cx.listener(
-                                                                move |_this, _, window, cx| {
+                                                                move |this, _, window, cx| {
                                                                     let src =
                                                                         PathBuf::from(&fp_save);
-                                                                    let default_dir =
-                                                                        std::env::var("HOME")
-                                                                            .map(|h| {
-                                                                                PathBuf::from(h)
-                                                                                    .join("Downloads")
-                                                                            })
-                                                                            .unwrap_or_else(|_| {
-                                                                                std::env::temp_dir()
-                                                                            });
+                                                                    let default_dir = this
+                                                                        .app_state
+                                                                        .read(cx)
+                                                                        .default_export_dir();
                                                                     let rx =
                                                                         cx.prompt_for_new_path(
                                                                             &default_dir,
@@ -3781,13 +3779,19 @@ impl Render for ScheduledExportsPanelView {
                                                                                 |this, _, cx| {
                                                                                     match res {
                                                                                         Ok(p) => {
-                                                                                            this.status_msg = Some((
-                                                                                                true,
-                                                                                                format!(
-                                                                                                    "已下载保存至 {}",
-                                                                                                    p.display()
-                                                                                                ),
-                                                                                            ))
+                                                                                            let ps = p.display().to_string();
+                                                                                            let msg = format!("已下载保存至 {ps}");
+                                                                                            this.status_msg = Some((true, msg.clone()));
+                                                                                            this.app_state.update(cx, |s, cx| {
+                                                                                                s.remember_export_dir(&p, cx);
+                                                                                                s.push_notification(
+                                                                                                    zql_ui_shell::NotificationKind::Success,
+                                                                                                    "下载导出产物",
+                                                                                                    msg,
+                                                                                                    Some(ps),
+                                                                                                    cx,
+                                                                                                );
+                                                                                            });
                                                                                         }
                                                                                         Err(e) => {
                                                                                             this.status_msg = Some((

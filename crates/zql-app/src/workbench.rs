@@ -17,12 +17,12 @@ use gpui_kit::{
 };
 use zql_core::{Environment, ManagementSection, SchemaObjectKind, StatusKind, WorkspaceStatus};
 use zql_ops::{ActiveOperationItem, AppServices, BackendEvent, OperationKind};
-use zql_ui_mgmt::ManagementDrawerView;
+use zql_ui_mgmt::{ManagementDrawerView, WorkspaceToolView};
 use zql_ui_shell::{
     ActiveOperations, AppState, BackgroundTaskSummary, BackgroundTasksPopoverView,
-    CatalogObjectItem, CommandPaletteModal, ConfirmationPrompt, DocumentTab, DocumentTabId,
-    DocumentTabStripView, ErrorCenterModal, ExplorerColumnItem, FONT_LG, FONT_MD, FONT_SM,
-    HeaderDockState, HeaderDockView, ICON_MD, ObjectSearchModal, ROW_LIST,
+    CatalogObjectItem, CellViewerModal, CommandPaletteModal, ConfirmationPrompt, DocumentTab,
+    DocumentTabId, DocumentTabStripView, ExplorerColumnItem, FONT_LG, FONT_MD, FONT_SM,
+    HeaderDockState, HeaderDockView, ICON_MD, NotificationTab, ObjectSearchModal, ROW_LIST,
     ResourceExplorerView, SHELL_INSET, SPACE_2XL, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
     SchemaCatalog, TAB_STRIP_HEIGHT, ThemeTokens, TypedConfirmationModal, WorkbenchEvent,
     WorkspaceStatusBarView, connection_avatar, connection_env_badge, db_type_badge,
@@ -52,6 +52,7 @@ enum TabView {
     ObjectDetail(Entity<ObjectDetailWorkspaceView>),
     SchemaObject(Entity<SchemaObjectManagerView>),
     ErDiagram(Entity<ErDiagramView>),
+    Tool(Entity<WorkspaceToolView>),
     Management(Entity<ManagementDrawerView>),
 }
 
@@ -91,6 +92,7 @@ impl TabView {
             Self::ObjectDetail(v) => v.clone().into_any_element(),
             Self::SchemaObject(v) => v.clone().into_any_element(),
             Self::ErDiagram(v) => v.clone().into_any_element(),
+            Self::Tool(v) => v.clone().into_any_element(),
             Self::Management(v) => v.clone().into_any_element(),
         }
     }
@@ -116,7 +118,7 @@ pub struct WorkbenchRootView {
     command_palette: Entity<CommandPaletteModal>,
     object_search: Entity<ObjectSearchModal>,
     confirmation_modal: Entity<TypedConfirmationModal>,
-    error_center: Entity<ErrorCenterModal>,
+    cell_viewer_modal: Entity<CellViewerModal>,
     bg_tasks_popover: Entity<BackgroundTasksPopoverView>,
     lifecycle_panel: Option<Entity<TableLifecyclePanel>>,
     _lifecycle_sub: Option<Subscription>,
@@ -160,7 +162,7 @@ impl WorkbenchRootView {
         let object_search = cx.new(|cx| ObjectSearchModal::new(app_state.clone(), window, cx));
         let confirmation_modal =
             cx.new(|cx| TypedConfirmationModal::new(app_state.clone(), window, cx));
-        let error_center = cx.new(|cx| ErrorCenterModal::new(app_state.clone(), cx));
+        let cell_viewer_modal = cx.new(|cx| CellViewerModal::new(app_state.clone(), cx));
         let bg_tasks_popover = cx.new(|cx| BackgroundTasksPopoverView::new(app_state.clone(), cx));
 
         let app_sub = cx.subscribe_in(
@@ -187,7 +189,7 @@ impl WorkbenchRootView {
             command_palette,
             object_search,
             confirmation_modal,
-            error_center,
+            cell_viewer_modal,
             bg_tasks_popover,
             lifecycle_panel: None,
             _lifecycle_sub: None,
@@ -780,6 +782,12 @@ impl WorkbenchRootView {
                 let view = cx.new(|cx| ErDiagramView::new(engine, app_state, cid, sc, window, cx));
                 TabView::ErDiagram(view)
             }
+            DocumentTabId::Tool(kind) => {
+                let k = *kind;
+                let services = self.services.clone();
+                let view = cx.new(|cx| WorkspaceToolView::new(k, services, app_state, window, cx));
+                TabView::Tool(view)
+            }
             DocumentTabId::Management => TabView::Management(self.management_drawer.clone()),
         };
         self.tab_views.insert(tab.id.clone(), tab_view);
@@ -999,6 +1007,11 @@ impl WorkbenchRootView {
                 }
                 cx.notify();
             });
+            window.focus(&self.focus_handle, cx);
+            return;
+        }
+        if self.app_state.read(cx).cell_viewer.is_some() {
+            self.app_state.update(cx, |s, cx| s.close_cell_viewer(cx));
             window.focus(&self.focus_handle, cx);
             return;
         }
@@ -1451,8 +1464,7 @@ impl WorkbenchRootView {
                 "view.toggle_explorer" => self.app_state.update(cx, |s, cx| s.toggle_explorer(cx)),
                 "view.toggle_theme" => self.app_state.update(cx, |s, cx| s.toggle_theme(cx)),
                 "view.error_center" => self.app_state.update(cx, |s, cx| {
-                    s.error_center_open = true;
-                    cx.notify();
+                    s.open_notification_center(NotificationTab::Errors, cx);
                 }),
                 "view.reopen_closed_tab" => self.app_state.update(cx, |s, cx| {
                     s.reopen_closed_tab(0, cx);
@@ -1887,6 +1899,7 @@ impl Clone for TabView {
             Self::ObjectDetail(v) => Self::ObjectDetail(v.clone()),
             Self::SchemaObject(v) => Self::SchemaObject(v.clone()),
             Self::ErDiagram(v) => Self::ErDiagram(v.clone()),
+            Self::Tool(v) => Self::Tool(v.clone()),
             Self::Management(v) => Self::Management(v.clone()),
         }
     }
@@ -1911,6 +1924,7 @@ impl Render for WorkbenchRootView {
                 || s.object_search_open
                 || s.error_center_open
                 || s.bg_tasks_open
+                || s.cell_viewer.is_some()
                 || s.pending_confirmation.is_some()
                 || self.lifecycle_panel.is_some();
             let exec_conn = s.execution_connection();
@@ -2162,7 +2176,7 @@ impl Render for WorkbenchRootView {
             }))
             .on_action(cx.listener(|this, _: &OpenManagementCenter, _, cx| {
                 this.app_state.update(cx, |s, cx| {
-                    s.open_management(ManagementSection::Connections, cx);
+                    s.open_settings(None, cx);
                 });
             }))
             .on_action(cx.listener(|this, _: &NewSqlTab, _, cx| {
@@ -2308,11 +2322,11 @@ impl Render for WorkbenchRootView {
             // Winc floating dual-panel shell on `app_bg` + transparent bottom StatusBar
             .child(body_row)
             .child(self.status_bar.clone())
-            // Overlay stack: Lifecycle Panel, Palettes, Error Center, Background Tasks Popover, Confirmation Modal (topmost)
+            // Overlay stack: Lifecycle Panel, Palettes, Cell Viewer, Notification Center, Confirmation Modal (topmost)
             .children(self.lifecycle_panel.clone())
             .child(self.command_palette.clone())
             .child(self.object_search.clone())
-            .child(self.error_center.clone())
+            .child(self.cell_viewer_modal.clone())
             .child(self.bg_tasks_popover.clone())
             .child(self.confirmation_modal.clone())
     }

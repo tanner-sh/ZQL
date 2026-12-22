@@ -28,8 +28,8 @@ use zql_ops::AppServices;
 use zql_ui_shell::{
     AppState, FONT_MD, FONT_SM, FONT_XL, FONT_XS, ICON_LG, ICON_SM, ICON_XS,
     PAGE_HEADER_HEIGHT, PanelEmpty, ROW_MENU, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
-    SPACE_XS, ThemeMode, ThemeTokens, connection_avatar, connection_env_badge, readonly_badge,
-    segmented_trough,
+    SPACE_XS, ThemeMode, ThemeTokens, WorkspaceToolKind, connection_avatar, connection_env_badge,
+    readonly_badge, segmented_trough,
 };
 
 /// Width of the management workspace left navigation rail (`docs/agents/gpui.md` §1).
@@ -54,69 +54,10 @@ pub struct NavGroupSpec {
     pub entries: &'static [NavEntrySpec],
 }
 
-/// Exact 4-group, 9-nav-entry, 15-desktop-section Management Drawer topology.
+/// System Settings left-rail topology (strictly system-level settings: MCP integration,
+/// connection pool tuning, audit governance + appearance theme cards; Connections and
+/// operational/data tools live in standalone `WorkspaceToolView` tabs).
 pub const MANAGEMENT_NAV_GROUPS: &[NavGroupSpec] = &[
-    NavGroupSpec {
-        id: "ops",
-        label: "连接与运维",
-        entries: &[
-            NavEntrySpec {
-                id: "connections",
-                label: "连接管理",
-                icon: IconName::Database,
-                sections: &[ManagementSection::Connections],
-            },
-            NavEntrySpec {
-                id: "backups",
-                label: "备份与恢复",
-                icon: IconName::Save,
-                sections: &[ManagementSection::Backups],
-            },
-            NavEntrySpec {
-                id: "status",
-                label: "运行状态",
-                icon: IconName::Server,
-                sections: &[
-                    ManagementSection::Sessions,
-                    ManagementSection::ServerInfo,
-                    ManagementSection::Pool,
-                ],
-            },
-        ],
-    },
-    NavGroupSpec {
-        id: "data",
-        label: "数据与结构",
-        entries: &[
-            NavEntrySpec {
-                id: "compare",
-                label: "对比与漂移",
-                icon: IconName::Layers,
-                sections: &[
-                    ManagementSection::SchemaDiff,
-                    ManagementSection::SchemaSnapshots,
-                    ManagementSection::DataDiff,
-                ],
-            },
-            NavEntrySpec {
-                id: "export-transfer",
-                label: "导出与传输",
-                icon: IconName::Download,
-                sections: &[
-                    ManagementSection::SchemaExport,
-                    ManagementSection::ScheduledExports,
-                    ManagementSection::DataTransfer,
-                    ManagementSection::DatabaseMigration,
-                ],
-            },
-            NavEntrySpec {
-                id: "data-search",
-                label: "数据检索",
-                icon: IconName::Search,
-                sections: &[ManagementSection::DataSearch],
-            },
-        ],
-    },
     NavGroupSpec {
         id: "integrations",
         label: "外部集成",
@@ -125,6 +66,16 @@ pub const MANAGEMENT_NAV_GROUPS: &[NavGroupSpec] = &[
             label: "MCP Server",
             icon: IconName::Plug,
             sections: &[ManagementSection::Mcp],
+        }],
+    },
+    NavGroupSpec {
+        id: "performance",
+        label: "性能与连接池",
+        entries: &[NavEntrySpec {
+            id: "pool",
+            label: "连接池配置",
+            icon: IconName::Server,
+            sections: &[ManagementSection::Pool],
         }],
     },
     NavGroupSpec {
@@ -207,7 +158,7 @@ fn section_manages_own_padding(section: ManagementSection) -> bool {
 
 fn nav_group_accent(group_id: &str, tokens: &ThemeTokens) -> u32 {
     match group_id {
-        "ops" => tokens.primary,
+        "ops" | "performance" => tokens.primary,
         "data" => tokens.object_matview,
         "integrations" => tokens.object_routine,
         "governance" => tokens.warning,
@@ -475,7 +426,7 @@ impl ManagementDrawerView {
 
     fn select_section(&self, section: ManagementSection, cx: &mut Context<Self>) {
         self.app_state
-            .update(cx, |s, cx| s.open_management(section, cx));
+            .update(cx, |s, cx| s.open_settings(Some(section), cx));
     }
 
     fn render_active_panel(
@@ -609,8 +560,11 @@ impl Render for ManagementDrawerView {
             )
         };
         let section = match raw_section {
-            ManagementSection::Users | ManagementSection::Access => ManagementSection::Audit,
-            other => other,
+            ManagementSection::Pool => ManagementSection::Pool,
+            ManagementSection::Audit | ManagementSection::Users | ManagementSection::Access => {
+                ManagementSection::Audit
+            }
+            _ => ManagementSection::Mcp,
         };
         self.invalidate_connection_scoped_panels(active_conn_id);
 
@@ -1078,6 +1032,407 @@ trait DrawerWhenExt: Sized {
 }
 
 impl DrawerWhenExt for gpui_kit::Div {}
+impl DrawerWhenExt for gpui_kit::Stateful<gpui_kit::Div> {}
+
+/// Standalone first-class workbench tool view hosted inside `DocumentTabId::Tool(WorkspaceToolKind)`.
+/// Provides full-width space without the System Settings left rail; multi-panel tool families
+/// (`Diagnostics`, `Compare`, `ExportTransfer`) render top segmented sub-tabs.
+pub struct WorkspaceToolView {
+    tool_kind: WorkspaceToolKind,
+    services: Arc<AppServices>,
+    app_state: Entity<AppState>,
+    focus_handle: FocusHandle,
+    cached_connection_id: Option<i64>,
+
+    connections_panel: Option<Entity<ConnectionsPanelView>>,
+    backup_panel: Option<Entity<BackupPanelView>>,
+    sessions_panel: Option<Entity<SessionsPanelView>>,
+    server_info_panel: Option<Entity<ServerInfoPanelView>>,
+    schema_diff_panel: Option<Entity<SchemaDiffPanelView>>,
+    schema_snapshots_panel: Option<Entity<SchemaSnapshotsPanelView>>,
+    data_diff_panel: Option<Entity<DataDiffPanelView>>,
+    schema_export_panel: Option<Entity<SchemaExportPanelView>>,
+    scheduled_exports_panel: Option<Entity<ScheduledExportsPanelView>>,
+    data_transfer_panel: Option<Entity<DataTransferPanelView>>,
+    migration_panel: Option<Entity<MigrationPanelView>>,
+    data_search_panel: Option<Entity<DataSearchPanelView>>,
+    _app_state_sub: Subscription,
+}
+
+impl WorkspaceToolView {
+    pub fn new(
+        tool_kind: WorkspaceToolKind,
+        services: Arc<AppServices>,
+        app_state: Entity<AppState>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let initial_conn_id = app_state.read(cx).active_connection_id;
+        let _app_state_sub = cx.observe(&app_state, |this, app_state, cx| {
+            let conn_id = app_state.read(cx).active_connection_id;
+            this.invalidate_connection_scoped_panels(conn_id);
+            cx.notify();
+        });
+        Self {
+            tool_kind,
+            services,
+            app_state,
+            focus_handle: cx.focus_handle(),
+            cached_connection_id: initial_conn_id,
+            connections_panel: None,
+            backup_panel: None,
+            sessions_panel: None,
+            server_info_panel: None,
+            schema_diff_panel: None,
+            schema_snapshots_panel: None,
+            data_diff_panel: None,
+            schema_export_panel: None,
+            scheduled_exports_panel: None,
+            data_transfer_panel: None,
+            migration_panel: None,
+            data_search_panel: None,
+            _app_state_sub,
+        }
+    }
+
+    fn invalidate_connection_scoped_panels(&mut self, new_conn_id: Option<i64>) {
+        if self.cached_connection_id != new_conn_id {
+            self.cached_connection_id = new_conn_id;
+            self.backup_panel = None;
+            self.sessions_panel = None;
+            self.server_info_panel = None;
+            self.schema_snapshots_panel = None;
+            self.schema_export_panel = None;
+            self.scheduled_exports_panel = None;
+        }
+    }
+
+    fn render_panel(
+        &mut self,
+        section: ManagementSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let services = self.services.clone();
+        let app_state = self.app_state.clone();
+        match section {
+            ManagementSection::Connections => self
+                .connections_panel
+                .get_or_insert_with(|| {
+                    cx.new(|cx| ConnectionsPanelView::new(services, app_state, window, cx))
+                })
+                .clone()
+                .into_any_element(),
+            ManagementSection::Backups => self
+                .backup_panel
+                .get_or_insert_with(|| {
+                    cx.new(|cx| BackupPanelView::new(services, app_state, window, cx))
+                })
+                .clone()
+                .into_any_element(),
+            ManagementSection::Sessions => self
+                .sessions_panel
+                .get_or_insert_with(|| {
+                    cx.new(|cx| SessionsPanelView::new(services, app_state, window, cx))
+                })
+                .clone()
+                .into_any_element(),
+            ManagementSection::ServerInfo => self
+                .server_info_panel
+                .get_or_insert_with(|| {
+                    cx.new(|cx| ServerInfoPanelView::new(services, app_state, window, cx))
+                })
+                .clone()
+                .into_any_element(),
+            ManagementSection::SchemaDiff => self
+                .schema_diff_panel
+                .get_or_insert_with(|| {
+                    cx.new(|cx| SchemaDiffPanelView::new(services, app_state, window, cx))
+                })
+                .clone()
+                .into_any_element(),
+            ManagementSection::SchemaSnapshots => self
+                .schema_snapshots_panel
+                .get_or_insert_with(|| {
+                    cx.new(|cx| SchemaSnapshotsPanelView::new(services, app_state, window, cx))
+                })
+                .clone()
+                .into_any_element(),
+            ManagementSection::DataDiff => self
+                .data_diff_panel
+                .get_or_insert_with(|| {
+                    cx.new(|cx| DataDiffPanelView::new(services, app_state, window, cx))
+                })
+                .clone()
+                .into_any_element(),
+            ManagementSection::SchemaExport => self
+                .schema_export_panel
+                .get_or_insert_with(|| {
+                    cx.new(|cx| SchemaExportPanelView::new(services, app_state, window, cx))
+                })
+                .clone()
+                .into_any_element(),
+            ManagementSection::ScheduledExports => self
+                .scheduled_exports_panel
+                .get_or_insert_with(|| {
+                    cx.new(|cx| ScheduledExportsPanelView::new(services, app_state, window, cx))
+                })
+                .clone()
+                .into_any_element(),
+            ManagementSection::DataTransfer => self
+                .data_transfer_panel
+                .get_or_insert_with(|| {
+                    cx.new(|cx| DataTransferPanelView::new(services, app_state, window, cx))
+                })
+                .clone()
+                .into_any_element(),
+            ManagementSection::DatabaseMigration => self
+                .migration_panel
+                .get_or_insert_with(|| {
+                    cx.new(|cx| MigrationPanelView::new(services, app_state, window, cx))
+                })
+                .clone()
+                .into_any_element(),
+            _ => self
+                .data_search_panel
+                .get_or_insert_with(|| {
+                    cx.new(|cx| DataSearchPanelView::new(services, app_state, window, cx))
+                })
+                .clone()
+                .into_any_element(),
+        }
+    }
+}
+
+impl Render for WorkspaceToolView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (section, tokens, active_conn_id, active_conn) = {
+            let st = self.app_state.read(cx);
+            (
+                st.active_tool_section(self.tool_kind),
+                st.tokens(),
+                st.active_connection_id,
+                st.active_connection().cloned(),
+            )
+        };
+        self.invalidate_connection_scoped_panels(active_conn_id);
+
+        let has_active_conn = active_conn.is_some();
+        let sections = self.tool_kind.sections();
+        let tool_kind = self.tool_kind;
+        let sub_tabs_bar = (sections.len() > 1).then(|| {
+            div()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .px(px(SPACE_XL))
+                .pb(px(SPACE_MD))
+                .bg(ThemeTokens::color(tokens.surface))
+                .border_b_1()
+                .border_color(ThemeTokens::color(tokens.border))
+                .flex()
+                .items_center()
+                .child(
+                    segmented_trough(&tokens).children(sections.iter().enumerate().map(|(i, &sec)| {
+                        let is_active = sec == section;
+                        let disabled =
+                            section_requires_active_connection(sec) && !has_active_conn;
+                        let mut item = div()
+                            .id(("tool-seg", i))
+                            .h(px(ROW_MENU - 2.0))
+                            .px(px(SPACE_LG))
+                            .rounded(ThemeTokens::radius_sm())
+                            .flex()
+                            .items_center()
+                            .text_size(px(FONT_MD))
+                            .font_weight(if is_active {
+                                gpui_kit::FontWeight::MEDIUM
+                            } else {
+                                gpui_kit::FontWeight::NORMAL
+                            })
+                            .text_color(ThemeTokens::color(if is_active {
+                                tokens.text
+                            } else {
+                                tokens.text_secondary
+                            }));
+                        if is_active {
+                            item = item
+                                .bg(ThemeTokens::color(tokens.surface_raised))
+                                .shadow(tokens.thumb_shadow());
+                        }
+                        if disabled {
+                            item = item.opacity(0.45).cursor_default();
+                        } else {
+                            item = item
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    if is_active {
+                                        s
+                                    } else {
+                                        s.text_color(ThemeTokens::color(tokens.text))
+                                    }
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.app_state.update(cx, |s, cx| {
+                                            s.set_tool_section(tool_kind, sec, cx);
+                                        });
+                                    }),
+                                );
+                        }
+                        item.child(section_label(sec))
+                    })),
+                )
+        });
+
+        let needs_conn = section_requires_active_connection(section) && !has_active_conn;
+        let panel_body = if needs_conn {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(SPACE_LG))
+                .child(PanelEmpty::render(
+                    IconName::Database,
+                    format!("「{}」需要先选择一个活动数据库连接", section_label(section)),
+                    Some("请先在「连接管理」中创建或切换到一个数据库连接。".into()),
+                    &tokens,
+                ))
+                .child(
+                    Button::new("tool-goto-conns")
+                        .primary()
+                        .label("打开连接管理")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.app_state.update(cx, |s, cx| {
+                                s.open_tool(WorkspaceToolKind::Connections, None, cx);
+                            });
+                        })),
+                )
+                .into_any_element()
+        } else {
+            self.render_panel(section, window, cx)
+        };
+
+        let show_conn_badge = section_requires_active_connection(section);
+        let has_sub_tabs = sub_tabs_bar.is_some();
+        let mut section_bar = div()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .h(px(PAGE_HEADER_HEIGHT))
+            .px(px(SPACE_XL))
+            .bg(ThemeTokens::color(tokens.surface))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(SPACE_LG))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(SPACE_MD))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(FONT_XL))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(ThemeTokens::color(tokens.text))
+                            .child(section_label(section)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .overflow_hidden()
+                            .truncate()
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child(section_subtitle(section)),
+                    ),
+            )
+            .when_some(active_conn.filter(|_| show_conn_badge), |d, conn| {
+                let is_prod = conn.environment == Environment::Prod;
+                let mut pill = div()
+                    .flex_shrink_0()
+                    .px(px(SPACE_SM))
+                    .py(px(SPACE_XS))
+                    .rounded(ThemeTokens::radius_md())
+                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                    .border_1()
+                    .border_color(if is_prod {
+                        ThemeTokens::color_alpha(tokens.danger, 0.38)
+                    } else {
+                        ThemeTokens::color(tokens.border_subtle)
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_SM))
+                    .child(connection_avatar(
+                        Some(conn.db_type),
+                        Some(conn.environment),
+                        ICON_LG,
+                        &tokens,
+                    ))
+                    .child(
+                        div()
+                            .max_w(px(MGMT_HEADER_CONN_MAX_W))
+                            .overflow_hidden()
+                            .truncate()
+                            .text_size(px(FONT_SM))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(ThemeTokens::color(tokens.text))
+                            .child(conn.name),
+                    )
+                    .child(connection_env_badge(
+                        conn.environment,
+                        &conn.tags,
+                        &tokens,
+                    ));
+                if conn.readonly {
+                    pill = pill.child(readonly_badge(&tokens));
+                }
+                d.child(pill)
+            });
+
+        let panel_renders_sub_tabs = section == ManagementSection::Backups && !needs_conn;
+        if !has_sub_tabs && !panel_renders_sub_tabs {
+            section_bar = section_bar
+                .border_b_1()
+                .border_color(ThemeTokens::color(tokens.border));
+        }
+
+        let own_padding = section_manages_own_padding(section) && !needs_conn;
+        let mut body = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden();
+        if !own_padding {
+            body = body.px(px(SPACE_XL)).py(px(SPACE_LG));
+        }
+
+        div()
+            .id("tool-workspace-root")
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .track_focus(&self.focus_handle)
+            .bg(ThemeTokens::color(tokens.surface))
+            .flex()
+            .flex_col()
+            .child(section_bar)
+            .when_some(sub_tabs_bar, |d, bar| d.child(bar))
+            .child(body.child(panel_body))
+            .into_any_element()
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1085,21 +1440,43 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn nav_groups_cover_exact_15_desktop_sections_without_users_or_access() {
-        assert_eq!(MANAGEMENT_NAV_GROUPS.len(), 4);
-        let mut seen = HashSet::new();
+    fn settings_and_standalone_tools_partition_all_15_desktop_sections() {
+        assert_eq!(MANAGEMENT_NAV_GROUPS.len(), 3);
+        let mut settings_secs = HashSet::new();
         for g in MANAGEMENT_NAV_GROUPS {
             for e in g.entries {
                 for &sec in e.sections {
-                    assert!(seen.insert(sec), "duplicate section {sec:?}");
+                    assert!(settings_secs.insert(sec), "duplicate settings section {sec:?}");
                     assert!(nav_entry_for_section(sec).is_some());
-                    assert!(!section_label(sec).is_empty());
+                    assert!(
+                        WorkspaceToolKind::from_section(sec).is_none(),
+                        "settings section {sec:?} must not be classified as a standalone tool"
+                    );
                 }
             }
         }
-        assert_eq!(seen.len(), 15);
-        assert!(!seen.contains(&ManagementSection::Users));
-        assert!(!seen.contains(&ManagementSection::Access));
+        assert_eq!(settings_secs.len(), 3);
+        assert!(!settings_secs.contains(&ManagementSection::Connections));
+
+        let all_tools = [
+            WorkspaceToolKind::Connections,
+            WorkspaceToolKind::Backups,
+            WorkspaceToolKind::Diagnostics,
+            WorkspaceToolKind::Compare,
+            WorkspaceToolKind::ExportTransfer,
+            WorkspaceToolKind::DataSearch,
+        ];
+        let mut combined = settings_secs;
+        for kind in all_tools {
+            for &sec in kind.sections() {
+                assert!(combined.insert(sec), "duplicate section {sec:?}");
+                assert_eq!(WorkspaceToolKind::from_section(sec), Some(kind));
+                assert!(!section_label(sec).is_empty());
+            }
+        }
+        assert_eq!(combined.len(), 15);
+        assert!(!combined.contains(&ManagementSection::Users));
+        assert!(!combined.contains(&ManagementSection::Access));
     }
 
     #[test]
