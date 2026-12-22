@@ -4,10 +4,12 @@
 #![allow(clippy::result_large_err)]
 
 pub mod backup_panel;
+pub mod config_archive_panel;
 pub mod connections_panel;
 pub mod data_panels;
 pub mod drawer;
 pub mod governance_panels;
+pub mod mcp_clients;
 pub mod mcp_panel;
 pub mod migration_panel;
 pub mod ops_panels;
@@ -16,6 +18,7 @@ pub mod settings_panels;
 mod style;
 
 pub use backup_panel::{BackupPanelView, BackupSubTab};
+pub use config_archive_panel::{ConfigArchivePanelView, format_archive_import_summary};
 pub use connections_panel::{
     ConnectionsPanelView, build_structured_jdbc_url, filter_connections,
 };
@@ -30,6 +33,10 @@ pub use drawer::{
 pub use governance_panels::{
     ALL_CONNECTION_PERMISSIONS, AccessManagementPanelView, AccessTokenModal, AuditLogPanelView,
     UserManagementPanelView, permission_template_grants,
+};
+pub use mcp_clients::{
+    DetectedMcpClient, McpClientConfigStatus, McpInstallReport, detect_installed_clients,
+    install_mcp_client_config, uninstall_mcp_client_config,
 };
 pub use mcp_panel::{McpClientGuideKind, McpPanelView, build_mcp_client_guide_json};
 pub use migration_panel::{

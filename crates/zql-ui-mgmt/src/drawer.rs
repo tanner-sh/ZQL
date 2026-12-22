@@ -1,5 +1,6 @@
 use crate::{
     backup_panel::BackupPanelView,
+    config_archive_panel::ConfigArchivePanelView,
     connections_panel::ConnectionsPanelView,
     data_panels::{
         DataDiffPanelView, DataSearchPanelView, DataTransferPanelView, ScheduledExportsPanelView,
@@ -74,6 +75,7 @@ fn settings_section_icon(section: SettingsSection) -> IconName {
         SettingsSection::General => IconName::Settings,
         SettingsSection::Appearance => IconName::Palette,
         SettingsSection::Mcp => IconName::Plug,
+        SettingsSection::ConfigArchive => IconName::HardDrive,
         SettingsSection::Shortcuts => IconName::Keyboard,
         SettingsSection::About => IconName::Info,
     }
@@ -157,8 +159,8 @@ pub fn nav_entry_for_section(section: ManagementSection) -> Option<&'static NavE
     None
 }
 
-/// System Settings workspace hosting the 5 clean settings categories:
-/// 【通用】【外观】【MCP Server】【快捷键】【关于】.
+/// System Settings workspace hosting the 6 clean settings categories:
+/// 【通用】【外观】【MCP Server】【配置与归档】【快捷键】【关于】.
 pub struct ManagementDrawerView {
     services: Arc<AppServices>,
     app_state: Entity<AppState>,
@@ -167,6 +169,7 @@ pub struct ManagementDrawerView {
     general_panel: Option<Entity<GeneralSettingsPanelView>>,
     appearance_panel: Option<Entity<AppearanceSettingsPanelView>>,
     mcp_panel: Option<Entity<McpPanelView>>,
+    config_archive_panel: Option<Entity<ConfigArchivePanelView>>,
     shortcuts_panel: Option<Entity<ShortcutsSettingsPanelView>>,
     about_panel: Option<Entity<AboutSettingsPanelView>>,
     _app_state_sub: Subscription,
@@ -187,6 +190,7 @@ impl ManagementDrawerView {
             general_panel: None,
             appearance_panel: None,
             mcp_panel: None,
+            config_archive_panel: None,
             shortcuts_panel: None,
             about_panel: None,
             _app_state_sub,
@@ -225,6 +229,13 @@ impl ManagementDrawerView {
                 .mcp_panel
                 .get_or_insert_with(|| {
                     cx.new(|cx| McpPanelView::new(services, app_state, window, cx))
+                })
+                .clone()
+                .into_any_element(),
+            SettingsSection::ConfigArchive => self
+                .config_archive_panel
+                .get_or_insert_with(|| {
+                    cx.new(|cx| ConfigArchivePanelView::new(services, app_state, window, cx))
                 })
                 .clone()
                 .into_any_element(),
@@ -408,14 +419,23 @@ impl Render for ManagementDrawerView {
             );
 
         let panel_body = self.render_active_panel(section, window, cx);
-        let body = div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .px(px(SPACE_XL))
-            .py(px(SPACE_LG))
-            .child(panel_body);
+        let body = if matches!(section, SettingsSection::ConfigArchive) {
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .child(panel_body)
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .px(px(SPACE_XL))
+                .py(px(SPACE_LG))
+                .child(panel_body)
+        };
 
         div()
             .id("mgmt-workspace-root")
@@ -881,7 +901,8 @@ mod tests {
 
     #[test]
     fn settings_and_standalone_tools_partition_all_15_desktop_sections() {
-        assert_eq!(SettingsSection::ALL.len(), 5);
+        assert_eq!(SettingsSection::ALL.len(), 6);
+        assert!(SettingsSection::ALL.contains(&SettingsSection::ConfigArchive));
         assert_eq!(MANAGEMENT_NAV_GROUPS.len(), 1);
         let mut settings_secs = HashSet::new();
         for g in MANAGEMENT_NAV_GROUPS {

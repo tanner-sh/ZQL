@@ -1,3 +1,4 @@
+use crate::db_icons::db_type_icon;
 use crate::theme::{
     BADGE_HEIGHT, CONTROL_MD, CONTROL_SM, FONT_LG, FONT_MD, FONT_SM, FONT_XS, FOOTER_BAR_HEIGHT,
     ICON_LG, ICON_MD, ICON_SM, KBD_HEIGHT, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
@@ -178,7 +179,8 @@ pub fn readonly_short_badge(tokens: &ThemeTokens) -> Div {
         .child("RO")
 }
 
-/// Dialect-tinted database type tag (`PostgreSQL`, `MySQL`, `SQLite`, etc. across all 11 dialects).
+/// Dialect-tinted database type tag (`PostgreSQL`, `MySQL`, `SQLite`, etc. across all 11 dialects)
+/// paired with its product vector icon.
 pub fn db_type_badge(db_type: DbType, tokens: &ThemeTokens) -> Div {
     let accent = tokens.dialect_accent(db_type);
     let (fg, bg, border) = tokens.badge_tint(accent);
@@ -188,6 +190,7 @@ pub fn db_type_badge(db_type: DbType, tokens: &ThemeTokens) -> Div {
         .border_color(border)
         .text_color(fg)
         .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .child(db_type_icon(db_type, 12.0, fg))
         .child(db_type.label())
 }
 
@@ -1006,7 +1009,7 @@ pub fn connection_avatar(
     connection_avatar_with_dot(db_type, env, status_dot_color, size, tokens)
 }
 
-/// Dialect-branded monogram avatar with explicit corner status indicator dot color
+/// Dialect-branded product icon avatar with explicit corner status indicator dot color
 /// (e.g. live pool online `Some(tokens.success)` vs offline `None`).
 pub fn connection_avatar_with_dot(
     db_type: Option<DbType>,
@@ -1015,8 +1018,6 @@ pub fn connection_avatar_with_dot(
     size: f32,
     tokens: &ThemeTokens,
 ) -> Div {
-    let monogram = db_type.map(db_type_monogram).unwrap_or("—");
-    let is_wide_monogram = monogram.chars().count() > 2;
     let (bg, fg, border) = match (env, db_type) {
         (Some(Environment::Prod), _) => (
             ThemeTokens::color(tokens.danger_button_bg()),
@@ -1042,11 +1043,19 @@ pub fn connection_avatar_with_dot(
         ),
     };
 
+    let icon_size = (size * 0.70).clamp(11.0, 22.0);
+    let inner: AnyElement = match db_type {
+        Some(dt) => db_type_icon(dt, icon_size, fg).into_any_element(),
+        None => Icon::new(IconName::Database)
+            .size(px(icon_size))
+            .text_color(fg)
+            .into_any_element(),
+    };
+
     let mut box_el = div()
         .relative()
-        .min_w(px(size))
+        .w(px(size))
         .h(px(size))
-        .px(px(if is_wide_monogram { 3.0 } else { 0.0 }))
         .flex_shrink_0()
         .rounded(ThemeTokens::radius_sm())
         .bg(bg)
@@ -1055,11 +1064,7 @@ pub fn connection_avatar_with_dot(
         .flex()
         .items_center()
         .justify_center()
-        .font_family("monospace")
-        .text_size(px(FONT_XS))
-        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-        .text_color(fg)
-        .child(monogram);
+        .child(inner);
 
     if size >= 18.0
         && let Some(d_hex) = dot_hex

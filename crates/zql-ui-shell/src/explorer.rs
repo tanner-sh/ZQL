@@ -1,5 +1,5 @@
 use crate::{
-    header::connection_switcher,
+    header::{connection_switcher, favorite_connections_button},
     primitives::{
         ErrorBanner, PanelEmpty, PanelLoading, icon_button, key_badge, matched_text,
         window_drag_area,
@@ -507,7 +507,7 @@ impl ResourceExplorerView {
             .into_any_element()
     }
 
-    /// Row 2 (`SIDEBAR_CONN_ROW_HEIGHT`): full-width connection avatar switcher.
+    /// Row 2 (`SIDEBAR_CONN_ROW_HEIGHT`): connection product-icon switcher + favorites-only star menu.
     fn render_connection_row(
         &self,
         tokens: &ThemeTokens,
@@ -515,6 +515,12 @@ impl ResourceExplorerView {
     ) -> gpui_kit::AnyElement {
         let switcher =
             connection_switcher("sidebar-conn-switcher", self.app_state.clone(), tokens, cx);
+        let fav_btn = favorite_connections_button(
+            "sidebar-fav-conns-btn",
+            self.app_state.clone(),
+            tokens,
+            cx,
+        );
 
         div()
             .w_full()
@@ -523,7 +529,9 @@ impl ResourceExplorerView {
             .px(px(SPACE_SM))
             .flex()
             .items_center()
-            .child(div().w_full().min_w_0().overflow_hidden().child(switcher))
+            .gap(px(SPACE_2XS))
+            .child(div().flex_1().min_w_0().overflow_hidden().child(switcher))
+            .child(fav_btn)
             .into_any_element()
     }
 

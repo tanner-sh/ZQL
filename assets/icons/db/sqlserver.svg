@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- SQL Server: 3-tier enterprise database cylinder + lightning bolt -->
+  <ellipse cx="10.2" cy="5.8" rx="6.8" ry="2.6" fill="currentColor"/>
+  <path fill="currentColor" fill-opacity="0.86" d="M3.4 7.0C3.4 8.4 6.4 9.6 10.2 9.6C14.0 9.6 17.0 8.4 17.0 7.0V10.6C17.0 12.0 14.0 13.2 10.2 13.2C6.4 13.2 3.4 12.0 3.4 10.6V7.0Z"/>
+  <path fill="currentColor" fill-opacity="0.68" d="M3.4 12.2C3.4 13.6 6.4 14.8 10.2 14.8C11.4 14.8 12.5 14.7 13.5 14.4L12.1 17.8C11.5 17.9 10.9 18.0 10.2 18.0C6.4 18.0 3.4 16.8 3.4 15.4V12.2Z"/>
+  <path fill="currentColor" d="M18.4 9.8L13.4 16.0H16.8L15.4 21.4L21.0 14.6H17.5L18.4 9.8Z"/>
+</svg>

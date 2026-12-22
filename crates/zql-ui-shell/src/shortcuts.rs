@@ -548,7 +548,15 @@ pub fn register_keybindings_with_overrides(overrides: &BTreeMap<String, String>,
             .context
             .and_then(|ctx| KeyBindingContextPredicate::parse(ctx).ok())
             .map(Rc::new);
-        if let Ok(binding) = KeyBinding::load(&raw, action, predicate.clone(), false, None, cx) {
+        let use_key_equivalents = cfg!(target_os = "macos");
+        if let Ok(binding) = KeyBinding::load(
+            &raw,
+            action,
+            predicate.clone(),
+            use_key_equivalents,
+            None,
+            cx,
+        ) {
             shell_bindings.push(binding);
         } else if !desc.default_binding().is_empty()
             && let Some(fallback_action) = action_for_shortcut_id(desc.id)
@@ -556,7 +564,7 @@ pub fn register_keybindings_with_overrides(overrides: &BTreeMap<String, String>,
                 desc.default_binding(),
                 fallback_action,
                 predicate,
-                false,
+                use_key_equivalents,
                 None,
                 cx,
             )

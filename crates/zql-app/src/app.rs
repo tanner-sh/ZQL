@@ -1,4 +1,7 @@
-use crate::menus::{QuitApp, register_menus};
+use crate::menus::{
+    CloseWindow, HideApp, HideOtherApps, MinimizeWindow, QuitApp, ShowAllApps, ZoomWindow,
+    register_app_keybindings, sync_menus,
+};
 use crate::runtime::DesktopRuntime;
 use crate::workbench::WorkbenchRootView;
 use gpui_kit::{
@@ -72,14 +75,17 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
-            register_menus(cx);
 
             let prefs_store = PreferencesStore::new(prefs_path.clone());
             let mut initial_state = AppState::new(Some(prefs_store));
             if let Some(mode) = theme_override {
                 initial_state.theme_mode = mode;
             }
+            // Bind app-level and shell-level shortcuts BEFORE building OS menus so every
+            // native NSMenuItem picks up its effective key equivalent (⌘Q, ⌘W, ⌘,, ⌘H, ⌘M…).
+            register_app_keybindings(cx);
             register_keybindings_with_overrides(&initial_state.custom_shortcuts, cx);
+            sync_menus(cx);
             sync_gpui_theme_with_typography(
                 initial_state.theme_mode,
                 initial_state.editor_font_family.as_deref(),
@@ -160,10 +166,57 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
                 let slot = root_slot.clone();
                 cx.on_action(move |_: &CloseActiveTab, cx: &mut App| {
                     if let Some(weak) = slot.borrow().as_ref() {
-                        let _ = weak.update(cx, |root, cx| root.close_active_tab_action(cx));
+                        if let Some(win) = cx.active_window() {
+                            let _ = win.update(cx, |_, window, cx| {
+                                let _ = weak.update(cx, |root, cx| {
+                                    root.close_active_tab_action(Some(window), cx);
+                                });
+                            });
+                        } else {
+                            let _ = weak.update(cx, |root, cx| {
+                                root.close_active_tab_action(None, cx);
+                            });
+                        }
                     }
                 });
             }
+            {
+                let slot = root_slot.clone();
+                cx.on_action(move |_: &CloseWindow, cx: &mut App| {
+                    if let Some(weak) = slot.borrow().as_ref() {
+                        if let Some(win) = cx.active_window() {
+                            let _ = win.update(cx, |_, window, cx| {
+                                let _ = weak.update(cx, |root, cx| {
+                                    root.request_close_window_or_hide(Some(window), cx);
+                                });
+                            });
+                        } else {
+                            let _ = weak.update(cx, |root, cx| {
+                                root.request_close_window_or_hide(None, cx);
+                            });
+                        }
+                    }
+                });
+            }
+            cx.on_action(move |_: &HideApp, cx: &mut App| {
+                cx.hide();
+            });
+            cx.on_action(move |_: &HideOtherApps, cx: &mut App| {
+                cx.hide_other_apps();
+            });
+            cx.on_action(move |_: &ShowAllApps, cx: &mut App| {
+                cx.unhide_other_apps();
+            });
+            cx.on_action(move |_: &MinimizeWindow, cx: &mut App| {
+                if let Some(win) = cx.active_window() {
+                    let _ = win.update(cx, |_, window, _| window.minimize_window());
+                }
+            });
+            cx.on_action(move |_: &ZoomWindow, cx: &mut App| {
+                if let Some(win) = cx.active_window() {
+                    let _ = win.update(cx, |_, window, _| window.zoom_window());
+                }
+            });
             {
                 let slot = root_slot.clone();
                 cx.on_action(move |_: &CloseModal, cx: &mut App| {
@@ -220,6 +273,12 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
                         });
                     if allow {
                         cx.quit();
+                    } else {
+                        // Ensure the quit-confirmation dialog is visible even if the window was hidden.
+                        cx.activate(true);
+                        if let Some(win) = cx.windows().into_iter().next() {
+                            let _ = win.update(cx, |_, window, _| window.activate_window());
+                        }
                     }
                 });
             }
@@ -272,6 +331,7 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
                     && crate::tray::install(window, cx, &url_for_win);
                 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 let tray_available = false;
+                root.update(cx, |r, _| r.set_tray_available(tray_available));
 
                 let shutdown_for_close = shutdown_for_win.clone();
                 window.on_window_should_close(cx, move |_window, cx| {

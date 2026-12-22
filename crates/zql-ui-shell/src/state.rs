@@ -134,15 +134,17 @@ pub enum SettingsSection {
     General,
     Appearance,
     Mcp,
+    ConfigArchive,
     Shortcuts,
     About,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::General,
         Self::Appearance,
         Self::Mcp,
+        Self::ConfigArchive,
         Self::Shortcuts,
         Self::About,
     ];
@@ -152,6 +154,7 @@ impl SettingsSection {
             Self::General => "通用",
             Self::Appearance => "外观",
             Self::Mcp => "MCP Server",
+            Self::ConfigArchive => "配置与归档",
             Self::Shortcuts => "快捷键",
             Self::About => "关于",
         }
@@ -161,7 +164,8 @@ impl SettingsSection {
         match self {
             Self::General => "语言偏好、默认导出目录与本地工作目录",
             Self::Appearance => "浅色与深色主题、侧栏布局与编辑器等宽字体",
-            Self::Mcp => "配置嵌入式 Streamable HTTP MCP 服务、Agent 密钥与连接授权",
+            Self::Mcp => "配置嵌入式 Streamable HTTP MCP 服务、Agent 密钥与本机客户端一键接入",
+            Self::ConfigArchive => "加密导出或导入数据库连接配置与 MCP 授权归档",
             Self::Shortcuts => "查看并自定义全部工作台与编辑器快捷键（修改即时生效）",
             Self::About => "版本信息、软件更新与开源项目链接",
         }
@@ -757,6 +761,7 @@ pub enum WorkbenchEvent {
     DuplicateSqlTab(DocumentTabId),
     RequestCloseOtherTabs(DocumentTabId),
     RequestCloseRightTabs(DocumentTabId),
+    KeybindingsChanged,
     RestoreFocus,
 }
 
@@ -1378,6 +1383,7 @@ impl AppState {
         }
         register_keybindings_with_overrides(&self.custom_shortcuts, cx);
         self.persist_preferences();
+        cx.emit(WorkbenchEvent::KeybindingsChanged);
         cx.notify();
     }
 
@@ -1385,6 +1391,7 @@ impl AppState {
         if self.custom_shortcuts.remove(id).is_some() {
             register_keybindings_with_overrides(&self.custom_shortcuts, cx);
             self.persist_preferences();
+            cx.emit(WorkbenchEvent::KeybindingsChanged);
             cx.notify();
         }
     }
@@ -1394,6 +1401,7 @@ impl AppState {
             self.custom_shortcuts.clear();
             register_keybindings_with_overrides(&self.custom_shortcuts, cx);
             self.persist_preferences();
+            cx.emit(WorkbenchEvent::KeybindingsChanged);
             cx.notify();
         }
     }

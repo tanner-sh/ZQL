@@ -1,4 +1,7 @@
-use gpui_kit::{App, KeyBinding, Menu, MenuItem};
+use gpui_kit::{
+    Action, App, KeyBinding, Menu, MenuItem, OsAction,
+    component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo},
+};
 use zql_core::ManagementSection;
 use zql_ui_shell::shortcuts::{
     CloseActiveTab, NewSqlTab, OpenCommandPalette, OpenManagementCenter, OpenObjectSearch,
@@ -14,6 +17,12 @@ gpui_kit::actions!(
         OpenDataDir,
         OpenLogsDir,
         InstallZqlCli,
+        HideApp,
+        HideOtherApps,
+        ShowAllApps,
+        MinimizeWindow,
+        ZoomWindow,
+        CloseWindow,
         QuitApp,
         NewCommandWindow,
         OpenConnectionsMgmt,
@@ -27,13 +36,56 @@ gpui_kit::actions!(
     ]
 );
 
-/// Register native OS menu bar (macOS / cross-platform) and desktop-only shortcut bindings.
-pub fn register_menus(cx: &mut App) {
-    #[cfg(target_os = "macos")]
-    cx.bind_keys([KeyBinding::new("cmd-q", QuitApp, None)]);
-    #[cfg(not(target_os = "macos"))]
-    cx.bind_keys([KeyBinding::new("ctrl-q", QuitApp, None)]);
+fn load_app_binding(keystroke: &str, action: Box<dyn Action>, cx: &App) -> Option<KeyBinding> {
+    KeyBinding::load(
+        keystroke,
+        action,
+        None,
+        cfg!(target_os = "macos"),
+        None,
+        cx,
+    )
+    .ok()
+}
 
+/// Bind desktop/OS-level `zql_app::*` shortcuts (preserved across `zql_shell` shortcut reloads).
+pub fn register_app_keybindings(cx: &mut App) {
+    let mut bindings = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(b) = load_app_binding("cmd-q", Box::new(QuitApp), cx) {
+            bindings.push(b);
+        }
+        if let Some(b) = load_app_binding("cmd-h", Box::new(HideApp), cx) {
+            bindings.push(b);
+        }
+        if let Some(b) = load_app_binding("alt-cmd-h", Box::new(HideOtherApps), cx) {
+            bindings.push(b);
+        }
+        if let Some(b) = load_app_binding("cmd-m", Box::new(MinimizeWindow), cx) {
+            bindings.push(b);
+        }
+        if let Some(b) = load_app_binding("shift-cmd-w", Box::new(CloseWindow), cx) {
+            bindings.push(b);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(b) = load_app_binding("ctrl-q", Box::new(QuitApp), cx) {
+            bindings.push(b);
+        }
+        if let Some(b) = load_app_binding("ctrl-shift-w", Box::new(CloseWindow), cx) {
+            bindings.push(b);
+        }
+    }
+    if !bindings.is_empty() {
+        cx.bind_keys(bindings);
+    }
+}
+
+/// Synchronize the native OS menu bar against the currently active keymap so every menu item
+/// displays and triggers its effective shortcut (including after runtime shortcut customization).
+pub fn sync_menus(cx: &mut App) {
     cx.set_menus(vec![
         Menu::new("ZQL").items(vec![
             MenuItem::action("关于 ZQL", AboutZql),
@@ -45,6 +97,10 @@ pub fn register_menus(cx: &mut App) {
             MenuItem::action("打开日志目录", OpenLogsDir),
             MenuItem::action("安装 zql CLI", InstallZqlCli),
             MenuItem::separator(),
+            MenuItem::action("隐藏 ZQL", HideApp),
+            MenuItem::action("隐藏其他", HideOtherApps),
+            MenuItem::action("全部显示", ShowAllApps),
+            MenuItem::separator(),
             MenuItem::action("退出 ZQL", QuitApp),
         ]),
         Menu::new("文件").items(vec![
@@ -52,6 +108,17 @@ pub fn register_menus(cx: &mut App) {
             MenuItem::action("新建命令窗口", NewCommandWindow),
             MenuItem::separator(),
             MenuItem::action("关闭标签", CloseActiveTab),
+            MenuItem::action("关闭窗口", CloseWindow),
+        ]),
+        Menu::new("编辑").items(vec![
+            MenuItem::os_action("撤销", Undo, OsAction::Undo),
+            MenuItem::os_action("重做", Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("剪切", Cut, OsAction::Cut),
+            MenuItem::os_action("复制", Copy, OsAction::Copy),
+            MenuItem::os_action("粘贴", Paste, OsAction::Paste),
+            MenuItem::separator(),
+            MenuItem::os_action("全选", SelectAll, OsAction::SelectAll),
         ]),
         Menu::new("视图").items(vec![
             MenuItem::action("切换资源浏览器", ToggleExplorer),
@@ -73,7 +140,18 @@ pub fn register_menus(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("MCP Server", OpenMcpMgmt),
         ]),
+        Menu::new("窗口").items(vec![
+            MenuItem::action("最小化", MinimizeWindow),
+            MenuItem::action("缩放", ZoomWindow),
+        ]),
     ]);
+}
+
+/// Register desktop-only shortcut bindings and populate the native OS menu bar.
+#[allow(dead_code)]
+pub fn register_menus(cx: &mut App) {
+    register_app_keybindings(cx);
+    sync_menus(cx);
 }
 
 /// Open a local directory in the OS file manager (Finder / Explorer / xdg-open).

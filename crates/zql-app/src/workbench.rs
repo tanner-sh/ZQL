@@ -1,8 +1,9 @@
 use crate::menus::{
-    AboutZql, CheckUpdates, InstallZqlCli, NewCommandWindow, OpenAuditMgmt, OpenBackupsMgmt,
-    OpenConnectionsMgmt, OpenDataDir, OpenDataSearchMgmt, OpenDiagnosticsMgmt, OpenLogsDir,
-    OpenMcpMgmt, OpenMigrationMgmt, OpenSchemaDiffMgmt, QuitApp, install_zql_cli,
-    open_directory_in_os, parse_management_section,
+    AboutZql, CheckUpdates, CloseWindow, HideApp, HideOtherApps, InstallZqlCli, MinimizeWindow,
+    NewCommandWindow, OpenAuditMgmt, OpenBackupsMgmt, OpenConnectionsMgmt, OpenDataDir,
+    OpenDataSearchMgmt, OpenDiagnosticsMgmt, OpenLogsDir, OpenMcpMgmt, OpenMigrationMgmt,
+    OpenSchemaDiffMgmt, QuitApp, ShowAllApps, ZoomWindow, install_zql_cli, open_directory_in_os,
+    parse_management_section, sync_menus,
 };
 use crate::runtime::DesktopShutdownHandle;
 use gpui_kit::{
@@ -124,6 +125,8 @@ pub struct WorkbenchRootView {
     tab_views: HashMap<DocumentTabId, TabView>,
     resizing_explorer: bool,
     force_quit_confirmed: bool,
+    tray_available: bool,
+    stale_focus_candidate: Option<FocusHandle>,
     prev_overlay_open: bool,
     prev_explorer_collapsed: bool,
     prev_active_tab_id: Option<DocumentTabId>,
@@ -193,6 +196,8 @@ impl WorkbenchRootView {
             tab_views: HashMap::new(),
             resizing_explorer: false,
             force_quit_confirmed: false,
+            tray_available: false,
+            stale_focus_candidate: None,
             prev_overlay_open: false,
             prev_explorer_collapsed: app_state.read(cx).explorer_collapsed,
             prev_active_tab_id: app_state.read(cx).active_tab_id.clone(),
@@ -304,6 +309,34 @@ impl WorkbenchRootView {
         reasons
     }
 
+    #[allow(dead_code)]
+    pub fn set_tray_available(&mut self, available: bool) {
+        self.tray_available = available;
+    }
+
+    pub fn request_close_window_or_hide(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tray_available {
+            self.app_state.read(cx).flush_sql_session();
+            #[cfg(target_os = "macos")]
+            {
+                let _ = window;
+                cx.hide();
+            }
+            #[cfg(not(target_os = "macos"))]
+            if let Some(w) = window {
+                w.minimize_window();
+            }
+            return;
+        }
+        if self.request_quit(cx) {
+            cx.quit();
+        }
+    }
+
     /// Handle window close or Quit action with Quit Guard confirmation when active work exists.
     /// Returns `true` if the application may close immediately, or `false` if confirmation is shown.
     pub fn request_quit(&mut self, cx: &mut Context<Self>) -> bool {
@@ -317,6 +350,9 @@ impl WorkbenchRootView {
             self.force_quit_confirmed = true;
             self.shutdown_handle.shutdown();
             return true;
+        }
+        if self.app_state.read(cx).pending_confirmation.is_some() {
+            return false;
         }
 
         let prompt = ConfirmationPrompt::NoticeConfirm {
@@ -980,9 +1016,11 @@ impl WorkbenchRootView {
         }
     }
 
-    pub fn close_active_tab_action(&mut self, cx: &mut Context<Self>) {
+    pub fn close_active_tab_action(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         if let Some(id) = self.app_state.read(cx).active_tab_id.clone() {
             self.request_close_tab_guarded(id, cx);
+        } else {
+            self.request_close_window_or_hide(window, cx);
         }
     }
 
@@ -1246,6 +1284,9 @@ impl WorkbenchRootView {
                 schema,
             } => {
                 self.invalidate_and_refresh(*connection_id, schema.clone(), cx);
+            }
+            WorkbenchEvent::KeybindingsChanged => {
+                sync_menus(cx);
             }
             WorkbenchEvent::RestoreFocus => {
                 window.focus(&self.focus_handle, cx);
@@ -1987,8 +2028,9 @@ impl Render for WorkbenchRootView {
         };
 
         // Heal dangling/unmounted focus so global shortcuts never require clicking the window first:
-        // 1) Any overlay closed, explorer collapsed, or active tab changed
-        // 2) Current window focus handle is None or no longer in the rendered dispatch tree
+        // 1) Any overlay closed, explorer collapsed, active tab changed, or focus became None.
+        // 2) Require 2 consecutive unrendered frames before treating a non-rendered focus handle as
+        //    stale, so newly mounted popovers/Select dropdowns/dialogs are never blurred on frame 1.
         let overlay_just_closed = self.prev_overlay_open && !any_overlay_open;
         let explorer_just_collapsed = !self.prev_explorer_collapsed && explorer_collapsed;
         let tab_changed = self.prev_active_tab_id != active_tab_id;
@@ -1997,12 +2039,32 @@ impl Render for WorkbenchRootView {
         self.prev_active_tab_id = active_tab_id.clone();
 
         if !any_overlay_open {
-            let focus_is_stale = window
-                .focused(cx)
-                .is_none_or(|f| !f.is_rendered(window));
-            if overlay_just_closed || explorer_just_collapsed || tab_changed || focus_is_stale {
+            let current_focus = window.focused(cx);
+            let explicit_restore = overlay_just_closed
+                || explorer_just_collapsed
+                || tab_changed
+                || current_focus.is_none();
+            let confirmed_stale = match current_focus {
+                Some(ref handle) if !handle.is_rendered(window) => {
+                    if self.stale_focus_candidate.as_ref() == Some(handle) {
+                        self.stale_focus_candidate = None;
+                        true
+                    } else {
+                        self.stale_focus_candidate = Some(handle.clone());
+                        false
+                    }
+                }
+                _ => {
+                    self.stale_focus_candidate = None;
+                    false
+                }
+            };
+            if explicit_restore || confirmed_stale {
+                self.stale_focus_candidate = None;
                 window.focus(&self.focus_handle, cx);
             }
+        } else {
+            self.stale_focus_candidate = None;
         }
 
         if let Some(ref tab) = active_tab_opt {
@@ -2226,8 +2288,26 @@ impl Render for WorkbenchRootView {
             .on_action(cx.listener(|this, _: &NewCommandWindow, _, cx| {
                 this.open_new_command_window_action(cx);
             }))
-            .on_action(cx.listener(|this, _: &CloseActiveTab, _, cx| {
-                this.close_active_tab_action(cx);
+            .on_action(cx.listener(|this, _: &CloseActiveTab, window, cx| {
+                this.close_active_tab_action(Some(window), cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
+                this.request_close_window_or_hide(Some(window), cx);
+            }))
+            .on_action(cx.listener(|_, _: &HideApp, _, cx| {
+                cx.hide();
+            }))
+            .on_action(cx.listener(|_, _: &HideOtherApps, _, cx| {
+                cx.hide_other_apps();
+            }))
+            .on_action(cx.listener(|_, _: &ShowAllApps, _, cx| {
+                cx.unhide_other_apps();
+            }))
+            .on_action(cx.listener(|_, _: &MinimizeWindow, window, _| {
+                window.minimize_window();
+            }))
+            .on_action(cx.listener(|_, _: &ZoomWindow, window, _| {
+                window.zoom_window();
             }))
             .on_action(cx.listener(|this, _: &ExecuteSql, window, cx| {
                 this.trigger_active_sql_execute(false, window, cx);

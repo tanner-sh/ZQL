@@ -717,6 +717,127 @@ pub fn connection_switcher(
         })
 }
 
+/// Compact sidebar star button that opens a favorites-only connection picker menu
+/// and lets users star/unstar the active connection in one click.
+pub fn favorite_connections_button(
+    id: impl Into<gpui_kit::ElementId>,
+    app_state: Entity<AppState>,
+    tokens: &ThemeTokens,
+    cx: &App,
+) -> impl IntoElement {
+    let (active_conn, fav_list, fav_ids) = {
+        let state = app_state.read(cx);
+        let favs = state.favorite_connection_ids.clone();
+        let list: Vec<zql_core::ConnectionProfile> = state
+            .sorted_connections()
+            .into_iter()
+            .filter(|c| favs.contains(&c.id))
+            .cloned()
+            .collect();
+        (state.active_connection().cloned(), list, favs)
+    };
+    let active_conn_id = active_conn.as_ref().map(|c| c.id);
+    let active_is_fav = active_conn_id.is_some_and(|cid| fav_ids.contains(&cid));
+    let fav_count = fav_list.len();
+    let tip = if fav_count > 0 {
+        format!("收藏的连接（{fav_count} 个）— 点击快速筛选切换或收藏当前连接")
+    } else {
+        "收藏的连接（暂无）— 点击收藏当前连接".to_string()
+    };
+    let icon_color = if active_is_fav {
+        tokens.warning
+    } else if fav_count > 0 {
+        tokens.text_secondary
+    } else {
+        tokens.text_muted
+    };
+
+    Button::new(id)
+        .ghost()
+        .small()
+        .compact()
+        .w(px(CONTROL_SM))
+        .h(px(CONTROL_SM))
+        .flex_shrink_0()
+        .icon(IconName::Star)
+        .text_color(ThemeTokens::color(icon_color))
+        .tooltip(tip)
+        .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
+            menu = menu.min_w(px(276.0)).max_h(px(360.0)).scrollable(true);
+            if let Some(ref cur) = active_conn {
+                let cur_id = cur.id;
+                let st_toggle = app_state.clone();
+                let toggle_label = if active_is_fav {
+                    format!("取消收藏「{}」", cur.name)
+                } else {
+                    format!("收藏当前连接「{}」", cur.name)
+                };
+                menu = menu
+                    .item(
+                        PopupMenuItem::new(toggle_label)
+                            .icon(IconName::Star)
+                            .on_click(move |_, _, cx| {
+                                st_toggle.update(cx, |s, cx| {
+                                    s.toggle_favorite_connection(cur_id, cx);
+                                });
+                            }),
+                    )
+                    .separator();
+            }
+
+            menu = menu.label(format!("收藏连接 ({fav_count})"));
+            if fav_list.is_empty() {
+                menu = menu.item(
+                    PopupMenuItem::new("暂无收藏连接 — 可先收藏当前连接或在连接管理中标星")
+                        .disabled(true),
+                );
+            } else {
+                for c in &fav_list {
+                    let cid = c.id;
+                    let selected = active_conn_id == Some(cid);
+                    let monogram = db_type_monogram(c.db_type);
+                    let env_suffix = if c.environment == Environment::Prod {
+                        " [PROD]"
+                    } else if is_staging_tags(&c.tags) {
+                        " [STAGING]"
+                    } else if c.environment == Environment::Test {
+                        " [TEST]"
+                    } else {
+                        ""
+                    };
+                    let ro_suffix = if c.readonly { " [RO]" } else { "" };
+                    let label = format!(
+                        "★ [{}] {} · {}{}{}",
+                        monogram,
+                        c.name,
+                        c.db_type.label(),
+                        env_suffix,
+                        ro_suffix
+                    );
+                    let st_sel = app_state.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(selected)
+                            .on_click(move |_, _, cx| {
+                                st_sel.update(cx, |s, cx| s.select_connection(cid, cx));
+                            }),
+                    );
+                }
+            }
+
+            let st_mgmt = app_state.clone();
+            menu.separator().item(
+                PopupMenuItem::new("管理数据库连接…")
+                    .icon(IconName::Settings)
+                    .on_click(move |_, _, cx| {
+                        st_mgmt.update(cx, |s, cx| {
+                            s.open_management(ManagementSection::Connections, cx);
+                        });
+                    }),
+            )
+        })
+}
+
 /// Map a background task kind to the management section it belongs to.
 pub fn management_section_for_task_kind(kind: &str) -> ManagementSection {
     match kind.to_ascii_uppercase().as_str() {

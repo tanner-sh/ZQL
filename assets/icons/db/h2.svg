@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- H2: geometric rounded crystal frame with bold H2 mark -->
+  <path fill="currentColor" fill-opacity="0.22" d="M4.2 5.4C4.2 4.1 5.3 3.0 6.6 3.0H17.4C18.7 3.0 19.8 4.1 19.8 5.4V18.6C19.8 19.9 18.7 21.0 17.4 21.0H6.6C5.3 21.0 4.2 19.9 4.2 18.6V5.4Z"/>
+  <path fill="currentColor" d="M5.4 7.0H7.6V10.8H10.4V7.0H12.6V17.0H10.4V12.8H7.6V17.0H5.4V7.0Z"/>
+  <path fill="currentColor" d="M13.9 10.1C13.9 8.1 15.2 6.9 17.1 6.9C18.9 6.9 20.1 8.0 20.1 9.6C20.1 10.9 19.4 11.8 18.0 12.9L16.4 14.1L16.0 14.5H20.2V16.4H13.8V14.8L16.5 12.4C17.6 11.4 18.0 10.7 18.0 9.8C18.0 9.1 17.6 8.6 16.9 8.6C16.2 8.6 15.8 9.2 15.8 10.1H13.9Z"/>
+</svg>

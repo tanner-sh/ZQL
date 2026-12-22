@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- Dameng (达梦): hexagonal shield prism emblem -->
+  <path fill="currentColor" fill-rule="evenodd" d="M12.0 2.4L20.4 7.2V16.8L12.0 21.6L3.6 16.8V7.2L12.0 2.4ZM12.0 5.4L6.2 8.7V15.3L12.0 18.6L17.8 15.3V8.7L12.0 5.4Z"/>
+  <path fill="currentColor" d="M12.0 7.6L16.0 10.0V14.0L12.0 16.4L8.0 14.0V10.0L12.0 7.6Z"/>
+  <path fill="currentColor" fill-opacity="0.45" d="M12.0 2.4L20.4 7.2L17.8 8.7L12.0 5.4Z"/>
+</svg>

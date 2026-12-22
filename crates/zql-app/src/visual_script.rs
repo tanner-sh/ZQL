@@ -139,6 +139,9 @@ fn apply_step(s: &mut AppState, step: &VisualStep, cx: &mut Context<AppState>) {
             let sec = match raw.trim().to_ascii_lowercase().as_str() {
                 "appearance" => Some(SettingsSection::Appearance),
                 "mcp" => Some(SettingsSection::Mcp),
+                "archive" | "config-archive" | "config_archive" => {
+                    Some(SettingsSection::ConfigArchive)
+                }
                 "shortcuts" => Some(SettingsSection::Shortcuts),
                 "about" => Some(SettingsSection::About),
                 "general" | "" => Some(SettingsSection::General),

@@ -4,6 +4,7 @@
 //! `CommandPaletteModal`, `ObjectSearchModal`, and global keybindings.
 
 pub mod brand;
+pub mod db_icons;
 pub mod explorer;
 pub mod header;
 pub mod modals;
@@ -16,10 +17,12 @@ pub mod tab_strip;
 pub mod theme;
 
 pub use brand::{ZQL_BRAND_GLYPH_SVG, ZQL_BRAND_MARK_PNG, zql_brand_glyph, zql_brand_icon};
+pub use db_icons::{db_type_icon, db_type_svg_bytes};
 pub use explorer::{ExplorerFilterTab, ExplorerObjectKind, ResourceExplorerView};
 pub use gpui_kit;
 pub use header::{
-    ConnectionSelectCallback, HeaderDockView, connection_switcher, populate_connection_menu,
+    ConnectionSelectCallback, HeaderDockView, connection_switcher, favorite_connections_button,
+    populate_connection_menu,
 };
 pub use zql_core;
 pub use zql_store;
@@ -966,7 +969,8 @@ mod tests {
         assert!(!is_settings_section(ManagementSection::Pool));
         assert!(!is_settings_section(ManagementSection::Audit));
         assert!(is_settings_section(ManagementSection::Mcp));
-        assert_eq!(SettingsSection::ALL.len(), 5);
+        assert_eq!(SettingsSection::ALL.len(), 6);
+        assert!(SettingsSection::ALL.contains(&SettingsSection::ConfigArchive));
         assert!(!DocumentTabId::Tool(WorkspaceToolKind::Connections).is_connection_scoped());
         assert!(!DocumentTabId::Tool(WorkspaceToolKind::Audit).is_connection_scoped());
         assert!(!DocumentTabId::Management.is_connection_scoped());

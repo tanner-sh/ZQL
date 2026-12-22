@@ -1,3 +1,10 @@
+pub use crate::mcp_clients::{
+    DetectedMcpClient, McpClientConfigStatus, McpClientGuideKind, build_mcp_client_guide_json,
+};
+use crate::mcp_clients::{
+    detect_installed_clients, install_mcp_client_config, uninstall_mcp_client_config,
+};
+use crate::runtime::{request_confirmation, update_weak};
 use crate::style::{
     MGMT_CONTENT_MAX_W, callout_box, centered_content, control_well_bg, flat_row, form_cell,
     form_row, form_section, group_header, labeled_field, list_row, mono_code_pill, neutral_pill,
@@ -5,8 +12,7 @@ use crate::style::{
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window,
+    MouseButton, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Icon, Sizable as _,
@@ -19,80 +25,16 @@ use gpui_kit::{
     },
     div, px,
 };
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zql_core::McpAccessLevel;
 use zql_ops::AppServices;
 use zql_store::{McpAgentRecord, McpSettings};
 use zql_ui_shell::{
-    AppState, CONTROL_MD, CONTROL_SM, FONT_LG, FONT_MD, FONT_MONO, FONT_SM, ICON_LG, ICON_SM,
-    ROW_MENU, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens,
-    inline_feedback_banner, segmented_text_item, segmented_trough, status_beacon,
+    AppState, CONTROL_MD, CONTROL_SM, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_MONO, FONT_SM,
+    ICON_LG, ICON_SM, ROW_MENU, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
+    ThemeTokens, inline_feedback_banner, segmented_trough, status_beacon,
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum McpClientGuideKind {
-    ClaudeDesktop,
-    Cursor,
-    GenericHttp,
-}
-
-/// Build ready-to-copy MCP Streamable HTTP client configuration JSON for Claude Desktop, Cursor,
-/// or generic HTTP clients.
-pub fn build_mcp_client_guide_json(
-    kind: McpClientGuideKind,
-    endpoint_url: &str,
-    api_key_placeholder: &str,
-) -> String {
-    let key = if api_key_placeholder.trim().is_empty() {
-        "zql_mcp_YOUR_AGENT_KEY"
-    } else {
-        api_key_placeholder.trim()
-    };
-    match kind {
-        McpClientGuideKind::ClaudeDesktop => format!(
-            r#"{{
-  "mcpServers": {{
-    "zql": {{
-      "type": "http",
-      "url": "{endpoint_url}",
-      "headers": {{
-        "Authorization": "Bearer {key}"
-      }}
-    }}
-  }}
-}}"#
-        ),
-        McpClientGuideKind::Cursor => format!(
-            r#"{{
-  "mcpServers": {{
-    "zql": {{
-      "url": "{endpoint_url}",
-      "headers": {{
-        "Authorization": "Bearer {key}"
-      }}
-    }}
-  }}
-}}"#
-        ),
-        McpClientGuideKind::GenericHttp => format!(
-            r#"POST {endpoint_url}
-Content-Type: application/json
-Accept: application/json, text/event-stream
-Authorization: Bearer {key}
-
-{{
-  "jsonrpc": "2.0",
-  "id": 1,
-  "method": "initialize",
-  "params": {{
-    "protocolVersion": "2025-03-26",
-    "capabilities": {{}},
-    "clientInfo": {{ "name": "my-client", "version": "1.0.0" }}
-  }}
-}}"#
-        ),
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum McpSubTab {
@@ -170,9 +112,10 @@ pub struct McpPanelView {
     new_agent_allow_conn_mgmt: bool,
     revealed_api_key: Option<(String, String)>, // (agent_id, api_key)
 
-    // Client guides
+    // Client guides & auto-detected local agents
     guide_kind: McpClientGuideKind,
     guide_editor: Entity<EditorState>,
+    detected_clients: Vec<DetectedMcpClient>,
 
     status_msg: Option<(bool, String)>,
     _app_state_sub: Subscription,
@@ -218,14 +161,16 @@ impl McpPanelView {
             .as_deref()
             .map(|t| format!("{}/mcp", t.trim_start_matches("MCP/CLI: ").trim_end_matches('/')))
             .unwrap_or_else(|| "http://127.0.0.1:15173/mcp".to_string());
-        let guide_text = build_mcp_client_guide_json(
-            McpClientGuideKind::ClaudeDesktop,
-            &initial_endpoint,
-            "",
-        );
+        let detected_clients = detect_installed_clients(&initial_endpoint);
+        let initial_guide_kind = detected_clients
+            .iter()
+            .find(|c| c.installed)
+            .map(|c| c.kind)
+            .unwrap_or(McpClientGuideKind::CodexCli);
+        let guide_text = build_mcp_client_guide_json(initial_guide_kind, &initial_endpoint, "");
         let guide_editor = cx.new(|cx| {
             EditorState::new(window, cx)
-                .language("json")
+                .language(initial_guide_kind.editor_language())
                 .line_number(true)
                 .soft_wrap(false)
                 .default_value(guide_text)
@@ -259,13 +204,14 @@ impl McpPanelView {
             }),
             agents,
             new_agent_id_input: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("例如 claude-desktop 或 cursor-local")
+                InputState::new(window, cx).placeholder("例如 codex、antigravity 或 cursor")
             }),
             new_agent_allow_prod: false,
             new_agent_allow_conn_mgmt: false,
             revealed_api_key: None,
-            guide_kind: McpClientGuideKind::ClaudeDesktop,
+            guide_kind: initial_guide_kind,
             guide_editor,
+            detected_clients,
             status_msg: None,
             _app_state_sub,
         }
@@ -411,6 +357,12 @@ impl McpPanelView {
             .unwrap_or_else(|| "http://127.0.0.1:15173/mcp".to_string())
     }
 
+    fn refresh_detected_clients(&mut self, cx: &mut Context<Self>) {
+        let endpoint = self.live_mcp_endpoint_url(cx);
+        self.detected_clients = detect_installed_clients(&endpoint);
+        cx.notify();
+    }
+
     fn update_guide_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let key = self
             .revealed_api_key
@@ -419,8 +371,176 @@ impl McpPanelView {
             .unwrap_or("");
         let endpoint = self.live_mcp_endpoint_url(cx);
         let txt = build_mcp_client_guide_json(self.guide_kind, &endpoint, key);
-        self.guide_editor
-            .update(cx, |e, cx| e.set_value(txt, window, cx));
+        let lang = self.guide_kind.editor_language();
+        self.guide_editor.update(cx, |e, cx| {
+            e.set_highlighter(lang, cx);
+            e.set_value(txt, window, cx);
+        });
+    }
+
+    fn write_client_config_with_key(
+        &mut self,
+        kind: McpClientGuideKind,
+        config_path: &Path,
+        creds: (&str, &str),
+        auto_created: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (agent_id, api_key) = creds;
+        let endpoint = self.live_mcp_endpoint_url(cx);
+        match install_mcp_client_config(kind, config_path, &endpoint, api_key) {
+            Ok(report) => {
+                let bak_hint = report
+                    .backup_path
+                    .as_ref()
+                    .map(|p| format!("（原文件已备份至 {}）", p.display()))
+                    .unwrap_or_default();
+                let agent_hint = if auto_created {
+                    format!("，已自动创建最小权限 Agent「{agent_id}」（请前往「Agents 与授权」按需开放只读连接）")
+                } else {
+                    format!("（使用 Agent「{agent_id}」密钥）")
+                };
+                self.guide_kind = kind;
+                self.update_guide_text(window, cx);
+                self.refresh_detected_clients(cx);
+                self.status_msg = Some((
+                    true,
+                    format!(
+                        "已为 {} 写入配置 {}{}{}",
+                        kind.label(),
+                        report.config_path.display(),
+                        agent_hint,
+                        bak_hint
+                    ),
+                ));
+            }
+            Err(err) => {
+                self.status_msg = Some((false, err));
+            }
+        }
+        cx.notify();
+    }
+
+    fn one_click_configure_client(
+        &mut self,
+        kind: McpClientGuideKind,
+        config_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((aid, key)) = self.revealed_api_key.clone() {
+            self.write_client_config_with_key(
+                kind,
+                &config_path,
+                (&aid, &key),
+                false,
+                window,
+                cx,
+            );
+            return;
+        }
+
+        let target_agent_id = kind.default_agent_id().to_string();
+        let existing_agent = self
+            .agents
+            .iter()
+            .any(|a| a.agent_id.eq_ignore_ascii_case(&target_agent_id));
+
+        if !existing_agent {
+            match self
+                .services
+                .store
+                .create_mcp_agent(&target_agent_id, false, false, &[])
+            {
+                Ok(created) => {
+                    let aid = created.agent.agent_id.clone();
+                    let key = created.api_key.clone();
+                    self.revealed_api_key = Some((aid.clone(), key.clone()));
+                    self.reload_all(cx);
+                    self.write_client_config_with_key(
+                        kind,
+                        &config_path,
+                        (&aid, &key),
+                        true,
+                        window,
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    self.status_msg = Some((false, err.message));
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
+        // 同名 Agent 已存在且内存中无明文密钥（仅存哈希），请求用户确认轮换密钥后再写入
+        let app_state = self.app_state.clone();
+        let weak = cx.entity().downgrade();
+        let aid_confirm = target_agent_id.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            let prompt = ConfirmationPrompt::NoticeConfirm {
+                title: format!("轮换「{aid_confirm}」密钥并写入 {}？", kind.label()),
+                description: format!(
+                    "Agent「{aid_confirm}」已存在。因本地仅保存不可逆密钥哈希，一键写入配置需要轮换该 Agent 的密钥（旧密钥将立即失效）。"
+                ),
+                confirm_label: "轮换并一键配置".into(),
+                danger: false,
+            };
+            let confirmed = request_confirmation(app_state, prompt, cx).await;
+            if confirmed.is_none() {
+                return;
+            }
+            update_weak(&weak, cx, |this, window, cx| {
+                match this.services.store.rotate_mcp_agent_key(&aid_confirm) {
+                    Ok(new_key) => {
+                        this.revealed_api_key = Some((aid_confirm.clone(), new_key.clone()));
+                        this.write_client_config_with_key(
+                            kind,
+                            &config_path,
+                            (&aid_confirm, &new_key),
+                            false,
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        this.status_msg = Some((false, err.message));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn one_click_uninstall_client(
+        &mut self,
+        kind: McpClientGuideKind,
+        config_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        match uninstall_mcp_client_config(kind, &config_path) {
+            Ok(bak) => {
+                let bak_hint = bak
+                    .as_ref()
+                    .map(|p| format!("（原文件已备份至 {}）", p.display()))
+                    .unwrap_or_default();
+                self.refresh_detected_clients(cx);
+                self.status_msg = Some((
+                    true,
+                    format!(
+                        "已从 {} 移除 ZQL MCP 配置{bak_hint}",
+                        config_path.display()
+                    ),
+                ));
+            }
+            Err(err) => {
+                self.status_msg = Some((false, err));
+            }
+        }
+        cx.notify();
     }
 
     fn render_settings_tab(
@@ -1204,66 +1324,304 @@ impl McpPanelView {
     ) -> impl IntoElement + use<> {
         let copy_txt = self.guide_editor.read(cx).value().to_string();
         let endpoint = self.live_mcp_endpoint_url(cx);
-        div()
-            .size_full()
-            .max_w(px(MGMT_CONTENT_MAX_W))
-            .mx_auto()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(SPACE_LG))
-            .child(
-                settings_card(tokens)
-                    .gap(px(SPACE_SM))
+        let installed_count = self.detected_clients.iter().filter(|c| c.installed).count();
+        let configured_count = self
+            .detected_clients
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.status,
+                    McpClientConfigStatus::ConfiguredCurrent
+                        | McpClientConfigStatus::ConfiguredStale(_)
+                )
+            })
+            .count();
+        let active_key_hint = match &self.revealed_api_key {
+            Some((aid, _)) => format!("当前将使用 Agent「{aid}」的刚签发密钥写入配置"),
+            None => "一键配置时将自动为未建档工具创建同名最小权限（默认只读、禁生产）Agent 密钥"
+                .to_string(),
+        };
+        let entity = cx.entity().clone();
+        let current_kind = self.guide_kind;
+        let mono_font = cx.theme().mono_font_family.clone();
+
+        let client_picker = Button::new("mcp-guide-client-select")
+            .outline()
+            .small()
+            .min_w(px(230.0))
+            .label(format!(
+                "{} ({})",
+                current_kind.label(),
+                current_kind.format_badge()
+            ))
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                menu = menu.min_w(px(260.0)).max_h(px(360.0)).scrollable(true);
+                for &gk in McpClientGuideKind::ALL {
+                    let e = entity.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("{} · {}", gk.label(), gk.format_badge()))
+                            .checked(gk == current_kind)
+                            .on_click(move |_, window, cx| {
+                                e.update(cx, |this, cx| {
+                                    this.guide_kind = gk;
+                                    this.update_guide_text(window, cx);
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                menu
+            });
+
+        let detected_rows = self
+            .detected_clients
+            .iter()
+            .enumerate()
+            .map(|(ix, client)| {
+                let kind = client.kind;
+                let path = client.config_path.clone();
+                let path_display = path.display().to_string();
+                let is_configured = matches!(
+                    client.status,
+                    McpClientConfigStatus::ConfiguredCurrent
+                        | McpClientConfigStatus::ConfiguredStale(_)
+                );
+                let status_pill = match &client.status {
+                    McpClientConfigStatus::ConfiguredCurrent => {
+                        soft_pill("已接入", tokens.success, tokens)
+                    }
+                    McpClientConfigStatus::ConfiguredStale(_) => {
+                        soft_pill("端点需更新", tokens.warning, tokens)
+                    }
+                    McpClientConfigStatus::InvalidConfig(_) => {
+                        soft_pill("配置格式异常", tokens.danger, tokens)
+                    }
+                    McpClientConfigStatus::NotConfigured if client.installed => {
+                        soft_pill("已安装 · 未配置", tokens.primary, tokens)
+                    }
+                    McpClientConfigStatus::NotConfigured => neutral_pill("未检测到", tokens),
+                };
+                let subtitle = match &client.status {
+                    McpClientConfigStatus::InvalidConfig(err) => {
+                        format!("{path_display} · {err}")
+                    }
+                    McpClientConfigStatus::ConfiguredStale(old_url) if !old_url.is_empty() => {
+                        format!("{path_display}（当前指向 {old_url}）")
+                    }
+                    _ => match &client.detected_via {
+                        Some(via) => format!("{path_display} · {via}"),
+                        None => path_display.clone(),
+                    },
+                };
+                let primary_btn_label = if is_configured {
+                    "更新配置"
+                } else {
+                    "一键配置"
+                };
+                let path_install = path.clone();
+                let path_uninstall = path;
+
+                flat_row(tokens)
                     .child(
-                        panel_toolbar()
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .gap(px(SPACE_2XS))
                             .child(
-                                segmented_trough(tokens).children(
-                                    [
-                                        (McpClientGuideKind::ClaudeDesktop, "Claude Desktop"),
-                                        (McpClientGuideKind::Cursor, "Cursor"),
-                                        (McpClientGuideKind::GenericHttp, "通用 Streamable HTTP"),
-                                    ]
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, (gk, lbl))| {
-                                        let active = self.guide_kind == gk;
-                                        segmented_text_item(("mcp-gk", i), lbl, active, false, tokens)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.guide_kind = gk;
-                                                this.update_guide_text(window, cx);
-                                                cx.notify();
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_SM))
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_MD))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(ThemeTokens::color(if client.installed {
+                                                tokens.text
+                                            } else {
+                                                tokens.text_secondary
                                             }))
-                                    }),
-                                ),
+                                            .child(kind.label()),
+                                    )
+                                    .child(mono_code_pill(kind.format_badge(), tokens))
+                                    .child(status_pill),
                             )
                             .child(
-                                Button::new("mcp-copy-guide")
-                                    .primary()
-                                    .small()
-                                    .icon(IconName::Copy)
-                                    .label("复制配置片段")
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy_txt.clone(),
-                                        ));
-                                    }),
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .truncate()
+                                    .font_family(mono_font.clone())
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                    .child(subtitle),
                             ),
                     )
                     .child(
                         div()
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child(format!(
-                                "当前活动端点 {endpoint}（刚签发或轮换密钥后将自动填入下方 Bearer 令牌；所有 20 个标准工具显式保留 null 字段）。"
-                            )),
-                    ),
-            )
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_XS))
+                            .flex_shrink_0()
+                            .child(
+                                Button::new(("mcp-client-preview", ix))
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Code)
+                                    .tooltip("在下方预览此客户端配置片段")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.guide_kind = kind;
+                                        this.update_guide_text(window, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(is_configured, |d| {
+                                d.child(
+                                    Button::new(("mcp-client-remove", ix))
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Trash)
+                                        .label("移除")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.one_click_uninstall_client(
+                                                kind,
+                                                path_uninstall.clone(),
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new(("mcp-client-install", ix))
+                                    .small()
+                                    .icon(IconName::Plug)
+                                    .label(primary_btn_label)
+                                    .when(client.installed, |b| b.secondary())
+                                    .when(!client.installed, |b| b.outline())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.one_click_configure_client(
+                                            kind,
+                                            path_install.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+            });
+
+        div()
+            .id("mcp-guides-scroll")
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scrollbar()
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(Editor::new(&self.guide_editor).h_full().bordered(true).readonly(true)),
+                centered_content()
+                    .child(
+                        section_card(tokens)
+                            .child(
+                                panel_toolbar()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_SM))
+                                            .flex_wrap()
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_MD))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(ThemeTokens::color(tokens.text))
+                                                    .child("本机 Agent 工具自动检测与一键配置"),
+                                            )
+                                            .child(soft_pill(
+                                                format!("已安装 {installed_count}"),
+                                                tokens.primary,
+                                                tokens,
+                                            ))
+                                            .child(soft_pill(
+                                                format!("已接入 {configured_count}"),
+                                                tokens.success,
+                                                tokens,
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("mcp-redetect-clients")
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::RefreshCw)
+                                            .label("重新检测")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.refresh_detected_clients(cx);
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(format!(
+                                        "{active_key_hint}；写入前自动备份原文件为 .zql.bak，保留其他 MCP 配置不变。"
+                                    )),
+                            )
+                            .child(div().flex().flex_col().children(detected_rows)),
+                    )
+                    .child(
+                        settings_card(tokens)
+                            .gap(px(SPACE_SM))
+                            .child(
+                                panel_toolbar()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_MD))
+                                            .flex_wrap()
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_MD))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(ThemeTokens::color(tokens.text))
+                                                    .child("配置片段预览与手动复制"),
+                                            )
+                                            .child(client_picker),
+                                    )
+                                    .child(
+                                        Button::new("mcp-copy-guide")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::Copy)
+                                            .label("复制配置片段")
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_txt.clone(),
+                                                ));
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(format!(
+                                        "当前活动端点 {endpoint}（支持 10 种主流 Agent 与通用 Streamable HTTP；所有 20 个标准工具显式保留 null 字段）。"
+                                    )),
+                            )
+                            .child(
+                                div().w_full().h(px(230.0)).child(
+                                    Editor::new(&self.guide_editor)
+                                        .h_full()
+                                        .bordered(true)
+                                        .readonly(true),
+                                ),
+                            ),
+                    ),
             )
     }
 }
@@ -1278,7 +1636,7 @@ impl Render for McpPanelView {
                     McpSubTab::Agents,
                     format!("Agents 与授权 ({})", self.agents.len()),
                 ),
-                (McpSubTab::Guides, "客户端接入指南".to_string()),
+                (McpSubTab::Guides, "客户端接入与一键配置".to_string()),
             ]
             .into_iter()
             .enumerate()
@@ -1315,6 +1673,7 @@ impl Render for McpPanelView {
                         cx.listener(move |this, _, window, cx| {
                             this.sub_tab = tab;
                             if tab == McpSubTab::Guides {
+                                this.refresh_detected_clients(cx);
                                 this.update_guide_text(window, cx);
                             }
                             cx.notify();
