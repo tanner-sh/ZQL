@@ -1,13 +1,12 @@
 use crate::theme::{
-    BADGE_HEIGHT, CONTROL_MD, CONTROL_SM, FONT_LG, FONT_MD, FONT_SM, FONT_XS, FOOTER_BAR_HEIGHT, ICON_LG,
-    ICON_MD, ICON_SM, KBD_HEIGHT, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
-    ThemeTokens,
+    BADGE_HEIGHT, CONTROL_MD, CONTROL_SM, FONT_LG, FONT_MD, FONT_SM, FONT_XS, FOOTER_BAR_HEIGHT,
+    ICON_LG, ICON_MD, ICON_SM, KBD_HEIGHT, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
+    SPACE_XS, ThemeTokens,
 };
-use std::{cell::Cell, rc::Rc};
 use gpui_kit::{
     AnyElement, App, ClickEvent, CursorStyle, Div, ElementId, InteractiveElement as _,
     IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Stateful, Styled as _, Window, WindowControlArea,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea,
     assets::IconName,
     component::{
         Icon, Sizable as _,
@@ -16,7 +15,8 @@ use gpui_kit::{
     },
     div, px,
 };
-use zql_core::{DbType, Environment};
+use std::{cell::Cell, rc::Rc};
+use zql_core::{DbType, Environment, SchemaObjectKind};
 
 /// Shared badge frame: `BADGE_HEIGHT` tall, `FONT_XS` text vertically centred, 3px corners.
 fn badge_frame() -> Div {
@@ -26,6 +26,7 @@ fn badge_frame() -> Div {
         .rounded(ThemeTokens::radius_xs())
         .flex()
         .items_center()
+        .gap(px(SPACE_XS))
         .text_size(px(FONT_XS))
         .line_height(px(BADGE_HEIGHT))
         .whitespace_nowrap()
@@ -55,45 +56,152 @@ pub fn pill_badge(label: impl Into<SharedString>, fg: u32, bg: u32) -> Div {
         .child(label.into())
 }
 
-/// Environment tag (`PROD` high-contrast danger badge, `TEST` amber, `DEV` subtle neutral).
+/// Semantic precision badge using `ThemeTokens::badge_tint` (high-contrast accent text +
+/// calibrated translucent fill + 1px subtle border).
+pub fn tinted_badge(
+    label: impl Into<SharedString>,
+    accent_hex: u32,
+    tokens: &ThemeTokens,
+) -> Div {
+    let (fg, bg, border) = tokens.badge_tint(accent_hex);
+    badge_frame()
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_color(fg)
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .child(label.into())
+}
+
+/// Returns `true` when connection tags indicate a `STAGING` / pre-production environment
+/// (UI-derived visual badge without altering `zql_core::Environment`'s 3-variant storage contract).
+pub fn is_staging_tags(tags: &[String]) -> bool {
+    tags.iter().any(|t| {
+        matches!(
+            t.trim().to_ascii_lowercase().as_str(),
+            "staging" | "stage" | "pre" | "preprod" | "pre-prod" | "uat"
+        )
+    })
+}
+
+/// Amber `STAGING` badge derived from connection tags.
+pub fn staging_badge(tokens: &ThemeTokens) -> Div {
+    let (fg, bg, border) = tokens.badge_tint(tokens.warning);
+    badge_frame()
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_color(fg)
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .child("STAGING")
+}
+
+/// Environment tag (`PROD` danger badge, `TEST` cyan-blue badge, `DEV` cool-slate online badge).
 pub fn env_badge(env: Environment, tokens: &ThemeTokens) -> Div {
     match env {
-        Environment::Prod => badge_frame()
-            .bg(ThemeTokens::color_alpha(tokens.danger, 0.16))
-            .text_color(ThemeTokens::color(tokens.danger))
-            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-            .child("PROD"),
-        Environment::Test => badge_frame()
-            .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
-            .text_color(ThemeTokens::color(tokens.warning))
-            .font_weight(gpui_kit::FontWeight::MEDIUM)
-            .child("TEST"),
+        Environment::Prod => {
+            let (fg, bg, border) = tokens.badge_tint(tokens.danger);
+            badge_frame()
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .text_color(fg)
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .child(
+                    div()
+                        .size(px(5.0))
+                        .rounded(px(99.0))
+                        .bg(fg)
+                        .flex_shrink_0(),
+                )
+                .child("PROD")
+        }
+        Environment::Test => {
+            let (fg, bg, border) = tokens.badge_tint(tokens.env_test);
+            badge_frame()
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .text_color(fg)
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .child("TEST")
+        }
         Environment::Dev => badge_frame()
             .bg(ThemeTokens::color(tokens.surface_inset))
+            .border_1()
+            .border_color(ThemeTokens::color(tokens.border))
             .text_color(ThemeTokens::color(tokens.text_secondary))
             .font_weight(gpui_kit::FontWeight::MEDIUM)
+            .child(
+                div()
+                    .size(px(5.0))
+                    .rounded(px(99.0))
+                    .bg(ThemeTokens::color(tokens.success))
+                    .flex_shrink_0(),
+            )
             .child("DEV"),
     }
 }
 
-/// Amber `RO` / `只读` badge for read-only connections.
+/// Tag-aware 4-tier environment badge (`PROD` > `STAGING` via tags > `TEST` > `DEV`).
+pub fn connection_env_badge(env: Environment, tags: &[String], tokens: &ThemeTokens) -> Div {
+    if env != Environment::Prod && is_staging_tags(tags) {
+        staging_badge(tokens)
+    } else {
+        env_badge(env, tokens)
+    }
+}
+
+/// Indigo-violet `只读` lock badge for read-only connections (zero color collision with `TEST` / `STAGING`).
 pub fn readonly_badge(tokens: &ThemeTokens) -> Div {
+    let (fg, bg, border) = tokens.badge_tint(tokens.readonly_accent);
     badge_frame()
-        .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
-        .text_color(ThemeTokens::color(tokens.warning))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_color(fg)
         .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .child(Icon::new(IconName::Lock).size(px(10.0)).flex_shrink_0())
         .child("只读")
 }
 
-/// Database type tag (`PostgreSQL`, `MySQL`, `SQLite`, etc.).
-pub fn db_type_badge(db_type: DbType, tokens: &ThemeTokens) -> Div {
+/// Compact `RO` lock badge for status bars and dense headers.
+pub fn readonly_short_badge(tokens: &ThemeTokens) -> Div {
+    let (fg, bg, border) = tokens.badge_tint(tokens.readonly_accent);
     badge_frame()
-        .bg(ThemeTokens::color(tokens.surface_inset))
-        .text_color(ThemeTokens::color(tokens.text_secondary))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_color(fg)
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .child(Icon::new(IconName::Lock).size(px(10.0)).flex_shrink_0())
+        .child("RO")
+}
+
+/// Dialect-tinted database type tag (`PostgreSQL`, `MySQL`, `SQLite`, etc. across all 11 dialects).
+pub fn db_type_badge(db_type: DbType, tokens: &ThemeTokens) -> Div {
+    let accent = tokens.dialect_accent(db_type);
+    let (fg, bg, border) = tokens.badge_tint(accent);
+    badge_frame()
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_color(fg)
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
         .child(db_type.label())
 }
 
-/// Borderless Winc keycap (`⌘K`, `⌘↵`, `Esc`): flat `kbd_bg` fill, 4px corners.
+/// 6-color semantic database object type badge (`TABLE`, `VIEW`, `MATVIEW`, `FUNCTION`, `TRIGGER`, `SEQUENCE`).
+pub fn object_type_badge(
+    kind: Option<SchemaObjectKind>,
+    label: impl Into<SharedString>,
+    tokens: &ThemeTokens,
+) -> Div {
+    tinted_badge(label, tokens.object_accent(kind), tokens)
+}
+
+/// Borderless Winc keycap (`⌘K`, `⌘↵`, `Esc`): cool-slate `kbd_bg` fill, 4px corners, crisp monospace weight
+/// (strictly borderless per `docs/agents/gpui.md`).
 pub fn kbd_chip(label: impl Into<SharedString>, tokens: &ThemeTokens) -> Div {
     div()
         .h(px(KBD_HEIGHT))
@@ -105,6 +213,8 @@ pub fn kbd_chip(label: impl Into<SharedString>, tokens: &ThemeTokens) -> Div {
         .items_center()
         .justify_center()
         .whitespace_nowrap()
+        .font_family("monospace")
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
         .text_size(px(FONT_XS))
         .line_height(px(KBD_HEIGHT))
         .text_color(ThemeTokens::color(tokens.text_secondary))
@@ -112,61 +222,76 @@ pub fn kbd_chip(label: impl Into<SharedString>, tokens: &ThemeTokens) -> Div {
         .child(label.into())
 }
 
-/// Recessed italic `NULL` micro-pill so SQL `NULL` is instantaneously distinguishable from `""`.
+/// Borderless recessed italic `NULL` micro-pill so SQL `NULL` is instantaneously distinguishable from `""`
+/// (strictly borderless per `docs/agents/gpui.md`).
 pub fn null_pill(edited: bool, tokens: &ThemeTokens) -> Div {
-    let (bg, border, fg) = if edited {
+    let (bg, fg) = if edited {
         (
-            ThemeTokens::color_alpha(tokens.warning, 0.14),
-            ThemeTokens::color_alpha(tokens.warning, 0.42),
+            ThemeTokens::color_alpha(tokens.warning, if tokens.mode.is_dark() { 0.22 } else { 0.16 }),
             ThemeTokens::color(tokens.warning),
         )
     } else {
         (
             ThemeTokens::color(tokens.surface_inset),
-            ThemeTokens::color(tokens.border_subtle),
             ThemeTokens::color(tokens.text_muted),
         )
     };
-    let _ = border;
-    mark_frame().bg(bg).italic().text_color(fg).child("NULL")
+    mark_frame()
+        .bg(bg)
+        .font_family("monospace")
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .italic()
+        .text_color(fg)
+        .child("NULL")
 }
 
-/// Compact column key badge (`PK`, `FK`, `NN`) for table headers and explorer column trees.
+/// Compact 5-color column constraint badge (`PK`, `FK`, `NN`, `UQ`, `AI`) for table headers,
+/// table designers, and explorer column trees.
 pub fn key_badge(kind: &str, tokens: &ThemeTokens) -> Div {
-    let (fg, bg, border) = match kind {
-        "PK" => (
-            ThemeTokens::color(tokens.warning),
-            ThemeTokens::color_alpha(tokens.warning, 0.14),
-            ThemeTokens::color_alpha(tokens.warning, 0.38),
-        ),
-        "FK" => (
-            ThemeTokens::color(tokens.primary),
-            ThemeTokens::color_alpha(tokens.primary, 0.14),
-            ThemeTokens::color_alpha(tokens.primary, 0.36),
-        ),
-        _ => (
+    let up = kind.trim().to_ascii_uppercase();
+    let accent_opt = match up.as_str() {
+        "PK" => Some(tokens.warning),
+        "FK" => Some(tokens.primary),
+        "NN" | "NOT NULL" => Some(tokens.danger),
+        "UQ" | "UNIQUE" => Some(tokens.object_routine),
+        "AI" | "AUTO" | "IDENTITY" => Some(tokens.object_matview),
+        _ => None,
+    };
+    let (fg, bg, border) = match accent_opt {
+        Some(hex) => tokens.badge_tint(hex),
+        None => (
             ThemeTokens::color(tokens.text_muted),
             ThemeTokens::color(tokens.surface_inset),
             ThemeTokens::color(tokens.border_subtle),
         ),
     };
-    let _ = border;
     mark_frame()
         .bg(bg)
+        .border_1()
+        .border_color(border)
+        .font_family("monospace")
         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
         .text_color(fg)
         .child(SharedString::from(kind.to_string()))
 }
 
-/// Compact subtle data-type label (`int8`, `varchar`, etc.).
+/// Compact semantic data-type / object-type label (`int8`, `varchar`, `timestamptz`, `jsonb`, `TABLE`, etc.).
 pub fn type_chip(label: impl Into<SharedString>, tokens: &ThemeTokens) -> Div {
+    let text: SharedString = label.into();
+    let accent = tokens.sql_type_accent(text.as_ref());
+    let (fg, bg, border) = tokens.badge_tint(accent);
     mark_frame()
-        .bg(ThemeTokens::color(tokens.surface_inset))
-        .text_color(ThemeTokens::color(tokens.text_muted))
-        .child(label.into())
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .font_family("monospace")
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .text_color(fg)
+        .child(text)
 }
 
-/// Case-insensitive UTF-8/CJK-safe substring highlight renderer for palettes and object tree filtering.
+/// Case-insensitive UTF-8/CJK-safe substring highlight renderer for palettes, completion, and tree filtering.
+/// Highlights the matched span in `tokens.primary` with a soft translucent cobalt backing.
 pub fn matched_text(
     text: &str,
     query: &str,
@@ -231,8 +356,14 @@ pub fn matched_text(
     row = row.child(
         div()
             .flex_shrink_0()
-            .text_color(ThemeTokens::color(tokens.text))
-            .font_weight(gpui_kit::FontWeight::BOLD)
+            .px(px(1.5))
+            .rounded(px(2.5))
+            .bg(ThemeTokens::color_alpha(
+                tokens.primary,
+                if tokens.mode.is_dark() { 0.18 } else { 0.11 },
+            ))
+            .text_color(ThemeTokens::color(tokens.primary))
+            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
             .child(hit.to_string()),
     );
     if !suffix.is_empty() {
@@ -248,6 +379,7 @@ pub fn inline_feedback_banner(
     tokens: &ThemeTokens,
 ) -> Div {
     let color = if ok { tokens.success } else { tokens.danger };
+    let (fg, bg, border) = tokens.badge_tint(color);
     div()
         .w_full()
         .min_w_0()
@@ -256,7 +388,9 @@ pub fn inline_feedback_banner(
         .px(px(SPACE_LG))
         .py(px(SPACE_SM))
         .rounded(ThemeTokens::radius_md())
-        .bg(ThemeTokens::color_alpha(color, 0.08))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
         .flex()
         .items_center()
         .gap(px(SPACE_MD))
@@ -268,7 +402,7 @@ pub fn inline_feedback_banner(
             })
             .size(px(ICON_SM))
             .flex_shrink_0()
-            .text_color(ThemeTokens::color(color)),
+            .text_color(fg),
         )
         .child(
             div()
@@ -277,7 +411,7 @@ pub fn inline_feedback_banner(
                 .overflow_hidden()
                 .truncate()
                 .text_size(px(FONT_SM))
-                .text_color(ThemeTokens::color(color))
+                .text_color(fg)
                 .child(message.into()),
         )
 }
@@ -295,7 +429,7 @@ pub fn workspace_footer_bar(
         .flex_shrink_0()
         .overflow_hidden()
         .px(px(SPACE_LG))
-        .bg(ThemeTokens::color(tokens.surface))
+        .bg(ThemeTokens::color(tokens.surface_subtle))
         .border_t_1()
         .border_color(ThemeTokens::color(tokens.border))
         .flex()
@@ -314,6 +448,28 @@ pub fn status_dot(hex: u32) -> Div {
         .rounded(px(99.0))
         .bg(ThemeTokens::color(hex))
         .flex_shrink_0()
+}
+
+/// Dual-ring precision status beacon (outer soft halo + crisp solid core) for active services
+/// (MCP loopback server, live connection pools, running operations).
+pub fn status_beacon(hex: u32, outer_size_px: f32, tokens: &ThemeTokens) -> Div {
+    let outer = outer_size_px.max(8.0);
+    let inner = (outer * 0.5).clamp(4.0, outer - 2.0);
+    let halo_alpha = if tokens.mode.is_dark() { 0.24 } else { 0.18 };
+    div()
+        .size(px(outer))
+        .rounded(px(99.0))
+        .bg(ThemeTokens::color_alpha(hex, halo_alpha))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .child(
+            div()
+                .size(px(inner))
+                .rounded(px(99.0))
+                .bg(ThemeTokens::color(hex)),
+        )
 }
 
 /// 1px hairline vertical divider for compact toolbars and status bars.
@@ -344,9 +500,20 @@ impl PanelEmpty {
             .gap(px(SPACE_SM))
             .p(px(SPACE_2XL))
             .child(
-                Icon::new(icon)
-                    .size(px(ICON_LG))
-                    .text_color(ThemeTokens::color(tokens.text_disabled)),
+                div()
+                    .size(px(36.0))
+                    .rounded(ThemeTokens::radius_lg())
+                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new(icon)
+                            .size(px(ICON_LG))
+                            .text_color(ThemeTokens::color(tokens.text_muted)),
+                    ),
             )
             .child(
                 div()
@@ -392,7 +559,7 @@ impl PanelLoading {
     }
 }
 
-/// Inline error alert strip with left danger rail and optional Retry action button.
+/// Inline error alert strip with left danger rail, customizable title, and optional Retry action button.
 pub struct ErrorBanner;
 
 impl ErrorBanner {
@@ -411,6 +578,25 @@ impl ErrorBanner {
         } else {
             "元数据加载失败"
         };
+        Self::render_with_title(id, headline, raw_message, on_retry, tokens)
+    }
+
+    pub fn render_with_title(
+        id: impl Into<ElementId>,
+        title: impl Into<SharedString>,
+        message: impl Into<SharedString>,
+        on_retry: Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+        tokens: &ThemeTokens,
+    ) -> Div {
+        let raw_message: SharedString = message.into();
+        let disconnected = raw_message.contains("ORA-17008")
+            || raw_message.contains("已关闭连接")
+            || raw_message.contains("Connection is closed");
+        let headline: SharedString = if disconnected {
+            "数据库连接已断开".into()
+        } else {
+            title.into()
+        };
         let mut bar = div()
             .w_full()
             .min_w_0()
@@ -418,7 +604,12 @@ impl ErrorBanner {
             .px(px(SPACE_LG))
             .py(px(SPACE_SM))
             .rounded(ThemeTokens::radius_md())
-            .bg(ThemeTokens::color_alpha(tokens.danger, 0.08))
+            .bg(ThemeTokens::color_alpha(
+                tokens.danger,
+                if tokens.mode.is_dark() { 0.12 } else { 0.08 },
+            ))
+            .border_1()
+            .border_color(ThemeTokens::color_alpha(tokens.danger, 0.24))
             .border_l_2()
             .border_color(ThemeTokens::color(tokens.danger))
             .flex()
@@ -449,6 +640,7 @@ impl ErrorBanner {
                             .child(
                                 div()
                                     .text_size(px(FONT_MD))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .text_color(ThemeTokens::color(tokens.danger))
                                     .child(headline),
                             )
@@ -519,9 +711,9 @@ impl SectionHeader {
     }
 }
 
-/// Hairline 1px split-pane divider with generous 5px transparent hit target (Winc style).
-/// Uses `group` + `group_hover` so hovering anywhere inside the 5px hit zone lights up the 2px accent bar,
-/// and stays locked on `primary` while actively dragging.
+/// Hairline 1px split-pane divider with generous 5px transparent hit target and centered pill grip.
+/// Uses `group` + `group_hover` so hovering anywhere inside the 5px hit zone lights up the 2px accent bar
+/// and grip, staying locked on `primary` while actively dragging.
 pub struct PaneResizer;
 
 impl PaneResizer {
@@ -544,10 +736,16 @@ impl PaneResizer {
         } else {
             ThemeTokens::color(tokens.border)
         };
+        let grip = if active {
+            ThemeTokens::color(tokens.primary)
+        } else {
+            ThemeTokens::color(tokens.border_strong)
+        };
         let hover_line = ThemeTokens::color(tokens.primary);
         div()
             .id(id)
             .group("pane-resizer-v")
+            .relative()
             .w(px(5.0))
             .ml(px(-2.0))
             .mr(px(-2.0))
@@ -564,6 +762,15 @@ impl PaneResizer {
                     .h_full()
                     .bg(line)
                     .group_hover("pane-resizer-v", move |s| s.w(px(2.0)).bg(hover_line)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .w(px(3.0))
+                    .h(px(20.0))
+                    .rounded(px(1.5))
+                    .bg(grip)
+                    .group_hover("pane-resizer-v", move |s| s.bg(hover_line)),
             )
     }
 
@@ -586,10 +793,16 @@ impl PaneResizer {
         } else {
             ThemeTokens::color(tokens.border)
         };
+        let grip = if active {
+            ThemeTokens::color(tokens.primary)
+        } else {
+            ThemeTokens::color(tokens.border_strong)
+        };
         let hover_line = ThemeTokens::color(tokens.primary);
         div()
             .id(id)
             .group("pane-resizer-h")
+            .relative()
             .h(px(5.0))
             .mt(px(-2.0))
             .mb(px(-2.0))
@@ -606,6 +819,15 @@ impl PaneResizer {
                     .w_full()
                     .bg(line)
                     .group_hover("pane-resizer-h", move |s| s.h(px(2.0)).bg(hover_line)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .w(px(20.0))
+                    .h(px(3.0))
+                    .rounded(px(1.5))
+                    .bg(grip)
+                    .group_hover("pane-resizer-h", move |s| s.bg(hover_line)),
             )
     }
 }
@@ -656,14 +878,19 @@ pub fn segmented_trough(tokens: &ThemeTokens) -> Div {
         .flex_shrink_0()
 }
 
-/// One icon segment inside [`segmented_trough`]; the selected segment gets a raised thumb.
+/// One icon segment inside [`segmented_trough`]; the selected segment gets a raised thumb and
+/// cobalt primary icon accent.
 pub fn segmented_icon_item(
     id: impl Into<ElementId>,
     icon: IconName,
     selected: bool,
     tokens: &ThemeTokens,
 ) -> Stateful<Div> {
-    let hover_fg = ThemeTokens::color(tokens.text);
+    let hover_fg = ThemeTokens::color(if selected {
+        tokens.primary
+    } else {
+        tokens.text
+    });
     let mut item = div()
         .id(id)
         .w(px(CONTROL_SM + SPACE_SM))
@@ -674,7 +901,7 @@ pub fn segmented_icon_item(
         .justify_center()
         .cursor_pointer()
         .text_color(ThemeTokens::color(if selected {
-            tokens.text
+            tokens.primary
         } else {
             tokens.text_muted
         }))
@@ -683,6 +910,8 @@ pub fn segmented_icon_item(
     if selected {
         item = item
             .bg(ThemeTokens::color(tokens.surface_raised))
+            .border_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
             .shadow(tokens.thumb_shadow());
     }
     item
@@ -711,13 +940,24 @@ pub fn segmented_text_item(
         .cursor_pointer()
         .whitespace_nowrap()
         .text_size(px(FONT_MD))
-        .text_color(ThemeTokens::color(if selected { tokens.text } else { tokens.text_secondary }))
+        .text_color(ThemeTokens::color(if selected {
+            tokens.text
+        } else {
+            tokens.text_secondary
+        }))
         .hover(move |s| s.text_color(hover_fg))
         .child(label.into());
     if selected {
+        let border_c = if danger {
+            ThemeTokens::color_alpha(tokens.danger, 0.35)
+        } else {
+            ThemeTokens::color(tokens.border)
+        };
         item = item
             .font_weight(gpui_kit::FontWeight::MEDIUM)
             .bg(ThemeTokens::color(tokens.surface_raised))
+            .border_1()
+            .border_color(border_c)
             .shadow(tokens.thumb_shadow());
         if danger {
             item = item.text_color(ThemeTokens::color(tokens.danger));
@@ -744,45 +984,104 @@ pub fn icon_button(id: impl Into<ElementId>, icon: IconName, tokens: &ThemeToken
         .child(Icon::new(icon).size(px(ICON_MD)))
 }
 
-/// Short database-type monogram for connection avatars (`PG`, `MY`, `SL` …).
+/// Short database-type monogram for connection avatars (`PG`, `MY`, `SL`, `OB·M`, `OB·O` …).
 pub fn db_type_monogram(db_type: DbType) -> &'static str {
-    match db_type {
-        DbType::H2 => "H2",
-        DbType::MySql => "MY",
-        DbType::MariaDb => "MA",
-        DbType::PostgreSql => "PG",
-        DbType::Oracle => "OR",
-        DbType::Dameng => "DM",
-        DbType::OceanBaseMySql | DbType::OceanBaseOracle => "OB",
-        DbType::SqlServer => "MS",
-        DbType::Sqlite => "SL",
-        DbType::ClickHouse => "CH",
-    }
+    ThemeTokens::dialect_monogram(db_type)
 }
 
-/// Winc-style rounded monogram avatar for the active connection (env-tinted fill).
+/// Dialect-branded monogram avatar with optional corner status dot (`PROD` solid danger alert,
+/// `DEV`/`TEST` dialect-tinted fill + environment/online corner dot).
 pub fn connection_avatar(
     db_type: Option<DbType>,
     env: Option<Environment>,
     size: f32,
     tokens: &ThemeTokens,
 ) -> Div {
-    let (bg, fg) = match env {
-        Some(Environment::Prod) => (tokens.danger, tokens.danger_foreground()),
-        Some(Environment::Test) => (tokens.warning, tokens.primary_foreground()),
-        Some(Environment::Dev) => (tokens.text_secondary, tokens.surface),
-        None => (tokens.surface_active, tokens.text_muted),
+    let status_dot_color = match env {
+        Some(Environment::Prod) => Some(tokens.danger),
+        Some(Environment::Test) => Some(tokens.env_test),
+        Some(Environment::Dev) => Some(tokens.success),
+        None => None,
     };
-    div()
-        .size(px(size))
+    connection_avatar_with_dot(db_type, env, status_dot_color, size, tokens)
+}
+
+/// Dialect-branded monogram avatar with explicit corner status indicator dot color
+/// (e.g. live pool online `Some(tokens.success)` vs offline `None`).
+pub fn connection_avatar_with_dot(
+    db_type: Option<DbType>,
+    env: Option<Environment>,
+    dot_hex: Option<u32>,
+    size: f32,
+    tokens: &ThemeTokens,
+) -> Div {
+    let monogram = db_type.map(db_type_monogram).unwrap_or("—");
+    let is_wide_monogram = monogram.chars().count() > 2;
+    let (bg, fg, border) = match (env, db_type) {
+        (Some(Environment::Prod), _) => (
+            ThemeTokens::color(tokens.danger_button_bg()),
+            ThemeTokens::color(tokens.danger_foreground()),
+            ThemeTokens::color_alpha(tokens.danger, 0.55),
+        ),
+        (_, Some(dt)) => {
+            let (fg, bg, mut bdr) = tokens.badge_tint(tokens.dialect_accent(dt));
+            if env == Some(Environment::Test) {
+                bdr = ThemeTokens::color_alpha(tokens.env_test, 0.42);
+            }
+            (bg, fg, bdr)
+        }
+        (None, None) => (
+            ThemeTokens::color(tokens.surface_inset),
+            ThemeTokens::color(tokens.text_muted),
+            ThemeTokens::color(tokens.border),
+        ),
+        (Some(_), None) => (
+            ThemeTokens::color(tokens.surface_active),
+            ThemeTokens::color(tokens.text_secondary),
+            ThemeTokens::color(tokens.border),
+        ),
+    };
+
+    let mut box_el = div()
+        .relative()
+        .min_w(px(size))
+        .h(px(size))
+        .px(px(if is_wide_monogram { 3.0 } else { 0.0 }))
         .flex_shrink_0()
         .rounded(ThemeTokens::radius_sm())
-        .bg(ThemeTokens::color(bg))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
         .flex()
         .items_center()
         .justify_center()
+        .font_family("monospace")
         .text_size(px(FONT_XS))
         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-        .text_color(ThemeTokens::color(fg))
-        .child(db_type.map(db_type_monogram).unwrap_or("—"))
+        .text_color(fg)
+        .child(monogram);
+
+    if size >= 18.0
+        && let Some(d_hex) = dot_hex
+    {
+        box_el = box_el.child(
+            div()
+                .absolute()
+                .right(px(-2.0))
+                .bottom(px(-2.0))
+                .size(px(6.5))
+                .rounded(px(99.0))
+                .bg(ThemeTokens::color(tokens.panel))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .size(px(4.5))
+                        .rounded(px(99.0))
+                        .bg(ThemeTokens::color(d_hex)),
+                ),
+        );
+    }
+    box_el
 }

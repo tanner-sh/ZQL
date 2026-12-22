@@ -16,11 +16,11 @@ use zql_core::{CompilationError, ErrorCode, StatusKind, WorkspaceStatus};
 use zql_dialects::SqlSplitter;
 use zql_engine::{EngineHub, SqlExecuteRequest};
 use zql_ui_shell::{
-    AppState, BREADCRUMB_HEIGHT, ConfirmationPrompt, DocumentTabId, FONT_SM, FONT_XS,
-    HeaderDockAction, HeaderDockState, ICON_SM, ICON_XS, PaneResizer, SHELL_INSET,
-    SHELL_VERTICAL_CHROME, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TAB_STRIP_HEIGHT,
-    TOOLBAR_HEIGHT, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, hairline_v,
-    segmented_trough,
+    AppState, BREADCRUMB_HEIGHT, ConfirmationPrompt, DocumentTabId, FONT_SM, HeaderDockAction,
+    HeaderDockState, ICON_SM, ICON_XS, PaneResizer, SHELL_INSET, SHELL_VERTICAL_CHROME, SPACE_LG,
+    SPACE_MD, SPACE_SM, SPACE_XS, TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, ThemeTokens,
+    WIDE_DOCK_BREAKPOINT, WorkbenchEvent, connection_avatar, connection_env_badge, db_type_badge,
+    hairline_v, readonly_badge, segmented_trough, status_beacon, tinted_badge,
 };
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -448,16 +448,14 @@ impl Render for CommandConsoleView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         const EMPTY_LOG_STRIP_HEIGHT: f32 = 88.0;
 
-        let (tokens, conn_name, db_label) = {
+        let (tokens, conn_opt) = {
             let s = self.app_state.read(cx);
-            let conn = s.connection_by_id(self.connection_id);
-            (
-                s.tokens(),
-                conn.map(|c| c.name.clone())
-                    .unwrap_or_else(|| "命令窗口".to_string()),
-                conn.map(|c| c.db_type.label()).unwrap_or(""),
-            )
+            (s.tokens(), s.connection_by_id(self.connection_id).cloned())
         };
+        let conn_name = conn_opt
+            .as_ref()
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "命令窗口".to_string());
         let mono_font = cx.theme().mono_font_family.clone();
         let viewport = window.viewport_size();
         let viewport_w: f32 = viewport.width.into();
@@ -578,10 +576,24 @@ impl Render for CommandConsoleView {
             .text_size(px(FONT_SM))
             .child(
                 div()
-                    .truncate()
-                    .max_w(px(180.0))
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(conn_name),
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
+                    .min_w_0()
+                    .child(connection_avatar(
+                        conn_opt.as_ref().map(|c| c.db_type),
+                        conn_opt.as_ref().map(|c| c.environment),
+                        18.0,
+                        &tokens,
+                    ))
+                    .child(
+                        div()
+                            .truncate()
+                            .max_w(px(180.0))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(ThemeTokens::color(tokens.text))
+                            .child(conn_name),
+                    ),
             )
             .child(
                 div()
@@ -590,6 +602,12 @@ impl Render for CommandConsoleView {
             )
             .child(
                 div()
+                    .px(px(SPACE_SM))
+                    .py(px(2.0))
+                    .rounded(ThemeTokens::radius_md())
+                    .bg(ThemeTokens::color(tokens.surface_raised))
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
                     .flex()
                     .items_center()
                     .gap(px(SPACE_XS))
@@ -598,56 +616,76 @@ impl Render for CommandConsoleView {
                     .child(
                         Icon::new(IconName::Database)
                             .size(px(ICON_XS))
-                            .text_color(ThemeTokens::color(tokens.text_muted)),
+                            .text_color(ThemeTokens::color(tokens.primary)),
                     )
                     .child(schema_label),
             );
-        if !db_label.is_empty() {
-            crumb_left = crumb_left.child(
+        if let Some(ref conn) = conn_opt {
+            crumb_left = crumb_left
+                .child(connection_env_badge(conn.environment, &conn.tags, &tokens))
+                .children(conn.readonly.then(|| readonly_badge(&tokens)))
+                .child(db_type_badge(conn.db_type, &tokens));
+        }
+
+        let mut crumb_right = div()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_SM))
+            .flex_shrink_0();
+        if self.running {
+            crumb_right = crumb_right.child(
                 div()
-                    .px(px(SPACE_SM))
-                    .py(px(2.0))
-                    .rounded(ThemeTokens::radius_xs())
-                    .bg(ThemeTokens::color(tokens.surface_inset))
-                    .text_size(px(FONT_XS))
-                    .text_color(ThemeTokens::color(tokens.text_muted))
-                    .flex_shrink_0()
-                    .child(db_label),
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
+                    .child(status_beacon(tokens.primary, 12.0, &tokens))
+                    .child(tinted_badge("正在逐条执行", tokens.primary, &tokens)),
             );
         }
+        crumb_right = crumb_right.child(match self.on_error {
+            CommandOnError::Stop => tinted_badge("策略: 遇错停止", tokens.warning, &tokens),
+            CommandOnError::Continue => tinted_badge("策略: 继续执行", tokens.code_type, &tokens),
+        });
+        if let Some(ln) = self.located_line {
+            crumb_right = crumb_right.child(tinted_badge(
+                format!("已定位 L{ln}"),
+                tokens.primary,
+                &tokens,
+            ));
+        }
+
         let breadcrumb = div()
             .w_full()
             .h(px(BREADCRUMB_HEIGHT))
             .flex_shrink_0()
             .px(px(SPACE_LG))
-            .bg(ThemeTokens::color(tokens.surface))
+            .bg(ThemeTokens::color(tokens.surface_subtle))
             .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .border_color(ThemeTokens::color(tokens.border))
             .flex()
             .items_center()
             .justify_between()
             .gap(px(SPACE_MD))
             .child(crumb_left)
-            .children(self.located_line.map(|ln| {
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(FONT_SM))
-                    .text_color(ThemeTokens::color(tokens.primary))
-                    .child(format!("已定位到第 {ln} 行"))
-            }));
+            .child(crumb_right);
 
         let log_panel = if self.logs.is_empty() {
-            guide_strip(
-                IconName::Terminal,
-                "命令窗口日志为空",
-                "输入多条 SQL 语句并点击右上角「执行脚本」实时查看逐条输出",
-                &tokens,
-            )
+            div()
+                .size_full()
+                .bg(ThemeTokens::color(tokens.surface_subtle))
+                .child(guide_strip(
+                    IconName::Terminal,
+                    "命令窗口日志为空",
+                    "输入多条 SQL 语句并点击右上角「执行脚本」实时查看逐条输出",
+                    &tokens,
+                ))
+                .into_any_element()
         } else {
             div()
                 .id("cmd-console-log-scroll")
                 .size_full()
                 .min_h_0()
+                .bg(ThemeTokens::color(tokens.surface_subtle))
                 .overflow_y_scrollbar()
                 .child(
                     div()
@@ -655,14 +693,24 @@ impl Render for CommandConsoleView {
                         .flex_col()
                         .children(self.logs.iter().map(|entry| {
                             let start_ln = entry.start_line;
-                            let row_bg = if entry.ok {
-                                ThemeTokens::transparent()
+                            let rail_color = if entry.ok {
+                                tokens.success
                             } else {
-                                ThemeTokens::color_alpha(tokens.danger, 0.06)
+                                tokens.danger
+                            };
+                            let row_bg = if entry.ok {
+                                ThemeTokens::color(tokens.surface)
+                            } else {
+                                ThemeTokens::color_alpha(
+                                    tokens.danger,
+                                    if tokens.mode.is_dark() { 0.09 } else { 0.05 },
+                                )
                             };
                             let hover_fg = ThemeTokens::color(tokens.primary_button_hover());
                             div()
-                                .px(px(SPACE_LG))
+                                .relative()
+                                .pl(px(SPACE_LG + 2.5))
+                                .pr(px(SPACE_LG))
                                 .py(px(SPACE_MD))
                                 .bg(row_bg)
                                 .border_b_1()
@@ -670,6 +718,15 @@ impl Render for CommandConsoleView {
                                 .flex()
                                 .flex_col()
                                 .gap(px(SPACE_XS))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top_0()
+                                        .bottom_0()
+                                        .w(px(2.5))
+                                        .bg(ThemeTokens::color(rail_color)),
+                                )
                                 .child(
                                     div()
                                         .flex()
@@ -684,6 +741,11 @@ impl Render for CommandConsoleView {
                                                 .min_w_0()
                                                 .flex_1()
                                                 .overflow_hidden()
+                                                .child(tinted_badge(
+                                                    format!("#{}", entry.seq),
+                                                    rail_color,
+                                                    &tokens,
+                                                ))
                                                 .child(
                                                     Icon::new(if entry.ok {
                                                         IconName::CircleCheck
@@ -692,77 +754,164 @@ impl Render for CommandConsoleView {
                                                     })
                                                     .size(px(ICON_SM))
                                                     .flex_shrink_0()
-                                                    .text_color(ThemeTokens::color(if entry.ok {
-                                                        tokens.success
-                                                    } else {
-                                                        tokens.danger
-                                                    })),
+                                                    .text_color(ThemeTokens::color(rail_color)),
                                                 )
                                                 .child(
                                                     div()
                                                         .truncate()
                                                         .text_size(px(FONT_SM))
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                         .text_color(ThemeTokens::color(if entry.ok {
                                                             tokens.text
                                                         } else {
                                                             tokens.danger
                                                         }))
-                                                        .child(format!(
-                                                            "#{} {} ({} ms)",
-                                                            entry.seq, entry.summary, entry.elapsed_ms
-                                                        )),
+                                                        .child(entry.summary.clone()),
                                                 ),
                                         )
                                         .child(
                                             div()
-                                                .id(SharedString::from(format!(
-                                                    "cmd-loc-{}",
-                                                    entry.seq
-                                                )))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(SPACE_SM))
                                                 .flex_shrink_0()
-                                                .text_size(px(FONT_SM))
-                                                .text_color(ThemeTokens::color(tokens.primary))
-                                                .hover(move |s| s.text_color(hover_fg))
-                                                .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, window, cx| {
-                                                        this.located_line = Some(start_ln);
-                                                        this.sync_header_dock(cx);
-                                                        let line_0 =
-                                                            start_ln.saturating_sub(1) as u32;
-                                                        this.editor_state.update(cx, |ed, cx| {
-                                                            ed.set_cursor_position(
-                                                                Position::new(line_0, 0),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                                .child(format!(
-                                                    "定位 行 {}-{}",
-                                                    entry.start_line, entry.end_line
-                                                )),
+                                                .child(tinted_badge(
+                                                    format!("{} ms", entry.elapsed_ms),
+                                                    if entry.elapsed_ms >= 1000 {
+                                                        tokens.warning
+                                                    } else {
+                                                        tokens.code_type
+                                                    },
+                                                    &tokens,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "cmd-loc-{}",
+                                                            entry.seq
+                                                        )))
+                                                        .flex_shrink_0()
+                                                        .font_family(mono_font.clone())
+                                                        .text_size(px(FONT_SM))
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .text_color(ThemeTokens::color(
+                                                            tokens.primary,
+                                                        ))
+                                                        .hover(move |s| s.text_color(hover_fg))
+                                                        .cursor_pointer()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.located_line =
+                                                                        Some(start_ln);
+                                                                    this.sync_header_dock(cx);
+                                                                    let line_0 = start_ln
+                                                                        .saturating_sub(1)
+                                                                        as u32;
+                                                                    this.editor_state.update(
+                                                                        cx,
+                                                                        |ed, cx| {
+                                                                            ed.set_cursor_position(
+                                                                                Position::new(
+                                                                                    line_0, 0,
+                                                                                ),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            ),
+                                                        )
+                                                        .child(format!(
+                                                            "定位 L{}-{}",
+                                                            entry.start_line, entry.end_line
+                                                        )),
+                                                ),
                                         ),
                                 )
                                 .child(
                                     div()
-                                        .font_family(mono_font.clone())
-                                        .text_size(px(FONT_SM))
-                                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .truncate()
-                                        .child(entry.sql_preview.clone()),
+                                        .px(px(SPACE_SM))
+                                        .py(px(SPACE_XS))
+                                        .rounded(ThemeTokens::radius_sm())
+                                        .bg(ThemeTokens::color(tokens.surface_inset))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(SPACE_SM))
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_family(mono_font.clone())
+                                                .text_size(px(FONT_SM))
+                                                .font_weight(gpui_kit::FontWeight::BOLD)
+                                                .text_color(ThemeTokens::color(tokens.primary))
+                                                .child("❯"),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .font_family(mono_font.clone())
+                                                .text_size(px(FONT_SM))
+                                                .text_color(ThemeTokens::color(
+                                                    tokens.text_secondary,
+                                                ))
+                                                .truncate()
+                                                .child(entry.sql_preview.clone()),
+                                        ),
                                 )
                                 .children(entry.compilation_errors.iter().map(|ce| {
+                                    let (w_fg, w_bg, w_border) =
+                                        tokens.badge_tint(tokens.warning);
+                                    let err_line = (ce.line.max(1)) as usize;
                                     div()
-                                        .text_size(px(FONT_SM))
-                                        .text_color(ThemeTokens::color(tokens.warning))
-                                        .child(format!(
-                                            "编译错误 (行 {}:{}): {}",
-                                            ce.line, ce.position, ce.text
+                                        .px(px(SPACE_SM))
+                                        .py(px(SPACE_XS))
+                                        .rounded(ThemeTokens::radius_sm())
+                                        .bg(w_bg)
+                                        .border_1()
+                                        .border_color(w_border)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(SPACE_SM))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.located_line = Some(err_line);
+                                                this.sync_header_dock(cx);
+                                                this.editor_state.update(cx, |ed, cx| {
+                                                    ed.set_cursor_position(
+                                                        Position::new(
+                                                            err_line.saturating_sub(1) as u32,
+                                                            0,
+                                                        ),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(tinted_badge(
+                                            format!("L{}:{}", ce.line, ce.position),
+                                            tokens.warning,
+                                            &tokens,
                                         ))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .truncate()
+                                                .text_size(px(FONT_SM))
+                                                .text_color(w_fg)
+                                                .child(ce.text.clone()),
+                                        )
                                 }))
                         })),
                 )
@@ -775,7 +924,7 @@ impl Render for CommandConsoleView {
             .gutter_style(
                 GutterStyle::default()
                     .with_line_number_color(ThemeTokens::color(tokens.text_disabled))
-                    .with_active_line_number_color(ThemeTokens::color(tokens.text_secondary)),
+                    .with_active_line_number_color(ThemeTokens::color(tokens.primary)),
             );
 
         let use_compact_empty = !has_log_output && !self.user_resized_empty;

@@ -1,6 +1,9 @@
 use crate::{
     header::management_section_for_task_kind,
-    primitives::{PanelEmpty, icon_button, status_dot},
+    primitives::{
+        PanelEmpty, icon_button, is_staging_tags, readonly_short_badge, staging_badge,
+        status_beacon, status_dot, tinted_badge,
+    },
     shortcuts::CloseModal,
     state::{AppState, DocumentTabId, WorkbenchEvent},
     theme::{
@@ -25,8 +28,10 @@ use gpui_kit::{
 use zql_core::{Environment, ManagementSection, StatusKind};
 
 /// Winc transparent bottom status bar (`STATUS_BAR_HEIGHT`, sits directly on `app_bg`, no top border):
-/// - Left: high-contrast `PROD`/`TEST` + `RO` anchor pills, cursor position, dialect, active tx pill, concise status
-/// - Right: read-only `Schema` indicator, Notifications (tasks/errors/MCP), Object Search (`⌘P`), Command Window, Settings & Theme
+/// - Left: 5-tier zero-collision `PROD`/`STAGING`/`TEST`/`DEV` + `RO` anchor pills, cursor position,
+///   dialect brand dot + label, active transaction pill, and semantic execution status (`CircleCheck` green on Success)
+/// - Right: active background task pill, read-only `Schema` indicator, Notifications (tasks/errors/MCP),
+///   Object Search (`⌘P`), Command Window, Settings & Theme
 pub struct WorkspaceStatusBarView {
     app_state: Entity<AppState>,
     _subscriptions: Vec<Subscription>,
@@ -39,6 +44,20 @@ impl WorkspaceStatusBarView {
             app_state,
             _subscriptions: vec![obs],
         }
+    }
+}
+
+fn task_kind_accent(kind: &str, tokens: &ThemeTokens) -> (u32, &'static str) {
+    match kind.to_ascii_uppercase().as_str() {
+        "BACKUP" => (tokens.success, "备份"),
+        "RESTORE" => (tokens.warning, "恢复"),
+        "MIGRATION" => (tokens.warning, "迁移"),
+        "DATA_TRANSFER" => (tokens.primary, "传输"),
+        "SCHEDULED_QUERY" => (tokens.env_test, "导出"),
+        "DRIVER_INSTALL" => (tokens.object_routine, "驱动"),
+        "SQL_FILE" => (tokens.primary, "脚本"),
+        "COMMAND_WINDOW" => (tokens.object_sequence, "命令台"),
+        _ => (tokens.primary, "任务"),
     }
 }
 
@@ -56,6 +75,7 @@ impl Render for WorkspaceStatusBarView {
             editor_cursor,
             active_tx,
             is_dark,
+            has_mcp_endpoint,
         ) = {
             let state = self.app_state.read(cx);
             let connection = state.execution_connection();
@@ -82,12 +102,13 @@ impl Render for WorkspaceStatusBarView {
                         && connection.is_some_and(|c| c.id == tx.connection_id)
                 }),
                 state.theme_mode.is_dark(),
+                state.trailing_status.is_some(),
             )
         };
 
         let is_error = status.kind == StatusKind::Error;
 
-        // Left: safety anchors + live editor / execution status
+        // Left: 5-tier safety anchors + live editor / execution status
         let mut left = div()
             .flex()
             .items_center()
@@ -97,75 +118,118 @@ impl Render for WorkspaceStatusBarView {
             .overflow_hidden();
 
         if let Some(ref conn) = active_conn {
-            match conn.environment {
-                Environment::Prod => {
-                    left = left.child(
-                        div()
-                            .id("status-env-prod")
-                            .h(px(BADGE_HEIGHT))
-                            .px(px(SPACE_SM))
-                            .rounded(ThemeTokens::radius_sm())
-                            .bg(ThemeTokens::color(tokens.danger_button_bg()))
-                            .text_color(ThemeTokens::color(tokens.danger_foreground()))
-                            .text_size(px(FONT_XS))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_XS))
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .tooltip(|window, cx| {
-                                Tooltip::new("当前为生产环境连接 — 点击管理连接").build(window, cx)
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.app_state.update(cx, |s, cx| {
-                                    s.open_management(ManagementSection::Connections, cx);
-                                });
-                            }))
-                            .child("PROD"),
-                    );
-                }
-                Environment::Test => {
-                    left = left.child(
-                        div()
-                            .id("status-env-test")
-                            .h(px(BADGE_HEIGHT))
-                            .px(px(SPACE_SM))
-                            .rounded(ThemeTokens::radius_sm())
-                            .bg(ThemeTokens::color_alpha(tokens.warning, 0.16))
-                            .text_color(ThemeTokens::color(tokens.warning))
-                            .text_size(px(FONT_XS))
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .flex()
-                            .items_center()
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.app_state.update(cx, |s, cx| {
-                                    s.open_management(ManagementSection::Connections, cx);
-                                });
-                            }))
-                            .child("TEST"),
-                    );
-                }
-                Environment::Dev => {}
-            }
-
-            if conn.readonly {
+            let is_staging = conn.environment != Environment::Prod && is_staging_tags(&conn.tags);
+            if conn.environment == Environment::Prod {
+                let fg = ThemeTokens::color(tokens.danger_foreground());
                 left = left.child(
                     div()
+                        .id("status-env-prod")
                         .h(px(BADGE_HEIGHT))
                         .px(px(SPACE_SM))
                         .rounded(ThemeTokens::radius_sm())
-                        .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
-                        .text_color(ThemeTokens::color(tokens.warning))
+                        .bg(ThemeTokens::color(tokens.danger_button_bg()))
+                        .text_color(fg)
+                        .text_size(px(FONT_XS))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_XS))
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .tooltip(|window, cx| {
+                            Tooltip::new("当前为生产环境连接 — 点击管理连接").build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.app_state.update(cx, |s, cx| {
+                                s.open_management(ManagementSection::Connections, cx);
+                            });
+                        }))
+                        .child(
+                            div()
+                                .size(px(5.0))
+                                .rounded(px(99.0))
+                                .bg(fg)
+                                .flex_shrink_0(),
+                        )
+                        .child("PROD"),
+                );
+            } else if is_staging {
+                left = left.child(
+                    staging_badge(&tokens)
+                        .id("status-env-staging")
+                        .cursor_pointer()
+                        .tooltip(|window, cx| {
+                            Tooltip::new("预发布环境连接 (STAGING) — 点击管理连接")
+                                .build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.app_state.update(cx, |s, cx| {
+                                s.open_management(ManagementSection::Connections, cx);
+                            });
+                        })),
+                );
+            } else if conn.environment == Environment::Test {
+                let (fg, bg, border) = tokens.badge_tint(tokens.env_test);
+                left = left.child(
+                    div()
+                        .id("status-env-test")
+                        .h(px(BADGE_HEIGHT))
+                        .px(px(SPACE_SM))
+                        .rounded(ThemeTokens::radius_sm())
+                        .bg(bg)
+                        .border_1()
+                        .border_color(border)
+                        .text_color(fg)
                         .text_size(px(FONT_XS))
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .flex()
                         .items_center()
                         .flex_shrink_0()
-                        .child("RO"),
+                        .cursor_pointer()
+                        .tooltip(|window, cx| {
+                            Tooltip::new("测试环境连接 (TEST) — 点击管理连接").build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.app_state.update(cx, |s, cx| {
+                                s.open_management(ManagementSection::Connections, cx);
+                            });
+                        }))
+                        .child("TEST"),
                 );
+            } else {
+                left = left.child(
+                    div()
+                        .id("status-env-dev")
+                        .h(px(BADGE_HEIGHT))
+                        .px(px(SPACE_SM))
+                        .rounded(ThemeTokens::radius_sm())
+                        .bg(ThemeTokens::color(tokens.surface_raised))
+                        .border_1()
+                        .border_color(ThemeTokens::color(tokens.border))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .text_size(px(FONT_XS))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_XS))
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .tooltip(|window, cx| {
+                            Tooltip::new("开发环境连接已就绪 (DEV) — 点击管理连接")
+                                .build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.app_state.update(cx, |s, cx| {
+                                s.open_management(ManagementSection::Connections, cx);
+                            });
+                        }))
+                        .child(status_dot(tokens.success))
+                        .child("DEV"),
+                );
+            }
+
+            if conn.readonly {
+                left = left.child(readonly_short_badge(&tokens));
             }
         }
 
@@ -188,12 +252,21 @@ impl Render for WorkspaceStatusBarView {
         }
 
         if let Some(ref conn) = active_conn {
+            let dialect_hex = tokens.dialect_accent(conn.db_type);
             left = left.child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
                     .flex_shrink_0()
-                    .text_size(px(FONT_SM))
-                    .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child(conn.db_type.label()),
+                    .child(status_dot(dialect_hex))
+                    .child(
+                        div()
+                            .text_size(px(FONT_SM))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(conn.db_type.label()),
+                    ),
             );
         }
 
@@ -204,10 +277,13 @@ impl Render for WorkspaceStatusBarView {
                 Some(sc) => format!("事务中 · {} 条 ({sc})", tx.statement_count),
                 None => format!("事务中 · {} 条", tx.statement_count),
             };
+            let (tx_fg, tx_bg, tx_border) = tokens.badge_tint(tokens.warning);
             left = left.child(
                 div()
                     .rounded(ThemeTokens::radius_sm())
-                    .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
+                    .bg(tx_bg)
+                    .border_1()
+                    .border_color(tx_border)
                     .flex_shrink_0()
                     .child(
                         Button::new("status-active-tx-menu")
@@ -216,7 +292,7 @@ impl Render for WorkspaceStatusBarView {
                             .h(px(CONTROL_SM - 2.0))
                             .icon(IconName::Lock)
                             .label(tx_label)
-                            .text_color(ThemeTokens::color(tokens.warning))
+                            .text_color(tx_fg)
                             .dropdown_caret(true)
                             .dropdown_menu(move |menu: PopupMenu, _, _| {
                                 let s1 = st_tx.clone();
@@ -257,7 +333,7 @@ impl Render for WorkspaceStatusBarView {
         if is_error || status.kind == StatusKind::Loading || !status.text.is_empty() {
             let status_color = match status.kind {
                 StatusKind::Info => tokens.text_muted,
-                StatusKind::Success => tokens.text_secondary,
+                StatusKind::Success => tokens.success,
                 StatusKind::Loading => tokens.primary,
                 StatusKind::Error => tokens.danger,
             };
@@ -280,16 +356,23 @@ impl Render for WorkspaceStatusBarView {
                     }))
                     .child(
                         Icon::new(IconName::CircleAlert)
-                            .size(px(ICON_MD))
+                            .size(px(ICON_SM))
                             .flex_shrink_0()
                             .text_color(ThemeTokens::color(tokens.danger)),
                     );
             } else if status.kind == StatusKind::Loading {
                 msg_row = msg_row.child(
                     Icon::new(ComponentIconName::LoaderCircle)
-                        .size(px(ICON_MD))
+                        .size(px(ICON_SM))
                         .flex_shrink_0()
                         .text_color(ThemeTokens::color(tokens.primary)),
+                );
+            } else if status.kind == StatusKind::Success {
+                msg_row = msg_row.child(
+                    Icon::new(IconName::CircleCheck)
+                        .size(px(ICON_SM))
+                        .flex_shrink_0()
+                        .text_color(ThemeTokens::color(tokens.success)),
                 );
             }
             msg_row = msg_row.child(
@@ -303,15 +386,16 @@ impl Render for WorkspaceStatusBarView {
                 msg_row = msg_row.child(
                     div()
                         .truncate()
+                        .font_family("monospace")
                         .text_size(px(FONT_SM))
-                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(detail),
                 );
             }
             left = left.child(msg_row);
         }
 
-        // Right: Winc rhythm — `Schema ▾` + 5 crisp 16px utility icons (Bell / Search / History / Terminal / Settings)
+        // Right: `Schema` + utility icons (Bell / Object Search / Terminal / Settings)
         let mut right = div()
             .flex()
             .items_center()
@@ -323,6 +407,8 @@ impl Render for WorkspaceStatusBarView {
                 .progress_pct
                 .map(|p| format!("{p}%"))
                 .unwrap_or_else(|| "运行中".to_string());
+            let (task_accent, _) = task_kind_accent(&first_task.kind, &tokens);
+            let (fg, bg, border) = tokens.badge_tint(task_accent);
             let hover_bg = ThemeTokens::color(tokens.surface_hover);
             right = right.child(
                 div()
@@ -333,8 +419,10 @@ impl Render for WorkspaceStatusBarView {
                     .bg(if bg_open {
                         ThemeTokens::color(tokens.surface_active)
                     } else {
-                        ThemeTokens::color(tokens.primary_soft)
+                        bg
                     })
+                    .border_1()
+                    .border_color(border)
                     .flex()
                     .items_center()
                     .gap(px(SPACE_XS))
@@ -349,7 +437,7 @@ impl Render for WorkspaceStatusBarView {
                     .child(
                         Icon::new(ComponentIconName::LoaderCircle)
                             .size(px(ICON_SM))
-                            .text_color(ThemeTokens::color(tokens.primary)),
+                            .text_color(fg),
                     )
                     .child(
                         div()
@@ -361,9 +449,10 @@ impl Render for WorkspaceStatusBarView {
                     )
                     .child(
                         div()
+                            .font_family("monospace")
                             .text_size(px(FONT_SM))
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(ThemeTokens::color(tokens.primary))
+                            .text_color(fg)
                             .child(pct_label),
                     ),
             );
@@ -388,9 +477,9 @@ impl Render for WorkspaceStatusBarView {
                     .tooltip(move |window, cx| Tooltip::new(schema_tip.clone()).build(window, cx))
                     .child(
                         Icon::new(IconName::GitBranch)
-                            .size(px(ICON_MD))
+                            .size(px(ICON_SM))
                             .flex_shrink_0()
-                            .text_color(ThemeTokens::color(tokens.text_secondary)),
+                            .text_color(ThemeTokens::color(tokens.primary)),
                     )
                     .child(div().max_w(px(140.0)).truncate().child(schema)),
             );
@@ -398,9 +487,13 @@ impl Render for WorkspaceStatusBarView {
 
         let has_notifications = error_count > 0 || !active_ops.is_empty();
         let notify_dot_color = if error_count > 0 {
-            tokens.danger
+            Some(tokens.danger)
+        } else if !active_ops.is_empty() {
+            Some(tokens.primary)
+        } else if has_mcp_endpoint {
+            Some(tokens.success)
         } else {
-            tokens.primary
+            None
         };
         let bell_btn = icon_button("status-notifications", IconName::Bell, &tokens)
             .relative()
@@ -408,7 +501,7 @@ impl Render for WorkspaceStatusBarView {
                 let tip = if error_count > 0 {
                     format!("通知与后台任务（{error_count} 条错误）")
                 } else {
-                    "通知、后台任务与 MCP 服务".to_string()
+                    "通知、后台任务与 MCP 服务（已就绪）".to_string()
                 };
                 Tooltip::new(tip).build(window, cx)
             })
@@ -418,20 +511,22 @@ impl Render for WorkspaceStatusBarView {
                     cx.notify();
                 });
             }))
-            .children(has_notifications.then(|| {
+            .children(notify_dot_color.map(|dot_c| {
+                let sz = if has_notifications { 6.0 } else { 5.0 };
                 div()
                     .absolute()
                     .top(px(3.0))
                     .right(px(3.0))
-                    .size(px(6.0))
+                    .size(px(sz))
                     .rounded(px(99.0))
-                    .bg(ThemeTokens::color(notify_dot_color))
+                    .bg(ThemeTokens::color(dot_c))
             }));
 
         let obj_search_btn = icon_button("status-object-search", IconName::Layers, &tokens)
             .tooltip(|window, cx| Tooltip::new("快速跳转对象 (⌘P)").build(window, cx))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.app_state.update(cx, |s, cx| s.toggle_object_search(cx));
+                this.app_state
+                    .update(cx, |s, cx| s.toggle_object_search(cx));
             }));
 
         let cmd_window_btn = icon_button("status-cmd-window", IconName::Terminal, &tokens)
@@ -617,12 +712,18 @@ impl Render for BackgroundTasksPopoverView {
                                 .unwrap_or_else(|| "进行中".to_string());
                             let tid_cancel = t.task_id.clone();
                             let section = management_section_for_task_kind(&t.kind);
+                            let (task_accent, kind_label) = task_kind_accent(&t.kind, &tokens);
+                            let bar_hex = if pct == Some(100) {
+                                tokens.success
+                            } else {
+                                task_accent
+                            };
                             let mut card = div()
                                 .p(px(SPACE_MD + 2.0))
                                 .rounded(ThemeTokens::radius_md())
                                 .bg(ThemeTokens::color(tokens.surface_subtle))
                                 .border_1()
-                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .border_color(ThemeTokens::color(tokens.border))
                                 .flex()
                                 .flex_col()
                                 .gap(px(SPACE_SM))
@@ -639,6 +740,11 @@ impl Render for BackgroundTasksPopoverView {
                                                 .gap(px(SPACE_SM))
                                                 .min_w_0()
                                                 .flex_1()
+                                                .child(tinted_badge(
+                                                    kind_label,
+                                                    task_accent,
+                                                    &tokens,
+                                                ))
                                                 .child(
                                                     div()
                                                         .text_size(px(FONT_SM))
@@ -652,7 +758,9 @@ impl Render for BackgroundTasksPopoverView {
                                                         .h(px(BADGE_HEIGHT))
                                                         .px(px(SPACE_SM))
                                                         .rounded(ThemeTokens::radius_xs())
-                                                        .bg(ThemeTokens::color(tokens.surface_inset))
+                                                        .bg(ThemeTokens::color(
+                                                            tokens.surface_inset,
+                                                        ))
                                                         .flex()
                                                         .items_center()
                                                         .text_size(px(FONT_XS))
@@ -664,9 +772,10 @@ impl Render for BackgroundTasksPopoverView {
                                         )
                                         .child(
                                             div()
+                                                .font_family("monospace")
                                                 .text_size(px(FONT_SM))
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .text_color(ThemeTokens::color(tokens.primary))
+                                                .text_color(ThemeTokens::color(bar_hex))
                                                 .child(pct_str),
                                         ),
                                 )
@@ -675,13 +784,13 @@ impl Render for BackgroundTasksPopoverView {
                                         .w_full()
                                         .h(px(4.0))
                                         .rounded(px(2.0))
-                                        .bg(ThemeTokens::color(tokens.border))
+                                        .bg(ThemeTokens::color(tokens.surface_inset))
                                         .overflow_hidden()
                                         .child(
                                             div()
                                                 .h_full()
                                                 .w(gpui_kit::relative(pct_f / 100.0))
-                                                .bg(ThemeTokens::color(tokens.primary)),
+                                                .bg(ThemeTokens::color(bar_hex)),
                                         ),
                                 );
 
@@ -748,6 +857,7 @@ impl Render for BackgroundTasksPopoverView {
                 .w_full()
                 .px(px(SPACE_LG))
                 .py(px(SPACE_MD))
+                .bg(ThemeTokens::color(tokens.surface_subtle))
                 .border_t_1()
                 .border_color(ThemeTokens::color(tokens.border))
                 .flex()
@@ -760,13 +870,26 @@ impl Render for BackgroundTasksPopoverView {
                         .items_center()
                         .gap(px(SPACE_SM))
                         .min_w_0()
-                        .child(status_dot(tokens.success))
+                        .child(status_beacon(tokens.success, 10.0, &tokens))
+                        .child(
+                            div()
+                                .text_size(px(FONT_SM))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .flex_shrink_0()
+                                .child("MCP/CLI"),
+                        )
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(FONT_SM))
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(format!("MCP/CLI · {url}")),
+                                .px(px(SPACE_SM))
+                                .py(px(1.0))
+                                .rounded(ThemeTokens::radius_xs())
+                                .bg(ThemeTokens::color(tokens.surface_inset))
+                                .font_family("monospace")
+                                .text_size(px(FONT_XS))
+                                .text_color(ThemeTokens::color(tokens.text))
+                                .child(url),
                         ),
                 )
                 .child(
@@ -809,7 +932,7 @@ impl Render for BackgroundTasksPopoverView {
                 .py(px(SPACE_SM))
                 .border_b_1()
                 .border_color(ThemeTokens::color(tokens.border_subtle))
-                .bg(ThemeTokens::color_alpha(tokens.danger, 0.06))
+                .bg(ThemeTokens::color_alpha(tokens.danger, 0.08))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -859,10 +982,12 @@ impl Render for BackgroundTasksPopoverView {
                     .absolute()
                     .right(px(SPACE_LG))
                     .bottom(px(STATUS_BAR_HEIGHT + SPACE_MD))
-                    .w(px(400.0))
-                    .max_h(px(380.0))
+                    .w(px(412.0))
+                    .max_h(px(384.0))
                     .rounded(ThemeTokens::radius_lg())
                     .bg(ThemeTokens::color(tokens.surface_raised))
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.border))
                     .shadow(tokens.popover_shadow())
                     .overflow_hidden()
                     .flex()
@@ -886,7 +1011,7 @@ impl Render for BackgroundTasksPopoverView {
                                     .child(
                                         Icon::new(IconName::Bell)
                                             .size(px(ICON_SM))
-                                            .text_color(ThemeTokens::color(tokens.text_secondary)),
+                                            .text_color(ThemeTokens::color(tokens.primary)),
                                     )
                                     .child(
                                         div()

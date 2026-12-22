@@ -14,8 +14,8 @@ use gpui_kit::{
 };
 use zql_core::CellValue;
 use zql_ui_shell::{
-    AppState, FONT_LG, FONT_MD, FONT_SM, ICON_MD, MODAL_FORM_WIDTH, SPACE_LG, SPACE_MD, SPACE_XL,
-    ThemeTokens, shortcuts::CloseModal,
+    AppState, CONTROL_MD, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_MD, MODAL_FORM_WIDTH, SPACE_LG,
+    SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, null_pill, shortcuts::CloseModal,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -35,6 +35,23 @@ impl ParamValueType {
             Self::Int => "整数",
             Self::Float => "小数",
             Self::Bool => "布尔",
+        }
+    }
+
+    pub fn glyph(&self) -> &'static str {
+        match self {
+            Self::String => "abc",
+            Self::Int => "123",
+            Self::Float => "1.5",
+            Self::Bool => "T/F",
+        }
+    }
+
+    pub const fn accent(&self, tokens: &ThemeTokens) -> u32 {
+        match self {
+            Self::String => tokens.code_string,
+            Self::Int | Self::Float => tokens.code_number,
+            Self::Bool => tokens.primary,
         }
     }
 
@@ -176,38 +193,103 @@ impl Render for SqlParameterModal {
         let mono_font = cx.theme().mono_font_family.clone();
         let this_entity = cx.entity().clone();
 
+        let (var_fg, var_bg, var_border) = tokens.badge_tint(tokens.code_variable);
         let rows = self.entries.iter().enumerate().map(|(ix, entry)| {
             let is_null = entry.is_null;
             let cur_type = entry.value_type.clone();
             let type_label = cur_type.label();
+            let type_glyph = cur_type.glyph();
+            let type_accent = cur_type.accent(&tokens);
+            let (t_fg, t_bg, _) = tokens.badge_tint(type_accent);
             let ent_for_menu = this_entity.clone();
+
+            let value_slot = if is_null {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(CONTROL_MD))
+                    .px(px(SPACE_MD))
+                    .rounded(ThemeTokens::radius_md())
+                    .bg(ThemeTokens::color(tokens.surface_inset))
+                    .border_1()
+                    .border_color(ThemeTokens::color_alpha(tokens.warning, 0.36))
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_SM))
+                    .child(null_pill(true, &tokens))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child("参数将按 SQL NULL 绑定"),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&entry.input))
+                    .into_any_element()
+            };
+
             div()
                 .flex()
                 .items_center()
                 .gap(px(SPACE_MD))
                 .child(
                     div()
-                        .w(px(136.0))
+                        .w(px(144.0))
+                        .h(px(CONTROL_MD))
+                        .px(px(SPACE_SM))
+                        .rounded(ThemeTokens::radius_md())
+                        .bg(var_bg)
+                        .border_1()
+                        .border_color(var_border)
                         .flex_shrink_0()
-                        .font_family(mono_font.clone())
-                        .text_size(px(FONT_MD))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(ThemeTokens::color(tokens.primary))
-                        .truncate()
-                        .child(format!(":{}", entry.name)),
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono_font.clone())
+                                .text_size(px(FONT_MD))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(var_fg)
+                                .child(format!(":{}", entry.name)),
+                        ),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&entry.input).disabled(is_null)),
-                )
+                .child(value_slot)
                 .child(
                     Button::new(SharedString::from(format!("param-type-{ix}")))
                         .secondary()
-                        .label(type_label)
                         .dropdown_caret(true)
                         .tooltip("选择参数类型")
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_XS))
+                                .child(
+                                    div()
+                                        .px(px(SPACE_XS))
+                                        .py(px(1.0))
+                                        .rounded(ThemeTokens::radius_xs())
+                                        .bg(t_bg)
+                                        .font_family(mono_font.clone())
+                                        .text_size(px(FONT_XS))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(t_fg)
+                                        .child(type_glyph),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_MD))
+                                        .text_color(ThemeTokens::color(tokens.text))
+                                        .child(type_label),
+                                ),
+                        )
                         .dropdown_menu(move |mut menu: PopupMenu, _, _| {
                             for candidate in [
                                 ParamValueType::String,
@@ -217,7 +299,7 @@ impl Render for SqlParameterModal {
                             ] {
                                 let ent = ent_for_menu.clone();
                                 let checked = cur_type == candidate;
-                                let label = candidate.label();
+                                let label = format!("{} · {}", candidate.glyph(), candidate.label());
                                 menu = menu.item(
                                     PopupMenuItem::new(label)
                                         .checked(checked)
@@ -246,7 +328,9 @@ impl Render for SqlParameterModal {
                             }
                         }));
                     if is_null {
-                        null_btn.secondary()
+                        null_btn
+                            .secondary()
+                            .text_color(ThemeTokens::color(tokens.warning))
                     } else {
                         null_btn.ghost()
                     }

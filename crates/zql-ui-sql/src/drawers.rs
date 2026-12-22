@@ -11,9 +11,9 @@ use gpui_kit::{
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
     },
-    div, px,
+    div, px, relative,
 };
-use zql_core::{ErrorCode, ZqlResult, ScriptEofAction, ScriptTransactionMode};
+use zql_core::{DbType, ErrorCode, ScriptEofAction, ScriptTransactionMode, ZqlResult};
 use zql_dialects::{SqlParameters, SqlSplitter};
 use zql_engine::{EngineHub, SqlExecuteRequest, SqlScriptRequest};
 use zql_store::{
@@ -22,9 +22,10 @@ use zql_store::{
 };
 use zql_ui_shell::{
     AppState, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, FONT_LG, FONT_MD, FONT_SM, FONT_XL,
-    ICON_MD, PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
-    inline_feedback_banner, pill_badge, segmented_text_item, segmented_trough,
-    shortcuts::CloseModal,
+    FONT_XS, ICON_MD, ICON_XS, PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
+    SPACE_XS, ThemeTokens, connection_avatar, connection_env_badge, db_type_badge,
+    inline_feedback_banner, readonly_badge, segmented_text_item, segmented_trough,
+    shortcuts::CloseModal, status_beacon, tinted_badge,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -57,6 +58,41 @@ pub type SqlFileSubmitHook = Arc<
 pub enum HistoryDrawerTab {
     Records,
     Stats,
+}
+
+fn classify_sql_verb_badge(sql: &str, tokens: &ThemeTokens) -> (&'static str, u32) {
+    let first = sql
+        .split_whitespace()
+        .find(|tok| !tok.starts_with("--") && !tok.starts_with("/*"))
+        .unwrap_or("")
+        .trim_start_matches('(')
+        .to_ascii_uppercase();
+    match first.as_str() {
+        "SELECT" | "WITH" | "SHOW" | "DESC" | "DESCRIBE" | "VALUES" => ("SELECT", tokens.object_table),
+        "EXPLAIN" => ("EXPLAIN", tokens.code_type),
+        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "REPLACE" => ("DML", tokens.warning),
+        "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "RENAME" | "COMMENT" => ("DDL", tokens.object_routine),
+        "BEGIN" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" => ("TX", tokens.primary),
+        _ => ("SQL", tokens.text_secondary),
+    }
+}
+
+fn compact_timestamp(iso: &str) -> String {
+    let s = iso.trim();
+    if let Some((date_part, time_part)) = s.split_once('T') {
+        let short_date = date_part.get(5..).unwrap_or(date_part);
+        let short_time = time_part.get(..8).unwrap_or(time_part);
+        format!("{short_date} {short_time}")
+    } else {
+        s.chars().take(16).collect()
+    }
+}
+
+fn parse_db_type_code(raw: &str) -> Option<DbType> {
+    DbType::ALL
+        .iter()
+        .copied()
+        .find(|dt| dt.code().eq_ignore_ascii_case(raw.trim()))
 }
 
 /// 720px SQL History & Statistics Drawer.
@@ -172,6 +208,9 @@ impl Render for SqlHistoryDrawer {
                                 .flex_col()
                                 .children(self.records.iter().enumerate().map(|(ix, rec)| {
                                     let ok = rec.status.eq_ignore_ascii_case("SUCCESS");
+                                    let (verb_lbl, verb_accent) =
+                                        classify_sql_verb_badge(&rec.sql_text, &tokens);
+                                    let stamp = compact_timestamp(&rec.created_at);
                                     let sql_clone = rec.sql_text.clone();
                                     let on_load = self.on_load_sql.clone();
                                     let hover_bg = ThemeTokens::color(tokens.surface_hover);
@@ -196,26 +235,44 @@ impl Render for SqlHistoryDrawer {
                                                     div()
                                                         .flex()
                                                         .items_center()
-                                                        .gap(px(SPACE_SM))
-                                                        .child(pill_badge(
+                                                        .gap(px(SPACE_XS))
+                                                        .min_w_0()
+                                                        .overflow_hidden()
+                                                        .child(tinted_badge(
                                                             rec.status.clone(),
                                                             if ok {
                                                                 tokens.success
                                                             } else {
                                                                 tokens.danger
                                                             },
-                                                            tokens.surface_inset,
+                                                            &tokens,
+                                                        ))
+                                                        .child(tinted_badge(
+                                                            verb_lbl,
+                                                            verb_accent,
+                                                            &tokens,
+                                                        ))
+                                                        .child(tinted_badge(
+                                                            format!("{} ms", rec.elapsed_ms),
+                                                            if rec.elapsed_ms >= 1000 {
+                                                                tokens.warning
+                                                            } else {
+                                                                tokens.code_type
+                                                            },
+                                                            &tokens,
                                                         ))
                                                         .child(
                                                             div()
+                                                                .truncate()
                                                                 .text_size(px(FONT_SM))
                                                                 .text_color(ThemeTokens::color(
                                                                     tokens.text_muted,
                                                                 ))
-                                                                .child(format!(
-                                                                    "{} ms · {}",
-                                                                    rec.elapsed_ms, rec.actor
-                                                                )),
+                                                                .child(if stamp.is_empty() {
+                                                                    rec.actor.clone()
+                                                                } else {
+                                                                    format!("{stamp} · {}", rec.actor)
+                                                                }),
                                                         ),
                                                 )
                                                 .child(
@@ -237,6 +294,10 @@ impl Render for SqlHistoryDrawer {
                                         )
                                         .child(
                                             div()
+                                                .px(px(SPACE_SM))
+                                                .py(px(SPACE_XS))
+                                                .rounded(ThemeTokens::radius_sm())
+                                                .bg(ThemeTokens::color(tokens.surface_subtle))
                                                 .font_family(mono_font.clone())
                                                 .text_size(px(FONT_SM))
                                                 .text_color(ThemeTokens::color(tokens.text))
@@ -258,6 +319,12 @@ impl Render for SqlHistoryDrawer {
                 let Some(ref st) = self.stats else {
                     return div().into_any_element();
                 };
+                let max_slow_ms = st
+                    .slowest
+                    .iter()
+                    .map(|r| r.elapsed_ms.max(1))
+                    .max()
+                    .unwrap_or(1) as f32;
                 div()
                     .id("sql-hist-stats")
                     .flex_1()
@@ -290,6 +357,12 @@ impl Render for SqlHistoryDrawer {
                                             .child("最慢查询 TOP 10"),
                                     )
                                     .children(st.slowest.iter().map(|r| {
+                                        let ratio = ((r.elapsed_ms as f32) / max_slow_ms).clamp(0.06, 1.0);
+                                        let heat_hex = if ratio >= 0.75 {
+                                            tokens.danger
+                                        } else {
+                                            tokens.warning
+                                        };
                                         div()
                                             .px(px(SPACE_MD))
                                             .py(px(SPACE_SM))
@@ -312,10 +385,33 @@ impl Render for SqlHistoryDrawer {
                                             )
                                             .child(
                                                 div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(SPACE_SM))
                                                     .flex_shrink_0()
-                                                    .text_size(px(FONT_SM))
-                                                    .text_color(ThemeTokens::color(tokens.warning))
-                                                    .child(format!("{} ms", r.elapsed_ms)),
+                                                    .child(
+                                                        div()
+                                                            .w(px(64.0))
+                                                            .h(px(5.0))
+                                                            .rounded(px(2.5))
+                                                            .bg(ThemeTokens::color(
+                                                                tokens.surface_inset,
+                                                            ))
+                                                            .overflow_hidden()
+                                                            .child(
+                                                                div()
+                                                                    .h_full()
+                                                                    .w(relative(ratio))
+                                                                    .bg(ThemeTokens::color(
+                                                                        heat_hex,
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(tinted_badge(
+                                                        format!("{} ms", r.elapsed_ms),
+                                                        heat_hex,
+                                                        &tokens,
+                                                    )),
                                             )
                                     })),
                             )
@@ -774,55 +870,101 @@ impl Render for SqlSnippetDrawer {
                         .flex_col()
                         .children(self.snippets.iter().map(|s| {
                             let sid = s.id;
+                            let is_editing = self.editing_id == Some(sid);
                             let s_name = s.name.clone();
                             let s_tags = s.tags.clone().unwrap_or_default();
                             let s_sql = s.sql_text.clone();
                             let sql_for_ins = s.sql_text.clone();
                             let on_ins = self.on_insert_sql.clone();
-                            let hover_bg = ThemeTokens::color(tokens.surface_hover);
-                            div()
+                            let parsed_params = SqlParameters::parse(&s.sql_text);
+                            let tag_items: Vec<String> = s_tags
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|t| !t.is_empty())
+                                .take(4)
+                                .map(ToString::to_string)
+                                .collect();
+                            let dialect_badge = s.db_type.as_deref().and_then(|code| {
+                                if let Some(dt) = parse_db_type_code(code) {
+                                    Some(db_type_badge(dt, &tokens))
+                                } else if !code.trim().is_empty() {
+                                    Some(tinted_badge(code.to_string(), tokens.code_type, &tokens))
+                                } else {
+                                    None
+                                }
+                            });
+
+                            let active_bg = tokens.table_active_tint();
+                            let hover_bg = if is_editing {
+                                active_bg
+                            } else {
+                                ThemeTokens::color(tokens.surface_hover)
+                            };
+                            let mut row = div()
                                 .id(("snip-row", sid as usize))
+                                .relative()
                                 .px(px(SPACE_MD))
                                 .py(px(SPACE_MD))
                                 .rounded(ThemeTokens::radius_md())
+                                .bg(if is_editing {
+                                    active_bg
+                                } else {
+                                    ThemeTokens::transparent()
+                                })
                                 .border_b_1()
                                 .border_color(ThemeTokens::color(tokens.border_subtle))
                                 .hover(move |s| s.bg(hover_bg))
                                 .flex()
                                 .flex_col()
-                                .gap(px(SPACE_XS))
-                                .child(
+                                .gap(px(SPACE_XS));
+                            if is_editing {
+                                row = row.child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(SPACE_MD))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(SPACE_SM))
-                                                .min_w_0()
-                                                .flex_1()
-                                                .overflow_hidden()
-                                                .child(
-                                                    div()
-                                                        .truncate()
-                                                        .text_size(px(FONT_MD))
-                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                        .text_color(ThemeTokens::color(tokens.text))
-                                                        .child(s.name.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .text_size(px(FONT_SM))
-                                                        .text_color(ThemeTokens::color(
-                                                            tokens.text_muted,
-                                                        ))
-                                                        .child(format!("使用 {} 次", s.use_count)),
-                                                ),
-                                        )
+                                        .absolute()
+                                        .left_0()
+                                        .top(px(6.0))
+                                        .bottom(px(6.0))
+                                        .w(px(2.5))
+                                        .rounded(px(2.0))
+                                        .bg(ThemeTokens::color(tokens.primary)),
+                                );
+                            }
+                            row.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(SPACE_MD))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_XS))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(FONT_MD))
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(ThemeTokens::color(tokens.text))
+                                                    .child(s.name.clone()),
+                                            )
+                                            .children(dialect_badge)
+                                            .children(is_editing.then(|| {
+                                                tinted_badge("编辑中", tokens.primary, &tokens)
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(px(FONT_SM))
+                                                    .text_color(ThemeTokens::color(
+                                                        tokens.text_muted,
+                                                    ))
+                                                    .child(format!("· 使用 {} 次", s.use_count)),
+                                            ),
+                                    )
                                         .child({
                                             let this_for_menu = cx.entity().clone();
                                             let s_name_m = s_name.clone();
@@ -980,8 +1122,46 @@ impl Render for SqlSnippetDrawer {
                                                 )
                                         }),
                                 )
+                                .children(
+                                    (!tag_items.is_empty() || !parsed_params.is_empty()).then(
+                                        || {
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(SPACE_XS))
+                                                .children(tag_items.into_iter().map(|tg| {
+                                                    div()
+                                                        .px(px(SPACE_SM))
+                                                        .py(px(1.0))
+                                                        .rounded(ThemeTokens::radius_xs())
+                                                        .bg(ThemeTokens::color(
+                                                            tokens.surface_inset,
+                                                        ))
+                                                        .text_size(px(FONT_XS))
+                                                        .text_color(ThemeTokens::color(
+                                                            tokens.text_secondary,
+                                                        ))
+                                                        .child(format!("#{tg}"))
+                                                }))
+                                                .children(parsed_params.into_iter().take(6).map(
+                                                    |p| {
+                                                        tinted_badge(
+                                                            format!(":{p}"),
+                                                            tokens.code_variable,
+                                                            &tokens,
+                                                        )
+                                                    },
+                                                ))
+                                        },
+                                    ),
+                                )
                                 .child(
                                     div()
+                                        .px(px(SPACE_SM))
+                                        .py(px(SPACE_XS))
+                                        .rounded(ThemeTokens::radius_sm())
+                                        .bg(ThemeTokens::color(tokens.surface_subtle))
                                         .font_family(mono_font.clone())
                                         .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
@@ -1556,20 +1736,81 @@ impl Render for SqlFileExecutionDrawer {
         }
         let state = self.app_state.read(cx);
         let tokens = state.tokens();
-        let profile = state.connection_by_id(self.connection_id);
-        let schema = self.schema_name.as_deref()
+        let profile_cloned = state.connection_by_id(self.connection_id).cloned();
+        let schema = self
+            .schema_name
+            .as_deref()
             .filter(|name| !name.trim().is_empty())
-            .or_else(|| profile.and_then(|p| p.default_schema.as_deref()))
-            .unwrap_or("连接默认");
-        let target = format!(
-            "执行目标  {}  ·  Schema  {}",
-            profile.map(|p| p.name.as_str()).unwrap_or("连接不可用"),
-            schema
-        );
+            .or_else(|| {
+                profile_cloned
+                    .as_ref()
+                    .and_then(|p| p.default_schema.as_deref())
+            })
+            .unwrap_or("连接默认")
+            .to_string();
+        let target_bar = div()
+            .px(px(SPACE_MD))
+            .py(px(SPACE_SM))
+            .rounded(ThemeTokens::radius_md())
+            .bg(ThemeTokens::color(tokens.surface_subtle))
+            .border_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(SPACE_SM))
+            .child(connection_avatar(
+                profile_cloned.as_ref().map(|p| p.db_type),
+                profile_cloned.as_ref().map(|p| p.environment),
+                18.0,
+                &tokens,
+            ))
+            .child(
+                div()
+                    .text_size(px(FONT_MD))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.text))
+                    .child(
+                        profile_cloned
+                            .as_ref()
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| "连接不可用".to_string()),
+                    ),
+            )
+            .children(
+                profile_cloned
+                    .as_ref()
+                    .map(|p| connection_env_badge(p.environment, &p.tags, &tokens)),
+            )
+            .children(
+                profile_cloned
+                    .as_ref()
+                    .filter(|p| p.readonly)
+                    .map(|_| readonly_badge(&tokens)),
+            )
+            .children(
+                profile_cloned
+                    .as_ref()
+                    .map(|p| db_type_badge(p.db_type, &tokens)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_2XS))
+                    .text_size(px(FONT_SM))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(
+                        Icon::new(IconName::Database)
+                            .size(px(ICON_XS))
+                            .text_color(ThemeTokens::color(tokens.primary)),
+                    )
+                    .child(schema),
+            );
 
         let controls = div()
             .pb(px(SPACE_LG))
-            .child(div().text_size(px(FONT_MD)).text_color(ThemeTokens::color(tokens.text)).child(target))
+            .child(target_bar)
             .border_b_1()
             .border_color(ThemeTokens::color(tokens.border))
             .flex()
@@ -1731,10 +1972,28 @@ impl Render for SqlFileExecutionDrawer {
                     ),
             )
             .children(self.status_msg.clone().map(|m| {
-                div()
-                    .text_size(px(FONT_SM))
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(m)
+                let is_err = m.starts_with('[')
+                    || m.contains("失败")
+                    || m.contains("异常")
+                    || m.contains("请先");
+                if self.running {
+                    let (fg, bg, border) = tokens.badge_tint(tokens.primary);
+                    div()
+                        .px(px(SPACE_LG))
+                        .py(px(SPACE_SM))
+                        .rounded(ThemeTokens::radius_md())
+                        .bg(bg)
+                        .border_1()
+                        .border_color(border)
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_SM))
+                        .child(status_beacon(tokens.primary, 12.0, &tokens))
+                        .child(div().text_size(px(FONT_SM)).text_color(fg).child(m))
+                        .into_any_element()
+                } else {
+                    inline_feedback_banner(!is_err, m, &tokens).into_any_element()
+                }
             }))
             .child(
                 div()
@@ -1772,20 +2031,60 @@ impl Render for SqlFileExecutionDrawer {
                         .flex()
                         .flex_col()
                         .children(self.recent_jobs.iter().map(|j| {
-                            let ok = j.status.eq_ignore_ascii_case("SUCCESS");
+                            let status_up = j.status.trim().to_ascii_uppercase();
+                            let (status_accent, row_bg) = match status_up.as_str() {
+                                "SUCCESS" => (tokens.success, ThemeTokens::transparent()),
+                                "RUNNING" | "QUEUED" | "PENDING" => (
+                                    tokens.primary,
+                                    ThemeTokens::color_alpha(
+                                        tokens.primary,
+                                        if tokens.mode.is_dark() { 0.08 } else { 0.05 },
+                                    ),
+                                ),
+                                "CANCELLED" | "CANCELED" => (
+                                    tokens.warning,
+                                    ThemeTokens::color_alpha(
+                                        tokens.warning,
+                                        if tokens.mode.is_dark() { 0.08 } else { 0.05 },
+                                    ),
+                                ),
+                                _ => (
+                                    tokens.danger,
+                                    ThemeTokens::color_alpha(
+                                        tokens.danger,
+                                        if tokens.mode.is_dark() { 0.09 } else { 0.05 },
+                                    ),
+                                ),
+                            };
+                            let progress_ratio = if j.statement_total > 0 {
+                                ((j.statement_done as f32) / (j.statement_total as f32))
+                                    .clamp(0.0, 1.0)
+                            } else if status_up == "SUCCESS" {
+                                1.0
+                            } else {
+                                0.0
+                            };
                             div()
-                                .px(px(SPACE_MD))
+                                .relative()
+                                .pl(px(SPACE_MD + 2.5))
+                                .pr(px(SPACE_MD))
                                 .py(px(SPACE_MD))
-                                .bg(if ok {
-                                    ThemeTokens::transparent()
-                                } else {
-                                    ThemeTokens::color_alpha(tokens.danger, 0.06)
-                                })
+                                .bg(row_bg)
                                 .border_b_1()
                                 .border_color(ThemeTokens::color(tokens.border_subtle))
                                 .flex()
                                 .flex_col()
                                 .gap(px(SPACE_XS))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top(px(4.0))
+                                        .bottom(px(4.0))
+                                        .w(px(2.5))
+                                        .rounded(px(2.0))
+                                        .bg(ThemeTokens::color(status_accent)),
+                                )
                                 .child(
                                     div()
                                         .flex()
@@ -1806,17 +2105,14 @@ impl Render for SqlFileExecutionDrawer {
                                                 .items_center()
                                                 .gap(px(SPACE_SM))
                                                 .flex_shrink_0()
-                                                .child(pill_badge(
+                                                .child(tinted_badge(
                                                     j.status.clone(),
-                                                    if ok {
-                                                        tokens.success
-                                                    } else {
-                                                        tokens.danger
-                                                    },
-                                                    tokens.surface_inset,
+                                                    status_accent,
+                                                    &tokens,
                                                 ))
                                                 .child(
                                                     div()
+                                                        .font_family("monospace")
                                                         .text_size(px(FONT_SM))
                                                         .text_color(ThemeTokens::color(
                                                             tokens.text_secondary,
@@ -1828,6 +2124,26 @@ impl Render for SqlFileExecutionDrawer {
                                                 ),
                                         ),
                                 )
+                                .children((j.statement_total > 0 || status_up == "RUNNING").then(
+                                    || {
+                                        div()
+                                            .w_full()
+                                            .h(px(4.0))
+                                            .rounded(px(2.0))
+                                            .bg(ThemeTokens::color(tokens.surface_inset))
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(relative(if status_up == "RUNNING" {
+                                                        progress_ratio.max(0.08)
+                                                    } else {
+                                                        progress_ratio
+                                                    }))
+                                                    .bg(ThemeTokens::color(status_accent)),
+                                            )
+                                    },
+                                ))
                                 .children(j.message.clone().map(|m| {
                                     div()
                                         .text_size(px(FONT_SM))
@@ -1875,13 +2191,26 @@ impl Render for SqlFileExecutionDrawer {
 
 fn stat_card(label: &str, value: i64, accent: u32, tokens: &ThemeTokens) -> impl IntoElement {
     div()
+        .relative()
+        .overflow_hidden()
         .flex_1()
         .p(px(SPACE_LG))
         .rounded(ThemeTokens::radius_lg())
         .bg(ThemeTokens::color(tokens.surface_subtle))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
         .flex()
         .flex_col()
         .gap(px(SPACE_2XS))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top_0()
+                .h(px(2.0))
+                .bg(ThemeTokens::color(accent)),
+        )
         .child(
             div()
                 .text_size(px(FONT_SM))
@@ -1890,6 +2219,7 @@ fn stat_card(label: &str, value: i64, accent: u32, tokens: &ThemeTokens) -> impl
         )
         .child(
             div()
+                .font_family("monospace")
                 .text_size(px(FONT_XL))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(ThemeTokens::color(accent))

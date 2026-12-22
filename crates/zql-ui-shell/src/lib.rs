@@ -30,9 +30,11 @@ pub use palettes::{
 };
 pub use primitives::{
     ErrorBanner, PaneResizer, PanelEmpty, PanelLoading, SectionHeader, connection_avatar,
-    db_type_badge, db_type_monogram, env_badge, hairline_v, icon_button, inline_feedback_banner,
-    kbd_chip, key_badge, matched_text, null_pill, pill_badge, readonly_badge, segmented_icon_item, segmented_text_item,
-    segmented_trough, status_dot, type_chip, window_drag_area, workspace_footer_bar,
+    connection_avatar_with_dot, connection_env_badge, db_type_badge, db_type_monogram, env_badge,
+    hairline_v, icon_button, inline_feedback_banner, is_staging_tags, kbd_chip, key_badge,
+    matched_text, null_pill, object_type_badge, pill_badge, readonly_badge, readonly_short_badge,
+    segmented_icon_item, segmented_text_item, segmented_trough, staging_badge, status_beacon,
+    status_dot, tinted_badge, type_chip, window_drag_area, workspace_footer_bar,
 };
 pub use shortcuts::register_keybindings;
 pub use state::{
@@ -53,7 +55,7 @@ pub use theme::{
     SHELL_INSET, SHELL_VERTICAL_CHROME, SIDEBAR_CONN_ROW_HEIGHT, SIDEBAR_HEAD_HEIGHT, SPACE_2XL,
     SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, STATUS_BAR_HEIGHT,
     TAB_PILL_HEIGHT, TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, TRAFFIC_LIGHT_SAFE_WIDTH, TRAFFIC_LIGHT_X, TRAFFIC_LIGHT_Y,
-    ThemeMode, ThemeTokens, WIDE_DOCK_BREAKPOINT, sync_gpui_theme,
+    ThemeMode, ThemeTokens, WIDE_DOCK_BREAKPOINT, apply_highlight_theme_tokens, sync_gpui_theme,
 };
 
 #[cfg(test)]
@@ -108,18 +110,18 @@ mod tests {
     #[test]
     fn theme_tokens_match_precision_monochrome_palette() {
         let light = ThemeTokens::light();
-        assert_eq!(light.app_bg, 0xe9eaed);
-        assert_eq!(light.surface, 0xfafafc);
+        assert_eq!(light.app_bg, 0xdfe4ee);
+        assert_eq!(light.surface, 0xfbfcfe);
         assert_eq!(light.panel, light.surface);
-        assert_eq!(light.primary, 0x2563eb);
-        assert_eq!(light.danger, 0xdc2626);
+        assert_eq!(light.primary, 0x1f5eff);
+        assert_eq!(light.danger, 0xc81e2f);
 
         let dark = ThemeTokens::dark();
-        assert_eq!(dark.app_bg, 0x111113);
-        assert_eq!(dark.surface, 0x1a1a1d);
+        assert_eq!(dark.app_bg, 0x0c0e13);
+        assert_eq!(dark.surface, 0x151821);
         assert_eq!(dark.panel, dark.surface);
-        assert_eq!(dark.primary, 0x5b9bf8);
-        assert_eq!(dark.danger, 0xe85d68);
+        assert_eq!(dark.primary, 0x5c9dff);
+        assert_eq!(dark.danger, 0xf87171);
         assert_eq!(ThemeMode::default(), ThemeMode::Light);
         assert_eq!(ThemeMode::from_pref("unknown"), ThemeMode::Light);
         assert_eq!(ThemeMode::from_pref("dark"), ThemeMode::Dark);
@@ -252,6 +254,56 @@ mod tests {
                 wcag_contrast(t.danger_button_bg(), t.danger_foreground()) >= 4.5,
                 "mode={mode:?} danger button contrast too low"
             );
+            assert!(
+                wcag_contrast(t.danger_button_hover(), t.danger_foreground()) >= 4.5,
+                "mode={mode:?} danger hover contrast too low"
+            );
+            assert!(
+                wcag_contrast(t.danger_button_active(), t.danger_foreground()) >= 4.5,
+                "mode={mode:?} danger active contrast too low"
+            );
+            for &db in DbType::ALL {
+                let accent = t.dialect_accent(db);
+                assert!(
+                    wcag_contrast(t.surface, accent) >= 4.5,
+                    "mode={mode:?} dialect={db:?} contrast against surface too low"
+                );
+            }
+        }
+        assert_ne!(
+            ThemeTokens::dialect_monogram(DbType::OceanBaseMySql),
+            ThemeTokens::dialect_monogram(DbType::OceanBaseOracle)
+        );
+    }
+
+    #[test]
+    fn highlight_theme_tokens_bind_syntax_and_status_styles_in_both_themes() {
+        use gpui_kit::component::highlighter::HighlightThemeStyle;
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let tokens = ThemeTokens::for_mode(mode);
+            let mut style = HighlightThemeStyle::default();
+            apply_highlight_theme_tokens(&mut style, &tokens);
+            assert!(style.editor_active_line.is_some());
+            assert_eq!(
+                style.editor_active_line_number,
+                Some(ThemeTokens::color(tokens.primary))
+            );
+            for capture in [
+                "keyword",
+                "function",
+                "string",
+                "number",
+                "type",
+                "variable",
+                "operator",
+                "comment",
+                "boolean",
+            ] {
+                assert!(
+                    style.syntax.style(capture).is_some(),
+                    "mode={mode:?} missing syntax highlight for {capture}"
+                );
+            }
         }
     }
 

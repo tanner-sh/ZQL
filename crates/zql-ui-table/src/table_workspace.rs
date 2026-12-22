@@ -34,12 +34,12 @@ use zql_engine::{
 };
 use zql_ui_shell::{
     AppState, CONTROL_SM, ConfirmationPrompt, DocumentTab, DocumentTabId, ErrorBanner, FONT_SM,
-    HeaderDockAction, HeaderDockState, ICON_XS, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, PanelLoading,
-    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT,
-    WorkbenchEvent, hairline_v, inline_feedback_banner, pill_badge, segmented_text_item,
-    segmented_trough,
+    FONT_XS, HeaderDockAction, HeaderDockState, ICON_XS, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH,
+    PanelLoading, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
+    WIDE_DOCK_BREAKPOINT, WorkbenchEvent, hairline_v, inline_feedback_banner, kbd_chip,
+    segmented_text_item, segmented_trough,
     shortcuts::{CloseModal, SaveActiveTab, TableRedo, TableUndo},
-    workspace_footer_bar,
+    status_dot, tinted_badge, workspace_footer_bar,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -186,37 +186,52 @@ struct ExportModalState {
     error: Option<String>,
 }
 
-fn format_filter_rule_chip(rule: &TableFilterRule) -> String {
+fn filter_rule_syntax_parts(rule: &TableFilterRule) -> (&'static str, Option<(String, bool)>) {
     let op_str = match rule.operator {
         FilterOperator::Eq => "=",
         FilterOperator::Ne => "!=",
-        FilterOperator::Contains => "包含",
-        FilterOperator::NotContains => "不包含",
-        FilterOperator::StartsWith => "前缀",
-        FilterOperator::EndsWith => "后缀",
+        FilterOperator::Contains => "LIKE",
+        FilterOperator::NotContains => "NOT LIKE",
+        FilterOperator::StartsWith => "PREFIX",
+        FilterOperator::EndsWith => "SUFFIX",
         FilterOperator::Gt => ">",
         FilterOperator::Gte => ">=",
         FilterOperator::Lt => "<",
         FilterOperator::Lte => "<=",
-        FilterOperator::Between => "区间",
+        FilterOperator::Between => "BETWEEN",
         FilterOperator::In => "IN",
         FilterOperator::IsNull => "IS NULL",
         FilterOperator::IsNotNull => "IS NOT NULL",
     };
-    match rule.operator {
-        FilterOperator::IsNull | FilterOperator::IsNotNull => format!("{} {op_str}", rule.column),
-        FilterOperator::Between => format!(
-            "{} BETWEEN \"{}\" .. \"{}\"",
-            rule.column,
-            rule.value.as_deref().unwrap_or(""),
-            rule.second_value.as_deref().unwrap_or("")
-        ),
-        FilterOperator::In => format!("{} IN ({})", rule.column, rule.values.join(", ")),
-        _ => match rule.value.as_deref() {
-            Some(v) => format!("{} {op_str} \"{v}\"", rule.column),
-            None => format!("{} {op_str}", rule.column),
-        },
-    }
+    let is_num = |s: &str| {
+        let t = s.trim();
+        !t.is_empty() && (t.parse::<i64>().is_ok() || t.parse::<f64>().is_ok())
+    };
+    let literal = match rule.operator {
+        FilterOperator::IsNull | FilterOperator::IsNotNull => None,
+        FilterOperator::Between => {
+            let a = rule.value.as_deref().unwrap_or("");
+            let b = rule.second_value.as_deref().unwrap_or("");
+            let both_num = is_num(a) && is_num(b);
+            if both_num {
+                Some((format!("{a} .. {b}"), true))
+            } else {
+                Some((format!("'{a}' .. '{b}'"), false))
+            }
+        }
+        FilterOperator::In => {
+            let all_num = !rule.values.is_empty() && rule.values.iter().all(|v| is_num(v));
+            Some((format!("({})", rule.values.join(", ")), all_num))
+        }
+        _ => rule.value.as_deref().map(|v| {
+            if is_num(v) {
+                (v.trim().to_string(), true)
+            } else {
+                (format!("'{v}'"), false)
+            }
+        }),
+    };
+    (op_str, literal)
 }
 
 enum ImportSource {
@@ -1685,13 +1700,10 @@ impl TableWorkspaceView {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let modal = self.commit_modal.as_ref()?;
-        let counts = format!(
-            "新增 {} · 更新 {} · 删除 {}（共 {} 条 SQL）",
-            modal.preview.insert_count,
-            modal.preview.update_count,
-            modal.preview.delete_count,
-            modal.preview.statements.len()
-        );
+        let ins_c = modal.preview.insert_count;
+        let upd_c = modal.preview.update_count;
+        let del_c = modal.preview.delete_count;
+        let stmt_c = modal.preview.statements.len();
         let editor = modal.editor.clone();
         let committing = modal.committing;
         let err = modal.error.clone();
@@ -1763,14 +1775,33 @@ impl TableWorkspaceView {
                                 .flex_shrink_0()
                                 .px(px(SPACE_XL))
                                 .py(px(SPACE_SM))
+                                .bg(ThemeTokens::color(tokens.surface_subtle))
                                 .border_b_1()
                                 .border_color(ThemeTokens::color(tokens.border_subtle))
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .gap(px(SPACE_SM))
-                                .text_size(px(FONT_SM))
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(counts),
+                                .child(tinted_badge(
+                                    format!("+{ins_c} 新增"),
+                                    tokens.success,
+                                    tokens,
+                                ))
+                                .child(tinted_badge(
+                                    format!("~{upd_c} 更新"),
+                                    tokens.warning,
+                                    tokens,
+                                ))
+                                .child(tinted_badge(
+                                    format!("-{del_c} 删除"),
+                                    tokens.danger,
+                                    tokens,
+                                ))
+                                .child(tinted_badge(
+                                    format!("共 {stmt_c} 条 SQL"),
+                                    tokens.primary,
+                                    tokens,
+                                )),
                         )
                         .when_some(err, |d, msg| {
                             d.child(
@@ -2481,12 +2512,12 @@ impl Render for TableWorkspaceView {
                                 })),
                         )
                         .when(!editable && !self.loading, |d| {
-                            d.child(pill_badge(
+                            d.child(tinted_badge(
                                 edit_disabled_reason
                                     .clone()
                                     .unwrap_or_else(|| "不可编辑（缺少主键或只读）".into()),
                                 tokens.warning,
-                                tokens.surface_inset,
+                                &tokens,
                             ))
                         }),
                 )
@@ -2559,6 +2590,14 @@ impl Render for TableWorkspaceView {
             "统计总行数 COUNT(*)".into()
         };
 
+        let elapsed_dot_color = if self.elapsed_ms < 100 {
+            tokens.success
+        } else if self.elapsed_ms < 1000 {
+            tokens.warning
+        } else {
+            tokens.danger
+        };
+
         let footer = workspace_footer_bar(
             div()
                 .flex()
@@ -2590,12 +2629,30 @@ impl Render for TableWorkspaceView {
                 )
                 .child(
                     div()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_SM))
                         .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(format!(
-                            "第 {} 页 · 本页 {} 行 ({} ms)",
-                            self.page_index, row_count_loaded, self.elapsed_ms
-                        )),
+                            "第 {} 页 · 本页 {} 行",
+                            self.page_index, row_count_loaded
+                        ))
+                        .child(
+                            div()
+                                .px(px(SPACE_SM))
+                                .py(px(1.0))
+                                .rounded(ThemeTokens::radius_xs())
+                                .bg(ThemeTokens::color(tokens.surface_inset))
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_XS))
+                                .font_family("monospace")
+                                .text_size(px(FONT_XS))
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(status_dot(elapsed_dot_color))
+                                .child(format!("{} ms", self.elapsed_ms)),
+                        ),
                 )
                 .child(
                     Button::new("tw-next-page")
@@ -2665,37 +2722,191 @@ impl Render for TableWorkspaceView {
             &tokens,
         );
 
-        // Compact Winc-style active filter/sort pill strip (`CONTROL_SM = 24px` equal-height chips)
+        // 28px status-only Staging Strip (no duplicate primary button — honors wide HeaderDock contract)
+        let staging_strip = has_changes.then(|| {
+            let rail_accent = if del_cnt > 0 {
+                tokens.danger
+            } else if upd_cnt > 0 {
+                tokens.warning
+            } else {
+                tokens.success
+            };
+            div()
+                .id("tw-staging-strip")
+                .relative()
+                .w_full()
+                .min_w_0()
+                .h(px(28.0))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .px(px(SPACE_LG))
+                .bg(ThemeTokens::color(tokens.surface_subtle))
+                .border_b_1()
+                .border_color(ThemeTokens::color(tokens.border))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(SPACE_MD))
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(3.0))
+                        .bg(ThemeTokens::color(rail_accent)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_XS))
+                        .when(ins_cnt > 0, |d| {
+                            d.child(tinted_badge(
+                                format!("+{ins_cnt} 新增"),
+                                tokens.success,
+                                &tokens,
+                            ))
+                        })
+                        .when(upd_cnt > 0, |d| {
+                            d.child(tinted_badge(
+                                format!("~{upd_cnt} 修改"),
+                                tokens.warning,
+                                &tokens,
+                            ))
+                        })
+                        .when(del_cnt > 0, |d| {
+                            d.child(tinted_badge(
+                                format!("-{del_cnt} 待删"),
+                                tokens.danger,
+                                &tokens,
+                            ))
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child("本地暂存变更尚未提交事务"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_XS))
+                        .child(
+                            Button::new("tw-staging-preview-link")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Eye)
+                                .label("SQL 变更预览")
+                                .disabled(!editable)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_commit_preview(window, cx);
+                                })),
+                        )
+                        .child(kbd_chip("⌘S", &tokens)),
+                )
+        });
+
+        // Syntax-highlighted active WHERE / ORDER BY pill strip (`CONTROL_SM = 24px` equal-height chips)
         let active_query_strip = (!self.query.filters.is_empty() || !self.query.sorts.is_empty())
             .then(|| {
                 let hover_bg = ThemeTokens::color(tokens.surface_hover);
+                let is_or = self.query.filter_logic == zql_core::FilterLogic::Or;
+                let logic_label = if is_or { "OR" } else { "AND" };
+                let logic_color = if is_or {
+                    tokens.warning
+                } else {
+                    tokens.code_keyword
+                };
+
                 let mut pills = div()
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(SPACE_SM))
+                    .gap(px(SPACE_XS))
                     .flex_1()
                     .min_w_0();
+
+                if !self.query.filters.is_empty() {
+                    pills = pills.child(tinted_badge("WHERE", tokens.object_trigger, &tokens));
+                }
                 for (ix, rule) in self.query.filters.iter().enumerate() {
-                    let label = format_filter_rule_chip(rule);
+                    if ix > 0 {
+                        pills = pills.child(tinted_badge(logic_label, logic_color, &tokens));
+                    }
+                    let (op_str, lit_opt) = filter_rule_syntax_parts(rule);
+                    let is_null_op = matches!(
+                        rule.operator,
+                        FilterOperator::IsNull | FilterOperator::IsNotNull
+                    );
+
+                    let mut chip_content = div()
+                        .max_w(px(280.0))
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_XS))
+                        .text_size(px(FONT_SM))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text))
+                                .child(rule.column.clone()),
+                        )
+                        .child({
+                            let mut op_el = div()
+                                .flex_shrink_0()
+                                .font_family("monospace")
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(if is_null_op {
+                                    tokens.warning
+                                } else {
+                                    tokens.code_keyword
+                                }))
+                                .child(op_str);
+                            if is_null_op {
+                                op_el = op_el.italic();
+                            }
+                            op_el
+                        });
+
+                    if let Some((lit, is_num)) = lit_opt {
+                        chip_content = chip_content.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family("monospace")
+                                .text_color(ThemeTokens::color(if is_num {
+                                    tokens.code_number
+                                } else {
+                                    tokens.code_string
+                                }))
+                                .child(lit),
+                        );
+                    }
+
                     pills = pills.child(
                         div()
                             .h(px(CONTROL_SM))
                             .pl(px(SPACE_MD))
-                            .pr(px(SPACE_XS))
+                            .pr(px(SPACE_2XS))
                             .rounded(ThemeTokens::radius_md())
                             .bg(ThemeTokens::color(tokens.surface_inset))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border))
                             .flex()
                             .items_center()
                             .gap(px(SPACE_XS))
-                            .child(
-                                div()
-                                    .max_w(px(260.0))
-                                    .truncate()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.text))
-                                    .child(label),
-                            )
+                            .child(chip_content)
                             .child(
                                 div()
                                     .id(("tw-rm-filter", ix))
@@ -2726,28 +2937,56 @@ impl Render for TableWorkspaceView {
                             ),
                     );
                 }
+
+                if !self.query.sorts.is_empty() {
+                    if !self.query.filters.is_empty() {
+                        pills = pills.child(hairline_v(14.0, &tokens));
+                    }
+                    pills =
+                        pills.child(tinted_badge("ORDER BY", tokens.object_sequence, &tokens));
+                }
                 for (ix, sort) in self.query.sorts.iter().enumerate() {
-                    let dir_str = match sort.direction {
-                        zql_core::SortDirection::Asc => "ASC",
-                        zql_core::SortDirection::Desc => "DESC",
+                    let (dir_str, dir_accent) = match sort.direction {
+                        zql_core::SortDirection::Asc => ("↑ ASC", tokens.primary),
+                        zql_core::SortDirection::Desc => ("↓ DESC", tokens.object_routine),
                     };
+                    let (dfg, dbg, dborder) = tokens.badge_tint(dir_accent);
                     pills = pills.child(
                         div()
                             .h(px(CONTROL_SM))
                             .pl(px(SPACE_MD))
-                            .pr(px(SPACE_XS))
+                            .pr(px(SPACE_2XS))
                             .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_inset))
+                            .bg(dbg)
+                            .border_1()
+                            .border_color(dborder)
                             .flex()
                             .items_center()
                             .gap(px(SPACE_XS))
                             .child(
                                 div()
                                     .max_w(px(220.0))
-                                    .truncate()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_XS))
                                     .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(format!("排序: {} {dir_str}", sort.column)),
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child(sort.column.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family("monospace")
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(dfg)
+                                            .child(dir_str),
+                                    ),
                             )
                             .child(
                                 div()
@@ -2758,7 +2997,7 @@ impl Render for TableWorkspaceView {
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .text_color(dfg)
                                     .hover(move |s| {
                                         s.bg(hover_bg)
                                             .text_color(ThemeTokens::color(tokens.text))
@@ -2898,6 +3137,7 @@ impl Render for TableWorkspaceView {
             .flex_col()
             .bg(ThemeTokens::color(tokens.surface))
             .when_some(toolbar, |d, tb| d.child(tb))
+            .when_some(staging_strip, |d, strip| d.child(strip))
             .when_some(active_query_strip, |d, strip| d.child(strip))
             .child(body)
             .child(footer)

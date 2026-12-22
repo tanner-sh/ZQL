@@ -1,7 +1,8 @@
 use crate::{
     runtime::{ensure_production_confirmation, run_on_tokio, update_weak},
     style::{
-        action_bar, group_header, modal_header, segmented_sm_item, sub_tab_pill, table_head_strip,
+        accent_sub_tab_pill, action_bar, constraint_toggle_pill, group_header, modal_header,
+        segmented_sm_tinted_item, table_head_strip,
     },
 };
 use gpui_kit::{
@@ -25,11 +26,23 @@ use zql_engine::{
     EngineHub, RoutineInvokeRequest, RoutineInvokeResponse, RoutineParamInput, RoutineParamMode,
 };
 use zql_ui_shell::{
-    AppState, DocumentTab, DocumentTabId, FONT_GRID, FONT_SM, ICON_SM, MODAL_WIDE_WIDTH, ROW_GRID,
-    ROW_LIST, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
-    inline_feedback_banner, null_pill, pill_badge, segmented_trough, shortcuts::CloseModal,
-    type_chip,
+    AppState, CONTROL_SM, DocumentTab, DocumentTabId, FONT_GRID, FONT_SM, FONT_XS, ICON_SM,
+    MODAL_WIDE_WIDTH, ROW_GRID, ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
+    SPACE_XS, ThemeTokens, db_type_badge, inline_feedback_banner, null_pill, object_type_badge,
+    segmented_trough, shortcuts::CloseModal, status_dot, tinted_badge, type_chip,
 };
+
+/// Directional label and semantic accent for `IN` (cobalt), `OUT` (emerald), and `INOUT` (violet) parameters.
+pub const fn routine_param_mode_visual(
+    mode: RoutineParamMode,
+    tokens: &ThemeTokens,
+) -> (&'static str, u32) {
+    match mode {
+        RoutineParamMode::In => ("→ IN", tokens.primary),
+        RoutineParamMode::Out => ("← OUT", tokens.object_sequence),
+        RoutineParamMode::InOut => ("⇄ INOUT", tokens.object_routine),
+    }
+}
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -582,40 +595,107 @@ impl RoutineInvokeModal {
             .text_size(px(FONT_SM))
             .font_weight(gpui_kit::FontWeight::MEDIUM)
             .text_color(ThemeTokens::color(tokens.text_secondary))
-            .children(
-                rs.columns
-                    .iter()
-                    .map(|c| div().w(px(130.0)).flex_shrink_0().truncate().child(c.label.clone())),
-            );
+            .child(
+                div()
+                    .w(px(36.0))
+                    .flex_shrink_0()
+                    .font_family("monospace")
+                    .text_color(ThemeTokens::color(tokens.text_disabled))
+                    .child("#"),
+            )
+            .children(rs.columns.iter().map(|c| {
+                let mut col_el = div()
+                    .w(px(144.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
+                    .overflow_hidden()
+                    .child(div().min_w_0().truncate().child(c.label.clone()));
+                if let Some(ty) = c.type_name.as_deref().filter(|t| !t.is_empty()) {
+                    col_el = col_el.child(type_chip(ty.to_string(), tokens));
+                }
+                col_el
+            }));
 
-        let body_rows = rs.rows.iter().take(200).map(|row| {
+        let body_rows = rs.rows.iter().take(200).enumerate().map(|(r_idx, row)| {
+            let row_bg = if r_idx % 2 == 1 {
+                tokens.table_stripe
+            } else {
+                tokens.surface
+            };
             div()
                 .h(px(ROW_GRID))
                 .px(px(SPACE_MD))
-                .bg(ThemeTokens::color(tokens.surface))
+                .bg(ThemeTokens::color(row_bg))
                 .border_b_1()
                 .border_color(ThemeTokens::color(tokens.border_subtle))
                 .flex()
                 .items_center()
                 .gap(px(SPACE_MD))
                 .text_size(px(FONT_GRID))
-                .children(row.iter().map(|v| {
+                .child(
+                    div()
+                        .w(px(36.0))
+                        .flex_shrink_0()
+                        .font_family("monospace")
+                        .text_size(px(FONT_XS))
+                        .text_color(ThemeTokens::color(tokens.text_disabled))
+                        .child(format!("{}", r_idx + 1)),
+                )
+                .children(row.iter().enumerate().map(|(c_idx, v)| {
+                    let col_ty = rs
+                        .columns
+                        .get(c_idx)
+                        .and_then(|c| c.type_name.as_deref())
+                        .unwrap_or("");
                     if v.is_null() {
                         div()
-                            .w(px(130.0))
+                            .w(px(144.0))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
                             .child(null_pill(false, tokens))
                             .into_any_element()
-                    } else {
+                    } else if let CellValue::Bool(b) = v {
+                        let accent = if *b {
+                            tokens.success
+                        } else {
+                            tokens.text_muted
+                        };
                         div()
-                            .w(px(130.0))
+                            .w(px(144.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .child(tinted_badge(if *b { "true" } else { "false" }, accent, tokens))
+                            .into_any_element()
+                    } else {
+                        let is_num = matches!(v, CellValue::Int(_) | CellValue::Float(_));
+                        let fg = if is_num {
+                            tokens.code_number
+                        } else if !col_ty.is_empty() {
+                            let acc = tokens.sql_type_accent(col_ty);
+                            if acc == tokens.code_string || acc == tokens.code_type {
+                                tokens.text
+                            } else {
+                                acc
+                            }
+                        } else {
+                            tokens.text
+                        };
+                        let mut cell_el = div()
+                            .w(px(144.0))
                             .flex_shrink_0()
                             .truncate()
-                            .text_color(ThemeTokens::color(tokens.text))
-                            .child(v.as_display_string())
-                            .into_any_element()
+                            .text_color(ThemeTokens::color(fg));
+                        if is_num || fg != tokens.text {
+                            cell_el = cell_el.font_family("monospace");
+                        }
+                        if is_num {
+                            cell_el = cell_el.text_right();
+                        }
+                        cell_el.child(v.as_display_string()).into_any_element()
                     }
                 }))
         });
@@ -654,15 +734,31 @@ impl Render for RoutineInvokeModal {
         }
         let tokens = self.app_state.read(cx).tokens();
 
+        let db_type = self
+            .app_state
+            .read(cx)
+            .connection_by_id(self.connection_id)
+            .map(|c| c.db_type)
+            .unwrap_or(DbType::Sqlite);
+        let live_params = self.collect_params(cx);
+        let live_call_sql = build_background_call_sql(
+            db_type,
+            self.kind,
+            self.schema_name.as_deref(),
+            &self.routine_name,
+            &live_params,
+        );
+        let live_call_sql_copy = live_call_sql.clone();
+
         let param_head = (!self.params.is_empty()).then(|| {
             table_head_strip(&tokens)
                 .px(px(SPACE_SM))
                 .gap(px(SPACE_SM))
                 .child(div().w(px(140.0)).flex_shrink_0().child("参数名"))
-                .child(div().w(px(148.0)).flex_shrink_0().child("参数方向"))
+                .child(div().w(px(180.0)).flex_shrink_0().child("参数方向"))
                 .child(div().w(px(110.0)).flex_shrink_0().child("数据类型"))
                 .child(div().flex_1().min_w_0().child("参数值"))
-                .child(div().w(px(56.0)).flex_shrink_0().child("置空"))
+                .child(div().w(px(58.0)).flex_shrink_0().child("置空"))
                 .child(div().w(px(28.0)).flex_shrink_0())
         });
 
@@ -679,10 +775,57 @@ impl Render for RoutineInvokeModal {
             let mode = p.mode;
             let is_null = p.is_null;
             let is_out_only = mode == RoutineParamMode::Out;
+            let (_, mode_accent) = routine_param_mode_visual(mode, &tokens);
+            let (out_fg, out_bg, out_border) = tokens.badge_tint(tokens.object_sequence);
+
+            let value_slot = if is_out_only {
+                div()
+                    .w_full()
+                    .h(px(CONTROL_SM))
+                    .px(px(SPACE_MD))
+                    .rounded(ThemeTokens::radius_md())
+                    .bg(out_bg)
+                    .border_1()
+                    .border_color(out_border)
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .italic()
+                    .text_size(px(FONT_SM))
+                    .text_color(out_fg)
+                    .child("← 执行后捕获 OUT 返回值")
+                    .into_any_element()
+            } else if is_null {
+                div()
+                    .w_full()
+                    .h(px(CONTROL_SM))
+                    .px(px(SPACE_MD))
+                    .rounded(ThemeTokens::radius_md())
+                    .bg(ThemeTokens::color(tokens.surface_inset))
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_SM))
+                    .child(null_pill(true, &tokens))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(FONT_XS))
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child("已显式绑定 SQL NULL"),
+                    )
+                    .into_any_element()
+            } else {
+                Input::new(&p.value_input).small().into_any_element()
+            };
+
             div()
+                .relative()
                 .w_full()
                 .min_h(px(ROW_LIST))
-                .px(px(SPACE_SM))
+                .pl(px(SPACE_MD))
+                .pr(px(SPACE_SM))
                 .py(px(SPACE_XS))
                 .border_b_1()
                 .border_color(ThemeTokens::color(tokens.border_subtle))
@@ -691,19 +834,29 @@ impl Render for RoutineInvokeModal {
                 .gap(px(SPACE_SM))
                 .child(
                     div()
+                        .absolute()
+                        .left_0()
+                        .top(px(SPACE_XS))
+                        .bottom(px(SPACE_XS))
+                        .w(px(2.5))
+                        .rounded(px(1.0))
+                        .bg(ThemeTokens::color(mode_accent)),
+                )
+                .child(
+                    div()
                         .w(px(140.0))
                         .flex_shrink_0()
                         .child(Input::new(&p.name_input).small()),
                 )
                 .child(
-                    div().w(px(148.0)).flex_shrink_0().child(
+                    div().w(px(180.0)).flex_shrink_0().child(
                         segmented_trough(&tokens)
                             .child(
-                                segmented_sm_item(
+                                segmented_sm_tinted_item(
                                     ("ri-m-in", pid),
-                                    "IN",
+                                    "→ IN",
                                     mode == RoutineParamMode::In,
-                                    false,
+                                    Some(tokens.primary),
                                     &tokens,
                                 )
                                 .on_mouse_down(
@@ -719,11 +872,11 @@ impl Render for RoutineInvokeModal {
                                 ),
                             )
                             .child(
-                                segmented_sm_item(
+                                segmented_sm_tinted_item(
                                     ("ri-m-out", pid),
-                                    "OUT",
+                                    "← OUT",
                                     mode == RoutineParamMode::Out,
-                                    false,
+                                    Some(tokens.object_sequence),
                                     &tokens,
                                 )
                                 .on_mouse_down(
@@ -739,11 +892,11 @@ impl Render for RoutineInvokeModal {
                                 ),
                             )
                             .child(
-                                segmented_sm_item(
+                                segmented_sm_tinted_item(
                                     ("ri-m-inout", pid),
-                                    "INOUT",
+                                    "⇄ INOUT",
                                     mode == RoutineParamMode::InOut,
-                                    false,
+                                    Some(tokens.object_routine),
                                     &tokens,
                                 )
                                 .on_mouse_down(
@@ -777,27 +930,29 @@ impl Render for RoutineInvokeModal {
                             type_chip(p.type_hint.clone(), &tokens).into_any_element()
                         }),
                 )
+                .child(div().flex_1().min_w_0().child(value_slot))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&p.value_input).small().disabled(is_null || is_out_only)),
-                )
-                .child(
-                    div().w(px(56.0)).flex_shrink_0().child(
-                        Button::new(("ri-null", pid))
-                            .small()
-                            .w_full()
-                            .label("NULL")
-                            .disabled(is_out_only)
-                            .when(is_null, |b| b.warning())
-                            .when(!is_null, |b| b.ghost())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(row) = this.params.iter_mut().find(|r| r.id == pid) {
+                    div().w(px(58.0)).flex_shrink_0().child(
+                        constraint_toggle_pill(
+                            ("ri-null", pid),
+                            None,
+                            "NULL",
+                            is_null,
+                            is_out_only,
+                            tokens.warning,
+                            &tokens,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Some(row) = this.params.iter_mut().find(|r| r.id == pid)
+                                    && row.mode != RoutineParamMode::Out
+                                {
                                     row.is_null = !row.is_null;
                                     cx.notify();
                                 }
-                            })),
+                            }),
+                        ),
                     ),
                 )
                 .child(
@@ -814,6 +969,54 @@ impl Render for RoutineInvokeModal {
                 )
         });
 
+        let call_sql_preview_bar = div()
+            .w_full()
+            .min_w_0()
+            .px(px(SPACE_MD))
+            .py(px(SPACE_SM))
+            .rounded(ThemeTokens::radius_md())
+            .bg(ThemeTokens::color(tokens.surface_inset))
+            .border_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .border_l_2()
+            .border_color(ThemeTokens::color(tokens.object_routine))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(SPACE_MD))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_SM))
+                    .overflow_hidden()
+                    .child(db_type_badge(db_type, &tokens))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .font_family("monospace")
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.code_keyword))
+                            .child(live_call_sql),
+                    ),
+            )
+            .child(
+                Button::new("ri-copy-call-sql")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Copy)
+                    .label("复制 SQL")
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(
+                            live_call_sql_copy.clone(),
+                        ));
+                    }),
+            );
+
         let response_section = self.response.as_ref().map(|resp| {
             let console_text = resp.output_lines.join("\n");
             let rs_count = resp.result_sets.len();
@@ -827,24 +1030,38 @@ impl Render for RoutineInvokeModal {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(SPACE_MD))
-                        .child(pill_badge(
-                            format!("执行耗时 {} ms", resp.elapsed_ms),
-                            tokens.success,
-                            tokens.surface_inset,
-                        ))
+                        .flex_wrap()
+                        .gap(px(SPACE_SM))
+                        .child(
+                            div()
+                                .px(px(SPACE_SM))
+                                .py(px(SPACE_2XS))
+                                .rounded(ThemeTokens::radius_xs())
+                                .bg(ThemeTokens::color_alpha(tokens.success, 0.14))
+                                .border_1()
+                                .border_color(ThemeTokens::color_alpha(tokens.success, 0.32))
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_XS))
+                                .font_family("monospace")
+                                .text_size(px(FONT_XS))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(tokens.success))
+                                .child(status_dot(tokens.success))
+                                .child(format!("调用完成 · {} ms", resp.elapsed_ms)),
+                        )
                         .when_some(resp.return_value.clone(), |d, rv| {
-                            d.child(pill_badge(
+                            d.child(tinted_badge(
                                 format!(
-                                    "返回值：{}",
+                                    "⏎ RETURN = {}",
                                     if rv.is_null() {
                                         "NULL".to_string()
                                     } else {
                                         rv.as_display_string()
                                     }
                                 ),
-                                tokens.primary,
-                                tokens.primary_soft,
+                                tokens.warning,
+                                &tokens,
                             ))
                         }),
                 )
@@ -892,15 +1109,47 @@ impl Render for RoutineInvokeModal {
                             .p(px(SPACE_MD))
                             .rounded(ThemeTokens::radius_md())
                             .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .border_l_2()
+                            .border_color(ThemeTokens::color(tokens.object_sequence))
                             .flex()
                             .flex_wrap()
-                            .gap(px(SPACE_MD))
+                            .items_center()
+                            .gap(px(SPACE_SM))
                             .children(resp.out_params.iter().map(|(k, v)| {
-                                pill_badge(
-                                    format!("{k} = {v}"),
-                                    tokens.text,
-                                    tokens.surface,
-                                )
+                                div()
+                                    .px(px(SPACE_SM))
+                                    .py(px(SPACE_2XS))
+                                    .rounded(ThemeTokens::radius_sm())
+                                    .bg(ThemeTokens::color(tokens.surface_raised))
+                                    .border_1()
+                                    .border_color(ThemeTokens::color(tokens.border))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_XS))
+                                    .font_family("monospace")
+                                    .text_size(px(FONT_SM))
+                                    .child(
+                                        div()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(ThemeTokens::color(tokens.object_sequence))
+                                            .child(format!("← {k}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(ThemeTokens::color(tokens.text_muted))
+                                            .child("="),
+                                    )
+                                    .child(if v.is_null() {
+                                        null_pill(false, &tokens).into_any_element()
+                                    } else {
+                                        div()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child(v.to_string())
+                                            .into_any_element()
+                                    })
                             })),
                     )
                 })
@@ -911,10 +1160,18 @@ impl Render for RoutineInvokeModal {
                         .gap(px(SPACE_XS))
                         .children((0..rs_count).map(|i| {
                             let active = self.active_result_tab == i;
-                            sub_tab_pill(
+                            let row_cnt = resp
+                                .result_sets
+                                .get(i)
+                                .map(|r| r.rows.len());
+                            accent_sub_tab_pill(
                                 ("routine-rs-tab", i),
+                                Some(IconName::Table2),
                                 format!("结果集 {}", i + 1),
+                                row_cnt,
+                                false,
                                 active,
+                                tokens.object_table,
                                 &tokens,
                             )
                             .on_mouse_down(
@@ -982,6 +1239,7 @@ impl Render for RoutineInvokeModal {
                                 .border_1()
                                 .border_color(ThemeTokens::color(tokens.border_subtle))
                                 .overflow_y_scrollbar()
+                                .font_family("monospace")
                                 .text_size(px(FONT_SM))
                                 .text_color(ThemeTokens::color(if console_text.is_empty() {
                                     tokens.text_muted
@@ -1074,7 +1332,12 @@ impl Render for RoutineInvokeModal {
                                                         .flex()
                                                         .items_center()
                                                         .gap(px(SPACE_SM))
-                                                        .child(pill_badge(
+                                                        .child(object_type_badge(
+                                                            Some(self.kind),
+                                                            self.kind.label(),
+                                                            &tokens,
+                                                        ))
+                                                        .child(tinted_badge(
                                                             if self.params_from_introspection {
                                                                 "服务端自省"
                                                             } else {
@@ -1085,7 +1348,7 @@ impl Render for RoutineInvokeModal {
                                                             } else {
                                                                 tokens.text_secondary
                                                             },
-                                                            tokens.surface_inset,
+                                                            &tokens,
                                                         ))
                                                         .child(
                                                             Button::new("ri-add-param")
@@ -1108,6 +1371,7 @@ impl Render for RoutineInvokeModal {
                                             .children(param_empty)
                                             .children(param_rows),
                                     )
+                                    .child(call_sql_preview_bar)
                                     .when_some(self.error.clone(), |d, err| {
                                         d.child(inline_feedback_banner(false, err, &tokens))
                                     })

@@ -17,7 +17,8 @@ use zql_core::{
 use zql_engine::{EngineHub, QueryExportRequest};
 use zql_ui_shell::{
     AppState, ConfirmationPrompt, FONT_LG, FONT_SM, ICON_MD, MODAL_FORM_WIDTH, SPACE_LG, SPACE_MD,
-    SPACE_XL, SPACE_XS, ThemeTokens, segmented_text_item, segmented_trough, shortcuts::CloseModal,
+    SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, inline_feedback_banner, segmented_text_item,
+    segmented_trough, shortcuts::CloseModal, status_beacon,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -585,13 +586,28 @@ impl Render for SqlExportModal {
                             .child(Input::new(&self.table_input))
                     }))
                     .children(self.last_message.clone().map(|msg| {
-                        div()
-                            .p(px(SPACE_MD))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.text))
-                            .child(msg)
+                        if self.exporting || msg.starts_with("正在") || msg.starts_with("等待") {
+                            let (fg, bg, border) = tokens.badge_tint(tokens.primary);
+                            div()
+                                .px(px(SPACE_LG))
+                                .py(px(SPACE_SM))
+                                .rounded(ThemeTokens::radius_md())
+                                .bg(bg)
+                                .border_1()
+                                .border_color(border)
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_SM))
+                                .child(status_beacon(tokens.primary, 12.0, &tokens))
+                                .child(div().text_size(px(FONT_SM)).text_color(fg).child(msg))
+                                .into_any_element()
+                        } else {
+                            let is_err = msg.contains("失败")
+                                || msg.contains("异常")
+                                || msg.contains("二进制格式")
+                                || msg.starts_with('[');
+                            inline_feedback_banner(!is_err, msg, &tokens).into_any_element()
+                        }
                     }))
                     .child(
                         div()

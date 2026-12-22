@@ -3,8 +3,8 @@ use crate::runtime::{
 };
 use crate::style::{
     MGMT_CONTENT_MAX_W, callout_row, centered_content, control_well_bg, flat_row, form_cell,
-    form_row, form_section, full_width_content, group_header, inline_field, neutral_pill,
-    panel_toolbar, section_card, settings_card, soft_pill,
+    form_row, form_section, full_width_content, group_header, inline_field, mono_code_pill,
+    neutral_pill, panel_toolbar, section_card, segmented_meter, settings_card, soft_pill,
 };
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
@@ -25,9 +25,50 @@ use zql_engine::{CapabilityReport, ConnectionPoolOverview, SessionOverview};
 use zql_ops::AppServices;
 use zql_ui_shell::{
     AppState, ConfirmationPrompt, ErrorBanner, FONT_MD, FONT_SM, PanelEmpty, PanelLoading,
-    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
+    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, db_type_badge,
     inline_feedback_banner,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionStateTone {
+    Active,
+    IdleInTx,
+    Blocked,
+    Idle,
+}
+
+fn classify_session_state(state: Option<&str>) -> (&str, SessionStateTone) {
+    let raw = state.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("-");
+    let up = raw.to_ascii_uppercase();
+    let tone = if up.contains("IDLE IN TRANSACTION") || up.contains("ABORT") {
+        SessionStateTone::IdleInTx
+    } else if up.contains("BLOCK")
+        || up.contains("WAIT")
+        || up.contains("LOCK")
+        || up.contains("KILLED")
+    {
+        SessionStateTone::Blocked
+    } else if up.contains("ACTIVE")
+        || up.contains("RUN")
+        || up.contains("EXEC")
+        || up.contains("QUERY")
+    {
+        SessionStateTone::Active
+    } else {
+        SessionStateTone::Idle
+    };
+    (raw, tone)
+}
+
+fn session_state_badge(state: Option<&str>, tokens: &ThemeTokens) -> gpui_kit::Div {
+    let (raw, tone) = classify_session_state(state);
+    match tone {
+        SessionStateTone::Active => soft_pill(raw.to_string(), tokens.success, tokens),
+        SessionStateTone::IdleInTx => soft_pill(raw.to_string(), tokens.warning, tokens),
+        SessionStateTone::Blocked => soft_pill(raw.to_string(), tokens.danger, tokens),
+        SessionStateTone::Idle => neutral_pill(raw.to_string(), tokens),
+    }
+}
 use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
@@ -188,12 +229,16 @@ impl SessionsPanelView {
                     } else {
                         control_well_bg(tokens)
                     })
+                    .border_l_2()
                     .border_b_1()
-                    .border_color(if is_root {
-                        ThemeTokens::color_alpha(tokens.danger, 0.28)
-                    } else {
-                        ThemeTokens::color(tokens.border_subtle)
-                    })
+                    .border_color(ThemeTokens::color_alpha(
+                        if is_root {
+                            tokens.danger
+                        } else {
+                            tokens.warning
+                        },
+                        0.36,
+                    ))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -236,8 +281,9 @@ impl SessionsPanelView {
                                         .flex_1()
                                         .overflow_hidden()
                                         .truncate()
+                                        .font_family("monospace")
                                         .text_size(px(FONT_SM))
-                                        .text_color(ThemeTokens::color(tokens.text))
+                                        .text_color(ThemeTokens::color(tokens.code_keyword))
                                         .child(sql_txt),
                                 )
                             }),
@@ -448,21 +494,11 @@ impl Render for SessionsPanelView {
                                                                             .unwrap_or("-"),
                                                                     )),
                                                             )
-                                                            .child(
-                                                                div()
-                                                                    .flex_shrink_0()
-                                                                    .text_size(px(FONT_SM))
-                                                                    .text_color(ThemeTokens::color(
-                                                                        tokens.text_muted,
-                                                                    ))
-                                                                    .child(format!(
-                                                                        "{} · {}",
-                                                                        s.state
-                                                                            .as_deref()
-                                                                            .unwrap_or("-"),
-                                                                        dur
-                                                                    )),
-                                                            ),
+                                                            .child(session_state_badge(
+                                                                s.state.as_deref(),
+                                                                &tokens,
+                                                            ))
+                                                            .child(mono_code_pill(dur, &tokens)),
                                                     )
                                                     .when_some(s.sql.clone(), |d, sql| {
                                                         d.child(
@@ -470,9 +506,14 @@ impl Render for SessionsPanelView {
                                                                 .min_w_0()
                                                                 .overflow_hidden()
                                                                 .truncate()
+                                                                .font_family("monospace")
                                                                 .text_size(px(FONT_SM))
                                                                 .text_color(ThemeTokens::color(
-                                                                    tokens.text_secondary,
+                                                                    if long_run {
+                                                                        tokens.warning
+                                                                    } else {
+                                                                        tokens.text_secondary
+                                                                    },
                                                                 ))
                                                                 .child(sql),
                                                         )
@@ -675,10 +716,39 @@ impl Render for ServerInfoPanelView {
                             form_section("实例与驱动概览", None, &tokens)
                                 .child(
                                     form_row()
-                                        .child(kv_cell(
-                                            "数据库方言",
-                                            rep.db_type.label().to_string(),
-                                        ))
+                                        .child(
+                                            form_cell()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(FONT_SM))
+                                                        .text_color(ThemeTokens::color(
+                                                            tokens.text_muted,
+                                                        ))
+                                                        .child("数据库方言"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(SPACE_SM))
+                                                        .min_w_0()
+                                                        .child(db_type_badge(rep.db_type, &tokens))
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .overflow_hidden()
+                                                                .truncate()
+                                                                .text_size(px(FONT_MD))
+                                                                .font_weight(
+                                                                    gpui_kit::FontWeight::MEDIUM,
+                                                                )
+                                                                .text_color(ThemeTokens::color(
+                                                                    tokens.text,
+                                                                ))
+                                                                .child(rep.db_type.label()),
+                                                        ),
+                                                ),
+                                        )
                                         .child(kv_cell(
                                             "产品名称",
                                             si.map(|s| s.product_name.clone())
@@ -741,27 +811,50 @@ impl Render for ServerInfoPanelView {
                                     .flex()
                                     .flex_col()
                                     .children(caps.schema_objects.iter().map(|so| {
+                                        let obj_accent = tokens.object_accent(Some(so.kind));
                                         let op_pills = so.operations.iter().map(|o| {
                                             let raw = format!("{o:?}");
-                                            let label = match raw.as_str() {
-                                                "List" => "列表",
-                                                "Detail" => "详情",
-                                                "Source" => "源码",
-                                                "Create" => "新建",
-                                                "Alter" | "Replace" => "修改",
-                                                "Drop" => "删除",
-                                                "Invoke" | "Execute" => "调用",
-                                                other => other,
-                                            };
-                                            neutral_pill(label.to_string(), &tokens)
+                                            match raw.as_str() {
+                                                "List" => neutral_pill("列表", &tokens),
+                                                "Detail" => neutral_pill("详情", &tokens),
+                                                "Source" => neutral_pill("源码", &tokens),
+                                                "Create" => {
+                                                    soft_pill("新建", tokens.primary, &tokens)
+                                                }
+                                                "Alter" | "Replace" => {
+                                                    soft_pill("修改", tokens.primary, &tokens)
+                                                }
+                                                "Invoke" | "Execute" => {
+                                                    soft_pill("调用", tokens.primary, &tokens)
+                                                }
+                                                "Drop" => soft_pill("删除", tokens.danger, &tokens),
+                                                other => neutral_pill(other.to_string(), &tokens),
+                                            }
                                         });
                                         flat_row(&tokens)
                                             .child(
                                                 div()
-                                                    .text_size(px(FONT_MD))
-                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                    .text_color(ThemeTokens::color(tokens.text))
-                                                    .child(so.kind.label()),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(SPACE_SM))
+                                                    .child(
+                                                        div()
+                                                            .size(px(7.0))
+                                                            .rounded(px(99.0))
+                                                            .bg(ThemeTokens::color(obj_accent))
+                                                            .flex_shrink_0(),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(FONT_MD))
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::MEDIUM,
+                                                            )
+                                                            .text_color(ThemeTokens::color(
+                                                                tokens.text,
+                                                            ))
+                                                            .child(so.kind.label()),
+                                                    ),
                                             )
                                             .child(
                                                 div()
@@ -1030,6 +1123,17 @@ impl Render for PoolPanelView {
                                     ))
                                     .children(entries.into_iter().map(|p| {
                                         let cid = p.connection_id;
+                                        let cap = (p.max_pool_size as f32).max(1.0);
+                                        let act_frac = ((p.active as f32).max(0.0) / cap).clamp(0.0, 1.0);
+                                        let idle_frac = ((p.idle as f32).max(0.0) / cap).clamp(0.0, 1.0);
+                                        let active_hex =
+                                            if p.waiting > 0 || p.active >= p.max_pool_size {
+                                                tokens.danger
+                                            } else if act_frac >= 0.75 {
+                                                tokens.warning
+                                            } else {
+                                                tokens.primary
+                                            };
                                         flat_row(&tokens)
                                             .child(
                                                 div()
@@ -1061,10 +1165,33 @@ impl Render for PoolPanelView {
                                                             .when(p.ssh_active, |d| {
                                                                 d.child(soft_pill(
                                                                     "SSH 隧道活跃",
-                                                                    tokens.success,
+                                                                    tokens.primary,
                                                                     &tokens,
                                                                 ))
-                                                            }),
+                                                            })
+                                                            .when(p.waiting > 0, |d| {
+                                                                d.child(soft_pill(
+                                                                    format!("等待 {}", p.waiting),
+                                                                    tokens.danger,
+                                                                    &tokens,
+                                                                ))
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .w(px(128.0))
+                                                                    .flex_shrink_0()
+                                                                    .child(segmented_meter(
+                                                                        &[
+                                                                            (act_frac, active_hex),
+                                                                            (
+                                                                                idle_frac,
+                                                                                tokens.env_test,
+                                                                            ),
+                                                                        ],
+                                                                        6.0,
+                                                                        &tokens,
+                                                                    )),
+                                                            ),
                                                     )
                                                     .child(
                                                         div()
@@ -1076,7 +1203,7 @@ impl Render for PoolPanelView {
                                                                 tokens.text_secondary,
                                                             ))
                                                             .child(format!(
-                                                                "活跃 {} · 空闲 {} · 等待 {} · 总计 {}/{} · 最近使用 {}",
+                                                                "活跃 {} · 空闲 {} · 等待 {} · 容量 {}/{} · 最近使用 {}",
                                                                 p.active,
                                                                 p.idle,
                                                                 p.waiting,
@@ -1118,3 +1245,29 @@ trait OpsWhenExt: Sized {
 }
 
 impl OpsWhenExt for gpui_kit::Div {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_session_states_into_semantic_tones() {
+        assert_eq!(
+            classify_session_state(Some("active")),
+            ("active", SessionStateTone::Active)
+        );
+        assert_eq!(
+            classify_session_state(Some("idle in transaction")),
+            ("idle in transaction", SessionStateTone::IdleInTx)
+        );
+        assert_eq!(
+            classify_session_state(Some("LockWait / Blocked")),
+            ("LockWait / Blocked", SessionStateTone::Blocked)
+        );
+        assert_eq!(
+            classify_session_state(Some("Sleep")),
+            ("Sleep", SessionStateTone::Idle)
+        );
+        assert_eq!(classify_session_state(None), ("-", SessionStateTone::Idle));
+    }
+}

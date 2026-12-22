@@ -1,6 +1,6 @@
 use crate::{
     runtime::{run_on_tokio, update_weak},
-    style::{segmented_sm_item, workspace_toolbar},
+    style::{segmented_sm_tinted_item, workspace_toolbar},
 };
 use gpui_kit::{
     AppContext as _, Bounds, ClipboardItem, Context, CursorStyle, Entity, InteractiveElement as _,
@@ -26,9 +26,9 @@ use zql_core::{
 use zql_engine::EngineHub;
 use zql_ui_shell::{
     AppState, DocumentTab, DocumentTabId, ErrorBanner, FONT_LG, FONT_MD, FONT_SM, FONT_XL,
-    FONT_XS, HeaderDockAction, HeaderDockState, ICON_SM, PanelEmpty, PanelLoading, SPACE_LG,
-    SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent,
-    hairline_v, pill_badge, segmented_trough,
+    FONT_XS, HeaderDockAction, HeaderDockState, ICON_SM, PanelEmpty, PanelLoading, SPACE_2XS,
+    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT,
+    WorkbenchEvent, db_type_badge, hairline_v, tinted_badge, segmented_trough,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -150,42 +150,104 @@ fn hex_css(c: u32) -> String {
     format!("#{c:06x}")
 }
 
-/// Export the current layered ER model into a standalone vector `.svg` string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ErNodeRole {
+    Focus,
+    Parent,
+    Child,
+    Bidirectional,
+    DefaultHub,
+    DefaultLeaf,
+}
+
+fn classify_er_node_role(
+    node_name: &str,
+    focus_table: Option<&str>,
+    edges: &[ErEdge],
+    tokens: &ThemeTokens,
+) -> (ErNodeRole, u32, Option<&'static str>) {
+    if let Some(focus) = focus_table {
+        if node_name.eq_ignore_ascii_case(focus) {
+            return (ErNodeRole::Focus, tokens.primary, Some("FOCUS"));
+        }
+        let is_parent = edges.iter().any(|e| {
+            e.from.eq_ignore_ascii_case(focus) && e.to.eq_ignore_ascii_case(node_name)
+        });
+        let is_child = edges.iter().any(|e| {
+            e.to.eq_ignore_ascii_case(focus) && e.from.eq_ignore_ascii_case(node_name)
+        });
+        match (is_parent, is_child) {
+            (true, true) => {
+                return (
+                    ErNodeRole::Bidirectional,
+                    tokens.object_routine,
+                    Some("1↔N"),
+                );
+            }
+            (true, false) => return (ErNodeRole::Parent, tokens.warning, Some("1 · 父表")),
+            (false, true) => return (ErNodeRole::Child, tokens.object_matview, Some("N · 子表")),
+            (false, false) => {}
+        }
+    }
+
+    let in_degree = edges
+        .iter()
+        .filter(|e| !e.self_reference && e.to.eq_ignore_ascii_case(node_name))
+        .count();
+    if in_degree >= 2 {
+        (ErNodeRole::DefaultHub, tokens.object_table, None)
+    } else {
+        let hash = node_name
+            .bytes()
+            .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+        let palette = [
+            tokens.object_table,
+            tokens.object_view,
+            tokens.object_matview,
+            tokens.object_sequence,
+        ];
+        (ErNodeRole::DefaultLeaf, palette[hash % palette.len()], None)
+    }
+}
+
+/// Export the current layered ER model into a standalone vector `.svg` string
+/// (including card header accent strips, FK crow's-foot markers, 1-side perpendicular ticks, and `1`/`N` labels).
 pub fn export_er_svg(model: &ErModel, tokens: &ThemeTokens, edge_style: ErEdgeStyle) -> String {
     let w = model.width.max(400.0);
     let h = model.height.max(300.0);
-    let bg = hex_css(tokens.surface);
-    let card_bg = hex_css(tokens.surface);
+    let bg = hex_css(tokens.canvas_bg);
+    let card_bg = hex_css(tokens.surface_raised);
     let header_bg = hex_css(tokens.surface_subtle);
-    let border = hex_css(tokens.border_subtle);
+    let border = hex_css(tokens.border);
     let edge_stroke = hex_css(tokens.text_muted);
     let text = hex_css(tokens.text);
     let text_sec = hex_css(tokens.text_secondary);
     let primary = hex_css(tokens.primary);
     let warning = hex_css(tokens.warning);
+    let matview = hex_css(tokens.object_matview);
 
-    let mut out = String::with_capacity(4096);
+    let mut out = String::with_capacity(6144);
     out.push_str(&format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" font-family="PingFang SC, Microsoft YaHei, system-ui, sans-serif">"##
     ));
     out.push_str(&format!(r##"<rect width="100%" height="100%" fill="{bg}"/>"##));
 
-    // Edges
+    // Edges + crow's-foot (N) & perpendicular tick (1) cardinality markers
     for edge in &model.edges {
         if edge.points.len() < 2 {
             continue;
         }
+        let p0 = edge.points[0];
+        let pn = *edge.points.last().unwrap();
         let d = match edge_style {
             ErEdgeStyle::Orthogonal => {
-                let mut path = format!("M {:.1} {:.1}", edge.points[0].x, edge.points[0].y);
+                let mut path = format!("M {:.1} {:.1}", p0.x, p0.y);
                 for pt in &edge.points[1..] {
                     path.push_str(&format!(" L {:.1} {:.1}", pt.x, pt.y));
                 }
                 path
             }
             ErEdgeStyle::Bezier => {
-                let p0 = edge.points[0];
-                let pn = *edge.points.last().unwrap();
                 if edge.self_reference && edge.points.len() >= 4 {
                     let p1 = edge.points[1];
                     let p2 = edge.points[2];
@@ -205,14 +267,50 @@ pub fn export_er_svg(model: &ErModel, tokens: &ThemeTokens, edge_style: ErEdgeSt
         out.push_str(&format!(
             r##"<path d="{d}" fill="none" stroke="{edge_stroke}" stroke-width="1.5" stroke-opacity="0.85"/>"##
         ));
+
+        // Many-side crow's foot at p0
+        let p1 = edge.points[1];
+        let dir_start = if p1.x >= p0.x { 1.0_f32 } else { -1.0_f32 };
+        let base_x = p0.x + dir_start * 8.0;
+        out.push_str(&format!(
+            r##"<path d="M {base_x:.1} {:.1} L {:.1} {:.1} M {base_x:.1} {:.1} L {:.1} {:.1}" fill="none" stroke="{matview}" stroke-width="1.5"/>"##,
+            p0.y,
+            p0.x,
+            p0.y - 5.0,
+            p0.y,
+            p0.x,
+            p0.y + 5.0
+        ));
+        out.push_str(&format!(
+            r##"<text x="{:.1}" y="{:.1}" font-size="10" font-weight="700" fill="{matview}">N</text>"##,
+            p0.x + dir_start * 10.0,
+            p0.y - 6.0
+        ));
+
+        // 1-side perpendicular bar at pn
+        let prev = edge.points[edge.points.len() - 2];
+        let dir_end = if pn.x >= prev.x { -1.0_f32 } else { 1.0_f32 };
+        let bar_x = pn.x + dir_end * 6.0;
+        out.push_str(&format!(
+            r##"<line x1="{bar_x:.1}" y1="{:.1}" x2="{bar_x:.1}" y2="{:.1}" stroke="{warning}" stroke-width="1.6"/>"##,
+            pn.y - 5.5,
+            pn.y + 5.5
+        ));
+        out.push_str(&format!(
+            r##"<text x="{:.1}" y="{:.1}" font-size="10" font-weight="700" fill="{warning}">1</text>"##,
+            pn.x + dir_end * 9.0,
+            pn.y - 6.0
+        ));
     }
 
-    // Table cards
+    // Table cards with 3px top accent strip
     for node in &model.nodes {
         let nx = node.x;
         let ny = node.y;
         let nw = node.width;
         let nh = node.height;
+        let (_, role_hex, _) = classify_er_node_role(&node.name, None, &model.edges, tokens);
+        let strip_color = hex_css(role_hex);
         let scale = (nw / NODE_WIDTH).clamp(1.0, 1.6);
         let hdr_h = NODE_HEADER_HEIGHT * scale;
         let row_h = NODE_ROW_HEIGHT * scale;
@@ -229,11 +327,14 @@ pub fn export_er_svg(model: &ErModel, tokens: &ThemeTokens, edge_style: ErEdgeSt
             r##"<rect width="{nw:.1}" height="{hdr_h:.1}" rx="8" fill="{header_bg}"/>"##
         ));
         out.push_str(&format!(
+            r##"<rect width="{nw:.1}" height="3" rx="1.5" fill="{strip_color}"/>"##
+        ));
+        out.push_str(&format!(
             r##"<line x1="0" y1="{hdr_h:.1}" x2="{nw:.1}" y2="{hdr_h:.1}" stroke="{border}" stroke-width="1"/>"##
         ));
         out.push_str(&format!(
             r##"<text x="12" y="{:.1}" font-size="{f_hdr:.0}" font-weight="600" fill="{text}">{}</text>"##,
-            hdr_h * 0.64,
+            hdr_h * 0.66,
             xml_escape(&node.name)
         ));
         for (i, col) in node.columns.iter().enumerate() {
@@ -254,8 +355,9 @@ pub fn export_er_svg(model: &ErModel, tokens: &ThemeTokens, edge_style: ErEdgeSt
                 xml_escape(&col.name)
             ));
             if let Some(ref ty) = col.type_name {
+                let ty_color = hex_css(tokens.sql_type_accent(ty));
                 out.push_str(&format!(
-                    r##"<text x="{:.1}" y="{cy:.1}" text-anchor="end" font-size="{f_meta:.0}" fill="{text_sec}">{}</text>"##,
+                    r##"<text x="{:.1}" y="{cy:.1}" text-anchor="end" font-size="{f_meta:.0}" fill="{ty_color}">{}</text>"##,
                     nw - 10.0,
                     xml_escape(ty)
                 ));
@@ -398,6 +500,8 @@ impl ErDiagramView {
             return;
         }
         let schema_label = self.schema_name.as_deref().unwrap_or("默认 Schema");
+        // Viewport zoom/fit controls live exclusively in the bottom-right canvas HUD so wide
+        // screens (>=1200px) never duplicate "适应画布" across HeaderDock and the canvas.
         let actions = vec![
             HeaderDockAction {
                 id: "er.back_sql".into(),
@@ -406,14 +510,6 @@ impl ErDiagramView {
                 primary: false,
                 danger: false,
                 disabled: false,
-            },
-            HeaderDockAction {
-                id: "er.fit".into(),
-                label: "适应画布".into(),
-                shortcut: None,
-                primary: false,
-                danger: false,
-                disabled: self.model.is_none(),
             },
             HeaderDockAction {
                 id: "er.export_svg".into(),
@@ -591,8 +687,87 @@ impl ErDiagramView {
         });
     }
 
+    /// Paint adaptive CAD-like engineering dot matrix across the visible ER canvas viewport.
+    fn paint_dot_grid(
+        bounds: Bounds<Pixels>,
+        viewport: ErViewport,
+        tokens: &ThemeTokens,
+        window: &mut Window,
+    ) {
+        let ox = f32::from(bounds.origin.x);
+        let oy = f32::from(bounds.origin.y);
+        let cw = f32::from(bounds.size.width);
+        let ch = f32::from(bounds.size.height);
+        if cw <= 4.0 || ch <= 4.0 {
+            return;
+        }
+
+        let mut world_step = 24.0_f32;
+        while world_step * viewport.zoom < 15.0 {
+            world_step *= 2.0;
+        }
+        let (wx0, wy0) = viewport.screen_to_world(0.0, 0.0);
+        let (wx1, wy1) = viewport.screen_to_world(cw, ch);
+        let ix_start = (wx0 / world_step).floor() as i32;
+        let ix_end = (wx1 / world_step).ceil() as i32;
+        let iy_start = (wy0 / world_step).floor() as i32;
+        let iy_end = (wy1 / world_step).ceil() as i32;
+
+        // Guard extreme bounds
+        if (ix_end - ix_start).saturating_mul(iy_end - iy_start) > 16_000 {
+            return;
+        }
+
+        let mut minor_pb = PathBuilder::stroke(px(1.5));
+        let mut major_pb = PathBuilder::stroke(px(2.2));
+        let mut has_minor = false;
+        let mut has_major = false;
+
+        for ix in ix_start..=ix_end {
+            let wx = ix as f32 * world_step;
+            for iy in iy_start..=iy_end {
+                let wy = iy as f32 * world_step;
+                let (sx, sy) = viewport.world_to_screen(wx, wy);
+                if sx < 0.0 || sx > cw || sy < 0.0 || sy > ch {
+                    continue;
+                }
+                let px_x = ox + sx;
+                let px_y = oy + sy;
+                if ix.rem_euclid(5) == 0 && iy.rem_euclid(5) == 0 {
+                    major_pb.move_to(point(px(px_x - 1.1), px(px_y)));
+                    major_pb.line_to(point(px(px_x + 1.1), px(px_y)));
+                    has_major = true;
+                } else {
+                    minor_pb.move_to(point(px(px_x - 0.75), px(px_y)));
+                    minor_pb.line_to(point(px(px_x + 0.75), px(px_y)));
+                    has_minor = true;
+                }
+            }
+        }
+
+        let minor_color = ThemeTokens::color_alpha(
+            tokens.canvas_dot,
+            if tokens.mode.is_dark() { 0.65 } else { 0.74 },
+        );
+        let major_color = ThemeTokens::color_alpha(
+            tokens.border_strong,
+            if tokens.mode.is_dark() { 0.85 } else { 0.90 },
+        );
+        if has_minor
+            && let Ok(path) = minor_pb.build()
+        {
+            window.paint_path(path, minor_color);
+        }
+        if has_major
+            && let Ok(path) = major_pb.build()
+        {
+            window.paint_path(path, major_color);
+        }
+    }
+
     /// Paint FK edges and cardinality markers (crow's-foot many-side + perpendicular 1-side)
-    /// directly via GPUI `PathBuilder` & `window.paint_path`.
+    /// directly via GPUI `PathBuilder` & `window.paint_path`, distinguishing outbound (`primary` cobalt)
+    /// vs inbound (`object_matview` teal) relations when a table is focused.
     fn paint_edges(
         bounds: Bounds<Pixels>,
         edges: &[ErEdge],
@@ -615,18 +790,29 @@ impl ErDiagramView {
             if edge.points.len() < 2 {
                 continue;
             }
-            let is_highlighted = focus_lower.as_deref().is_some_and(|f| {
-                edge.from.eq_ignore_ascii_case(f) || edge.to.eq_ignore_ascii_case(f)
-            });
+            let is_outbound = focus_lower
+                .as_deref()
+                .is_some_and(|f| edge.from.eq_ignore_ascii_case(f));
+            let is_inbound = focus_lower
+                .as_deref()
+                .is_some_and(|f| edge.to.eq_ignore_ascii_case(f));
+            let is_highlighted = is_outbound || is_inbound;
             let is_dimmed = focus_lower.is_some() && !is_highlighted;
 
-            let stroke_w = if is_highlighted { 2.0 } else { 1.4 };
-            let color = if is_highlighted {
+            let stroke_w = if is_highlighted { 2.2 } else { 1.5 };
+            let color = if is_outbound && is_inbound {
+                ThemeTokens::color(tokens.object_routine)
+            } else if is_outbound {
                 ThemeTokens::color(tokens.primary)
+            } else if is_inbound {
+                ThemeTokens::color(tokens.object_matview)
             } else if is_dimmed {
-                ThemeTokens::color_alpha(tokens.text_muted, 0.30)
+                ThemeTokens::color_alpha(tokens.text_disabled, 0.22)
             } else {
-                ThemeTokens::color(tokens.text_muted)
+                ThemeTokens::color_alpha(
+                    tokens.text_muted,
+                    if tokens.mode.is_dark() { 0.72 } else { 0.65 },
+                )
             };
 
             // Main edge path
@@ -666,8 +852,8 @@ impl ErDiagramView {
             // Cardinality marker at FK source side (many-side crow's foot)
             let p1 = edge.points[1];
             let dir_start = if p1.x >= p0.x { 1.0 } else { -1.0 };
-            let foot_len = 8.0 * viewport.zoom.clamp(0.5, 1.4);
-            let foot_spread = 5.0 * viewport.zoom.clamp(0.5, 1.4);
+            let foot_len = 8.5 * viewport.zoom.clamp(0.5, 1.4);
+            let foot_spread = 5.5 * viewport.zoom.clamp(0.5, 1.4);
             let (s0x, s0y) = viewport.world_to_screen(p0.x, p0.y);
             let mut crow = PathBuilder::stroke(px(stroke_w));
             let base = point(px(ox + s0x + dir_start * foot_len), px(oy + s0y));
@@ -675,8 +861,13 @@ impl ErDiagramView {
             crow.line_to(point(px(ox + s0x), px(oy + s0y - foot_spread)));
             crow.move_to(base);
             crow.line_to(point(px(ox + s0x), px(oy + s0y + foot_spread)));
+            let crow_color = if is_dimmed || is_highlighted {
+                color
+            } else {
+                ThemeTokens::color_alpha(tokens.object_matview, 0.85)
+            };
             if let Ok(path) = crow.build() {
-                window.paint_path(path, color);
+                window.paint_path(path, crow_color);
             }
 
             // Cardinality marker at PK target side (1-side perpendicular tick)
@@ -688,8 +879,13 @@ impl ErDiagramView {
             let mut one_bar = PathBuilder::stroke(px(stroke_w));
             one_bar.move_to(point(px(bar_x), px(oy + eny - bar_half)));
             one_bar.line_to(point(px(bar_x), px(oy + eny + bar_half)));
+            let one_color = if is_dimmed || is_highlighted {
+                color
+            } else {
+                ThemeTokens::color_alpha(tokens.warning, 0.88)
+            };
             if let Ok(path) = one_bar.build() {
-                window.paint_path(path, color);
+                window.paint_path(path, one_color);
             }
         }
     }
@@ -703,10 +899,22 @@ impl Render for ErDiagramView {
         let table_count = self.model.as_ref().map(|m| m.nodes.len()).unwrap_or(0);
         let edge_count = self.model.as_ref().map(|m| m.edges.len()).unwrap_or(0);
 
+        let db_type = self
+            .app_state
+            .read(cx)
+            .connection_by_id(self.connection_id)
+            .map(|c| c.db_type);
         let is_ortho = self.edge_style == ErEdgeStyle::Orthogonal;
         let edge_segment = segmented_trough(&tokens)
             .child(
-                segmented_sm_item("er-style-ortho", "正交", is_ortho, false, &tokens).on_mouse_down(
+                segmented_sm_tinted_item(
+                    "er-style-ortho",
+                    "正交",
+                    is_ortho,
+                    Some(tokens.primary),
+                    &tokens,
+                )
+                .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         this.edge_style = ErEdgeStyle::Orthogonal;
@@ -715,14 +923,20 @@ impl Render for ErDiagramView {
                 ),
             )
             .child(
-                segmented_sm_item("er-style-bezier", "曲线", !is_ortho, false, &tokens)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.edge_style = ErEdgeStyle::Bezier;
-                            cx.notify();
-                        }),
-                    ),
+                segmented_sm_tinted_item(
+                    "er-style-bezier",
+                    "曲线",
+                    !is_ortho,
+                    Some(tokens.object_matview),
+                    &tokens,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.edge_style = ErEdgeStyle::Bezier;
+                        cx.notify();
+                    }),
+                ),
             );
 
         let toolbar = workspace_toolbar(&tokens)
@@ -747,14 +961,15 @@ impl Render for ErDiagramView {
                         )
                         .child(hairline_v(14.0, &tokens))
                     })
-                    .child(pill_badge(
+                    .when_some(db_type, |d, dt| d.child(db_type_badge(dt, &tokens)))
+                    .child(tinted_badge(
                         format!("{table_count} 表 · {edge_count} 外键"),
-                        tokens.text_secondary,
-                        tokens.surface_inset,
+                        tokens.object_table,
+                        &tokens,
                     ))
                     .child(
                         div()
-                            .w(px(if is_docked { 164.0 } else { 132.0 }))
+                            .w(px(if is_docked { 176.0 } else { 140.0 }))
                             .flex_shrink_0()
                             .child(Input::new(&self.search_input).small().cleanable(true)),
                     )
@@ -775,44 +990,18 @@ impl Render for ErDiagramView {
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap(px(SPACE_XS))
-                    .child(edge_segment)
-                    .child(hairline_v(14.0, &tokens))
-                    .child(
-                        Button::new("er-zoom-out")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Minus)
-                            .tooltip("缩小")
-                            .on_click(cx.listener(|this, _, _, cx| this.zoom_step(0.85, cx))),
-                    )
+                    .gap(px(SPACE_SM))
                     .child(
                         div()
-                            .w(px(48.0))
-                            .text_center()
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child(format!("{zoom_pct}%")),
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_XS))
+                            .child(tinted_badge("↗ FK 出向", tokens.primary, &tokens))
+                            .child(tinted_badge("↙ PK 入向", tokens.object_matview, &tokens)),
                     )
-                    .child(
-                        Button::new("er-zoom-in")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Plus)
-                            .tooltip("放大")
-                            .on_click(cx.listener(|this, _, _, cx| this.zoom_step(1.18, cx))),
-                    )
+                    .child(edge_segment)
                     .when(!is_docked, |d| {
                         d.child(hairline_v(14.0, &tokens))
-                            .child(
-                                Button::new("er-fit")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Maximize2)
-                                    .label("适应")
-                                    .tooltip("适应画布")
-                                    .on_click(cx.listener(|this, _, _, cx| this.fit_canvas(cx))),
-                            )
                             .child(
                                 Button::new("er-export-svg")
                                     .secondary()
@@ -890,6 +1079,7 @@ impl Render for ErDiagramView {
                         });
                     },
                     move |bounds: Bounds<Pixels>, _, window, _cx| {
+                        Self::paint_dot_grid(bounds, viewport, &tokens_canvas, window);
                         Self::paint_edges(
                             bounds,
                             &edges_for_canvas,
@@ -903,6 +1093,106 @@ impl Render for ErDiagramView {
                 )
                 .absolute()
                 .inset_0();
+
+                // Cardinality `1` / `N` badges & active edge column pills
+                let show_all_cardinalities =
+                    model.edges.len() <= 24 && viewport.zoom >= 0.65 && focus_table.is_none();
+                let mut cardinality_badges = Vec::new();
+                for edge in &model.edges {
+                    if edge.points.len() < 2 {
+                        continue;
+                    }
+                    let is_active = focus_table.as_deref().is_some_and(|f| {
+                        edge.from.eq_ignore_ascii_case(f) || edge.to.eq_ignore_ascii_case(f)
+                    });
+                    if !is_active && !show_all_cardinalities {
+                        continue;
+                    }
+                    let p0 = edge.points[0];
+                    let p1 = edge.points[1];
+                    let pn = *edge.points.last().unwrap();
+                    let prev = edge.points[edge.points.len() - 2];
+
+                    let dir_start = if p1.x >= p0.x { 1.0_f32 } else { -1.0_f32 };
+                    let (s0x, s0y) = viewport.world_to_screen(p0.x, p0.y);
+                    let n_x = s0x + dir_start * 14.0 - 7.0;
+                    let n_y = s0y - 17.0;
+                    let (n_fg, n_bg, n_border) = tokens.badge_tint(tokens.object_matview);
+                    cardinality_badges.push(
+                        div()
+                            .absolute()
+                            .left(px(n_x))
+                            .top(px(n_y))
+                            .px(px(SPACE_XS))
+                            .rounded(ThemeTokens::radius_xs())
+                            .bg(n_bg)
+                            .border_1()
+                            .border_color(n_border)
+                            .font_family("monospace")
+                            .font_weight(gpui_kit::FontWeight::BOLD)
+                            .text_size(px(FONT_XS))
+                            .text_color(n_fg)
+                            .child("N"),
+                    );
+
+                    let dir_end = if pn.x >= prev.x { -1.0_f32 } else { 1.0_f32 };
+                    let (enx, eny) = viewport.world_to_screen(pn.x, pn.y);
+                    let one_x = enx + dir_end * 14.0 - 6.0;
+                    let one_y = eny - 17.0;
+                    let (o_fg, o_bg, o_border) = tokens.badge_tint(tokens.warning);
+                    cardinality_badges.push(
+                        div()
+                            .absolute()
+                            .left(px(one_x))
+                            .top(px(one_y))
+                            .px(px(SPACE_XS))
+                            .rounded(ThemeTokens::radius_xs())
+                            .bg(o_bg)
+                            .border_1()
+                            .border_color(o_border)
+                            .font_family("monospace")
+                            .font_weight(gpui_kit::FontWeight::BOLD)
+                            .text_size(px(FONT_XS))
+                            .text_color(o_fg)
+                            .child("1"),
+                    );
+
+                    if is_active && !edge.columns.is_empty() {
+                        let mid_x = (s0x + enx) * 0.5 - 48.0;
+                        let mid_y = (s0y + eny) * 0.5 - 9.0;
+                        let is_out = focus_table
+                            .as_deref()
+                            .is_some_and(|f| edge.from.eq_ignore_ascii_case(f));
+                        let edge_acc = if is_out {
+                            tokens.primary
+                        } else {
+                            tokens.object_matview
+                        };
+                        let (efg, _, eborder) = tokens.badge_tint(edge_acc);
+                        let col_mapping = edge
+                            .columns
+                            .iter()
+                            .map(|pair| format!("{} → {}", pair.from_column, pair.to_column))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        cardinality_badges.push(
+                            div()
+                                .absolute()
+                                .left(px(mid_x))
+                                .top(px(mid_y))
+                                .px(px(SPACE_XS))
+                                .py(px(1.0))
+                                .rounded(ThemeTokens::radius_xs())
+                                .bg(ThemeTokens::color(tokens.surface_raised))
+                                .border_1()
+                                .border_color(eborder)
+                                .font_family("monospace")
+                                .text_size(px(FONT_XS))
+                                .text_color(efg)
+                                .child(col_mapping),
+                        );
+                    }
+                }
 
                 // Table cards positioned in transformed viewport coordinates
                 let cards = model.nodes.iter().enumerate().map(|(idx, node)| {
@@ -919,16 +1209,32 @@ impl Render for ErDiagramView {
                         .as_ref()
                         .is_some_and(|set| set.contains(&node.name.to_lowercase()));
                     let is_dimmed = connected.is_some() && !is_connected;
-                    let is_search_hit = !search_kw.is_empty()
-                        && node.name.to_lowercase().contains(&search_kw);
+                    let is_search_hit =
+                        !search_kw.is_empty() && node.name.to_lowercase().contains(&search_kw);
+
+                    let (_, role_accent, role_tag) = classify_er_node_role(
+                        &node.name,
+                        focus_table.as_deref(),
+                        &model.edges,
+                        &tokens,
+                    );
+                    let strip_accent = if is_selected || is_search_hit {
+                        tokens.primary
+                    } else {
+                        role_accent
+                    };
 
                     let border_color = if is_selected || is_search_hit {
                         ThemeTokens::color(tokens.primary)
                     } else if is_connected {
-                        ThemeTokens::color_alpha(tokens.primary, 0.7)
+                        ThemeTokens::color_alpha(strip_accent, 0.72)
                     } else {
                         ThemeTokens::color(tokens.border)
                     };
+                    let header_bg = ThemeTokens::color_alpha(
+                        strip_accent,
+                        if tokens.mode.is_dark() { 0.13 } else { 0.075 },
+                    );
 
                     let name_click = node.name.clone();
                     let name_hover = node.name.clone();
@@ -939,6 +1245,7 @@ impl Render for ErDiagramView {
                     let font_row = (FONT_SM * viewport.zoom).clamp(FONT_XS, FONT_LG);
                     let font_badge = (FONT_XS * viewport.zoom).clamp(FONT_XS, FONT_SM);
                     let pad_x = (SPACE_LG * viewport.zoom).clamp(SPACE_SM, SPACE_XL);
+                    let strip_h = (3.0 * viewport.zoom).clamp(2.5, 4.0);
 
                     div()
                         .id(("er-node", idx))
@@ -954,7 +1261,7 @@ impl Render for ErDiagramView {
                         .shadow(tokens.panel_shadow())
                         .overflow_hidden()
                         .cursor_pointer()
-                        .when(is_dimmed, |d| d.opacity(0.45))
+                        .when(is_dimmed, |d| d.opacity(0.42))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -975,18 +1282,28 @@ impl Render for ErDiagramView {
                             }
                             cx.notify();
                         }))
-                        // Card Header
+                        // Card Header with 3px Top Semantic Accent Strip
                         .child(
                             div()
+                                .relative()
                                 .h(px(header_h))
                                 .px(px(pad_x))
-                                .bg(ThemeTokens::color(tokens.surface_subtle))
+                                .bg(header_bg)
                                 .border_b_1()
                                 .border_color(ThemeTokens::color(tokens.border_subtle))
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(SPACE_SM))
+                                .gap(px(SPACE_XS))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .right_0()
+                                        .top_0()
+                                        .h(px(strip_h))
+                                        .bg(ThemeTokens::color(strip_accent)),
+                                )
                                 .child(
                                     div()
                                         .min_w_0()
@@ -997,6 +1314,20 @@ impl Render for ErDiagramView {
                                         .text_color(ThemeTokens::color(tokens.text))
                                         .child(node.name.clone()),
                                 )
+                                .when_some(role_tag, |d, rtag| {
+                                    let (rfg, rbg, _) = tokens.badge_tint(strip_accent);
+                                    d.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(SPACE_XS))
+                                            .rounded(ThemeTokens::radius_xs())
+                                            .bg(rbg)
+                                            .text_size(px(font_badge))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(rfg)
+                                            .child(rtag),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .flex_shrink_0()
@@ -1010,6 +1341,8 @@ impl Render for ErDiagramView {
                         )
                         // Column Rows
                         .children(node.columns.iter().map(|col| {
+                            let (pk_fg, pk_bg, _) = tokens.badge_tint(tokens.warning);
+                            let (fk_fg, fk_bg, _) = tokens.badge_tint(tokens.primary);
                             div()
                                 .h(px(row_h))
                                 .px(px(pad_x))
@@ -1031,10 +1364,11 @@ impl Render for ErDiagramView {
                                                     .flex_shrink_0()
                                                     .px(px(SPACE_XS))
                                                     .rounded(ThemeTokens::radius_xs())
-                                                    .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
+                                                    .bg(pk_bg)
+                                                    .font_family("monospace")
                                                     .text_size(px(font_badge))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .text_color(ThemeTokens::color(tokens.warning))
+                                                    .text_color(pk_fg)
                                                     .child("PK"),
                                             )
                                         })
@@ -1044,10 +1378,11 @@ impl Render for ErDiagramView {
                                                     .flex_shrink_0()
                                                     .px(px(SPACE_XS))
                                                     .rounded(ThemeTokens::radius_xs())
-                                                    .bg(ThemeTokens::color_alpha(tokens.primary, 0.14))
+                                                    .bg(fk_bg)
+                                                    .font_family("monospace")
                                                     .text_size(px(font_badge))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .text_color(ThemeTokens::color(tokens.primary))
+                                                    .text_color(fk_fg)
                                                     .child("FK"),
                                             )
                                         })
@@ -1056,18 +1391,25 @@ impl Render for ErDiagramView {
                                                 .min_w_0()
                                                 .truncate()
                                                 .text_size(px(font_row))
+                                                .font_weight(if col.primary_key {
+                                                    gpui_kit::FontWeight::SEMIBOLD
+                                                } else {
+                                                    gpui_kit::FontWeight::NORMAL
+                                                })
                                                 .text_color(ThemeTokens::color(tokens.text))
                                                 .child(col.name.clone()),
                                         ),
                                 )
                                 .when_some(col.type_name.clone(), |d, ty| {
+                                    let ty_acc = tokens.sql_type_accent(&ty);
                                     d.child(
                                         div()
                                             .flex_shrink_0()
                                             .truncate()
                                             .max_w(px(84.0 * viewport.zoom))
+                                            .font_family("monospace")
                                             .text_size(px(font_badge))
-                                            .text_color(ThemeTokens::color(tokens.text_muted))
+                                            .text_color(ThemeTokens::color(ty_acc))
                                             .child(ty),
                                     )
                                 })
@@ -1085,8 +1427,18 @@ impl Render for ErDiagramView {
                         })
                 });
 
-                // Floating action card for selected table
+                // Floating action card for selected table (bottom-left)
                 let selected_bar = self.selected_table.clone().map(|tbl| {
+                    let out_cnt = model
+                        .edges
+                        .iter()
+                        .filter(|e| e.from.eq_ignore_ascii_case(&tbl))
+                        .count();
+                    let in_cnt = model
+                        .edges
+                        .iter()
+                        .filter(|e| e.to.eq_ignore_ascii_case(&tbl))
+                        .count();
                     let tbl_data = tbl.clone();
                     let tbl_struct = tbl.clone();
                     div()
@@ -1099,6 +1451,8 @@ impl Render for ErDiagramView {
                         .bg(ThemeTokens::color(tokens.surface_raised))
                         .border_1()
                         .border_color(ThemeTokens::color(tokens.border))
+                        .border_l_2()
+                        .border_color(ThemeTokens::color(tokens.primary))
                         .shadow(tokens.popover_shadow())
                         .flex()
                         .items_center()
@@ -1108,17 +1462,27 @@ impl Render for ErDiagramView {
                             Icon::new(IconName::Table2)
                                 .size(px(ICON_SM))
                                 .flex_shrink_0()
-                                .text_color(ThemeTokens::color(tokens.text_secondary)),
+                                .text_color(ThemeTokens::color(tokens.object_table)),
                         )
                         .child(
                             div()
-                                .max_w(px(240.0))
+                                .max_w(px(220.0))
                                 .truncate()
                                 .text_size(px(FONT_MD))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(ThemeTokens::color(tokens.text))
                                 .child(tbl),
                         )
+                        .child(tinted_badge(
+                            format!("↗ {out_cnt}"),
+                            tokens.primary,
+                            &tokens,
+                        ))
+                        .child(tinted_badge(
+                            format!("↙ {in_cnt}"),
+                            tokens.object_matview,
+                            &tokens,
+                        ))
                         .child(
                             Button::new("er-open-data")
                                 .primary()
@@ -1141,6 +1505,72 @@ impl Render for ErDiagramView {
                         )
                 });
 
+                // Deduplicated floating viewport zoom & fit HUD (bottom-right)
+                let zoom_hud = div()
+                    .id("er-zoom-hud")
+                    .absolute()
+                    .right(px(SPACE_LG))
+                    .bottom(px(SPACE_LG))
+                    .px(px(SPACE_SM))
+                    .py(px(SPACE_2XS))
+                    .rounded(ThemeTokens::radius_lg())
+                    .bg(ThemeTokens::color(tokens.surface_raised))
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.border))
+                    .shadow(tokens.popover_shadow())
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_2XS))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        Button::new("er-hud-zoom-out")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Minus)
+                            .tooltip("缩小视口")
+                            .on_click(cx.listener(|this, _, _, cx| this.zoom_step(0.85, cx))),
+                    )
+                    .child(
+                        div()
+                            .id("er-hud-zoom-reset")
+                            .min_w(px(48.0))
+                            .px(px(SPACE_XS))
+                            .rounded(ThemeTokens::radius_sm())
+                            .cursor_pointer()
+                            .text_center()
+                            .font_family("monospace")
+                            .text_size(px(FONT_SM))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(ThemeTokens::color(tokens.text))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    let (cw, ch) = this.last_canvas_size;
+                                    let factor = 1.0 / this.viewport.zoom.max(0.01);
+                                    this.viewport.zoom_by(factor, cw * 0.5, ch * 0.5);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(format!("{zoom_pct}%")),
+                    )
+                    .child(
+                        Button::new("er-hud-zoom-in")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Plus)
+                            .tooltip("放大视口")
+                            .on_click(cx.listener(|this, _, _, cx| this.zoom_step(1.18, cx))),
+                    )
+                    .child(hairline_v(14.0, &tokens))
+                    .child(
+                        Button::new("er-hud-fit")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Maximize2)
+                            .label("适应画布")
+                            .on_click(cx.listener(|this, _, _, cx| this.fit_canvas(cx))),
+                    );
+
                 div()
                     .id("er-canvas-viewport")
                     .relative()
@@ -1148,7 +1578,7 @@ impl Render for ErDiagramView {
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
-                    .bg(ThemeTokens::color(tokens.surface))
+                    .bg(ThemeTokens::color(tokens.canvas_bg))
                     .cursor(if self.dragging {
                         CursorStyle::ClosedHand
                     } else {
@@ -1196,8 +1626,10 @@ impl Render for ErDiagramView {
                         }
                     }))
                     .child(edge_canvas)
+                    .children(cardinality_badges)
                     .children(cards)
                     .when_some(selected_bar, |d, bar| d.child(bar))
+                    .child(zoom_hud)
                     .into_any_element()
             }
         } else {
@@ -1315,6 +1747,18 @@ mod tests {
         assert!(svg.contains("users"));
         assert!(svg.contains("orders"));
         assert!(svg.contains("<path "));
+        assert!(svg.contains(">N</text>"));
+        assert!(svg.contains(">1</text>"));
         assert!(svg.ends_with("</svg>"));
+
+        let tokens = ThemeTokens::light();
+        let (role_focus, c_focus, _) =
+            classify_er_node_role("orders", Some("orders"), &model.edges, &tokens);
+        let (role_parent, c_parent, _) =
+            classify_er_node_role("users", Some("orders"), &model.edges, &tokens);
+        assert_eq!(role_focus, ErNodeRole::Focus);
+        assert_eq!(c_focus, tokens.primary);
+        assert_eq!(role_parent, ErNodeRole::Parent);
+        assert_eq!(c_parent, tokens.warning);
     }
 }

@@ -2,7 +2,7 @@ use crate::style::{action_bar, modal_header};
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
-    Stateful, Styled as _, Subscription, Window,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, IconName as ComponentIconName, Sizable as _, Size,
@@ -11,6 +11,7 @@ use gpui_kit::{
         menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
         table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState},
+        tooltip::Tooltip,
     },
     div, px,
 };
@@ -24,7 +25,7 @@ use zql_ui_shell::{
     PanelEmpty, ROW_GRID, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
     TOOLBAR_HEIGHT, ThemeTokens, hairline_v, key_badge, null_pill, pill_badge,
     shortcuts::{CloseModal, TableRedo, TableUndo},
-    type_chip,
+    tinted_badge,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -1314,10 +1315,263 @@ pub struct EditableTableDelegate {
     parent: gpui_kit::WeakEntity<EditableTableView>,
 }
 
+fn is_uuid_like_str(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
+/// Classify non-null, non-bool, non-empty cell foreground color, monospace flag, and right-alignment.
+fn classify_cell_semantic_style(
+    val: &CellValue,
+    col_type: Option<&str>,
+    tokens: &ThemeTokens,
+) -> (u32, bool, bool) {
+    if matches!(val, CellValue::Int(_) | CellValue::Float(_)) {
+        return (tokens.code_number, true, true);
+    }
+    let ty_up = col_type.unwrap_or("").trim().to_ascii_uppercase();
+    let base_ty = ty_up.split('(').next().unwrap_or(&ty_up).trim();
+    if is_integer_column_type(base_ty) || is_float_column_type(base_ty) {
+        return (tokens.code_number, true, true);
+    }
+    if is_date_column_type(base_ty)
+        || is_datetime_column_type(base_ty)
+        || base_ty.contains("TIME")
+        || base_ty.contains("INTERVAL")
+    {
+        return (tokens.data_temporal, true, false);
+    }
+    if is_json_column_type(base_ty) || base_ty.contains("XML") || ty_up.ends_with("[]") {
+        return (tokens.data_json, true, false);
+    }
+    if base_ty.contains("UUID") || base_ty == "BYTEA" || base_ty.contains("BLOB") || base_ty == "RAW"
+    {
+        return (tokens.data_uuid, true, false);
+    }
+    if let CellValue::String(s) = val {
+        let t = s.trim();
+        if is_uuid_like_str(t) {
+            return (tokens.data_uuid, true, false);
+        }
+        if ((t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']')))
+            && t.len() >= 2
+        {
+            return (tokens.data_json, true, false);
+        }
+        if t.len() >= 10 && t.len() <= 35 && is_valid_sql_datetime(t) {
+            return (tokens.data_temporal, true, false);
+        }
+    }
+    (tokens.text, false, false)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConflictColumnKind {
+    Unchanged,
+    MineOnly,
+    RemoteOnly,
+    TrueConflict,
+}
+
+fn classify_conflict_column(
+    orig: &CellValue,
+    mine: &CellValue,
+    latest: Option<&CellValue>,
+) -> ConflictColumnKind {
+    let Some(lat) = latest else {
+        return if mine != orig {
+            ConflictColumnKind::TrueConflict
+        } else {
+            ConflictColumnKind::RemoteOnly
+        };
+    };
+    match (mine != orig, lat != orig) {
+        (false, false) => ConflictColumnKind::Unchanged,
+        (true, false) => ConflictColumnKind::MineOnly,
+        (false, true) => ConflictColumnKind::RemoteOnly,
+        (true, true) => {
+            if mine == lat {
+                ConflictColumnKind::MineOnly
+            } else {
+                ConflictColumnKind::TrueConflict
+            }
+        }
+    }
+}
+
 impl EditableTableDelegate {
     fn data_col_idx(col_ix: usize) -> Option<usize> {
         col_ix.checked_sub(1)
     }
+}
+
+/// Abbreviate verbose SQL column types (`NUMERIC(12, 2)` -> `num`, `TIMESTAMPTZ` -> `ts`,
+/// `VARCHAR(255)` -> `text`, `INTEGER` -> `int`) so `28px` data-grid headers preserve room for column names.
+pub(crate) fn compact_grid_type_tag(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let up = trimmed.to_ascii_uppercase();
+    if up.ends_with("[]") || up.starts_with("ARRAY") {
+        return "arr".to_string();
+    }
+    if up.starts_with("JSONB") {
+        return "jsonb".to_string();
+    }
+    if up.contains("JSON") {
+        return "json".to_string();
+    }
+    if up.contains("UUID") {
+        return "uuid".to_string();
+    }
+    if up.contains("XML") {
+        return "xml".to_string();
+    }
+    if up.starts_with("BOOL") || up == "BIT" || up == "BIT(1)" {
+        return "bool".to_string();
+    }
+    if up.starts_with("BIGINT") || up == "INT8" || up == "BIGSERIAL" {
+        return "int8".to_string();
+    }
+    if up.starts_with("SMALLINT") || up.starts_with("TINYINT") || up == "INT2" || up == "INT1" {
+        return "int2".to_string();
+    }
+    if up.starts_with("INT") || up == "MEDIUMINT" || up == "SERIAL" {
+        return "int".to_string();
+    }
+    if up.starts_with("NUMERIC")
+        || up.starts_with("DECIMAL")
+        || up.starts_with("DEC")
+        || up.starts_with("NUMBER")
+        || up == "MONEY"
+    {
+        return "num".to_string();
+    }
+    if up.starts_with("DOUBLE")
+        || up.starts_with("FLOAT")
+        || up.starts_with("REAL")
+        || up.starts_with("BINARY_FLOAT")
+        || up.starts_with("BINARY_DOUBLE")
+    {
+        return "float".to_string();
+    }
+    if up.starts_with("TIMESTAMP") || up.starts_with("DATETIME") || up == "SMALLDATETIME" {
+        return "ts".to_string();
+    }
+    if up == "DATE" {
+        return "date".to_string();
+    }
+    if up.starts_with("TIME") {
+        return "time".to_string();
+    }
+    if up.starts_with("INTERVAL") {
+        return "intv".to_string();
+    }
+    if up.contains("BLOB")
+        || up.starts_with("BYTEA")
+        || up.starts_with("VARBINARY")
+        || up.starts_with("BINARY")
+        || up.starts_with("RAW")
+    {
+        return "blob".to_string();
+    }
+    if up.contains("TEXT")
+        || up.contains("VARCHAR")
+        || up.starts_with("CHARACTER VARYING")
+        || up.contains("CLOB")
+    {
+        return "text".to_string();
+    }
+    if up.starts_with("CHAR") || up.starts_with("NCHAR") {
+        return "char".to_string();
+    }
+    let base = trimmed
+        .split(['(', ' '])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    if base.chars().count() > 6 {
+        base.chars().take(6).collect()
+    } else {
+        base
+    }
+}
+
+/// Build the full hover tooltip summarizing column name, raw SQL type, PK/FK target, nullability,
+/// auto-increment, default expression, and remarks.
+pub(crate) fn format_column_header_tooltip(
+    col: &ColumnInfo,
+    fk: Option<&ForeignKeyInfo>,
+) -> String {
+    let mut parts = vec![col.name.clone()];
+    if !col.type_name.trim().is_empty() {
+        parts.push(col.type_name.trim().to_string());
+    }
+    if col.primary_key {
+        parts.push("PK".to_string());
+    }
+    if let Some(fk_info) = fk {
+        let target = match fk_info.referenced_schema.as_deref() {
+            Some(s) if !s.is_empty() => format!(
+                "FK → {}.{}.{}",
+                s, fk_info.referenced_table, fk_info.referenced_column
+            ),
+            _ => format!(
+                "FK → {}.{}",
+                fk_info.referenced_table, fk_info.referenced_column
+            ),
+        };
+        parts.push(target);
+    }
+    if !col.nullable {
+        parts.push("NOT NULL".to_string());
+    }
+    if col.auto_increment {
+        parts.push("AUTO_INCREMENT".to_string());
+    }
+    if let Some(def) = col.default_value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("DEFAULT {def}"));
+    }
+    if let Some(rem) = col.remarks.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(rem.to_string());
+    }
+    parts.join(" · ")
+}
+
+/// Estimate an adaptive initial column width (`144px..=280px`) from column name length, `PK`/`FK`
+/// badges, NOT NULL marker, compact type tag, and `DataTable` sort icon reserve so common `10~18`
+/// character column names never start truncated.
+pub(crate) fn estimate_grid_column_width(col: &ColumnInfo, is_fk: bool) -> f32 {
+    let name_px: f32 = col
+        .name
+        .chars()
+        .map(|ch| if ch.is_ascii() { 8.4 } else { 14.0 })
+        .sum::<f32>()
+        + 14.0;
+    let name_budget = name_px.max(48.0);
+    let pad_and_sort = SPACE_MD + SPACE_XS + 24.0;
+    let pk_px = if col.primary_key { 28.0 } else { 0.0 };
+    let fk_px = if is_fk { 28.0 } else { 0.0 };
+    let nn_px = if !col.nullable && !col.primary_key {
+        10.0
+    } else {
+        0.0
+    };
+    let short_ty = compact_grid_type_tag(&col.type_name);
+    let ty_px = if short_ty.is_empty() {
+        0.0
+    } else {
+        short_ty.chars().count() as f32 * 7.0 + 14.0
+    };
+    (pad_and_sort + pk_px + fk_px + nn_px + name_budget + ty_px).clamp(144.0, 280.0)
 }
 
 impl TableDelegate for EditableTableDelegate {
@@ -1347,9 +1601,11 @@ impl TableDelegate for EditableTableDelegate {
         let Some(col) = self.store.columns.get(data_idx) else {
             return Column::new("?", "?").p_0();
         };
+        let is_fk = find_foreign_key_for_column(&self.store.foreign_keys, &col.name).is_some();
+        let init_w = estimate_grid_column_width(col, is_fk);
         Column::new(col.name.clone(), col.name.clone())
-            .width(px(160.0))
-            .min_width(px(80.0))
+            .width(px(init_w))
+            .min_width(px(96.0))
             .max_width(px(520.0))
             .p_0()
             .sortable()
@@ -1368,6 +1624,11 @@ impl TableDelegate for EditableTableDelegate {
             tr = tr.bg(ThemeTokens::color(self.tokens.row_delete_bg));
         } else if self.store.is_row_inserted(row_ix) {
             tr = tr.bg(ThemeTokens::color(self.tokens.row_insert_bg));
+        } else if self.store.is_row_modified(row_ix) {
+            tr = tr.bg(ThemeTokens::color_alpha(
+                self.tokens.row_update_bg,
+                if self.tokens.mode.is_dark() { 0.34 } else { 0.40 },
+            ));
         }
         tr
     }
@@ -1439,33 +1700,74 @@ impl TableDelegate for EditableTableDelegate {
         let Some(col) = self.store.columns.get(data_idx) else {
             return div().into_any_element();
         };
-        let is_fk = find_foreign_key_for_column(&self.store.foreign_keys, &col.name).is_some();
-        let mut header = div()
-            .w_full()
-            .h_full()
-            .pl(px(SPACE_MD))
-            .pr(px(SPACE_XS))
+        let fk_info = find_foreign_key_for_column(&self.store.foreign_keys, &col.name);
+        let is_fk = fk_info.is_some();
+        let tip_text = format_column_header_tooltip(col, fk_info);
+        let short_ty = compact_grid_type_tag(&col.type_name);
+        let ty_accent = tokens.sql_type_accent(&col.type_name);
+
+        let mut name_group = div()
+            .flex_1()
+            .min_w(px(48.0))
             .flex()
             .items_center()
-            .gap(px(SPACE_XS))
-            .overflow_hidden();
-        if col.primary_key {
-            header = header.child(key_badge("PK", &tokens));
-        }
-        if is_fk {
-            header = header.child(key_badge("FK", &tokens));
-        }
-        header = header
+            .gap(px(2.0))
+            .overflow_hidden()
             .child(
                 div()
                     .min_w_0()
                     .truncate()
                     .text_size(px(FONT_SM))
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .text_color(ThemeTokens::color(tokens.text))
                     .child(col.name.clone()),
-            )
-            .child(type_chip(col.type_name.clone(), &tokens));
+            );
+        if !col.nullable && !col.primary_key {
+            name_group = name_group.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(FONT_XS))
+                    .font_weight(gpui_kit::FontWeight::BOLD)
+                    .text_color(ThemeTokens::color(tokens.danger))
+                    .child("*"),
+            );
+        }
+
+        let mut header = div()
+            .id(("et-col-th", col_ix))
+            .w_full()
+            .h_full()
+            .min_w_0()
+            .pl(px(SPACE_MD))
+            .pr(px(SPACE_XS))
+            .flex()
+            .items_center()
+            .gap(px(SPACE_XS))
+            .overflow_hidden()
+            .tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx));
+        if col.primary_key {
+            header = header.child(key_badge("PK", &tokens));
+        }
+        if is_fk {
+            header = header.child(key_badge("FK", &tokens));
+        }
+        header = header.child(name_group);
+        if !short_ty.is_empty() {
+            header = header.child(
+                div()
+                    .px(px(SPACE_XS))
+                    .rounded(ThemeTokens::radius_xs())
+                    .bg(ThemeTokens::color_alpha(
+                        ty_accent,
+                        if tokens.mode.is_dark() { 0.14 } else { 0.09 },
+                    ))
+                    .font_family("monospace")
+                    .text_size(px(FONT_XS))
+                    .text_color(ThemeTokens::color(ty_accent))
+                    .flex_shrink_0()
+                    .child(short_ty),
+            );
+        }
         header.into_any_element()
     }
 
@@ -1554,7 +1856,7 @@ impl TableDelegate for EditableTableDelegate {
                         .left_0()
                         .top_0()
                         .bottom_0()
-                        .w(px(2.0))
+                        .w(px(3.0))
                         .bg(ThemeTokens::color(rail_color)),
                 );
             }
@@ -1588,19 +1890,29 @@ impl TableDelegate for EditableTableDelegate {
             );
 
             if !badge.0.is_empty() {
+                let (bfg, bbg, bborder) = tokens.badge_tint(badge.1);
                 row_lead = row_lead.child(
                     div()
-                        .text_right()
-                        .text_size(px(FONT_SM))
-                        .line_height(px(FONT_SM))
+                        .size(px(16.0))
+                        .rounded(ThemeTokens::radius_xs())
+                        .bg(bbg)
+                        .border_1()
+                        .border_color(bborder)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .font_family("monospace")
+                        .text_size(px(FONT_XS))
+                        .line_height(px(16.0))
                         .font_weight(gpui_kit::FontWeight::BOLD)
-                        .text_color(ThemeTokens::color(badge.1))
+                        .text_color(bfg)
                         .child(badge.0),
                 );
             } else {
                 row_lead = row_lead.child(
                     div()
                         .text_right()
+                        .font_family("monospace")
                         .text_size(px(FONT_SM))
                         .line_height(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_disabled))
@@ -1637,8 +1949,9 @@ impl TableDelegate for EditableTableDelegate {
             .and_then(|c| find_foreign_key_for_column(&self.store.foreign_keys, &c.name).cloned());
 
         // Row-level insert/delete tints are painted seamlessly on `render_tr`; cell-level tints
-        // apply only to validation errors or individually updated cells on existing rows.
+        // emphasize validation errors or individually updated cells on existing rows.
         let is_cell_updated = dirty && !is_inserted && !is_deleted;
+        let is_inserted_populated = is_inserted && !val.is_null();
         let cell_bg = if invalid_err.is_some() {
             Some(ThemeTokens::color_alpha(tokens.danger, 0.16))
         } else if is_cell_updated {
@@ -1647,20 +1960,50 @@ impl TableDelegate for EditableTableDelegate {
             None
         };
 
+        let col_type_str = col_info.as_ref().map(|c| c.type_name.as_str());
         let value_node = match &val {
             CellValue::Null => null_pill(dirty, &tokens).into_any_element(),
             CellValue::String(s) if s.is_empty() => div()
                 .px(px(SPACE_XS))
                 .py(px(1.0))
                 .rounded(ThemeTokens::radius_xs())
-                .bg(ThemeTokens::color_alpha(tokens.primary, 0.10))
+                .bg(ThemeTokens::color_alpha(tokens.primary, 0.12))
+                .font_family("monospace")
                 .text_size(px(FONT_XS))
                 .text_color(ThemeTokens::color(tokens.primary))
-                .child(if oracle_hint { "\"\" (Oracle=NULL)" } else { "\"\"" })
+                .child(if oracle_hint {
+                    "\"\" (Oracle=NULL)"
+                } else {
+                    "\"\""
+                })
                 .into_any_element(),
+            CellValue::Bool(b) if !is_deleted => {
+                let (bfg, bbg, bborder) = if *b {
+                    tokens.badge_tint(tokens.success)
+                } else {
+                    (
+                        ThemeTokens::color(tokens.text_secondary),
+                        ThemeTokens::color(tokens.surface_inset),
+                        ThemeTokens::color(tokens.border_subtle),
+                    )
+                };
+                div()
+                    .px(px(SPACE_XS))
+                    .py(px(1.0))
+                    .rounded(ThemeTokens::radius_xs())
+                    .bg(bbg)
+                    .border_1()
+                    .border_color(bborder)
+                    .font_family("monospace")
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_size(px(FONT_XS))
+                    .text_color(bfg)
+                    .child(if *b { "true" } else { "false" })
+                    .into_any_element()
+            }
             other => {
-                let is_numeric = matches!(other, CellValue::Int(_) | CellValue::Float(_));
-                let is_bool = matches!(other, CellValue::Bool(_));
+                let (sem_fg, use_mono, align_right) =
+                    classify_cell_semantic_style(other, col_type_str, &tokens);
                 let text = other.as_display_string();
                 let mut el = div()
                     .w_full()
@@ -1668,19 +2011,14 @@ impl TableDelegate for EditableTableDelegate {
                     .text_size(px(FONT_GRID))
                     .text_color(ThemeTokens::color(if is_deleted {
                         tokens.danger
-                    } else if let CellValue::Bool(b) = other {
-                        if *b {
-                            tokens.success
-                        } else {
-                            tokens.text_secondary
-                        }
                     } else {
-                        tokens.text
+                        sem_fg
                     }));
-                if is_numeric {
+                if use_mono {
+                    el = el.font_family("monospace");
+                }
+                if align_right {
                     el = el.text_right();
-                } else if is_bool {
-                    el = el.font_weight(gpui_kit::FontWeight::MEDIUM);
                 }
                 if is_deleted {
                     el = el.line_through();
@@ -1714,27 +2052,47 @@ impl TableDelegate for EditableTableDelegate {
         if let Some(bg) = cell_bg {
             cell = cell.bg(bg);
         }
-        if is_cell_updated && invalid_err.is_none() {
-            cell = cell.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(2.0))
-                    .bg(ThemeTokens::color(tokens.warning)),
-            );
-        }
+
+        // Crisp 5x5px top-right Dirty Corner Indicator (never collides with vertical grid borders)
         if invalid_err.is_some() {
             cell = cell
                 .border_1()
                 .border_color(ThemeTokens::color(tokens.danger))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(2.0))
+                        .right(px(2.0))
+                        .size(px(5.0))
+                        .rounded(px(1.0))
+                        .bg(ThemeTokens::color(tokens.danger)),
+                )
                 .child(
                     Icon::new(IconName::CircleAlert)
                         .size(px(ICON_XS))
                         .flex_shrink_0()
                         .text_color(ThemeTokens::color(tokens.danger)),
                 );
+        } else if is_cell_updated {
+            cell = cell.child(
+                div()
+                    .absolute()
+                    .top(px(2.0))
+                    .right(px(2.0))
+                    .size(px(5.0))
+                    .rounded(px(1.0))
+                    .bg(ThemeTokens::color(tokens.cell_dirty_corner)),
+            );
+        } else if is_inserted_populated {
+            cell = cell.child(
+                div()
+                    .absolute()
+                    .top(px(2.0))
+                    .right(px(2.0))
+                    .size(px(5.0))
+                    .rounded(px(1.0))
+                    .bg(ThemeTokens::color(tokens.success)),
+            );
         }
 
         if let Some(ref fk) = fk_info
@@ -1743,10 +2101,22 @@ impl TableDelegate for EditableTableDelegate {
             let fk_clone = fk.clone();
             let val_fk = val.clone();
             let parent_fk = self.parent.clone();
+            let fk_hover_bg = ThemeTokens::color_alpha(tokens.primary, 0.24);
             cell = cell.child(
                 div()
                     .id(("et-fk-btn", row_ix * 1024 + data_idx))
+                    .h(px(18.0))
+                    .px(px(SPACE_XS))
+                    .rounded(ThemeTokens::radius_xs())
+                    .bg(ThemeTokens::color(tokens.primary_soft))
+                    .border_1()
+                    .border_color(ThemeTokens::color_alpha(tokens.primary, 0.28))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
                     .cursor_pointer()
+                    .hover(move |s| s.bg(fk_hover_bg))
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         cx.stop_propagation();
                         let query = build_fk_navigation_query(&fk_clone, &val_fk);
@@ -1760,7 +2130,7 @@ impl TableDelegate for EditableTableDelegate {
                     })
                     .child(
                         Icon::new(IconName::ExternalLink)
-                            .size(px(ICON_XS))
+                            .size(px(11.0))
                             .text_color(ThemeTokens::color(tokens.primary)),
                     ),
             );
@@ -2316,6 +2686,7 @@ impl EditableTableView {
 
         Some(
             div()
+                .relative()
                 .w_full()
                 .min_w_0()
                 .min_h(px(TOOLBAR_HEIGHT))
@@ -2323,14 +2694,23 @@ impl EditableTableView {
                 .overflow_hidden()
                 .px(px(SPACE_LG))
                 .py(px(SPACE_XS))
-                .bg(ThemeTokens::color(tokens.surface_subtle))
+                .bg(ThemeTokens::color(tokens.primary_soft))
                 .border_b_1()
-                .border_color(ThemeTokens::color(tokens.border))
+                .border_color(ThemeTokens::color_alpha(tokens.primary, 0.28))
                 .flex()
                 .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(SPACE_MD))
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(3.0))
+                        .bg(ThemeTokens::color(tokens.primary)),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -2339,14 +2719,11 @@ impl EditableTableView {
                         .flex()
                         .items_center()
                         .gap(px(SPACE_SM))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(FONT_SM))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(ThemeTokens::color(tokens.text))
-                                .child(format!("已选中 {selected_count} 行")),
-                        )
+                        .child(tinted_badge(
+                            format!("已选中 {selected_count} 行"),
+                            tokens.primary,
+                            tokens,
+                        ))
                         .child(hairline_v(14.0, tokens))
                         .child(
                             Button::new("batch-col-picker")
@@ -2831,6 +3208,19 @@ pub fn render_conflict_resolution_modal(
     on_cancel: ModalCancelCallback,
 ) -> impl IntoElement {
     let deleted_remotely = conflict.latest.is_none();
+    let render_conflict_cell_val = |v: &CellValue, fg: u32| {
+        if v.is_null() {
+            null_pill(false, tokens).into_any_element()
+        } else {
+            div()
+                .min_w_0()
+                .truncate()
+                .font_family("monospace")
+                .text_color(ThemeTokens::color(fg))
+                .child(format_cell_copy(v))
+                .into_any_element()
+        }
+    };
 
     let rows = conflict.columns.iter().map(|col| {
         let orig = conflict
@@ -2843,71 +3233,141 @@ pub fn render_conflict_resolution_modal(
             .get(col)
             .cloned()
             .unwrap_or_else(|| orig.clone());
-        let latest = conflict
-            .latest
-            .as_ref()
-            .and_then(|m| m.get(col))
-            .cloned()
-            .unwrap_or(CellValue::Null);
-        let differs = conflict.latest.is_some() && (orig != latest || mine != latest);
+        let latest_opt = conflict.latest.as_ref().and_then(|m| m.get(col));
+        let kind = classify_conflict_column(&orig, &mine, latest_opt);
+        let is_true_conflict = kind == ConflictColumnKind::TrueConflict;
 
-        div()
+        let mine_box = {
+            let mut b = div()
+                .flex_1()
+                .min_w_0()
+                .px(px(SPACE_SM))
+                .py(px(SPACE_2XS))
+                .rounded(ThemeTokens::radius_xs())
+                .overflow_hidden()
+                .flex()
+                .items_center();
+            match kind {
+                ConflictColumnKind::TrueConflict => {
+                    b = b
+                        .bg(ThemeTokens::color(tokens.primary_soft))
+                        .border_1()
+                        .border_color(ThemeTokens::color_alpha(tokens.primary, 0.36))
+                        .child(render_conflict_cell_val(&mine, tokens.primary));
+                }
+                ConflictColumnKind::MineOnly => {
+                    b = b
+                        .bg(ThemeTokens::color(tokens.diff_add_bg))
+                        .child(render_conflict_cell_val(&mine, tokens.success));
+                }
+                _ => {
+                    b = b.child(render_conflict_cell_val(&mine, tokens.text_secondary));
+                }
+            }
+            b
+        };
+
+        let latest_box = {
+            let mut b = div()
+                .flex_1()
+                .min_w_0()
+                .px(px(SPACE_SM))
+                .py(px(SPACE_2XS))
+                .rounded(ThemeTokens::radius_xs())
+                .overflow_hidden()
+                .flex()
+                .items_center();
+            if deleted_remotely {
+                b = b
+                    .bg(ThemeTokens::color(tokens.diff_del_bg))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(ThemeTokens::color(tokens.danger))
+                            .child("（已被其他会话删除）"),
+                    );
+            } else {
+                let latest = latest_opt.cloned().unwrap_or(CellValue::Null);
+                match kind {
+                    ConflictColumnKind::TrueConflict => {
+                        b = b
+                            .bg(ThemeTokens::color(tokens.diff_del_bg))
+                            .border_1()
+                            .border_color(ThemeTokens::color_alpha(tokens.danger, 0.36))
+                            .child(render_conflict_cell_val(&latest, tokens.danger));
+                    }
+                    ConflictColumnKind::RemoteOnly => {
+                        b = b
+                            .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
+                            .child(render_conflict_cell_val(&latest, tokens.warning));
+                    }
+                    _ => {
+                        b = b.child(render_conflict_cell_val(&latest, tokens.text_secondary));
+                    }
+                }
+            }
+            b
+        };
+
+        let mut row = div()
+            .relative()
             .w_full()
             .px(px(SPACE_LG))
             .py(px(SPACE_SM))
             .border_b_1()
             .border_color(ThemeTokens::color(tokens.border_subtle))
-            .when(differs, |d| {
-                d.bg(ThemeTokens::color_alpha(tokens.warning, 0.12))
+            .when(is_true_conflict, |d| {
+                d.bg(ThemeTokens::color_alpha(tokens.danger, 0.05))
             })
             .flex()
             .items_center()
             .gap(px(SPACE_MD))
-            .text_size(px(FONT_SM))
-            .child(
+            .text_size(px(FONT_SM));
+
+        if is_true_conflict {
+            row = row.child(
                 div()
-                    .w(px(140.0))
-                    .flex_shrink_0()
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(ThemeTokens::color(tokens.text))
-                    .truncate()
-                    .child(col.clone()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .truncate()
-                    .child(format_cell_copy(&orig)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_color(ThemeTokens::color(tokens.primary))
-                    .truncate()
-                    .child(format_cell_copy(&mine)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_color(ThemeTokens::color(if deleted_remotely {
-                        tokens.danger
-                    } else {
-                        tokens.success
-                    }))
-                    .truncate()
-                    .child(if deleted_remotely {
-                        "（已被其他会话删除）".to_string()
-                    } else {
-                        format_cell_copy(&latest)
-                    }),
-            )
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(3.0))
+                    .bg(ThemeTokens::color(tokens.danger)),
+            );
+        }
+
+        row.child(
+            div()
+                .w(px(140.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_XS))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .min_w_0()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text))
+                        .truncate()
+                        .child(col.clone()),
+                )
+                .when(is_true_conflict, |d| {
+                    d.child(tinted_badge("冲突", tokens.danger, tokens))
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .px(px(SPACE_SM))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .child(render_conflict_cell_val(&orig, tokens.text_secondary)),
+        )
+        .child(mine_box)
+        .child(latest_box)
     });
 
     let cancel_backdrop = on_cancel.clone();
@@ -2979,7 +3439,7 @@ pub fn render_conflict_resolution_modal(
                     div()
                         .flex_shrink_0()
                         .mx(px(SPACE_XL))
-                        .h(px(28.0))
+                        .h(px(30.0))
                         .px(px(SPACE_LG))
                         .rounded_t(ThemeTokens::radius_md())
                         .bg(ThemeTokens::color(tokens.surface_subtle))
@@ -2992,9 +3452,47 @@ pub fn render_conflict_resolution_modal(
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(div().w(px(140.0)).flex_shrink_0().child("列名"))
-                        .child(div().flex_1().min_w_0().overflow_hidden().child("原始值 (Original)"))
-                        .child(div().flex_1().min_w_0().overflow_hidden().child("我的修改 (Mine)"))
-                        .child(div().flex_1().min_w_0().overflow_hidden().child("数据库最新值 (Latest)")),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_XS))
+                                .overflow_hidden()
+                                .child(pill_badge("BASE", tokens.text_secondary, tokens.surface_inset))
+                                .child("原始值"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_XS))
+                                .overflow_hidden()
+                                .child(tinted_badge("MINE", tokens.primary, tokens))
+                                .child("我的修改"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_XS))
+                                .overflow_hidden()
+                                .child(tinted_badge(
+                                    if deleted_remotely { "DELETED" } else { "LATEST" },
+                                    if deleted_remotely {
+                                        tokens.danger
+                                    } else {
+                                        tokens.warning
+                                    },
+                                    tokens,
+                                ))
+                                .child("数据库最新值"),
+                        ),
                 )
                 .child(
                     div()
@@ -3450,5 +3948,74 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn header_compact_type_tags_adaptive_widths_and_tooltips_prevent_truncation() {
+        assert_eq!(compact_grid_type_tag("INTEGER"), "int");
+        assert_eq!(compact_grid_type_tag("BIGINT"), "int8");
+        assert_eq!(compact_grid_type_tag("NUMERIC(12, 2)"), "num");
+        assert_eq!(compact_grid_type_tag("VARCHAR(255)"), "text");
+        assert_eq!(compact_grid_type_tag("TEXT"), "text");
+        assert_eq!(compact_grid_type_tag("BOOLEAN"), "bool");
+        assert_eq!(compact_grid_type_tag("TIMESTAMPTZ"), "ts");
+        assert_eq!(compact_grid_type_tag("JSON"), "json");
+
+        let fk = ForeignKeyInfo {
+            name: Some("fk_orders_customer".into()),
+            column: "customer_id".into(),
+            referenced_schema: None,
+            referenced_table: "customers".into(),
+            referenced_column: "id".into(),
+        };
+        let customer_col = ColumnInfo {
+            name: "customer_id".into(),
+            type_name: "INTEGER".into(),
+            column_size: None,
+            decimal_digits: None,
+            nullable: false,
+            default_value: None,
+            primary_key: false,
+            auto_increment: false,
+            remarks: None,
+            extra: None,
+        };
+        let amount_col = ColumnInfo {
+            name: "amount_usd".into(),
+            type_name: "NUMERIC(12, 2)".into(),
+            column_size: Some(12),
+            decimal_digits: Some(2),
+            nullable: false,
+            default_value: None,
+            primary_key: false,
+            auto_increment: false,
+            remarks: None,
+            extra: None,
+        };
+        let id_col = ColumnInfo {
+            name: "id".into(),
+            type_name: "INTEGER".into(),
+            column_size: None,
+            decimal_digits: None,
+            nullable: false,
+            default_value: None,
+            primary_key: true,
+            auto_increment: true,
+            remarks: None,
+            extra: None,
+        };
+
+        assert!(estimate_grid_column_width(&customer_col, true) >= 210.0);
+        assert!(estimate_grid_column_width(&amount_col, false) >= 175.0);
+        assert!(
+            estimate_grid_column_width(&customer_col, true)
+                > estimate_grid_column_width(&id_col, false)
+        );
+
+        let tip = format_column_header_tooltip(&customer_col, Some(&fk));
+        assert!(tip.contains("customer_id"));
+        assert!(tip.contains("INTEGER"));
+        assert!(tip.contains("FK → customers.id"));
+        assert!(tip.contains("NOT NULL"));
     }
 }

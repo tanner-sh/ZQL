@@ -602,13 +602,14 @@ pub struct AppState {
     next_sql_tab_seq: usize,
 
     pub header_dock: HeaderDockState,
+    /// Currently active SQL statement delimiter key (`"auto"` | `"semicolon"` | `"go"` | `"slash"`)
+    /// surfaced as `.checked(...)` inside `HeaderDockView`'s split run menu.
+    pub active_sql_delimiter: String,
     pub active_operations: ActiveOperations,
     pub status: WorkspaceStatus,
     pub trailing_status: Option<String>,
     pub editor_cursor: Option<EditorCursorStatus>,
     pub active_tx_badge: Option<ActiveTxStatus>,
-    /// Active SQL tab's statement delimiter override (`None` = auto-detect by dialect).
-    pub active_sql_delimiter: Option<String>,
     pub explorer_table_columns: HashMap<TableColumnCacheKey, TableColumnsEntry>,
     pub error_logs: Vec<ErrorLogEntry>,
 
@@ -703,6 +704,7 @@ impl AppState {
             saved_sql_baselines,
             next_sql_tab_seq: prefs.sql_session_tabs.len() + 1,
             header_dock: HeaderDockState::default(),
+            active_sql_delimiter: "auto".to_string(),
             active_operations: ActiveOperations::default(),
             status: WorkspaceStatus {
                 kind: StatusKind::Info,
@@ -712,7 +714,6 @@ impl AppState {
             trailing_status: None,
             editor_cursor: None,
             active_tx_badge: None,
-            active_sql_delimiter: None,
             explorer_table_columns: HashMap::new(),
             error_logs: Vec::new(),
             management_open: false,
@@ -1522,6 +1523,14 @@ impl AppState {
     pub fn set_header_dock(&mut self, dock: HeaderDockState, cx: &mut Context<Self>) {
         self.header_dock = dock;
         cx.notify();
+    }
+
+    pub fn set_active_sql_delimiter(&mut self, delim: impl Into<String>, cx: &mut Context<Self>) {
+        let next = delim.into();
+        if self.active_sql_delimiter != next {
+            self.active_sql_delimiter = next;
+            cx.notify();
+        }
     }
 
     pub fn set_active_operations(&mut self, ops: ActiveOperations, cx: &mut Context<Self>) {

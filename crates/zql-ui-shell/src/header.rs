@@ -1,9 +1,9 @@
 use crate::{
-    primitives::connection_avatar,
+    primitives::{connection_avatar, db_type_monogram, is_staging_tags, tinted_badge},
     state::{AppState, HeaderDockAction, WorkbenchEvent, default_sql_delimiter_label},
     theme::{
-        BADGE_HEIGHT, CONTROL_SM, FONT_MD, FONT_XS, ICON_XS, SPACE_2XS, SPACE_MD, SPACE_SM,
-        SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT,
+        CONTROL_SM, FONT_MD, FONT_XS, ICON_XS, SPACE_2XS, SPACE_MD, SPACE_SM, SPACE_XS,
+        ThemeTokens, WIDE_DOCK_BREAKPOINT,
     },
 };
 use gpui_kit::{
@@ -15,7 +15,9 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     },
-    div, px,
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
 use zql_core::{Environment, ManagementSection};
 
@@ -159,18 +161,27 @@ pub(crate) fn dock_action_group(action: &HeaderDockAction) -> u8 {
     }
 }
 
+fn normalize_delim_key(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        ";" | "semicolon" | "sql.delim.semicolon" => "semicolon",
+        "go" | "sql.delim.go" => "go",
+        "/" | "slash" | "sql.delim.slash" => "slash",
+        _ => "auto",
+    }
+}
+
 impl Render for HeaderDockView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport_w: f32 = window.viewport_size().width.into();
         let is_wide = viewport_w >= WIDE_DOCK_BREAKPOINT;
         let show_secondary_labels = viewport_w >= 1440.0;
         let show_secondary_keycaps = viewport_w >= 1640.0;
-        let (tokens, header_dock, active_sql_delim, default_delim_label) = {
+        let (tokens, header_dock, active_delim, default_delim_label) = {
             let state = self.app_state.read(cx);
             (
                 state.tokens(),
                 state.header_dock.clone(),
-                state.active_sql_delimiter.clone(),
+                normalize_delim_key(&state.active_sql_delimiter),
                 default_sql_delimiter_label(state.execution_connection().map(|c| c.db_type)),
             )
         };
@@ -185,39 +196,48 @@ impl Render for HeaderDockView {
         if is_wide && (!header_dock.actions.is_empty() || header_dock.badge_text.is_some()) {
             dock = dock.pl(px(SPACE_SM)).pr(px(SPACE_MD));
             if let Some(badge) = header_dock.badge_text {
-                dock = dock.child(
-                    div()
-                        .h(px(BADGE_HEIGHT))
-                        .px(px(SPACE_SM))
-                        .rounded(ThemeTokens::radius_xs())
-                        .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
-                        .flex()
-                        .items_center()
-                        .text_size(px(FONT_XS))
-                        .line_height(px(BADGE_HEIGHT))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(ThemeTokens::color(tokens.warning))
-                        .whitespace_nowrap()
-                        .flex_shrink_0()
-                        .child(badge),
-                );
+                let is_running_badge =
+                    badge.contains("运行") || badge.contains("执行") || badge.contains('⟳');
+                let accent = if is_running_badge {
+                    tokens.primary
+                } else {
+                    tokens.warning
+                };
+                dock = dock.child(tinted_badge(badge, accent, &tokens));
             }
 
+            let has_active_tx_pair = header_dock
+                .actions
+                .iter()
+                .any(|a| a.id == "sql.tx.commit" || a.id == "sql.tx.rollback");
+
             let mut current_group_id: Option<u8> = None;
+            let mut current_group_is_tx = false;
             let mut current_group_els: Vec<gpui_kit::AnyElement> = Vec::new();
-            let flush_group = |els: &mut Vec<gpui_kit::AnyElement>, dock: gpui_kit::Div| -> gpui_kit::Div {
+            let flush_group = |els: &mut Vec<gpui_kit::AnyElement>,
+                               is_tx_well: bool,
+                               dock: gpui_kit::Div,
+                               tokens: &ThemeTokens|
+             -> gpui_kit::Div {
                 if els.is_empty() {
                     return dock;
                 }
                 let drained = std::mem::take(els);
-                dock.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_2XS))
-                        .flex_shrink_0()
-                        .children(drained),
-                )
+                let grp = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_2XS))
+                    .flex_shrink_0()
+                    .when(is_tx_well, |d| {
+                        d.px(px(SPACE_2XS))
+                            .py(px(1.0))
+                            .rounded(ThemeTokens::radius_md())
+                            .bg(ThemeTokens::color(tokens.surface_inset))
+                            .border_1()
+                            .border_color(ThemeTokens::color_alpha(tokens.warning, 0.30))
+                    })
+                    .children(drained);
+                dock.child(grp)
             };
 
             for action in header_dock.actions {
@@ -225,9 +245,15 @@ impl Render for HeaderDockView {
                 if let Some(pg) = current_group_id
                     && pg != group_id
                 {
-                    dock = flush_group(&mut current_group_els, dock);
+                    dock = flush_group(
+                        &mut current_group_els,
+                        current_group_is_tx,
+                        dock,
+                        &tokens,
+                    );
                 }
                 current_group_id = Some(group_id);
+                current_group_is_tx = group_id == 2 && has_active_tx_pair && action.id.starts_with("sql.tx.");
                 let action_id = action.id.clone();
 
                 let icon = icon_for_dock_action(&action_id);
@@ -257,6 +283,11 @@ impl Render for HeaderDockView {
                     btn = btn.danger();
                 } else {
                     btn = btn.ghost();
+                    if action_id == "sql.tx.commit" {
+                        btn = btn.text_color(ThemeTokens::color(tokens.success));
+                    } else if action_id == "sql.tx.rollback" {
+                        btn = btn.text_color(ThemeTokens::color(tokens.danger));
+                    }
                 }
                 if let Some(ic) = icon {
                     btn = btn.icon(ic);
@@ -272,16 +303,16 @@ impl Render for HeaderDockView {
                         ThemeTokens::color(tokens.text)
                     };
                     let kbd_bg = if action.primary {
-                        ThemeTokens::color_alpha(tokens.primary_foreground(), 0.16)
+                        ThemeTokens::color_alpha(tokens.primary_foreground(), 0.18)
                     } else if action.danger {
-                        ThemeTokens::color_alpha(tokens.danger_foreground(), 0.16)
+                        ThemeTokens::color_alpha(tokens.danger_foreground(), 0.18)
                     } else {
-                        ThemeTokens::color(tokens.surface_active)
+                        ThemeTokens::color(tokens.kbd_bg)
                     };
                     let kbd_fg = if action.primary {
-                        ThemeTokens::color_alpha(tokens.primary_foreground(), 0.88)
+                        ThemeTokens::color_alpha(tokens.primary_foreground(), 0.92)
                     } else if action.danger {
-                        ThemeTokens::color_alpha(tokens.danger_foreground(), 0.88)
+                        ThemeTokens::color_alpha(tokens.danger_foreground(), 0.92)
                     } else {
                         ThemeTokens::color(tokens.text_secondary)
                     };
@@ -302,6 +333,8 @@ impl Render for HeaderDockView {
                                     .py(px(1.0))
                                     .rounded(ThemeTokens::radius_sm())
                                     .bg(kbd_bg)
+                                    .font_family("monospace")
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_size(px(FONT_XS))
                                     .text_color(kbd_fg)
                                     .child(keycap),
@@ -322,7 +355,7 @@ impl Render for HeaderDockView {
 
                 if action_id == "sql.run" {
                     let st_exec_menu = self.app_state.clone();
-                    let delim_for_menu = active_sql_delim.clone();
+                    let cur_delim = active_delim;
                     let auto_label = format!("自动识别（默认 {default_delim_label}）");
                     let split_menu = Button::new("dock-act-sql-run-menu")
                         .primary()
@@ -339,10 +372,6 @@ impl Render for HeaderDockView {
                             let d2 = st_exec_menu.clone();
                             let d3 = st_exec_menu.clone();
                             let d4 = st_exec_menu.clone();
-                            let is_auto = delim_for_menu.is_none();
-                            let is_semi = delim_for_menu.as_deref() == Some(";");
-                            let is_go = delim_for_menu.as_deref() == Some("GO");
-                            let is_slash = delim_for_menu.as_deref() == Some("/");
                             menu.min_w(px(210.0))
                                 .item(
                                     PopupMenuItem::new("在命令窗口执行")
@@ -370,45 +399,53 @@ impl Render for HeaderDockView {
                                 .label("语句分隔符")
                                 .item(
                                     PopupMenuItem::new(auto_label.clone())
-                                        .checked(is_auto)
+                                        .checked(cur_delim == "auto")
                                         .on_click(move |_, _, cx| {
-                                            d1.update(cx, |_, cx| {
+                                            d1.update(cx, |s, cx| {
+                                                s.active_sql_delimiter = "auto".into();
                                                 cx.emit(WorkbenchEvent::HeaderDockActionClicked(
                                                     "sql.delim.auto".into(),
                                                 ));
+                                                cx.notify();
                                             });
                                         }),
                                 )
                                 .item(
                                     PopupMenuItem::new("分号 (;)")
-                                        .checked(is_semi)
+                                        .checked(cur_delim == "semicolon")
                                         .on_click(move |_, _, cx| {
-                                            d2.update(cx, |_, cx| {
+                                            d2.update(cx, |s, cx| {
+                                                s.active_sql_delimiter = "semicolon".into();
                                                 cx.emit(WorkbenchEvent::HeaderDockActionClicked(
                                                     "sql.delim.semicolon".into(),
                                                 ));
+                                                cx.notify();
                                             });
                                         }),
                                 )
                                 .item(
                                     PopupMenuItem::new("T-SQL (GO)")
-                                        .checked(is_go)
+                                        .checked(cur_delim == "go")
                                         .on_click(move |_, _, cx| {
-                                            d3.update(cx, |_, cx| {
+                                            d3.update(cx, |s, cx| {
+                                                s.active_sql_delimiter = "go".into();
                                                 cx.emit(WorkbenchEvent::HeaderDockActionClicked(
                                                     "sql.delim.go".into(),
                                                 ));
+                                                cx.notify();
                                             });
                                         }),
                                 )
                                 .item(
                                     PopupMenuItem::new("PL/SQL (/)")
-                                        .checked(is_slash)
+                                        .checked(cur_delim == "slash")
                                         .on_click(move |_, _, cx| {
-                                            d4.update(cx, |_, cx| {
+                                            d4.update(cx, |s, cx| {
+                                                s.active_sql_delimiter = "slash".into();
                                                 cx.emit(WorkbenchEvent::HeaderDockActionClicked(
                                                     "sql.delim.slash".into(),
                                                 ));
+                                                cx.notify();
                                             });
                                         }),
                                 )
@@ -427,7 +464,10 @@ impl Render for HeaderDockView {
                                 div()
                                     .w(px(1.0))
                                     .h(px(14.0))
-                                    .bg(ThemeTokens::color_alpha(tokens.primary_foreground(), 0.25))
+                                    .bg(ThemeTokens::color_alpha(
+                                        tokens.primary_foreground(),
+                                        0.26,
+                                    ))
                                     .flex_shrink_0(),
                             )
                             .child(split_menu)
@@ -437,7 +477,12 @@ impl Render for HeaderDockView {
                     current_group_els.push(btn.into_any_element());
                 }
             }
-            dock = flush_group(&mut current_group_els, dock);
+            dock = flush_group(
+                &mut current_group_els,
+                current_group_is_tx,
+                dock,
+                &tokens,
+            );
         }
 
         dock
@@ -456,7 +501,7 @@ pub fn populate_connection_menu(
     on_select: ConnectionSelectCallback,
     manage_state: Option<Entity<AppState>>,
 ) -> PopupMenu {
-    menu = menu.min_w(px(290.0)).max_h(px(380.0)).scrollable(true);
+    menu = menu.min_w(px(296.0)).max_h(px(380.0)).scrollable(true);
     if sorted_conns.is_empty() {
         menu = menu.item(PopupMenuItem::new("暂无连接 — 打开连接管理新建").disabled(true));
     } else {
@@ -475,15 +520,21 @@ pub fn populate_connection_menu(
                 let selected = selected_conn_id == Some(cid);
                 let is_fav = fav_conns.contains(&cid);
                 let prefix = if is_fav { "★ " } else { "" };
-                let env_suffix = match c.environment {
-                    Environment::Prod => " [PROD]",
-                    Environment::Test => " [TEST]",
-                    Environment::Dev => "",
+                let monogram = db_type_monogram(c.db_type);
+                let env_suffix = if c.environment == Environment::Prod {
+                    " [PROD]"
+                } else if is_staging_tags(&c.tags) {
+                    " [STAGING]"
+                } else if c.environment == Environment::Test {
+                    " [TEST]"
+                } else {
+                    ""
                 };
-                let ro_suffix = if c.readonly { " [只读]" } else { "" };
+                let ro_suffix = if c.readonly { " [RO]" } else { "" };
                 let label = format!(
-                    "{}{} · {}{}{}",
+                    "{}[{}] {} · {}{}{}",
                     prefix,
+                    monogram,
                     c.name,
                     c.db_type.label(),
                     env_suffix,
@@ -526,7 +577,7 @@ pub fn populate_connection_menu(
             wrote = true;
         }
         if !test_group.is_empty() {
-            menu = append_group(menu, "测试环境 (TEST)", &test_group, wrote);
+            menu = append_group(menu, "测试 / 预发环境 (TEST)", &test_group, wrote);
             wrote = true;
         }
         if !dev_group.is_empty() {
@@ -547,8 +598,8 @@ pub fn populate_connection_menu(
     menu
 }
 
-/// Sidebar connection switcher: Winc-style monogram avatar + connection name + caret, opening the
-/// grouped (收藏 / PROD / TEST / DEV) connection menu.
+/// Sidebar connection switcher: dialect-branded monogram avatar + connection name + caret, opening
+/// the grouped (收藏 / PROD / TEST / DEV) connection menu.
 pub fn connection_switcher(
     id: impl Into<gpui_kit::ElementId>,
     app_state: Entity<AppState>,
@@ -575,10 +626,14 @@ pub fn connection_switcher(
         .unwrap_or_else(|| "选择连接".to_string());
     let conn_tooltip = match active_conn.as_ref() {
         Some(c) => {
-            let env_tag = match c.environment {
-                Environment::Prod => " · PROD",
-                Environment::Test => " · TEST",
-                Environment::Dev => "",
+            let env_tag = if c.environment == Environment::Prod {
+                " · PROD"
+            } else if is_staging_tags(&c.tags) {
+                " · STAGING"
+            } else if c.environment == Environment::Test {
+                " · TEST"
+            } else {
+                " · DEV"
             };
             let ro_tag = if c.readonly { " · 只读" } else { "" };
             format!(
@@ -626,7 +681,7 @@ pub fn connection_switcher(
             Icon::new(IconName::Lock)
                 .size(px(ICON_XS))
                 .flex_shrink_0()
-                .text_color(ThemeTokens::color(tokens.warning)),
+                .text_color(ThemeTokens::color(tokens.readonly_accent)),
         );
     }
 

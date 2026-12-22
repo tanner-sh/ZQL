@@ -1,6 +1,9 @@
 use crate::{
     runtime::{ensure_production_confirmation, run_on_tokio, update_weak},
-    style::{group_header, segmented_sm_item, table_head_strip, workspace_toolbar},
+    style::{
+        DiffLineKind, constraint_toggle_pill, diff_line_row, group_header, metadata_row,
+        segmented_sm_tinted_item, sub_toolbar, table_head_strip,
+    },
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
@@ -15,13 +18,14 @@ use gpui_kit::{
     div, px,
 };
 use zql_core::{
-    ColumnDesign, DbType, ErrorCode, IndexDesign, ObjectDetail, StatusKind, TableDesignRequest,
-    WorkspaceStatus,
+    ColumnDesign, DbType, ErrorCode, ForeignKeyInfo, IndexDesign, ObjectDetail, StatusKind,
+    TableDesignRequest, WorkspaceStatus,
 };
 use zql_engine::EngineHub;
 use zql_ui_shell::{
-    AppState, FONT_SM, ICON_SM, ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
-    SPACE_XS, ThemeTokens, hairline_v, inline_feedback_banner, pill_badge, segmented_trough,
+    AppState, FONT_MD, FONT_SM, ICON_SM, PanelEmpty, ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD,
+    SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, hairline_v, inline_feedback_banner, key_badge,
+    segmented_trough, tinted_badge,
 };
 use std::sync::Arc;
 
@@ -283,6 +287,118 @@ impl TableDesignDraft {
         self.columns != self.initial_columns || self.indexes != self.initial_indexes
     }
 
+    pub fn is_column_modified(&self, col: &DraftColumnSpec) -> bool {
+        if col.original_name.is_none() {
+            return false;
+        }
+        self.initial_columns
+            .iter()
+            .find(|init| init.id == col.id)
+            .is_some_and(|init| init != col)
+    }
+
+    pub fn is_index_modified(&self, idx: &DraftIndexSpec) -> bool {
+        if idx.original_name.is_none() {
+            return false;
+        }
+        self.initial_indexes
+            .iter()
+            .find(|init| init.id == idx.id)
+            .is_some_and(|init| init != idx)
+    }
+
+    /// Compute structured `-` / `+` change lines comparing `initial_*` against the current draft
+    /// so the DDL Diff sub-view renders high-contrast `diff_del_bg` / `diff_add_bg` rows.
+    pub fn compute_structural_diff(&self) -> Vec<(DiffLineKind, String)> {
+        fn fmt_col(c: &DraftColumnSpec) -> String {
+            let mut parts = vec![c.name.trim().to_string(), c.type_name.trim().to_string()];
+            if c.primary_key {
+                parts.push("PRIMARY KEY".into());
+            } else if !c.nullable {
+                parts.push("NOT NULL".into());
+            } else {
+                parts.push("NULL".into());
+            }
+            if c.auto_increment {
+                parts.push("AUTO_INCREMENT".into());
+            }
+            if let Some(ref def) = c.default_value
+                && !def.trim().is_empty()
+            {
+                parts.push(format!("DEFAULT {}", def.trim()));
+            }
+            if !c.comment_value.trim().is_empty() {
+                parts.push(format!("COMMENT '{}'", c.comment_value.trim()));
+            }
+            parts.join(" ")
+        }
+        fn fmt_idx(i: &DraftIndexSpec) -> String {
+            let kind = if i.unique { "UNIQUE INDEX" } else { "INDEX" };
+            format!("{kind} {} ({})", i.name.trim(), i.columns.join(", "))
+        }
+
+        let mut lines = Vec::new();
+        for init in &self.initial_columns {
+            if !self.columns.iter().any(|c| c.id == init.id) {
+                lines.push((
+                    DiffLineKind::Remove,
+                    format!("DROP COLUMN {}", fmt_col(init)),
+                ));
+            }
+        }
+        for col in &self.columns {
+            if col.original_name.is_none() {
+                lines.push((DiffLineKind::Add, format!("ADD COLUMN {}", fmt_col(col))));
+            } else if let Some(init) = self.initial_columns.iter().find(|c| c.id == col.id)
+                && init != col
+            {
+                lines.push((
+                    DiffLineKind::Remove,
+                    format!("ALTER COLUMN (旧) {}", fmt_col(init)),
+                ));
+                lines.push((
+                    DiffLineKind::Add,
+                    format!("ALTER COLUMN (新) {}", fmt_col(col)),
+                ));
+            }
+        }
+        let init_order: Vec<usize> = self
+            .initial_columns
+            .iter()
+            .filter(|i| self.columns.iter().any(|c| c.id == i.id))
+            .map(|i| i.id)
+            .collect();
+        let cur_order: Vec<usize> = self
+            .columns
+            .iter()
+            .filter(|c| c.original_name.is_some())
+            .map(|c| c.id)
+            .collect();
+        if init_order != cur_order && lines.is_empty() {
+            lines.push((
+                DiffLineKind::Add,
+                "REORDER COLUMNS（列顺序已调整）".to_string(),
+            ));
+        }
+
+        for init in &self.initial_indexes {
+            if !self.indexes.iter().any(|i| i.id == init.id) {
+                lines.push((DiffLineKind::Remove, format!("DROP {}", fmt_idx(init))));
+            }
+        }
+        for idx in &self.indexes {
+            if idx.original_name.is_none() {
+                lines.push((DiffLineKind::Add, format!("CREATE {}", fmt_idx(idx))));
+            } else if let Some(init) = self.initial_indexes.iter().find(|i| i.id == idx.id)
+                && init != idx
+            {
+                lines.push((DiffLineKind::Remove, format!("INDEX (旧) {}", fmt_idx(init))));
+                lines.push((DiffLineKind::Add, format!("INDEX (新) {}", fmt_idx(idx))));
+            }
+        }
+        lines
+    }
+
     pub fn reset(&mut self) {
         self.columns = self.initial_columns.clone();
         self.indexes = self.initial_indexes.clone();
@@ -349,14 +465,25 @@ pub enum TableDesignerEvent {
     ReloadRequested,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum DesignerSubTab {
+    #[default]
+    Columns,
+    Indexes,
+    Constraints,
+    DiffDdl,
+}
+
 /// Visual Table Designer: add/edit/drop/reorder columns, data types, nullable, default, PK,
-/// writable column comments (hidden on SQLite & SQL Server), secondary indexes, DDL preview,
-/// and optimistic `StaleTableDesign` warning.
+/// writable column comments (hidden on SQLite & SQL Server), secondary indexes, foreign-key/constraint
+/// summary, red/green structural DDL Diff preview, and optimistic `StaleTableDesign` warning.
 pub struct TableDefinitionEditor {
     engine: Arc<EngineHub>,
     app_state: Entity<AppState>,
     connection_id: i64,
     draft: TableDesignDraft,
+    foreign_keys: Vec<ForeignKeyInfo>,
+    active_sub_tab: DesignerSubTab,
     col_inputs: Vec<ColumnRowInputs>,
     idx_inputs: Vec<IndexRowInputs>,
 
@@ -389,6 +516,8 @@ impl TableDefinitionEditor {
             app_state,
             connection_id,
             draft,
+            foreign_keys: detail.foreign_keys.clone(),
+            active_sub_tab: DesignerSubTab::Columns,
             col_inputs: Vec::new(),
             idx_inputs: Vec::new(),
             preview_editor: None,
@@ -410,6 +539,7 @@ impl TableDefinitionEditor {
         cx: &mut Context<Self>,
     ) {
         self.draft = TableDesignDraft::from_object_detail(db_type, detail);
+        self.foreign_keys = detail.foreign_keys.clone();
         self.preview_editor = None;
         self.preview_statements.clear();
         self.stale_warning = None;
@@ -539,6 +669,7 @@ impl TableDefinitionEditor {
                 comment,
             });
         }
+        self.active_sub_tab = DesignerSubTab::Columns;
         self.emit_dirty(cx);
         cx.notify();
     }
@@ -581,6 +712,7 @@ impl TableDefinitionEditor {
                 columns_csv,
             });
         }
+        self.active_sub_tab = DesignerSubTab::Indexes;
         self.emit_dirty(cx);
         cx.notify();
     }
@@ -596,6 +728,7 @@ impl TableDefinitionEditor {
     fn preview_ddl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_from_inputs(cx);
         self.emit_dirty(cx);
+        self.active_sub_tab = DesignerSubTab::DiffDdl;
         let req = self.draft.to_request(None);
         self.busy = true;
         self.error_message = None;
@@ -724,6 +857,98 @@ impl Render for TableDefinitionEditor {
         let tokens = self.app_state.read(cx).tokens();
         let show_comments = supports_column_comments(self.draft.db_type);
         let col_count = self.draft.columns.len();
+        let idx_count = self.draft.indexes.len();
+        let fk_count = self.foreign_keys.len();
+        let pk_count = self.draft.columns.iter().filter(|c| c.primary_key).count();
+        let nn_count = self
+            .draft
+            .columns
+            .iter()
+            .filter(|c| !c.nullable || c.primary_key)
+            .count();
+        let diff_lines = self.draft.compute_structural_diff();
+        let diff_count = diff_lines.len();
+        let active_sub = self.active_sub_tab;
+
+        // Compact single-row sub-view navigation + contextual actions (eliminates 3-toolbar stacking)
+        let sub_nav = segmented_trough(&tokens)
+            .child(
+                segmented_sm_tinted_item(
+                    "td-sub-cols",
+                    format!("列 ({col_count})"),
+                    active_sub == DesignerSubTab::Columns,
+                    Some(tokens.object_table),
+                    &tokens,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.sync_from_inputs(cx);
+                        this.active_sub_tab = DesignerSubTab::Columns;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                segmented_sm_tinted_item(
+                    "td-sub-idxs",
+                    format!("索引 ({idx_count})"),
+                    active_sub == DesignerSubTab::Indexes,
+                    Some(tokens.object_routine),
+                    &tokens,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.sync_from_inputs(cx);
+                        this.active_sub_tab = DesignerSubTab::Indexes;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                segmented_sm_tinted_item(
+                    "td-sub-fks",
+                    format!("外键与约束 ({})", fk_count + pk_count),
+                    active_sub == DesignerSubTab::Constraints,
+                    Some(tokens.primary),
+                    &tokens,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.sync_from_inputs(cx);
+                        this.active_sub_tab = DesignerSubTab::Constraints;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                segmented_sm_tinted_item(
+                    "td-sub-diff",
+                    if diff_count > 0 {
+                        format!("变更 Diff ({diff_count})")
+                    } else {
+                        "DDL 预览".to_string()
+                    },
+                    active_sub == DesignerSubTab::DiffDdl,
+                    Some(if diff_count > 0 {
+                        tokens.warning
+                    } else {
+                        tokens.code_keyword
+                    }),
+                    &tokens,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.sync_from_inputs(cx);
+                        this.emit_dirty(cx);
+                        this.active_sub_tab = DesignerSubTab::DiffDdl;
+                        cx.notify();
+                    }),
+                ),
+            );
 
         let col_rows = self
             .draft
@@ -734,23 +959,52 @@ impl Render for TableDefinitionEditor {
             .map(|(idx, (col, inp))| {
                 let col_id = col.id;
                 let is_pk = col.primary_key;
-                let is_nullable = col.nullable;
+                let is_nullable = col.nullable && !is_pk;
                 let is_ai = col.auto_increment;
                 let is_new = col.original_name.is_none();
+                let is_mod = self.draft.is_column_modified(col);
+                let is_fk_col = self
+                    .foreign_keys
+                    .iter()
+                    .any(|fk| fk.column.eq_ignore_ascii_case(&col.name));
 
                 let mut row = div()
+                    .relative()
                     .w_full()
                     .min_h(px(ROW_LIST))
                     .px(px(SPACE_LG))
                     .py(px(SPACE_XS))
                     .border_b_1()
                     .border_color(ThemeTokens::color(tokens.border_subtle))
-                    .when(is_new, |d| {
-                        d.bg(ThemeTokens::color(tokens.row_insert_bg))
+                    .when(is_new, |d| d.bg(ThemeTokens::color(tokens.row_insert_bg)))
+                    .when(!is_new && is_mod, |d| {
+                        d.bg(ThemeTokens::color_alpha(
+                            tokens.row_update_bg,
+                            if tokens.mode.is_dark() { 0.45 } else { 0.55 },
+                        ))
                     })
                     .flex()
                     .items_center()
-                    .gap(px(SPACE_SM))
+                    .gap(px(SPACE_SM));
+
+                if is_new || is_mod {
+                    let rail_c = if is_new {
+                        tokens.success
+                    } else {
+                        tokens.warning
+                    };
+                    row = row.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(3.0))
+                            .bg(ThemeTokens::color(rail_c)),
+                    );
+                }
+
+                row = row
                     .child(
                         div()
                             .w(px(56.0))
@@ -781,9 +1035,13 @@ impl Render for TableDefinitionEditor {
                     )
                     .child(
                         div()
-                            .w(px(156.0))
+                            .w(px(164.0))
                             .flex_shrink_0()
-                            .child(Input::new(&inp.name).small()),
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_XS))
+                            .child(div().flex_1().min_w_0().child(Input::new(&inp.name).small()))
+                            .when(is_fk_col, |d| d.child(key_badge("FK", &tokens))),
                     )
                     .child(
                         div()
@@ -792,15 +1050,19 @@ impl Render for TableDefinitionEditor {
                             .child(Input::new(&inp.type_name).small()),
                     )
                     .child(
-                        div().w(px(64.0)).flex_shrink_0().child(
-                            Button::new(("td-pk", col_id))
-                                .small()
-                                .w_full()
-                                .icon(IconName::Key)
-                                .label("PK")
-                                .when(is_pk, |b| b.warning())
-                                .when(!is_pk, |b| b.ghost())
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                        div().w(px(62.0)).flex_shrink_0().child(
+                            constraint_toggle_pill(
+                                ("td-pk", col_id),
+                                Some(IconName::Key),
+                                "PK",
+                                is_pk,
+                                false,
+                                tokens.warning,
+                                &tokens,
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
                                     this.sync_from_inputs(cx);
                                     if let Some(c) =
                                         this.draft.columns.iter_mut().find(|c| c.id == col_id)
@@ -812,19 +1074,27 @@ impl Render for TableDefinitionEditor {
                                     }
                                     this.emit_dirty(cx);
                                     cx.notify();
-                                })),
+                                }),
+                            ),
                         ),
                     )
                     .child(
-                        div().w(px(56.0)).flex_shrink_0().child(
-                            Button::new(("td-null", col_id))
-                                .small()
-                                .w_full()
-                                .label(if is_nullable { "可空" } else { "非空" })
-                                .disabled(is_pk)
-                                .when(!is_nullable, |b| b.secondary())
-                                .when(is_nullable, |b| b.ghost())
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                        div().w(px(68.0)).flex_shrink_0().child(
+                            constraint_toggle_pill(
+                                ("td-null", col_id),
+                                None,
+                                if is_nullable { "可空" } else { "NN 非空" },
+                                !is_nullable,
+                                is_pk,
+                                tokens.danger,
+                                &tokens,
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    if is_pk {
+                                        return;
+                                    }
                                     this.sync_from_inputs(cx);
                                     if let Some(c) =
                                         this.draft.columns.iter_mut().find(|c| c.id == col_id)
@@ -833,18 +1103,24 @@ impl Render for TableDefinitionEditor {
                                     }
                                     this.emit_dirty(cx);
                                     cx.notify();
-                                })),
+                                }),
+                            ),
                         ),
                     )
                     .child(
-                        div().w(px(56.0)).flex_shrink_0().child(
-                            Button::new(("td-ai", col_id))
-                                .small()
-                                .w_full()
-                                .label("自增")
-                                .when(is_ai, |b| b.secondary())
-                                .when(!is_ai, |b| b.ghost())
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                        div().w(px(68.0)).flex_shrink_0().child(
+                            constraint_toggle_pill(
+                                ("td-ai", col_id),
+                                None,
+                                "AI 自增",
+                                is_ai,
+                                false,
+                                tokens.object_matview,
+                                &tokens,
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
                                     this.sync_from_inputs(cx);
                                     if let Some(c) =
                                         this.draft.columns.iter_mut().find(|c| c.id == col_id)
@@ -853,7 +1129,8 @@ impl Render for TableDefinitionEditor {
                                     }
                                     this.emit_dirty(cx);
                                     cx.notify();
-                                })),
+                                }),
+                            ),
                         ),
                     )
                     .child(
@@ -891,18 +1168,18 @@ impl Render for TableDefinitionEditor {
             table_head_strip(&tokens)
                 .gap(px(SPACE_MD))
                 .child(div().w(px(184.0)).flex_shrink_0().child("索引名"))
-                .child(div().w(px(116.0)).flex_shrink_0().child("索引类型"))
+                .child(div().w(px(136.0)).flex_shrink_0().child("索引类型"))
                 .child(div().flex_1().min_w_0().child("包含列（逗号分隔）"))
                 .child(div().w(px(32.0)).flex_shrink_0())
         });
 
         let idx_empty = self.draft.indexes.is_empty().then(|| {
-            div()
-                .px(px(SPACE_LG))
-                .py(px(SPACE_MD))
-                .text_size(px(FONT_SM))
-                .text_color(ThemeTokens::color(tokens.text_muted))
-                .child("当前表暂无二级索引，可点击上方「添加二级索引」新建。")
+            PanelEmpty::render(
+                IconName::Key,
+                "当前表暂无二级索引",
+                Some("点击右上角「添加索引」新建普通或唯一（UQ）二级索引。".into()),
+                &tokens,
+            )
         });
 
         let idx_rows = self
@@ -913,95 +1190,402 @@ impl Render for TableDefinitionEditor {
             .map(|(idx, inp)| {
                 let idx_id = idx.id;
                 let is_unique = idx.unique;
-                div()
+                let is_new = idx.original_name.is_none();
+                let is_mod = self.draft.is_index_modified(idx);
+                let mut row = div()
+                    .relative()
                     .w_full()
                     .min_h(px(ROW_LIST))
                     .px(px(SPACE_LG))
                     .py(px(SPACE_XS))
                     .border_b_1()
                     .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .when(is_new, |d| d.bg(ThemeTokens::color(tokens.row_insert_bg)))
+                    .when(!is_new && is_mod, |d| {
+                        d.bg(ThemeTokens::color_alpha(
+                            tokens.row_update_bg,
+                            if tokens.mode.is_dark() { 0.45 } else { 0.55 },
+                        ))
+                    })
                     .flex()
                     .items_center()
-                    .gap(px(SPACE_MD))
-                    .child(
+                    .gap(px(SPACE_MD));
+                if is_new || is_mod {
+                    row = row.child(
                         div()
-                            .w(px(184.0))
-                            .flex_shrink_0()
-                            .child(Input::new(&inp.name).small()),
-                    )
-                    .child(
-                        div().w(px(116.0)).flex_shrink_0().child(
-                            segmented_trough(&tokens)
-                                .child(
-                                    segmented_sm_item(
-                                        ("td-idx-norm", idx_id),
-                                        "普通",
-                                        !is_unique,
-                                        false,
-                                        &tokens,
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.sync_from_inputs(cx);
-                                            if let Some(i) = this
-                                                .draft
-                                                .indexes
-                                                .iter_mut()
-                                                .find(|i| i.id == idx_id)
-                                            {
-                                                i.unique = false;
-                                            }
-                                            this.emit_dirty(cx);
-                                            cx.notify();
-                                        }),
-                                    ),
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(3.0))
+                            .bg(ThemeTokens::color(if is_new {
+                                tokens.success
+                            } else {
+                                tokens.warning
+                            })),
+                    );
+                }
+                row.child(
+                    div()
+                        .w(px(184.0))
+                        .flex_shrink_0()
+                        .child(Input::new(&inp.name).small()),
+                )
+                .child(
+                    div().w(px(136.0)).flex_shrink_0().child(
+                        segmented_trough(&tokens)
+                            .child(
+                                segmented_sm_tinted_item(
+                                    ("td-idx-norm", idx_id),
+                                    "普通",
+                                    !is_unique,
+                                    None,
+                                    &tokens,
                                 )
-                                .child(
-                                    segmented_sm_item(
-                                        ("td-idx-uniq", idx_id),
-                                        "唯一",
-                                        is_unique,
-                                        false,
-                                        &tokens,
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.sync_from_inputs(cx);
-                                            if let Some(i) = this
-                                                .draft
-                                                .indexes
-                                                .iter_mut()
-                                                .find(|i| i.id == idx_id)
-                                            {
-                                                i.unique = true;
-                                            }
-                                            this.emit_dirty(cx);
-                                            cx.notify();
-                                        }),
-                                    ),
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.sync_from_inputs(cx);
+                                        if let Some(i) =
+                                            this.draft.indexes.iter_mut().find(|i| i.id == idx_id)
+                                        {
+                                            i.unique = false;
+                                        }
+                                        this.emit_dirty(cx);
+                                        cx.notify();
+                                    }),
                                 ),
-                        ),
+                            )
+                            .child(
+                                segmented_sm_tinted_item(
+                                    ("td-idx-uniq", idx_id),
+                                    "UQ 唯一",
+                                    is_unique,
+                                    Some(tokens.object_routine),
+                                    &tokens,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.sync_from_inputs(cx);
+                                        if let Some(i) =
+                                            this.draft.indexes.iter_mut().find(|i| i.id == idx_id)
+                                        {
+                                            i.unique = true;
+                                        }
+                                        this.emit_dirty(cx);
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&inp.columns_csv).small()),
+                )
+                .child(
+                    div().w(px(32.0)).flex_shrink_0().child(
+                        Button::new(("td-drop-idx", idx_id))
+                            .ghost()
+                            .small()
+                            .icon(IconName::Trash)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.drop_index(idx_id, cx);
+                            })),
+                    ),
+                )
+            });
+
+        let sub_body = match active_sub {
+            DesignerSubTab::Columns => div()
+                .flex()
+                .flex_col()
+                .child(
+                    table_head_strip(&tokens)
+                        .gap(px(SPACE_SM))
+                        .child(div().w(px(56.0)).flex_shrink_0().child("顺序"))
+                        .child(div().w(px(164.0)).flex_shrink_0().child("列名"))
+                        .child(div().w(px(136.0)).flex_shrink_0().child("数据类型"))
+                        .child(div().w(px(62.0)).flex_shrink_0().child("主键"))
+                        .child(div().w(px(68.0)).flex_shrink_0().child("非空"))
+                        .child(div().w(px(68.0)).flex_shrink_0().child("自增"))
+                        .child(div().w(px(120.0)).flex_shrink_0().child("默认值"))
+                        .when(show_comments, |d| {
+                            d.child(div().flex_1().min_w_0().child("列注释（清空即移除注释）"))
+                        })
+                        .when(!show_comments, |d| d.child(div().flex_1().min_w_0()))
+                        .child(div().w(px(32.0)).flex_shrink_0()),
+                )
+                .children(col_rows)
+                .into_any_element(),
+            DesignerSubTab::Indexes => div()
+                .flex()
+                .flex_col()
+                .children(idx_head)
+                .children(idx_empty)
+                .children(idx_rows)
+                .into_any_element(),
+            DesignerSubTab::Constraints => {
+                let pk_cols: Vec<String> = self
+                    .draft
+                    .columns
+                    .iter()
+                    .filter(|c| c.primary_key)
+                    .map(|c| c.name.clone())
+                    .collect();
+                let uq_idxs: Vec<String> = self
+                    .draft
+                    .indexes
+                    .iter()
+                    .filter(|i| i.unique)
+                    .map(|i| format!("{} ({})", i.name, i.columns.join(", ")))
+                    .collect();
+
+                div()
+                    .p(px(SPACE_XL))
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_XL))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(SPACE_SM))
+                            .child(key_badge("PK", &tokens))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text))
+                                    .child(if pk_cols.is_empty() {
+                                        "未定义主键".to_string()
+                                    } else {
+                                        format!("主键列：{}", pk_cols.join(", "))
+                                    }),
+                            )
+                            .child(hairline_v(12.0, &tokens))
+                            .child(key_badge("NN", &tokens))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(format!("非空约束 {nn_count} 列")),
+                            )
+                            .child(hairline_v(12.0, &tokens))
+                            .child(key_badge("UQ", &tokens))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(format!("唯一索引 {} 项", uq_idxs.len())),
+                            ),
                     )
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&inp.columns_csv).small()),
+                            .flex()
+                            .flex_col()
+                            .child(group_header(
+                                format!("出向外键约束 ({})", self.foreign_keys.len()),
+                                Some("复合外键与 CHECK 约束请通过 SQL 工作台精确执行 ALTER TABLE DDL".into()),
+                                None,
+                                &tokens,
+                            ))
+                            .child(if self.foreign_keys.is_empty() {
+                                div()
+                                    .py(px(SPACE_MD))
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                    .child("当前表暂无出向外键约束。")
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .children(self.foreign_keys.iter().map(|fk| {
+                                        metadata_row(&tokens)
+                                            .child(key_badge("FK", &tokens))
+                                            .child(
+                                                div()
+                                                    .font_family("monospace")
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(ThemeTokens::color(tokens.primary))
+                                                    .child(format!(
+                                                        "{}.{}",
+                                                        self.draft.table_name, fk.column
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(ThemeTokens::color(
+                                                        tokens.text_muted,
+                                                    ))
+                                                    .child("→"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family("monospace")
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(ThemeTokens::color(tokens.warning))
+                                                    .child(format!(
+                                                        "{}.{}",
+                                                        fk.referenced_table, fk.referenced_column
+                                                    )),
+                                            )
+                                            .when_some(fk.name.clone(), |d, cname| {
+                                                d.child(tinted_badge(
+                                                    cname,
+                                                    tokens.text_secondary,
+                                                    &tokens,
+                                                ))
+                                            })
+                                    }))
+                                    .into_any_element()
+                            }),
+                    )
+                    .into_any_element()
+            }
+            DesignerSubTab::DiffDdl => {
+                let add_cnt = diff_lines
+                    .iter()
+                    .filter(|(k, _)| *k == DiffLineKind::Add)
+                    .count();
+                let del_cnt = diff_lines
+                    .iter()
+                    .filter(|(k, _)| *k == DiffLineKind::Remove)
+                    .count();
+
+                div()
+                    .p(px(SPACE_XL))
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_XL))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(SPACE_SM))
+                            .child(group_header(
+                                "结构草稿变更 Diff 对照",
+                                None,
+                                Some(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(SPACE_XS))
+                                        .child(tinted_badge(
+                                            format!("+{add_cnt} 新增/新态"),
+                                            tokens.success,
+                                            &tokens,
+                                        ))
+                                        .child(tinted_badge(
+                                            format!("-{del_cnt} 移除/旧态"),
+                                            tokens.danger,
+                                            &tokens,
+                                        ))
+                                        .into_any_element(),
+                                ),
+                                &tokens,
+                            ))
+                            .child(if diff_lines.is_empty() {
+                                div()
+                                    .py(px(SPACE_MD))
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                    .child("当前草稿与线上表结构一致，尚未产生未提交结构变更。")
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .rounded(ThemeTokens::radius_md())
+                                    .border_1()
+                                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .children(
+                                        diff_lines
+                                            .into_iter()
+                                            .map(|(k, text)| diff_line_row(k, text, &tokens)),
+                                    )
+                                    .into_any_element()
+                            }),
                     )
                     .child(
-                        div().w(px(32.0)).flex_shrink_0().child(
-                            Button::new(("td-drop-idx", idx_id))
-                                .ghost()
-                                .small()
-                                .icon(IconName::Trash)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.drop_index(idx_id, cx);
-                                })),
-                        ),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(SPACE_SM))
+                            .child(group_header(
+                                format!(
+                                    "目标方言可执行 DDL 预览（{} · {} 条语句）",
+                                    self.draft.db_type.label(),
+                                    self.preview_statements.len()
+                                ),
+                                None,
+                                Some(
+                                    Button::new("td-refresh-ddl-inline")
+                                        .outline()
+                                        .small()
+                                        .icon(IconName::RefreshCw)
+                                        .label("生成最新 DDL")
+                                        .loading(self.busy)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.preview_ddl(window, cx);
+                                        }))
+                                        .into_any_element(),
+                                ),
+                                &tokens,
+                            ))
+                            .when(!self.preview_statements.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .rounded(ThemeTokens::radius_md())
+                                        .border_1()
+                                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                                        .overflow_hidden()
+                                        .flex()
+                                        .flex_col()
+                                        .children(self.preview_statements.iter().map(|stmt| {
+                                            let up = stmt.trim().to_ascii_uppercase();
+                                            let kind = if up.contains("DROP ") {
+                                                DiffLineKind::Remove
+                                            } else {
+                                                DiffLineKind::Add
+                                            };
+                                            diff_line_row(kind, format!("{stmt};"), &tokens)
+                                        })),
+                                )
+                            })
+                            .child(if let Some(ref editor) = self.preview_editor {
+                                div()
+                                    .h(px(200.0))
+                                    .rounded(ThemeTokens::radius_md())
+                                    .bg(ThemeTokens::color(tokens.surface))
+                                    .border_1()
+                                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                                    .overflow_hidden()
+                                    .child(
+                                        Editor::new(editor)
+                                            .h_full()
+                                            .appearance(false)
+                                            .bordered(false)
+                                            .readonly(true),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .py(px(SPACE_MD))
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                    .child("点击右上角「预览 DDL」或「生成最新 DDL」向数据库方言引擎请求精确 ALTER TABLE 语句。")
+                                    .into_any_element()
+                            }),
                     )
-            });
+                    .into_any_element()
+            }
+        };
 
         div()
             .size_full()
@@ -1010,9 +1594,9 @@ impl Render for TableDefinitionEditor {
             .overflow_hidden()
             .flex()
             .flex_col()
-            // Designer toolbar (`TOOLBAR_HEIGHT = 36px`, equal-height `CONTROL_SM` controls)
+            // Compact single-row designer sub-toolbar (`TOOLBAR_HEIGHT = 36px`)
             .child(
-                workspace_toolbar(&tokens)
+                sub_toolbar(&tokens)
                     .child(
                         div()
                             .flex_1()
@@ -1021,31 +1605,36 @@ impl Render for TableDefinitionEditor {
                             .flex()
                             .items_center()
                             .gap(px(SPACE_SM))
-                            .child(
-                                Button::new("td-add-col")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Plus)
-                                    .label("添加列")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.add_column(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("td-add-idx")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Plus)
-                                    .label("添加二级索引")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.add_index(window, cx);
-                                    })),
-                            )
+                            .child(sub_nav)
+                            .when(active_sub == DesignerSubTab::Columns, |d| {
+                                d.child(
+                                    Button::new("td-add-col")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Plus)
+                                        .label("添加列")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.add_column(window, cx);
+                                        })),
+                                )
+                            })
+                            .when(active_sub == DesignerSubTab::Indexes, |d| {
+                                d.child(
+                                    Button::new("td-add-idx")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Plus)
+                                        .label("添加索引")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.add_index(window, cx);
+                                        })),
+                                )
+                            })
                             .when(!show_comments, |d| {
-                                d.child(hairline_v(14.0, &tokens)).child(pill_badge(
-                                    format!("{} 不支持内联列注释", self.draft.db_type.label()),
-                                    tokens.text_secondary,
-                                    tokens.surface_inset,
+                                d.child(tinted_badge(
+                                    format!("{} 无内联注释", self.draft.db_type.label()),
+                                    tokens.text_muted,
+                                    &tokens,
                                 ))
                             }),
                     )
@@ -1064,6 +1653,7 @@ impl Render for TableDefinitionEditor {
                                         this.draft.reset();
                                         this.rebuild_inputs(window, cx);
                                         this.preview_editor = None;
+                                        this.preview_statements.clear();
                                         this.emit_dirty(cx);
                                         cx.notify();
                                     })),
@@ -1155,7 +1745,7 @@ impl Render for TableDefinitionEditor {
                         .child(inline_feedback_banner(false, err, &tokens)),
                 )
             })
-            // Scrollable designer body (full-bleed hairline sections, zero redundant card boxes)
+            // Focused single sub-view body
             .child(
                 div()
                     .id("td-scroll-body")
@@ -1165,97 +1755,10 @@ impl Render for TableDefinitionEditor {
                     .pb(px(SPACE_XL))
                     .child(
                         div()
+                            .text_size(px(FONT_MD))
                             .flex()
                             .flex_col()
-                            .gap(px(SPACE_XL))
-                            // Columns section
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        table_head_strip(&tokens)
-                                            .gap(px(SPACE_SM))
-                                            .child(div().w(px(56.0)).flex_shrink_0().child("顺序"))
-                                            .child(div().w(px(156.0)).flex_shrink_0().child("列名"))
-                                            .child(
-                                                div().w(px(136.0)).flex_shrink_0().child("数据类型"),
-                                            )
-                                            .child(div().w(px(64.0)).flex_shrink_0().child("主键"))
-                                            .child(div().w(px(56.0)).flex_shrink_0().child("可空"))
-                                            .child(div().w(px(56.0)).flex_shrink_0().child("自增"))
-                                            .child(
-                                                div().w(px(120.0)).flex_shrink_0().child("默认值"),
-                                            )
-                                            .when(show_comments, |d| {
-                                                d.child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .child("列注释（清空即移除注释）"),
-                                                )
-                                            })
-                                            .when(!show_comments, |d| {
-                                                d.child(div().flex_1().min_w_0())
-                                            })
-                                            .child(div().w(px(32.0)).flex_shrink_0()),
-                                    )
-                                    .children(col_rows),
-                            )
-                            // Secondary indexes section
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div().px(px(SPACE_LG)).child(group_header(
-                                            format!("二级索引 ({})", self.draft.indexes.len()),
-                                            None,
-                                            None,
-                                            &tokens,
-                                        )),
-                                    )
-                                    .children(idx_head)
-                                    .children(idx_empty)
-                                    .children(idx_rows),
-                            )
-                            // DDL Preview Box
-                            .when_some(self.preview_editor.clone(), |d, editor| {
-                                d.child(
-                                    div()
-                                        .px(px(SPACE_LG))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(SPACE_SM))
-                                        .child(group_header(
-                                            format!(
-                                                "DDL 预览（{} 条语句）",
-                                                self.preview_statements.len()
-                                            ),
-                                            None,
-                                            None,
-                                            &tokens,
-                                        ))
-                                        .child(
-                                            div()
-                                                .h(px(180.0))
-                                                .rounded(ThemeTokens::radius_md())
-                                                .bg(ThemeTokens::color(tokens.surface))
-                                                .border_1()
-                                                .border_color(ThemeTokens::color(
-                                                    tokens.border_subtle,
-                                                ))
-                                                .overflow_hidden()
-                                                .child(
-                                                    Editor::new(&editor)
-                                                        .h_full()
-                                                        .appearance(false)
-                                                        .bordered(false)
-                                                        .readonly(true),
-                                                ),
-                                        ),
-                                )
-                            }),
+                            .child(sub_body),
                     ),
             )
     }
@@ -1367,6 +1870,16 @@ mod tests {
 
         let idx_id = draft.add_index();
         assert_eq!(draft.indexes.len(), 1);
+        let diff = draft.compute_structural_diff();
+        assert!(diff.iter().any(|(k, s)| *k == DiffLineKind::Add && s.contains("CREATE")));
+
+        // Modifying existing column marks it modified and emits -/+ diff pair
+        draft.columns[0].type_name = "VARCHAR(255)".into();
+        assert!(draft.is_column_modified(&draft.columns[0]));
+        let diff_mod = draft.compute_structural_diff();
+        assert!(diff_mod.iter().any(|(k, s)| *k == DiffLineKind::Remove && s.contains("ALTER COLUMN")));
+        assert!(diff_mod.iter().any(|(k, s)| *k == DiffLineKind::Add && s.contains("VARCHAR(255)")));
+
         draft.drop_index(idx_id);
         assert!(draft.indexes.is_empty());
     }

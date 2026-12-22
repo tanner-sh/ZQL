@@ -1,17 +1,20 @@
 //! 在编辑器完成本帧预绘制后，使用同一帧的插入点定位补全菜单。
 
 use super::CompletionItem;
+use crate::style::keycap;
 use gpui_kit::{
     AnyElement, App, AvailableSpace, Bounds, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Pixels, ScrollHandle, SharedString, Size, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, WeakEntity, Window, canvas,
-    component::{input::EditorState, tooltip::Tooltip},
+    Styled as _, TestSupportExt as _, WeakEntity, Window,
+    assets::IconName,
+    canvas,
+    component::{Icon, input::EditorState, tooltip::Tooltip},
     deferred, div, point, px, relative, size,
 };
 use std::rc::Rc;
 use zql_ui_shell::{
-    FONT_MD, FONT_SM, FONT_XS, ROW_LIST, ROW_MENU, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
-    SPACE_XS, ThemeTokens,
+    FONT_MD, FONT_SM, FONT_XS, ICON_SM, ROW_LIST, ROW_MENU, SPACE_2XS, SPACE_LG, SPACE_MD,
+    SPACE_SM, SPACE_XS, ThemeTokens, matched_text,
 };
 
 const POPUP_WIDTH: Pixels = px(520.);
@@ -67,6 +70,7 @@ pub(super) fn completion_popover(
     editor: WeakEntity<EditorState>,
     completions: Vec<CompletionItem>,
     selected_ix: usize,
+    query_prefix: SharedString,
     scroll_handle: ScrollHandle,
     tokens: ThemeTokens,
     on_accept: AcceptHandler,
@@ -77,8 +81,16 @@ pub(super) fn completion_popover(
                 let count = completions.len();
                 let bounds =
                     positioned_popup(editor.upgrade()?.read(cx), window.viewport_size(), count)?;
+                let prefix = query_prefix.clone();
                 let rows = completions.into_iter().enumerate().map(|(ix, item)| {
-                    completion_row(ix, item, ix == selected_ix, &tokens, on_accept.clone())
+                    completion_row(
+                        ix,
+                        item,
+                        ix == selected_ix,
+                        prefix.as_ref(),
+                        &tokens,
+                        on_accept.clone(),
+                    )
                 });
                 let mut menu = div()
                     .id("sql-completion-popover")
@@ -108,12 +120,43 @@ pub(super) fn completion_popover(
                             .whitespace_nowrap()
                             .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child(format!("智能补全 · {}/{}", selected_ix + 1, count))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_XS))
+                                    .flex_shrink_0()
+                                    .child(
+                                        Icon::new(IconName::Sparkles)
+                                            .size(px(ICON_SM))
+                                            .text_color(ThemeTokens::color(tokens.primary)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child("智能补全"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family("monospace")
+                                            .text_color(ThemeTokens::color(tokens.text_muted))
+                                            .child(format!("{}/{}", selected_ix + 1, count)),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .min_w_0()
-                                    .truncate()
-                                    .child("↑↓ 选择 · Tab/↵ 确认 · Esc 关闭"),
+                                    .overflow_hidden()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_XS))
+                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                    .child(keycap("↑↓", false, &tokens))
+                                    .child("选择")
+                                    .child(keycap("Tab/↵", false, &tokens))
+                                    .child("确认")
+                                    .child(keycap("Esc", false, &tokens)),
                             ),
                     )
                     .child(
@@ -150,41 +193,94 @@ fn completion_row(
     ix: usize,
     item: CompletionItem,
     selected: bool,
+    query_prefix: &str,
     tokens: &ThemeTokens,
     accept: AcceptHandler,
 ) -> impl IntoElement {
     let (tag, color) = match item.kind {
-        "TABLE" => ("TBL", tokens.success),
-        "OBJ" => ("OBJ", tokens.object_routine),
-        "SCHEMA" => ("SCH", tokens.object_view),
+        "TABLE" => ("TBL", tokens.object_table),
+        "VIEW" => ("VIEW", tokens.object_view),
+        "MATVIEW" => ("MATV", tokens.object_matview),
+        "PROC" => ("PROC", tokens.object_routine),
+        "FUNC" | "OBJ" => ("FUNC", tokens.object_routine),
+        "TRIG" => ("TRIG", tokens.object_trigger),
+        "SEQ" => ("SEQ", tokens.object_sequence),
+        "SCHEMA" => ("SCH", tokens.code_type),
         "COL" => ("COL", tokens.primary),
         "JOIN" => ("JOIN", tokens.warning),
         "FN" => ("FN", tokens.code_function),
-        _ => ("KW", tokens.text_muted),
+        _ => ("KW", tokens.code_keyword),
     };
+    let (tag_fg, tag_bg, tag_border) = tokens.badge_tint(color);
     let label = SharedString::from(item.label.clone());
+    let item_kind = item.kind;
     let detail = item.detail.as_ref().map(|text| {
-        div()
-            .max_w(relative(0.36))
-            .truncate()
-            .flex_shrink_0()
-            .text_size(px(FONT_SM))
-            .text_color(ThemeTokens::color(tokens.text_secondary))
-            .child(text.replace(['\r', '\n'], " "))
+        let clean = text.replace(['\r', '\n'], " ");
+        if item_kind == "COL"
+            && let Some((tbl_part, type_part)) = clean.split_once('.')
+        {
+            let trimmed_type = type_part.trim();
+            let mut wrap = div()
+                .max_w(relative(0.40))
+                .overflow_hidden()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_XS))
+                .font_family("monospace")
+                .text_size(px(FONT_SM));
+            if !tbl_part.is_empty() {
+                wrap = wrap.child(
+                    div()
+                        .truncate()
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .child(tbl_part.to_string()),
+                );
+            }
+            if !trimmed_type.is_empty() {
+                let type_accent = tokens.sql_type_accent(trimmed_type);
+                wrap = wrap.child(
+                    div()
+                        .flex_shrink_0()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(type_accent))
+                        .child(trimmed_type.to_string()),
+                );
+            }
+            wrap.into_any_element()
+        } else {
+            let detail_color = if item_kind == "JOIN" {
+                tokens.warning
+            } else if item_kind == "FN" {
+                tokens.code_function
+            } else {
+                tokens.text_secondary
+            };
+            div()
+                .max_w(relative(0.38))
+                .truncate()
+                .flex_shrink_0()
+                .text_size(px(FONT_SM))
+                .text_color(ThemeTokens::color(detail_color))
+                .child(clean)
+                .into_any_element()
+        }
     });
-    let hover = ThemeTokens::color(if selected {
-        tokens.surface_active
+    let selected_bg = tokens.table_active_tint();
+    let hover = if selected {
+        selected_bg
     } else {
-        tokens.surface_hover
-    });
-    div()
+        ThemeTokens::color(tokens.surface_hover)
+    };
+    let mut row = div()
         .id(SharedString::from(format!("sql-comp-{ix}")))
+        .relative()
         .h(px(ROW_MENU))
         .flex_shrink_0()
         .px(px(SPACE_MD))
         .rounded(ThemeTokens::radius_md())
         .bg(if selected {
-            ThemeTokens::color(tokens.surface_active)
+            selected_bg
         } else {
             ThemeTokens::transparent()
         })
@@ -197,37 +293,52 @@ fn completion_row(
             window.prevent_default();
             cx.stop_propagation();
             accept(&item, window, cx);
-        })
-        .child(
+        });
+    if selected {
+        row = row.child(
             div()
-                .w(px(42.))
-                .py(px(1.))
-                .rounded(ThemeTokens::radius_xs())
-                .bg(ThemeTokens::color_alpha(color, 0.14))
-                .flex_shrink_0()
-                .text_center()
-                .text_size(px(FONT_XS))
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(ThemeTokens::color(color))
-                .child(tag),
-        )
-        .child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .truncate()
-                .text_size(px(FONT_MD))
-                .font_weight(if selected {
-                    gpui_kit::FontWeight::MEDIUM
-                } else {
-                    gpui_kit::FontWeight::NORMAL
-                })
-                .text_color(ThemeTokens::color(tokens.text))
-                .child(label.clone()),
-        )
-        .children(detail)
-        .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
-        .test_support()
+                .absolute()
+                .left_0()
+                .top(px(5.0))
+                .bottom(px(5.0))
+                .w(px(2.5))
+                .rounded(px(2.0))
+                .bg(ThemeTokens::color(tokens.primary)),
+        );
+    }
+    row.child(
+        div()
+            .w(px(46.))
+            .py(px(1.))
+            .rounded(ThemeTokens::radius_xs())
+            .bg(tag_bg)
+            .border_1()
+            .border_color(tag_border)
+            .flex_shrink_0()
+            .text_center()
+            .font_family("monospace")
+            .text_size(px(FONT_XS))
+            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+            .text_color(tag_fg)
+            .child(tag),
+    )
+    .child(
+        div()
+            .min_w_0()
+            .flex_1()
+            .overflow_hidden()
+            .child(matched_text(
+                label.as_ref(),
+                query_prefix,
+                tokens.text,
+                tokens,
+                FONT_MD,
+                selected,
+            )),
+    )
+    .children(detail)
+    .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+    .test_support()
 }
 
 #[cfg(test)]
