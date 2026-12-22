@@ -21,6 +21,7 @@
 
 以下记录对应特定提交基线的历史上下文或阶段审计，不替代当前工作树的实时核验：
 
+- [2026-12-22 工作台与全栈性能实测](reviews/2026-12-22-workbench-performance.md) 记录基线 `7430553` 的多标签 SQL 输入、宽表滚动、暂存编辑、启动与后端测试，附逐轮数据和临时副本的对照实验。
 - [2026-12-21 全仓代码审查](reviews/2026-12-21-full-code-review.md)：基线 `2ba0cf3`，记录 32 项原始问题、源码位置及回归条件。
 - [2026-12-21 全仓审查修复与回归](reviews/2026-12-21-review-fixes.md) 逐项对应原报告，列出行为变更、实测范围与限制。
 - [2026-12-20 产品安装包体积构成分析与全栈性能测试报告](reviews/2026-12-20-package-size-and-performance.md)：对照基线 `1c0da29` 的 macOS arm64 打包体积构成剖析、分层 `[profile.release]` 与 `scripts/package_macos.sh` 落地对比，以及核心计算、存储/加密/审计、SQLite 驱动、`.zqlpkg` 与 HTTP/MCP 并发性能实测。

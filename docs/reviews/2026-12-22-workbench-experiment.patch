@@ -1,0 +1,38 @@
+--- a/crates/zql-core/src/unknown_objects.rs
++++ b/crates/zql-core/src/unknown_objects.rs
+@@ -601,5 +601,4 @@
+ fn is_function_call(tokens: &[Token], part_end: usize) -> bool {
+-    tokens
+-        .iter()
+-        .any(|t| t.start >= part_end && (t.start == part_end || tokens.iter().find(|x| x.start >= part_end).is_some_and(|first| first.text == "(" && first.start == t.start)) && t.text == "(")
++    tokens.get(tokens.partition_point(|t| t.start < part_end))
++        .is_some_and(|t| t.text == "(")
+ }
+--- a/crates/zql-ui-table/src/editable_table.rs
++++ b/crates/zql-ui-table/src/editable_table.rs
+@@ -2033,7 +2033,2 @@
+         let val_for_menu = val.clone();
+-        let row_vals = self.store.row_values(row_ix);
+-        let schema_for_sql = self.store.schema_name.clone();
+-        let table_for_sql = self.store.table_name.clone();
+-        let cols_for_sql = self.store.columns.clone();
+-
+         let mut cell = div()
+@@ -2140,5 +2135,7 @@
+             let val_copy = format_cell_copy(&val_for_menu);
+-            let row_text = format_row_text(&row_vals);
+-            let row_insert =
+-                format_row_insert_sql(schema_for_sql.as_deref(), &table_for_sql, &cols_for_sql, &row_vals);
++            let Some(view) = parent_menu.upgrade() else { return menu; };
++            let (row_text, row_insert) = view.read(_cx).with_store(_cx, |store| {
++                let values = store.row_values(row_ix);
++                (format_row_text(&values),format_row_insert_sql(store.schema_name.as_deref(), &store.table_name, &store.columns, &values))
++            });
+             let p_copy = parent_menu.clone();
+--- a/crates/zql-ui-sql/src/result_grid.rs
++++ b/crates/zql-ui-sql/src/result_grid.rs
+@@ -2659,3 +2659,3 @@
+         let mono_font = cx.theme().mono_font_family.clone();
+-        let active_res = self.active_result().cloned();
++        let active_res = self.active_result();
+         let (

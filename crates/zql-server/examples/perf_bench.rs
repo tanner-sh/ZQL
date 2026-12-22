@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use zql_core::codec::{RowLocatorCodec, RowLocatorPayload};
@@ -34,14 +35,19 @@ fn fmt_us(d: Duration) -> String {
     }
 }
 
+// 取第 ceil(n × p / 100) 个样本，顺序与并发测试使用同一分位数定义。
+fn percentile(sorted: &[Duration], p: usize) -> Duration {
+    sorted[(sorted.len() * p).div_ceil(100) - 1]
+}
+
 fn summarize_latencies(name: &str, mut samples: Vec<Duration>, extra: &str) {
     samples.sort_unstable();
     let n = samples.len();
     let sum: Duration = samples.iter().copied().sum();
     let mean = sum / (n.max(1) as u32);
-    let p50 = samples[n * 50 / 100];
-    let p95 = samples[(n * 95 / 100).min(n - 1)];
-    let p99 = samples[(n * 99 / 100).min(n - 1)];
+    let p50 = percentile(&samples, 50);
+    let p95 = percentile(&samples, 95);
+    let p99 = percentile(&samples, 99);
     let qps = if sum.as_secs_f64() > 0.0 {
         n as f64 / sum.as_secs_f64()
     } else {
@@ -174,11 +180,18 @@ async fn main() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let tmp_root = std::env::temp_dir().join(format!("zql-perf-bench-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&tmp_root).expect("create temp dir");
+    std::fs::create_dir(&tmp_root).expect("创建临时目录");
 
-    println!("==========================================================================================");
-    println!("ZQL Full-Stack Performance Benchmark (Release Build, Isolated Temp Dir)");
-    println!("==========================================================================================");
+    println!(
+        "=========================================================================================="
+    );
+    println!(
+        "ZQL 全栈性能基准（独立临时目录，debug_assertions={}）",
+        cfg!(debug_assertions)
+    );
+    println!(
+        "=========================================================================================="
+    );
 
     // =========================================================================
     // 1. zql-core & zql-dialects (Pure CPU / Zero I/O)
@@ -267,16 +280,21 @@ async fn main() {
         created_at: "2026-01-01T00:00:00Z".into(),
         updated_at: "2026-01-01T00:00:00Z".into(),
     };
-    bench_sync("ExecutionGuard::check_execution (prod ok)", 100, 10_000, || {
-        let res = ExecutionGuard::check_execution(
-            &prod_conn,
-            StatementKind::Mutation,
-            Some("prod-orders"),
-            &[],
-            false,
-        );
-        std::hint::black_box(res.is_ok());
-    });
+    bench_sync(
+        "ExecutionGuard::check_execution (prod ok)",
+        100,
+        10_000,
+        || {
+            let res = ExecutionGuard::check_execution(
+                std::hint::black_box(&prod_conn),
+                StatementKind::Mutation,
+                Some("prod-orders"),
+                &[],
+                false,
+            );
+            res.unwrap();
+        },
+    );
 
     let hmac_key = [42u8; 32];
     let payload = RowLocatorPayload {
@@ -377,13 +395,16 @@ async fn main() {
     summarize_latencies("Store::open (SQLite WAL + 34 tbl migrate)", store_init_samples, "");
 
     let crypto = CryptoService::new("bench-master-key-material");
-    bench_sync("CryptoService AES-256-GCM enc+dec (128B)", 100, 10_000, || {
-        let ct = crypto
-            .encrypt("jdbc:postgresql://db.internal:5432/prod?sslmode=verify-full&password=secret")
-            .unwrap();
-        let pt = crypto.decrypt(&ct).unwrap();
-        std::hint::black_box(pt.len());
-    });
+    let plaintext = "x".repeat(128);
+    bench_sync(
+        "CryptoService AES-256-GCM enc+dec (128B)",
+        100,
+        10_000,
+        || {
+            let ct = crypto.encrypt(&plaintext).unwrap();
+            assert_eq!(crypto.decrypt(&ct).unwrap(), plaintext);
+        },
+    );
 
     let archive_payload = json!({
         "connections": (0..50).map(|i| json!({"name": format!("conn-{i}"), "url": "jdbc:postgresql://localhost:5432/db"})).collect::<Vec<_>>()
@@ -436,6 +457,7 @@ async fn main() {
 
     bench_sync("Store::verify_audit_chain (1,000 events)", 2, 20, || {
         let v = audit_store.verify_audit_chain().unwrap();
+        assert_eq!(v.status, zql_store::AuditChainStatus::Valid);
         assert_eq!(v.checked_count, 1000);
     });
 
@@ -708,6 +730,9 @@ async fn main() {
             .await
             .unwrap();
         browse_samples.push(t0.elapsed());
+        assert_eq!(page.rows.len(), 200);
+        assert_eq!(page.rows[0][0], CellValue::Int(p * 200 + 1));
+        assert!(page.next_cursor.is_some());
         cursor = page.next_cursor.clone();
         if p == 0 {
             first_page = Some(page);
@@ -733,6 +758,7 @@ async fn main() {
             });
         }
     }
+    assert_eq!(updates.len(), 100);
     let t_edit = Instant::now();
     let commit = services
         .engine
@@ -749,6 +775,7 @@ async fn main() {
         })
         .await
         .unwrap();
+    assert_eq!(commit.updated, 100);
     println!(
         "{:44} | n=    1 | total={} | updated={} rows (optimistic lock + HMAC)",
         "DataEdit::commit_changes (100 rows batch)",
@@ -884,6 +911,8 @@ async fn main() {
         .unwrap();
     let mcp_key = created_agent.api_key;
 
+    // 禁止基准任务从宿主环境继承外部告警目的地。
+    store.configure_alerts(false, Default::default());
     let server_handle = ZqlServer::start_with_config(
         services.clone(),
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -893,6 +922,7 @@ async fn main() {
     .unwrap();
     let base = server_handle.base_url().to_string();
     let client = Client::builder()
+        .no_proxy()
         .pool_max_idle_per_host(32)
         .build()
         .unwrap();
@@ -943,8 +973,7 @@ async fn main() {
             .send()
             .await
             .unwrap();
-        assert_eq!(r.status(), 200);
-        let _ = r.bytes().await.unwrap();
+        check_sql_rows(r).await;
         sql_serial.push(t0.elapsed());
     }
     summarize_latencies("HTTP POST /api/sql/query 50 rows (serial)", sql_serial, "");
@@ -963,8 +992,7 @@ async fn main() {
                 let b = b.clone();
                 async move {
                     let r = c.post(&u).json(&b).send().await.unwrap();
-                    assert_eq!(r.status(), 200);
-                    let _ = r.bytes().await.unwrap();
+                    check_sql_rows(r).await;
                 }
             },
         )
@@ -992,7 +1020,7 @@ async fn main() {
         .await;
     }
 
-    // 6.4 MCP /mcp Streamable HTTP: initialize + tools/list + tools/call (query_sql)
+    // 6.4 MCP 并发共用一个会话。计时包含客户端 JSON 解码和业务结果校验。
     let init_resp = client
         .post(format!("{base}/mcp"))
         .header("Authorization", format!("Bearer {mcp_key}"))
@@ -1009,124 +1037,80 @@ async fn main() {
         .unwrap()
         .to_string();
 
-    let mcp_list_body = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}});
-    {
-        let c = client.clone();
-        let u = format!("{base}/mcp");
-        let k = mcp_key.clone();
-        let sid = session_id.clone();
-        let b = mcp_list_body.clone();
-        run_concurrent_http(
-            "MCP POST /mcp tools/list (c=16, n=800)",
-            16,
-            50,
-            move || {
-                let c = c.clone();
-                let u = u.clone();
-                let k = k.clone();
-                let sid = sid.clone();
-                let b = b.clone();
-                async move {
-                    let r = c
-                        .post(&u)
-                        .header("Authorization", format!("Bearer {k}"))
-                        .header("Mcp-Session-Id", &sid)
-                        .json(&b)
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_eq!(r.status(), 200);
-                    let _ = r.bytes().await.unwrap();
-                }
-            },
-        )
-        .await;
-    }
+    let init = init_resp.json::<Value>().await.unwrap();
+    assert_eq!(init["result"]["serverInfo"]["name"], "ZQL");
 
-    // Discover execute/query tool name from tools/list
-    let tools_val: Value = client
-        .post(format!("{base}/mcp"))
-        .header("Authorization", format!("Bearer {mcp_key}"))
-        .header("Mcp-Session-Id", &session_id)
-        .json(&mcp_list_body)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let query_tool = tools_val["result"]["tools"]
-        .as_array()
-        .and_then(|arr| {
-            arr.iter()
-                .filter_map(|t| t["name"].as_str())
-                .find(|n| *n == "execute_sql" || *n == "run_sql" || *n == "query_sql" || n.contains("query"))
-        })
-        .unwrap_or("execute_sql")
-        .to_string();
+    let mcp_url = format!("{base}/mcp");
+    let mcp_request = move |method: &'static str, params: Value| {
+        // 服务端以会话和请求编号追踪执行与取消，并发时不可复用编号。
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let request = client
+            .post(&mcp_url)
+            .bearer_auth(&mcp_key)
+            .header("Mcp-Session-Id", &session_id)
+            .json(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
+        async move {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), 200);
+            let mut body = response.json::<Value>().await.unwrap();
+            assert_eq!(body["id"], id);
+            assert!(body.get("error").is_none());
+            body["result"].take()
+        }
+    };
 
-    let mcp_call_body = json!({
-        "jsonrpc":"2.0",
-        "id":2,
-        "method":"tools/call",
-        "params":{
-            "name": query_tool,
-            "arguments":{
-                "connectionId": conn_id,
-                "query": "SELECT id, order_no, amount FROM bench_orders ORDER BY id LIMIT 20"
+    let list_request = mcp_request.clone();
+    run_concurrent_http(
+        "MCP POST /mcp tools/list (c=16, n=800)",
+        16,
+        50,
+        move || {
+            let response = list_request("tools/list", json!({}));
+            async move {
+                let result = response.await;
+                let tools = result["tools"].as_array().unwrap();
+                assert!(tools.iter().any(|t| t["name"] == "db_query"));
             }
+        },
+    )
+    .await;
+
+    let params = json!({
+        "name": "db_query",
+        "arguments":{
+            "connectionId": conn_id,
+            "query": "SELECT id, order_no, amount FROM bench_orders ORDER BY id LIMIT 20"
         }
     });
-    // Smoke check single MCP tool call
-    let smoke = client
-        .post(format!("{base}/mcp"))
-        .header("Authorization", format!("Bearer {mcp_key}"))
-        .header("Mcp-Session-Id", &session_id)
-        .json(&mcp_call_body)
-        .send()
-        .await
-        .unwrap();
-    let smoke_status = smoke.status();
-    let smoke_txt = smoke.text().await.unwrap();
-    assert_eq!(smoke_status, 200, "MCP tool call failed: {smoke_txt}");
-    assert!(!smoke_txt.contains("\"isError\":true"), "MCP tool error: {smoke_txt}");
-
-    {
-        let c = client.clone();
-        let u = format!("{base}/mcp");
-        let k = mcp_key.clone();
-        let sid = session_id.clone();
-        let b = mcp_call_body.clone();
-        run_concurrent_http(
-            &format!("MCP /mcp tools/call {query_tool} (c=16,n=640)"),
-            16,
-            40,
-            move || {
-                let c = c.clone();
-                let u = u.clone();
-                let k = k.clone();
-                let sid = sid.clone();
-                let b = b.clone();
-                async move {
-                    let r = c
-                        .post(&u)
-                        .header("Authorization", format!("Bearer {k}"))
-                        .header("Mcp-Session-Id", &sid)
-                        .json(&b)
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_eq!(r.status(), 200);
-                    let _ = r.bytes().await.unwrap();
-                }
-            },
-        )
-        .await;
-    }
+    let query = move || {
+        let response = mcp_request("tools/call", params.clone());
+        async move {
+            let result = response.await;
+            assert_eq!(result["isError"], false);
+            assert_eq!(
+                result["structuredContent"]["rows"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                20
+            );
+        }
+    };
+    query().await;
+    run_concurrent_http("MCP /mcp tools/call db_query (c=16,n=640)", 16, 40, query).await;
 
     server_handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&tmp_root);
-    println!("\nBenchmark complete and temp workspace cleaned up.");
+    assert!(!app_home.cli_endpoint_path().exists());
+    drop((reader, services, store, audit_store));
+    std::fs::remove_dir_all(&tmp_root).expect("清理基准临时目录");
+    println!("\n基准完成，已清理临时目录。");
+}
+
+async fn check_sql_rows(response: reqwest::Response) {
+    assert_eq!(response.status(), 200);
+    let result = response.json::<Value>().await.unwrap();
+    assert_eq!(result["rows"].as_array().unwrap().len(), 50);
 }
 
 async fn run_concurrent_http<F, Fut>(name: &str, concurrency: usize, per_worker: usize, make_req: F)
@@ -1157,9 +1141,9 @@ where
     let total_reqs = all.len();
     let wall_qps = total_reqs as f64 / wall.as_secs_f64();
     all.sort_unstable();
-    let p50 = all[total_reqs * 50 / 100];
-    let p95 = all[(total_reqs * 95 / 100).min(total_reqs - 1)];
-    let p99 = all[(total_reqs * 99 / 100).min(total_reqs - 1)];
+    let p50 = percentile(&all, 50);
+    let p95 = percentile(&all, 95);
+    let p99 = percentile(&all, 99);
     let sum: Duration = all.iter().copied().sum();
     let mean = sum / (total_reqs as u32);
     println!(
