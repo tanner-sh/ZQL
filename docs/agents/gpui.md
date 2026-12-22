@@ -46,7 +46,7 @@
 
 ## 2. `gpui-kit 1.0.0`（`gpui 0.3.0`）避坑与高频 API 备忘
 
-根 `Cargo.toml` 锁定 `gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component", "assets", "tree-sitter-sql"] }`（含 `runtime_shaders`，无须完整 Xcode；无头测试用 `features = ["test-support"]`）。
+根 `Cargo.toml` 锁定 `gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component", "assets", "tree-sitter"] }`（含 `runtime_shaders`、诊断状态色与内置 JSON 高亮，无须完整 Xcode；SQL 编辑器统一由纯 Rust `zql_ui_shell::configure_sql_editor` / `SqlHighlightHandle` 提供 11 方言增量高亮，不启用 `tree-sitter-sql`；无头测试用 `features = ["test-support"]`）。
 
 ### 2.1 必踩坑与 0.2.x → 0.3.0 / 1.0.0 破坏性变更
 
@@ -54,7 +54,7 @@
 2. **窗口异步打开与自动 `Root`**：`gpui_kit::open_window(...)` 返回 `Task<Result<...>>`，必须 `.detach()` 或 `.detach_and_log_err(cx)`（丢弃 Task 会取消开窗）；且它已自动包裹 `Root`，**禁止重复套 `Root::new`**，也不再存在手动 `Root::render_dialog_layer` 等方法（由 `RootPlugin` 自动渲染弹层与通知）。
 3. **单一实体模型**：已移除 `Model<T>` / `View<T>` / `ViewContext<T>`，全仓统一为 `Entity<T>`、`App`、`Window`、`Context<T>`。
 4. **`actions!` 宏**：仅依赖 `gpui-kit` 时，必须使用 **`gpui_kit::actions!`**（不要写 `gpui::actions!`），确保展开到 `$crate::Action`。
-5. **文本控件拆分**：单行 `Input` 用 `Entity<InputState>`、多行 `Textarea` 用 `Entity<TextareaState>`、代码/SQL 编辑器 `Editor` 用 `Entity<EditorState>`（启用 `tree-sitter-sql` 特性后 `.language("sql")` 与 `.language("json")` 自动接入语法高亮）。
+5. **文本控件拆分**：单行 `Input` 用 `Entity<InputState>`、多行 `Textarea` 用 `Entity<TextareaState>`、代码/SQL 编辑器 `Editor` 用 `Entity<EditorState>`（SQL 编辑器统一通过 `zql_ui_shell::configure_sql_editor(state, db_type)` 或 `SqlHighlightHandle` 绑定纯 Rust 方言增量高亮器，`.language("json")` 自动使用 `tree-sitter` 内置 JSON 高亮）。
 6. **数据表重命名**：虚拟化大表必须使用 **`table::DataTable::new(&table_state)`**（`table::Table` 在 1.0.0 中是静态声明式布局表）。
 7. **下拉与主题更新**：`Select` 使用 `searchable_list::{SearchableListDelegate, SearchableVec}`；修改主题状态必须用 `Theme::update(cx, |theme| ...)`，避免直接改 `Theme::global_mut`。
 8. **弹窗闭包的实体生命周期**：`window.open_dialog(cx, move |dialog, window, cx| ...)` 是**可重复执行的渲染闭包**，所有 `InputState`/`SelectState` 必须在调用 `open_dialog` 之前创建并捕获其 `Entity` 句柄。

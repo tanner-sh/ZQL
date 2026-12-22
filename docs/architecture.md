@@ -8,7 +8,7 @@
 
 ## 1. 工作区拓扑与严格无环依赖
 
-全仓统一使用 **Rust Edition 2024**，界面依赖统一通过根 `Cargo.toml` 锁定 `gpui-kit = "1.0.0"`（启用 `gpui-pre`、`component`、`assets`、`tree-sitter-sql`）。以下依赖表已逐项核对各 crate 的 `Cargo.toml`：
+全仓统一使用 **Rust Edition 2024**，界面依赖统一通过根 `Cargo.toml` 锁定 `gpui-kit = "1.0.0"`（启用 `gpui-pre`、`component`、`assets`、`tree-sitter`；JSON 高亮与诊断状态色复用内置 `tree-sitter` 子模块，SQL 语法高亮由 `zql-ui-shell::sql_highlighter` 纯 Rust 11 方言增量状态机提供，不引入 `tree-sitter-sequel` 静态语法表）。以下依赖表已逐项核对各 crate 的 `Cargo.toml`：
 
 | Crate | 允许依赖的工作区 Crate | 核心职责与主要导出 |
 | --- | --- | --- |
@@ -19,7 +19,7 @@
 | `zql-ops` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine` | `AppServices`、`OpsHub`、`BackgroundCoordinator`（RAII 守卫）、备份存储适配器、备份/恢复、流式 SQL 文件执行、定时查询、结构/数据对比、快照、检索、传输、`.zqlpkg` 迁移引擎 |
 | `zql-server` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine`, `zql-ops` | `ZqlServer`、`ZqlServerConfig`、`/api/*` REST 路由、`/mcp` Streamable HTTP（20 工具）、会话/PAT/MCP 鉴权、`cli-endpoint.json` 生命周期管理 |
 | `zql-cli` | `zql-core` | 独立 `zql` 可执行程序：10 个顶层子命令、交互式 REPL、Profile 配置与 HTTP 客户端 |
-| `zql-ui-shell` | `zql-core`, `zql-store` | `ThemeTokens`、尺寸常量、`AppState`、`WorkbenchEvent`、顶栏、资源管理器、文档标签栏、状态栏、命令面板、对象检索与通用弹窗 |
+| `zql-ui-shell` | `zql-core`, `zql-store` | `ThemeTokens`、尺寸常量、纯 Rust 11 方言增量 SQL 高亮器（`ZqlSqlHighlighter` / `configure_sql_editor` / `SqlHighlightHandle`）、`AppState`、`WorkbenchEvent`、顶栏、资源管理器、文档标签栏、状态栏、命令面板、对象检索与通用弹窗 |
 | `zql-ui-sql` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine`, `zql-ui-shell` | `SqlWorkspaceView`、`SqlEditorView`、`ResultGridView`、`ExplainInsightsView`、`CommandConsoleView` 及历史/片段/文件抽屉 |
 | `zql-ui-table` | `zql-core`, `zql-engine`, `zql-ui-shell` | `TableWorkspaceView`、`EditableTableView`、`TableQueryBuilderDrawer`、`ObjectDetailView`、`TableDefinitionEditorView`、`SchemaObjectView`、`RoutineInvokeModal`、`ErDiagramView` |
 | `zql-ui-mgmt` | `zql-core`, `zql-store`, `zql-engine`, `zql-ops`, `zql-ui-shell` | `ManagementDrawerView`（4 大分组、17 个管理分区定义）与 `AccessTokenModal` |

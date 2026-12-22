@@ -10,6 +10,7 @@ pub mod modals;
 pub mod palettes;
 pub mod primitives;
 pub mod shortcuts;
+pub mod sql_highlighter;
 pub mod state;
 pub mod status_bar;
 pub mod tab_strip;
@@ -42,6 +43,10 @@ pub use shortcuts::{
     ALL_SHORTCUT_DESCRIPTORS, ShortcutDescriptor, effective_shortcut_raw, find_shortcut_conflict,
     format_keystroke_for_display, keystroke_to_binding_str, normalize_binding_str,
     register_keybindings, register_keybindings_with_overrides, shortcut_descriptor,
+};
+pub use sql_highlighter::{
+    LineState, SqlHighlightHandle, SqlLexicalPolicy, ZqlSqlHighlighter, configure_sql_editor,
+    sql_highlighter_factory,
 };
 pub use state::{
     ActiveOperations, ActiveTxStatus, AppState, BackgroundTaskSummary, CatalogObjectItem,

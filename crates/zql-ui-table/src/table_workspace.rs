@@ -992,9 +992,13 @@ impl TableWorkspaceView {
                         return;
                     }
                     let sql_text = preview.statements.join("\n");
+                    let db_type = this
+                        .app_state
+                        .read(cx)
+                        .connection_by_id(this.connection_id)
+                        .map(|c| c.db_type);
                     let editor = cx.new(|cx| {
-                        EditorState::new(window, cx)
-                            .language("sql")
+                        zql_ui_shell::configure_sql_editor(EditorState::new(window, cx), db_type)
                             .line_number(true)
                             .soft_wrap(true)
                             .default_value(sql_text)

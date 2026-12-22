@@ -1,4 +1,4 @@
-//! GPUI SQL Workbench views: Tree-sitter SQL editor with metadata autocomplete & diagnostics,
+//! GPUI SQL Workbench views: dialect-aware incremental SQL editor with metadata autocomplete & diagnostics,
 //! virtualized results grid with pushdown paging/sort/filter & inline edit,
 //! EXPLAIN insights, Command Console,
 //! parameter & 6-format export modals, and History/Snippet/Large-File drawers.

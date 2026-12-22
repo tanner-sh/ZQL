@@ -383,11 +383,13 @@ impl ObjectDetailWorkspaceView {
                     Ok((detail, ddl, incoming_fks, oracle_storage, mysql_props)) => {
                         this.ddl_text = ddl.clone();
                         this.ddl_editor = Some(cx.new(|cx| {
-                            EditorState::new(window, cx)
-                                .language("sql")
-                                .line_number(true)
-                                .soft_wrap(false)
-                                .default_value(ddl)
+                            zql_ui_shell::configure_sql_editor(
+                                EditorState::new(window, cx),
+                                Some(db_type),
+                            )
+                            .line_number(true)
+                            .soft_wrap(false)
+                            .default_value(ddl)
                         }));
                         this.incoming_fks = incoming_fks;
                         this.oracle_storage = oracle_storage;
@@ -545,11 +547,15 @@ impl ObjectDetailWorkspaceView {
                 } else {
                     resp.statements.join(";\n") + ";"
                 };
+                let db_type = self
+                    .app_state
+                    .read(cx)
+                    .connection_by_id(self.connection_id)
+                    .map(|c| c.db_type);
                 if let Some(ref mut form) = self.mysql_props {
                     form.error = None;
                     form.preview_editor = Some(cx.new(|cx| {
-                        EditorState::new(window, cx)
-                            .language("sql")
+                        zql_ui_shell::configure_sql_editor(EditorState::new(window, cx), db_type)
                             .line_number(true)
                             .default_value(sql)
                     }));

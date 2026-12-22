@@ -12,7 +12,7 @@ ZQL 面向数据库研发与运维场景，需要在桌面端、CLI、HTTP API �
 
 1. **采用纯 Rust（Edition 2024）+ GPUI（`gpui-kit 1.0.0`）构建全栈**：
    - 将领域模型、方言引擎、本地存储、驱动池、运维任务、嵌入式服务端、CLI 与原生桌面界面收敛为 12 个无环工作区 crate。
-   - 启用 `gpui-kit` 的 `gpui-pre`、`component`、`assets`、`tree-sitter-sql` 特性，依赖内置 `runtime_shaders`，保证 macOS 仅需 Command Line Tools 即可编译，无需完整 Xcode 或 CMake。
+   - 启用 `gpui-kit` 的 `gpui-pre`、`component`、`assets`、`tree-sitter` 特性（后续优化已用 `zql-ui-shell::sql_highlighter` 纯 Rust 11 方言增量状态机替代 `tree-sitter-sql` / `tree-sitter-sequel` 静态 C 语法表），依赖内置 `runtime_shaders`，保证 macOS 仅需 Command Line Tools 即可编译，无需完整 Xcode 或 CMake。
 2. **严守零外部 C / OpenSSL / JVM / Node 原生依赖红线**：
    - 全链路 TLS 统一使用 `rustls` + `ring`（覆盖 PostgreSQL、MySQL、SQL Server、ClickHouse、FTPS、HTTP 客户端与 SSH 隧道）。
    - 本地元数据库采用 `rusqlite` 的 `bundled` 特性内嵌 SQLite。

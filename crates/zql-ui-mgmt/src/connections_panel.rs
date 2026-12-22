@@ -736,8 +736,7 @@ impl ConnectionsPanelView {
             tags_input: cx.new(|cx| InputState::new(window, cx).placeholder("英文逗号分隔，如 orders, core")),
             default_schema_input: cx.new(|cx| InputState::new(window, cx).placeholder("例如 public（可选）")),
             init_sql_editor: cx.new(|cx| {
-                EditorState::new(window, cx)
-                    .language("sql")
+                zql_ui_shell::configure_sql_editor(EditorState::new(window, cx), None)
                     .line_number(false)
                     .soft_wrap(true)
                     .default_value("")

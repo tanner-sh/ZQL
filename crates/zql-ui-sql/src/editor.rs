@@ -1154,8 +1154,8 @@ struct AnalysisInputs {
     catalog: Option<(u64, bool)>,
 }
 
-/// GPUI SQL Editor wrapping `gpui-kit`'s Tree-sitter SQL `Editor` with interactive autocomplete popup,
-/// real in-editor squiggly unknown-object diagnostics, relation-backed JOIN inference,
+/// GPUI SQL Editor wrapping `gpui-kit`'s `Editor` with pure-Rust dialect-aware incremental SQL highlighting,
+/// interactive autocomplete popup, real in-editor squiggly unknown-object diagnostics, relation-backed JOIN inference,
 /// cursor-aware Go-to-Definition, statement-at-cursor extraction, delimiter picker, and formatter.
 pub struct SqlEditorView {
     connection_id: i64,
@@ -1163,6 +1163,7 @@ pub struct SqlEditorView {
     engine: Arc<EngineHub>,
     app_state: Entity<AppState>,
     pub editor_state: Entity<EditorState>,
+    highlight_handle: zql_ui_shell::SqlHighlightHandle,
     pub delimiter: Option<String>,
     pub on_save_snippet: Option<SaveSnippetCallback>,
     pub show_completions: bool,
@@ -1240,9 +1241,16 @@ impl SqlEditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let initial_db_type = app_state
+            .read(cx)
+            .connection_by_id(connection_id)
+            .map(|c| c.db_type)
+            .unwrap_or(DbType::PostgreSql);
+        let highlight_handle = zql_ui_shell::SqlHighlightHandle::new(Some(initial_db_type));
+        let handle_for_editor = highlight_handle.clone();
         let editor_state = cx.new(|cx| {
-            let mut st = EditorState::new(window, cx)
-                .language("sql")
+            let mut st = handle_for_editor
+                .configure(EditorState::new(window, cx))
                 .line_number(true)
                 .soft_wrap(false)
                 .searchable(true)
@@ -1320,6 +1328,7 @@ impl SqlEditorView {
             engine,
             app_state,
             editor_state,
+            highlight_handle,
             delimiter: None,
             on_save_snippet: None,
             show_completions: false,
@@ -1731,6 +1740,8 @@ impl SqlEditorView {
         let cursor = self.editor_state.read(cx).cursor();
         let inputs = self.analysis_inputs(cx);
         let db_type = inputs.dialect;
+        self.highlight_handle
+            .set_db_type(Some(db_type), &self.editor_state, cx);
         self.last_analysis_inputs = Some(inputs);
         let schema = self.execution_schema.clone().or_else(|| {
             self.app_state

@@ -628,7 +628,7 @@ fn hex_str(hex: u32) -> String {
     format!("#{:06x}", hex & 0xffffff)
 }
 
-/// Apply ZQL's Tree-sitter SQL/JSON syntax & diagnostic status colors onto a `gpui-kit`
+/// Apply ZQL's SQL/JSON syntax & diagnostic status colors onto a `gpui-kit`
 /// `HighlightThemeStyle` (whose nested `SyntaxColors`/`StatusColors` deserialize from Zed theme JSON).
 pub fn apply_highlight_theme_tokens(
     style: &mut gpui_kit::component::highlighter::HighlightThemeStyle,
@@ -907,7 +907,7 @@ pub fn sync_gpui_theme_with_typography(
         theme.colors.link_hover = primary_hover;
         theme.colors.link_active = primary_active;
 
-        // Bind SQL/JSON Tree-sitter syntax palette, active line tint, and diagnostic wave colors.
+        // Bind SQL/JSON syntax palette, active line tint, and diagnostic wave colors.
         let mut ht = (*theme.highlight_theme).clone();
         apply_highlight_theme_tokens(&mut ht.style, &tokens);
         theme.highlight_theme = std::sync::Arc::new(ht);
