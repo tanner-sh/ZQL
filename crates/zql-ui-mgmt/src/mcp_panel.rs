@@ -1,12 +1,12 @@
 use crate::style::{
     MGMT_CONTENT_MAX_W, callout_box, centered_content, flat_row, form_cell, form_row,
     form_section, group_header, labeled_field, list_row, neutral_pill, panel_toolbar,
-    section_stack, soft_pill,
+    section_card, settings_card, soft_pill,
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window,
+    MouseButton, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Icon, Sizable as _,
@@ -16,7 +16,6 @@ use gpui_kit::{
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
         switch::Switch,
-        tab::{Tab, TabBar},
     },
     div, px,
 };
@@ -25,9 +24,9 @@ use zql_core::McpAccessLevel;
 use zql_ops::AppServices;
 use zql_store::{McpAgentRecord, McpSettings};
 use zql_ui_shell::{
-    AppState, CONTROL_MD, FONT_LG, FONT_MD, FONT_MONO, FONT_SM, ICON_LG, ICON_SM, SPACE_2XL,
-    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens, inline_feedback_banner,
-    segmented_text_item, segmented_trough, status_dot,
+    AppState, CONTROL_MD, FONT_LG, FONT_MD, FONT_MONO, FONT_SM, ICON_LG, ICON_SM, ROW_MENU,
+    SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens,
+    inline_feedback_banner, segmented_text_item, segmented_trough, status_dot,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,9 +212,15 @@ impl McpPanelView {
             cx.new(|cx| InputState::new(window, cx).default_value(val.to_string()))
         };
 
+        let initial_endpoint = app_state
+            .read(cx)
+            .trailing_status
+            .as_deref()
+            .map(|t| format!("{}/mcp", t.trim_start_matches("MCP/CLI: ").trim_end_matches('/')))
+            .unwrap_or_else(|| "http://127.0.0.1:15173/mcp".to_string());
         let guide_text = build_mcp_client_guide_json(
             McpClientGuideKind::ClaudeDesktop,
-            "http://127.0.0.1:15173/mcp",
+            &initial_endpoint,
             "",
         );
         let guide_editor = cx.new(|cx| {
@@ -397,13 +402,23 @@ impl McpPanelView {
         }
     }
 
+    fn live_mcp_endpoint_url(&self, cx: &gpui_kit::App) -> String {
+        self.app_state
+            .read(cx)
+            .trailing_status
+            .as_deref()
+            .map(|t| format!("{}/mcp", t.trim_start_matches("MCP/CLI: ").trim_end_matches('/')))
+            .unwrap_or_else(|| "http://127.0.0.1:15173/mcp".to_string())
+    }
+
     fn update_guide_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let key = self
             .revealed_api_key
             .as_ref()
             .map(|(_, k)| k.as_str())
             .unwrap_or("");
-        let txt = build_mcp_client_guide_json(self.guide_kind, "http://127.0.0.1:15173/mcp", key);
+        let endpoint = self.live_mcp_endpoint_url(cx);
+        let txt = build_mcp_client_guide_json(self.guide_kind, &endpoint, key);
         self.guide_editor
             .update(cx, |e, cx| e.set_value(txt, window, cx));
     }
@@ -417,6 +432,8 @@ impl McpPanelView {
             labeled_field(label, Input::new(input).into_any_element(), None, tokens)
         };
         let enabled = self.settings.enabled;
+        let endpoint_url = self.live_mcp_endpoint_url(cx);
+        let endpoint_copy = endpoint_url.clone();
 
         div()
             .id("mcp-set-scroll")
@@ -427,46 +444,64 @@ impl McpPanelView {
             .child(
                 centered_content()
                     .child(
-                        panel_toolbar()
-                            .pb(px(SPACE_MD))
-                            .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_MD))
-                                    .min_w_0()
-                                    .flex_wrap()
-                                    .child(status_dot(if enabled {
-                                        tokens.success
-                                    } else {
-                                        tokens.text_disabled
-                                    }))
-                                    .child(
-                                        Switch::new("mcp-enabled-toggle")
-                                            .checked(enabled)
-                                            .label("启用嵌入式 MCP Server (/mcp)")
-                                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                                this.settings.enabled = *checked;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(if enabled {
-                                        soft_pill("运行中", tokens.success, tokens)
-                                    } else {
-                                        neutral_pill("已停用", tokens)
-                                    })
-                                    .child(neutral_pill("20 个标准工具", tokens)),
-                            )
-                            .child(
-                                Button::new("mcp-save-settings")
-                                    .primary()
-                                    .small()
-                                    .icon(IconName::Save)
-                                    .label("保存配置")
-                                    .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
-                            ),
+                        settings_card(tokens).child(
+                            panel_toolbar()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(SPACE_MD))
+                                        .min_w_0()
+                                        .flex_wrap()
+                                        .child(status_dot(if enabled {
+                                            tokens.success
+                                        } else {
+                                            tokens.text_disabled
+                                        }))
+                                        .child(
+                                            Switch::new("mcp-enabled-toggle")
+                                                .checked(enabled)
+                                                .label("启用嵌入式 MCP Server")
+                                                .on_click(cx.listener(
+                                                    |this, checked: &bool, _, cx| {
+                                                        this.settings.enabled = *checked;
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        )
+                                        .child(if enabled {
+                                            soft_pill("运行中", tokens.success, tokens)
+                                        } else {
+                                            neutral_pill("已停用", tokens)
+                                        })
+                                        .child(neutral_pill(endpoint_url, tokens))
+                                        .child(
+                                            Button::new("mcp-copy-endpoint")
+                                                .ghost()
+                                                .small()
+                                                .icon(IconName::Copy)
+                                                .label("复制地址")
+                                                .on_click(move |_, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            endpoint_copy.clone(),
+                                                        ),
+                                                    );
+                                                }),
+                                        )
+                                        .child(neutral_pill("20 个标准工具", tokens)),
+                                )
+                                .child(
+                                    Button::new("mcp-save-settings")
+                                        .primary()
+                                        .small()
+                                        .icon(IconName::Save)
+                                        .label("保存配置")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_settings(cx);
+                                        })),
+                                ),
+                        ),
                     )
                     .child(
                         form_section(
@@ -617,69 +652,75 @@ impl McpPanelView {
             .child(
                 centered_content()
                     .child(
-                        panel_toolbar()
-                            .pb(px(SPACE_MD))
-                            .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                        settings_card(tokens)
                             .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(format!(
-                                        "已签发 {} 个 Agent 密钥 · 按连接分配只读 / 读写 / 完全访问级别",
-                                        agents.len()
-                                    )),
+                                panel_toolbar()
+                                    .pb(px(SPACE_SM))
+                                    .border_b_1()
+                                    .border_color(ThemeTokens::color(tokens.border))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(FONT_MD))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child("签发新 Agent 访问密钥"),
+                                    )
+                                    .child(
+                                        Button::new("mcp-create-agent")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::Plus)
+                                            .label("创建 Agent 并签发密钥")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.create_agent(window, cx);
+                                            })),
+                                    ),
                             )
                             .child(
-                                Button::new("mcp-create-agent")
-                                    .primary()
-                                    .small()
-                                    .icon(IconName::Plus)
-                                    .label("创建 Agent 并签发密钥")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.create_agent(window, cx);
-                                    })),
+                                form_row()
+                                    .child(labeled_field(
+                                        "新 Agent 标识 *",
+                                        Input::new(&self.new_agent_id_input).into_any_element(),
+                                        None,
+                                        tokens,
+                                    ))
+                                    .child(labeled_field(
+                                        "全局特权开关",
+                                        div()
+                                            .h(px(CONTROL_MD))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_LG))
+                                            .child(
+                                                Checkbox::new("mcp-new-prod")
+                                                    .checked(self.new_agent_allow_prod)
+                                                    .label("允许访问生产连接")
+                                                    .on_click(cx.listener(
+                                                        |this, checked: &bool, _, cx| {
+                                                            this.new_agent_allow_prod = *checked;
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Checkbox::new("mcp-new-cmgmt")
+                                                    .checked(self.new_agent_allow_conn_mgmt)
+                                                    .label("允许连接管理")
+                                                    .on_click(cx.listener(
+                                                        |this, checked: &bool, _, cx| {
+                                                            this.new_agent_allow_conn_mgmt =
+                                                                *checked;
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                            .into_any_element(),
+                                        None,
+                                        tokens,
+                                    )),
                             ),
-                    )
-                    .child(
-                        form_row()
-                            .child(labeled_field(
-                                "新 Agent 标识 *",
-                                Input::new(&self.new_agent_id_input).into_any_element(),
-                                None,
-                                tokens,
-                            ))
-                            .child(labeled_field(
-                                "全局特权开关",
-                                div()
-                                    .h(px(CONTROL_MD))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_LG))
-                                    .child(
-                                        Checkbox::new("mcp-new-prod")
-                                            .checked(self.new_agent_allow_prod)
-                                            .label("允许访问生产连接")
-                                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                                this.new_agent_allow_prod = *checked;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Checkbox::new("mcp-new-cmgmt")
-                                            .checked(self.new_agent_allow_conn_mgmt)
-                                            .label("允许连接管理")
-                                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                                this.new_agent_allow_conn_mgmt = *checked;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .into_any_element(),
-                                None,
-                                tokens,
-                            )),
                     )
                     // One-time API Key reveal banner (security-critical highlight)
                     .when_some(revealed, |d, (aid, key)| {
@@ -752,12 +793,12 @@ impl McpPanelView {
                             ),
                         )
                     })
-                    // Hairline Agent rows (no nested bordered cards)
+                    // Grouped Agent & Connection Grant section card
                     .child(
-                        section_stack()
+                        section_card(tokens)
                             .child(group_header(
                                 format!("Agent 与连接授权列表 ({})", agents.len()),
-                                None,
+                                Some("按连接切换：未授权 → 只读 → 读写 → 完全访问".into()),
                                 None,
                                 tokens,
                             ))
@@ -1051,6 +1092,7 @@ impl McpPanelView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let copy_txt = self.guide_editor.read(cx).value().to_string();
+        let endpoint = self.live_mcp_endpoint_url(cx);
         div()
             .size_full()
             .max_w(px(MGMT_CONTENT_MAX_W))
@@ -1060,42 +1102,51 @@ impl McpPanelView {
             .flex_col()
             .gap(px(SPACE_LG))
             .child(
-                panel_toolbar()
+                settings_card(tokens)
+                    .gap(px(SPACE_SM))
                     .child(
-                        segmented_trough(tokens).children(
-                            [
-                                (McpClientGuideKind::ClaudeDesktop, "Claude Desktop"),
-                                (McpClientGuideKind::Cursor, "Cursor"),
-                                (McpClientGuideKind::GenericHttp, "通用 Streamable HTTP"),
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, (gk, lbl))| {
-                                let active = self.guide_kind == gk;
-                                segmented_text_item(("mcp-gk", i), lbl, active, false, tokens)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.guide_kind = gk;
-                                        this.update_guide_text(window, cx);
-                                        cx.notify();
-                                    }))
-                            }),
-                        ),
+                        panel_toolbar()
+                            .child(
+                                segmented_trough(tokens).children(
+                                    [
+                                        (McpClientGuideKind::ClaudeDesktop, "Claude Desktop"),
+                                        (McpClientGuideKind::Cursor, "Cursor"),
+                                        (McpClientGuideKind::GenericHttp, "通用 Streamable HTTP"),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, (gk, lbl))| {
+                                        let active = self.guide_kind == gk;
+                                        segmented_text_item(("mcp-gk", i), lbl, active, false, tokens)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.guide_kind = gk;
+                                                this.update_guide_text(window, cx);
+                                                cx.notify();
+                                            }))
+                                    }),
+                                ),
+                            )
+                            .child(
+                                Button::new("mcp-copy-guide")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Copy)
+                                    .label("复制配置片段")
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_txt.clone(),
+                                        ));
+                                    }),
+                            ),
                     )
                     .child(
-                        Button::new("mcp-copy-guide")
-                            .primary()
-                            .icon(IconName::Copy)
-                            .label("复制配置片段")
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_txt.clone()));
-                            }),
+                        div()
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(format!(
+                                "当前活动端点 {endpoint}（刚签发或轮换密钥后将自动填入下方 Bearer 令牌；所有 20 个标准工具显式保留 null 字段）。"
+                            )),
                     ),
-            )
-            .child(
-                div()
-                    .text_size(px(FONT_SM))
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child("端点默认监听 http://127.0.0.1:15173/mcp（刚签发或轮换密钥后将自动填入下方 Bearer 令牌；所有 20 个标准工具显式保留 null 字段）。"),
             )
             .child(
                 div()
@@ -1109,25 +1160,63 @@ impl McpPanelView {
 impl Render for McpPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
-        let tab_idx = match self.sub_tab {
-            McpSubTab::Settings => 0,
-            McpSubTab::Agents => 1,
-            McpSubTab::Guides => 2,
-        };
-        let sub_bar = TabBar::new("mcp-sub-tabs")
-            .underline()
-            .selected_index(tab_idx)
-            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                this.sub_tab = match *ix {
-                    1 => McpSubTab::Agents,
-                    2 => McpSubTab::Guides,
-                    _ => McpSubTab::Settings,
-                };
-                cx.notify();
-            }))
-            .child(Tab::new().label("服务与资源限额"))
-            .child(Tab::new().label(format!("Agents 与授权 ({})", self.agents.len())))
-            .child(Tab::new().label("客户端接入指南"));
+        let sub_bar = segmented_trough(&tokens).children(
+            [
+                (McpSubTab::Settings, "服务与资源限额".to_string()),
+                (
+                    McpSubTab::Agents,
+                    format!("Agents 与授权 ({})", self.agents.len()),
+                ),
+                (McpSubTab::Guides, "客户端接入指南".to_string()),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(ix, (tab, lbl))| {
+                let is_active = self.sub_tab == tab;
+                let mut item = div()
+                    .id(("mcp-sub-tab", ix))
+                    .h(px(ROW_MENU - 2.0))
+                    .px(px(SPACE_LG))
+                    .rounded(ThemeTokens::radius_sm())
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(FONT_MD))
+                    .font_weight(if is_active {
+                        gpui_kit::FontWeight::MEDIUM
+                    } else {
+                        gpui_kit::FontWeight::NORMAL
+                    })
+                    .text_color(ThemeTokens::color(if is_active {
+                        tokens.text
+                    } else {
+                        tokens.text_secondary
+                    }))
+                    .hover(|s| {
+                        if is_active {
+                            s
+                        } else {
+                            s.text_color(ThemeTokens::color(tokens.text))
+                        }
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.sub_tab = tab;
+                            if tab == McpSubTab::Guides {
+                                this.update_guide_text(window, cx);
+                            }
+                            cx.notify();
+                        }),
+                    );
+                if is_active {
+                    item = item
+                        .bg(ThemeTokens::color(tokens.surface_raised))
+                        .shadow(tokens.thumb_shadow());
+                }
+                item.child(lbl)
+            }),
+        );
 
         let content = match self.sub_tab {
             McpSubTab::Settings => self.render_settings_tab(&tokens, cx).into_any_element(),

@@ -1,12 +1,17 @@
-use crate::style::tool_button;
 #[cfg(test)]
 mod interaction_tests;
 mod popup;
 use gpui_kit::{
-    AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Render, ScrollHandle, Styled as _, Subscription, Window,
+    AppContext as _, Context, CursorStyle, Entity, Focusable as _, HighlightStyle, HitboxBehavior,
+    InteractiveElement as _, IntoElement, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, Render, ScrollHandle,
+    Styled as _, Subscription, UnderlineStyle, Window,
     assets::IconName,
-    base::input::{Diagnostic, DiagnosticSeverity, Position},
+    base::input::{
+        Diagnostic, DiagnosticSeverity, InputHitArea, Position, TextDecoration,
+        TextDecorationCollection,
+    },
+    canvas,
     component::{
         Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -27,7 +32,10 @@ use zql_core::{
         join_condition_text,
     },
     models::TableRelationPair,
-    unknown_objects::{KnownSchemaObjects, UnknownObjectMark, find_unknown_objects},
+    unknown_objects::{
+        KnownSchemaObjects, SqlObjectRef, UnknownObjectMark, find_sql_object_ref_at_offset,
+        find_unknown_objects,
+    },
 };
 use zql_dialects::{SqlFormatter, SqlSplitter};
 use zql_engine::{EngineHub, TableRelationsView};
@@ -1059,6 +1067,8 @@ pub struct SqlEditorView {
     metadata_generation: u64,
     catalog_fetch_failed: bool,
     tab_schema_catalog_loading: bool,
+    def_link_decorations: TextDecorationCollection,
+    pub(crate) hovered_def_ref: Option<SqlObjectRef>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1113,12 +1123,16 @@ impl SqlEditorView {
             }
             st
         });
+        let def_link_decorations = editor_state.update(cx, |st, cx| {
+            st.create_decorations_collection(Vec::new(), cx)
+        });
         let input_sub = cx.subscribe_in(
             &editor_state,
             window,
             |this, editor, ev: &InputEvent, window, cx| {
                 match ev {
                     InputEvent::Change => {
+                        this.update_hovered_definition(None, cx);
                         // replace 也会异步发送 Change，确认候选时不能再次触发自动补全。
                         let automatic = !std::mem::take(&mut this.accepting_completion)
                             && editor.read(cx).focus_handle(cx).is_focused(window);
@@ -1126,7 +1140,10 @@ impl SqlEditorView {
                         this.sync_cursor_to_status_bar(cx);
                         cx.notify();
                     }
-                    InputEvent::Blur => this.dismiss_completions(cx),
+                    InputEvent::Blur => {
+                        this.update_hovered_definition(None, cx);
+                        this.dismiss_completions(cx);
+                    }
                     _ => {}
                 }
             },
@@ -1196,6 +1213,8 @@ impl SqlEditorView {
             metadata_generation: 0,
             catalog_fetch_failed: false,
             tab_schema_catalog_loading: false,
+            def_link_decorations,
+            hovered_def_ref: None,
             _subscriptions: vec![input_sub, caret_obs, app_obs, app_ev_sub],
         };
         view.reload_table_relations(cx);
@@ -1688,41 +1707,128 @@ impl SqlEditorView {
         }
     }
 
-    pub fn goto_definition_under_cursor(&self, cx: &mut Context<Self>) -> bool {
-        let ident = {
-            let st = self.editor_state.read(cx);
-            let sel = st.selected_text().to_string();
-            let sel = sel.trim();
-            if !sel.is_empty() {
-                bare_ident(sel).to_string()
-            } else {
-                let text = st.value().to_string();
-                let cursor = st.cursor();
-                identifier_at_cursor(&text, cursor)
+    fn is_definition_modifier(modifiers: Modifiers) -> bool {
+        let primary_cmd = if cfg!(target_os = "macos") {
+            modifiers.platform && !modifiers.control
+        } else {
+            modifiers.control && !modifiers.platform
+        };
+        primary_cmd && !modifiers.alt && !modifiers.shift
+    }
+
+    fn probe_definition_at_point(
+        &self,
+        position: Point<Pixels>,
+        cx: &gpui_kit::App,
+    ) -> Option<SqlObjectRef> {
+        let st = self.editor_state.read(cx);
+        let hit = st.hit_test(position)?;
+        if hit.spacer {
+            return None;
+        }
+        let InputHitArea::Text { offset, .. } = hit.area else {
+            return None;
+        };
+        let sql = st.value();
+        let candidate = find_sql_object_ref_at_offset(&sql, offset).or_else(|| {
+            (offset > 0).then(|| {
+                let prev = sql.floor_char_boundary(offset.saturating_sub(1));
+                find_sql_object_ref_at_offset(&sql, prev)
+            })?
+        })?;
+        // Verify the pointer physically lies inside the rendered glyph bounds of the identifier
+        // so hovering or Cmd-clicking trailing whitespace to the right of a line never triggers.
+        let bounds = st.range_to_bounds(&(candidate.start..candidate.end))?;
+        bounds.contains(&position).then_some(candidate)
+    }
+
+    fn update_hovered_definition(
+        &mut self,
+        next: Option<SqlObjectRef>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.hovered_def_ref == next {
+            return;
+        }
+        self.hovered_def_ref = next.clone();
+        if let Some(ref obj_ref) = next {
+            let color = ThemeTokens::color(self.app_state.read(cx).tokens().primary);
+            let style = HighlightStyle {
+                color: Some(color),
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(color),
+                    wavy: false,
+                }),
+                ..Default::default()
+            };
+            self.def_link_decorations
+                .set(vec![TextDecoration::new(obj_ref.start..obj_ref.end, style)], cx);
+        } else {
+            self.def_link_decorations.clear(cx);
+        }
+        cx.notify();
+    }
+
+    fn find_catalog_object(
+        &self,
+        requested_schema: Option<&str>,
+        name: &str,
+        cx: &gpui_kit::App,
+    ) -> Option<CatalogObjectItem> {
+        let state = self.app_state.read(cx);
+        let explorer_cat = state.catalogs.get(&self.connection_id);
+        let schema_matches = |item: &CatalogObjectItem, req: &str, case_insensitive: bool| {
+            match item.schema.as_deref() {
+                Some(s) if case_insensitive => s.eq_ignore_ascii_case(req),
+                Some(s) => s == req,
+                None => false,
             }
         };
-        if ident.is_empty() {
-            return false;
+        let mut candidates = Vec::new();
+        if let Some(cat) = self.tab_schema_catalog.as_ref() {
+            candidates.extend(cat.all_items().into_iter().cloned());
         }
-        let target = {
-            let state = self.app_state.read(cx);
-            let explorer_cat = state.catalogs.get(&self.connection_id);
-            resolve_editor_catalog(
-                self.execution_schema.as_deref(),
-                explorer_cat,
-                self.tab_schema_catalog.as_ref(),
-            )
-            .or(explorer_cat)
-            .and_then(|cat| {
-                cat.all_items()
-                    .into_iter()
-                    .find(|i| i.name.eq_ignore_ascii_case(&ident))
-                    .cloned()
-            })
-        };
-        let Some(item) = target else {
-            return false;
-        };
+        if let Some(cat) = explorer_cat {
+            for item in cat.all_items() {
+                if !candidates.iter().any(|c| {
+                    c.schema == item.schema
+                        && c.name == item.name
+                        && c.object_type == item.object_type
+                }) {
+                    candidates.push(item.clone());
+                }
+            }
+        }
+        if let Some(req_sc) = requested_schema {
+            if let Some(exact) = candidates
+                .iter()
+                .find(|i| i.name == name && schema_matches(i, req_sc, false))
+            {
+                return Some(exact.clone());
+            }
+            return candidates
+                .into_iter()
+                .find(|i| i.name.eq_ignore_ascii_case(name) && schema_matches(i, req_sc, true));
+        }
+
+        let preferred_cat = resolve_editor_catalog(
+            self.execution_schema.as_deref(),
+            explorer_cat,
+            self.tab_schema_catalog.as_ref(),
+        )
+        .or(explorer_cat)?;
+        if let Some(exact) = preferred_cat.all_items().into_iter().find(|i| i.name == name) {
+            return Some(exact.clone());
+        }
+        preferred_cat
+            .all_items()
+            .into_iter()
+            .find(|i| i.name.eq_ignore_ascii_case(name))
+            .cloned()
+    }
+
+    fn open_catalog_item_tab(&self, item: CatalogObjectItem, cx: &mut Context<Self>) {
         let tab = if let Some(kind) = item.kind {
             DocumentTab {
                 id: DocumentTabId::SchemaObject {
@@ -1754,6 +1860,80 @@ impl SqlEditorView {
         };
         self.app_state
             .update(cx, |s, cx| s.open_or_activate_tab(tab, cx));
+    }
+
+    pub fn navigate_to_object_ref(
+        &self,
+        obj_ref: &SqlObjectRef,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(item) =
+            self.find_catalog_object(obj_ref.schema_name.as_deref(), &obj_ref.name, cx)
+        {
+            self.open_catalog_item_tab(item, cx);
+            return true;
+        }
+        // Fallback when sidebar catalog is paginated (e.g. 200 / 453 tables), filtered, or
+        // references another schema: open ObjectDetail directly so the engine fetches live metadata.
+        let fallback_schema = obj_ref
+            .schema_name
+            .clone()
+            .or_else(|| self.execution_schema.clone())
+            .or_else(|| {
+                self.app_state
+                    .read(cx)
+                    .catalogs
+                    .get(&self.connection_id)
+                    .and_then(|c| c.active_schema.clone())
+            });
+        let tab = DocumentTab {
+            id: DocumentTabId::ObjectDetail {
+                connection_id: self.connection_id,
+                schema: fallback_schema.clone(),
+                name: obj_ref.name.clone(),
+                object_type: "TABLE".to_string(),
+            },
+            title: format!("{} · 结构", obj_ref.name),
+            connection_id: self.connection_id,
+            execution_schema: fallback_schema,
+            dirty: false,
+            initial_sql: None,
+        };
+        self.app_state
+            .update(cx, |s, cx| s.open_or_activate_tab(tab, cx));
+        true
+    }
+
+    pub fn goto_definition_under_cursor(&self, cx: &mut Context<Self>) -> bool {
+        let (sql, cursor, sel_ident) = {
+            let st = self.editor_state.read(cx);
+            let sel = st.selected_text().to_string();
+            let sel = sel.trim();
+            (
+                st.value().to_string(),
+                st.cursor(),
+                (!sel.is_empty()).then(|| bare_ident(sel).to_string()),
+            )
+        };
+        if sel_ident.is_none() {
+            let obj_ref = find_sql_object_ref_at_offset(&sql, cursor).or_else(|| {
+                (cursor > 0).then(|| {
+                    let prev = sql.floor_char_boundary(cursor.saturating_sub(1));
+                    find_sql_object_ref_at_offset(&sql, prev)
+                })?
+            });
+            if let Some(r) = obj_ref {
+                return self.navigate_to_object_ref(&r, cx);
+            }
+        }
+        let ident = sel_ident.unwrap_or_else(|| identifier_at_cursor(&sql, cursor));
+        if ident.is_empty() {
+            return false;
+        }
+        let Some(item) = self.find_catalog_object(None, &ident, cx) else {
+            return false;
+        };
+        self.open_catalog_item_tab(item, cx);
         true
     }
     pub fn sync_cursor_to_status_bar(&self, cx: &mut Context<Self>) {
@@ -2013,13 +2193,6 @@ impl Render for SqlEditorView {
                     .child(format!("分隔符 {delim}")),
             );
         }
-        crumb_right = crumb_right.child(
-            tool_button("sql-ed-goto-def", IconName::ExternalLink, None)
-                .tooltip("跳转到光标处对象定义 (F12)")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.goto_definition_under_cursor(cx);
-                })),
-        );
 
         let breadcrumb_bar = div()
             .w_full()
@@ -2129,18 +2302,82 @@ impl Render for SqlEditorView {
             }))
             .child(breadcrumb_bar)
             .child(
-                div().flex_1().min_h_0().w_full().child(
-                    Editor::new(&self.editor_state)
-                        .h_full()
-                        .bordered(false)
-                        .gutter_style(
-                            GutterStyle::default()
-                                .with_line_number_color(ThemeTokens::color(tokens.text_disabled))
-                                .with_active_line_number_color(ThemeTokens::color(
-                                    tokens.text_secondary,
-                                )),
-                        ),
-                ),
+                div()
+                    .id("sql-editor-surface")
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                        let next = if Self::is_definition_modifier(ev.modifiers) {
+                            this.probe_definition_at_point(ev.position, cx)
+                        } else {
+                            None
+                        };
+                        this.update_hovered_definition(next, cx);
+                    }))
+                    .on_modifiers_changed(cx.listener(
+                        |this, ev: &ModifiersChangedEvent, window, cx| {
+                            let next = if Self::is_definition_modifier(ev.modifiers) {
+                                this.probe_definition_at_point(window.mouse_position(), cx)
+                            } else {
+                                None
+                            };
+                            this.update_hovered_definition(next, cx);
+                        },
+                    ))
+                    .capture_any_mouse_down(cx.listener(
+                        |this, ev: &MouseDownEvent, window, cx| {
+                            if ev.button == MouseButton::Left
+                                && Self::is_definition_modifier(ev.modifiers)
+                                && let Some(obj_ref) =
+                                    this.probe_definition_at_point(ev.position, cx)
+                            {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                this.dismiss_completions(cx);
+                                this.update_hovered_definition(None, cx);
+                                this.navigate_to_object_ref(&obj_ref, cx);
+                            }
+                        },
+                    ))
+                    .child(
+                        Editor::new(&self.editor_state)
+                            .h_full()
+                            .bordered(false)
+                            .gutter_style(
+                                GutterStyle::default()
+                                    .with_line_number_color(ThemeTokens::color(
+                                        tokens.text_disabled,
+                                    ))
+                                    .with_active_line_number_color(ThemeTokens::color(
+                                        tokens.text_secondary,
+                                    )),
+                            ),
+                    )
+                    .children(self.hovered_def_ref.clone().map(|hovered| {
+                        let ed_weak = self.editor_state.downgrade();
+                        canvas(
+                            move |_, window, cx| {
+                                ed_weak
+                                    .upgrade()
+                                    .and_then(|ed| {
+                                        ed.read(cx)
+                                            .range_to_bounds(&(hovered.start..hovered.end))
+                                    })
+                                    .map(|bounds| {
+                                        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+                                    })
+                            },
+                            move |_, hitbox, window, _| {
+                                if let Some(hb) = hitbox {
+                                    window.set_cursor_style(CursorStyle::PointingHand, &hb);
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0()
+                    })),
             )
             .children(completion_popover)
     }

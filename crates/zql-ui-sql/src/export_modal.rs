@@ -11,7 +11,7 @@ use gpui_kit::{
     div, px,
 };
 use zql_core::{
-    ErrorCode, ExportFormat, SqlResult, StatusKind, WorkspaceStatus,
+    CellValue, ErrorCode, ExportFormat, SqlResult, StatusKind, WorkspaceStatus,
     sql_export::{ExportOptions, export_result},
 };
 use zql_engine::{EngineHub, QueryExportRequest};
@@ -37,12 +37,22 @@ fn validate_complete_export(truncated: bool, row_limit: Option<usize>) -> Result
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SqlExportScope {
+    SelectedRows,
     LoadedBatch,
     FullQuery,
 }
 
+/// Payload passed when opening [`SqlExportModal`] from the SQL workbench.
+pub struct SqlExportContext {
+    pub connection_id: i64,
+    pub schema_name: Option<String>,
+    pub sql: String,
+    pub result: SqlResult,
+    pub selected_rows: Vec<Vec<CellValue>>,
+}
+
 /// 6-format SQL Result Export modal (CSV + BOM, JSON, SQL INSERT, XML, Markdown, XLSX)
-/// supporting both current loaded batch and full re-query export.
+/// supporting selected rows, current loaded batch, and full re-query export.
 pub struct SqlExportModal {
     engine: Arc<EngineHub>,
     app_state: Entity<AppState>,
@@ -56,6 +66,7 @@ pub struct SqlExportModal {
     schema_name: Option<String>,
     sql: String,
     loaded_result: Option<SqlResult>,
+    selected_rows: Vec<Vec<CellValue>>,
     exporting: bool,
     last_message: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -87,6 +98,7 @@ impl SqlExportModal {
             schema_name: None,
             sql: String::new(),
             loaded_result: None,
+            selected_rows: Vec::new(),
             exporting: false,
             last_message: None,
             _subscriptions: vec![obs],
@@ -95,21 +107,24 @@ impl SqlExportModal {
 
     pub fn open_for(
         &mut self,
-        connection_id: i64,
-        schema_name: Option<String>,
-        sql: String,
-        result: SqlResult,
+        export_ctx: SqlExportContext,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.connection_id = connection_id;
-        self.schema_name = schema_name;
-        self.sql = sql;
-        if let Some(ref tbl) = result.edit_table {
+        self.connection_id = export_ctx.connection_id;
+        self.schema_name = export_ctx.schema_name;
+        self.sql = export_ctx.sql;
+        if let Some(ref tbl) = export_ctx.result.edit_table {
             self.table_input
                 .update(cx, |i, cx| i.set_value(tbl.clone(), window, cx));
         }
-        self.loaded_result = Some(result);
+        self.scope = if !export_ctx.selected_rows.is_empty() {
+            SqlExportScope::SelectedRows
+        } else {
+            SqlExportScope::LoadedBatch
+        };
+        self.selected_rows = export_ctx.selected_rows;
+        self.loaded_result = Some(export_ctx.result);
         self.exporting = false;
         self.last_message = None;
         self.open = true;
@@ -140,23 +155,30 @@ impl SqlExportModal {
         let file_path = exports_dir.join(format!("sql_export_{stamp}.{ext}"));
 
         match self.scope {
-            SqlExportScope::LoadedBatch => {
+            SqlExportScope::SelectedRows | SqlExportScope::LoadedBatch => {
                 let Some(ref res) = self.loaded_result else {
                     return;
+                };
+                let rows = if self.scope == SqlExportScope::SelectedRows
+                    && !self.selected_rows.is_empty()
+                {
+                    &self.selected_rows
+                } else {
+                    &res.rows
                 };
                 let opts = ExportOptions {
                     target_table: Some(table_name),
                     csv_bom,
                     sheet_name: Some("Results".to_string()),
                 };
-                match export_result(format, &res.columns, &res.rows, &opts) {
+                match export_result(format, &res.columns, rows, &opts) {
                     Ok(bytes) => {
                         if let Err(e) = std::fs::write(&file_path, &bytes) {
                             self.last_message = Some(format!("写入文件失败: {e}"));
                         } else {
                             let msg = format!(
                                 "已导出 {} 行 ({} 字节) 到 {}",
-                                res.rows.len(),
+                                rows.len(),
                                 bytes.len(),
                                 file_path.display()
                             );
@@ -313,17 +335,22 @@ impl SqlExportModal {
             cx.notify();
             return;
         }
+        let rows = if self.scope == SqlExportScope::SelectedRows && !self.selected_rows.is_empty() {
+            &self.selected_rows
+        } else {
+            &res.rows
+        };
         let table_name = self.table_input.read(cx).value().trim().to_string();
         let opts = ExportOptions {
             target_table: (!table_name.is_empty()).then_some(table_name),
             csv_bom: false,
             sheet_name: None,
         };
-        match export_result(self.format, &res.columns, &res.rows, &opts) {
+        match export_result(self.format, &res.columns, rows, &opts) {
             Ok(bytes) => {
                 let text = String::from_utf8_lossy(&bytes).to_string();
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
-                self.last_message = Some(format!("已复制 {} 行到剪贴板", res.rows.len()));
+                self.last_message = Some(format!("已复制 {} 行到剪贴板", rows.len()));
             }
             Err(e) => self.last_message = Some(format!("复制失败: {}", e.message)),
         }
@@ -391,8 +418,28 @@ impl Render for SqlExportModal {
                 .child(label)
         });
 
-        let scope_control = segmented_trough(&tokens)
-            .w_full()
+        let selected_count = self.selected_rows.len();
+        let mut scope_control = segmented_trough(&tokens).w_full();
+        if selected_count > 0 {
+            scope_control = scope_control.child(
+                segmented_text_item(
+                    "exp-scope-selected",
+                    format!("已选行 ({selected_count})"),
+                    self.scope == SqlExportScope::SelectedRows,
+                    false,
+                    &tokens,
+                )
+                .flex_1()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.scope = SqlExportScope::SelectedRows;
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+        scope_control = scope_control
             .child(
                 segmented_text_item(
                     "exp-scope-batch",

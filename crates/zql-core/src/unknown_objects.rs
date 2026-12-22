@@ -22,6 +22,21 @@ pub struct UnknownObjectMark {
     pub name: String,
 }
 
+/// Physical database object reference resolved at a byte offset in SQL source
+/// (used for `Command/Ctrl + hover` link underline and `Command/Ctrl + click` Go-to-Definition).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlObjectRef {
+    /// Optional explicit schema qualifier (e.g. `Some("Trade")` in `"Trade"."Order"`).
+    pub schema_name: Option<String>,
+    /// Unquoted object name (`"Order"` -> `"Order"`, `ififiqsjk_report_plan` -> `ififiqsjk_report_plan`).
+    pub name: String,
+    /// UTF-8 byte start of the object-name token in the SQL document (excludes schema prefix & alias).
+    pub start: usize,
+    /// UTF-8 byte end of the object-name token in the SQL document.
+    pub end: usize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TokenKind {
     Word,
@@ -63,7 +78,7 @@ pub fn find_unknown_objects(sql: &str, known: &KnownSchemaObjects) -> Vec<Unknow
     let active_schema = fold(&known.schema_name);
     let tokens = tokenize_sql(sql);
     let cte_names = extract_cte_names(&tokens);
-    let refs = extract_table_refs(&tokens);
+    let refs = extract_table_refs(&tokens, false);
 
     let mut marks = Vec::new();
     for r in refs {
@@ -103,6 +118,86 @@ pub fn find_unknown_objects(sql: &str, known: &KnownSchemaObjects) -> Vec<Unknow
     marks
 }
 
+/// Resolve the physical database object reference (`FROM`, `JOIN`, `UPDATE`, `INSERT/MERGE INTO`,
+/// comma-separated `FROM a, b`, `ALTER/DROP/TRUNCATE TABLE`, `CALL/EXEC`) whose object-name token
+/// contains `offset` (UTF-8 byte index into `sql`).
+///
+/// Schema prefixes, aliases, columns, string literals, comments, CTEs, temporary tables, `DUAL`,
+/// and table-valued functions return `None`.
+pub fn find_sql_object_ref_at_offset(sql: &str, offset: usize) -> Option<SqlObjectRef> {
+    if sql.is_empty() || offset >= sql.len() {
+        return None;
+    }
+    let all_tokens = tokenize_sql(sql);
+    if all_tokens.is_empty() {
+        return None;
+    }
+
+    // Scope to the semicolon-delimited top-level statement containing `offset` so CTEs from an
+    // earlier statement never shadow physical objects in later statements.
+    let mut stmt_start_idx = 0usize;
+    let mut stmt_end_idx = all_tokens.len();
+    let mut paren_depth = 0usize;
+    for (idx, tok) in all_tokens.iter().enumerate() {
+        if tok.kind == TokenKind::Symbol {
+            match tok.text.as_str() {
+                "(" => paren_depth += 1,
+                ")" => paren_depth = paren_depth.saturating_sub(1),
+                ";" if paren_depth == 0 => {
+                    if tok.end <= offset {
+                        stmt_start_idx = idx + 1;
+                    } else if tok.start > offset {
+                        stmt_end_idx = idx;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if stmt_start_idx >= stmt_end_idx {
+        return None;
+    }
+    let tokens = &all_tokens[stmt_start_idx..stmt_end_idx];
+    let cte_names = extract_cte_names(tokens);
+    let refs = extract_table_refs(tokens, true);
+
+    for r in refs {
+        let part = &r.table_part;
+        if !(part.start <= offset && offset < part.end) {
+            continue;
+        }
+        let folded = fold(&part.value);
+        if r.schema_name.is_none() && cte_names.contains(&folded) {
+            return None;
+        }
+        if r.source_keyword == "INTO" && !is_insert_target(tokens, r.start) {
+            return None;
+        }
+        if r.source_keyword == "UPDATE" && !is_update_target(tokens, r.start) {
+            return None;
+        }
+        if is_temporary(&part.value) {
+            return None;
+        }
+        if r.schema_name.is_none() && folded == "dual" {
+            return None;
+        }
+        let allow_paren_after =
+            matches!(r.source_keyword.as_str(), "INTO" | "CALL" | "EXEC" | "EXECUTE");
+        if !allow_paren_after && is_function_call(tokens, part.end) {
+            return None;
+        }
+        return Some(SqlObjectRef {
+            schema_name: r.schema_name,
+            name: part.value.clone(),
+            start: part.start,
+            end: part.end,
+        });
+    }
+    None
+}
+
 fn tokenize_sql(sql: &str) -> Vec<Token> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
@@ -116,9 +211,11 @@ fn tokenize_sql(sql: &str) -> Vec<Token> {
             i += 1;
             continue;
         }
-        // Line comment --
-        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
-            i += 2;
+        // Line comment -- or MySQL `# ` comment (preserving `#temp` identifiers)
+        if (b == b'-' && i + 1 < len && bytes[i + 1] == b'-')
+            || (b == b'#' && (i + 1 >= len || bytes[i + 1].is_ascii_whitespace()))
+        {
+            i += if b == b'#' { 1 } else { 2 };
             while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
@@ -300,60 +397,168 @@ fn extract_cte_names(tokens: &[Token]) -> HashSet<String> {
     names
 }
 
-fn extract_table_refs(tokens: &[Token]) -> Vec<TableRef> {
+fn parse_qualified_table_at(
+    tokens: &[Token],
+    start_idx: usize,
+    source_keyword: &str,
+) -> Option<(TableRef, usize)> {
+    let mut j = start_idx;
+    while j < tokens.len()
+        && tokens[j].kind == TokenKind::Word
+        && matches!(
+            tokens[j].text.to_ascii_uppercase().as_str(),
+            "LATERAL" | "ONLY" | "IF" | "EXISTS"
+        )
+    {
+        j += 1;
+    }
+    if j >= tokens.len() || !is_ident(&tokens[j]) {
+        return None;
+    }
+    let first = &tokens[j];
+    if first.kind == TokenKind::Word && is_non_table_keyword(&first.text) {
+        return None;
+    }
+    if j + 2 < tokens.len() && tokens[j + 1].text == "." && is_ident(&tokens[j + 2]) {
+        let mut k = j + 2;
+        let mut schema = first.value.clone();
+        while k + 2 < tokens.len() && tokens[k + 1].text == "." && is_ident(&tokens[k + 2]) {
+            schema = tokens[k].value.clone();
+            k += 2;
+        }
+        Some((
+            TableRef {
+                source_keyword: source_keyword.to_string(),
+                schema_name: Some(schema),
+                table_part: tokens[k].clone(),
+                start: first.start,
+            },
+            k + 1,
+        ))
+    } else {
+        Some((
+            TableRef {
+                source_keyword: source_keyword.to_string(),
+                schema_name: None,
+                table_part: first.clone(),
+                start: first.start,
+            },
+            j + 1,
+        ))
+    }
+}
+
+fn is_from_clause_boundary(word: &str) -> bool {
+    matches!(
+        word.to_ascii_uppercase().as_str(),
+        "WHERE"
+            | "GROUP"
+            | "ORDER"
+            | "HAVING"
+            | "QUALIFY"
+            | "LIMIT"
+            | "OFFSET"
+            | "FETCH"
+            | "UNION"
+            | "EXCEPT"
+            | "INTERSECT"
+            | "MINUS"
+            | "RETURNING"
+            | "CONNECT"
+            | "START"
+            | "WINDOW"
+            | "FOR"
+            | "INTO"
+            | "SET"
+            | "VALUES"
+            | "JOIN"
+            | "INNER"
+            | "LEFT"
+            | "RIGHT"
+            | "FULL"
+            | "CROSS"
+            | "NATURAL"
+            | "STRAIGHT_JOIN"
+            | "ON"
+            | "USING"
+    )
+}
+
+fn extract_table_refs(tokens: &[Token], include_ddl_and_calls: bool) -> Vec<TableRef> {
     let mut refs = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
         let upper = if tokens[i].kind == TokenKind::Word {
             tokens[i].text.to_ascii_uppercase()
         } else {
-            String::new()
+            i += 1;
+            continue;
         };
-        if matches!(upper.as_str(), "FROM" | "JOIN" | "INTO" | "UPDATE") {
+
+        let is_ddl_table = include_ddl_and_calls
+            && upper == "TABLE"
+            && i > 0
+            && tokens[i - 1].kind == TokenKind::Word
+            && matches!(
+                tokens[i - 1].text.to_ascii_uppercase().as_str(),
+                "ALTER" | "DROP" | "TRUNCATE" | "DESCRIBE"
+            );
+        let is_routine_or_desc = include_ddl_and_calls
+            && (matches!(upper.as_str(), "CALL" | "EXEC" | "EXECUTE" | "DESCRIBE")
+                || (upper == "DESC" && i == 0));
+
+        if matches!(upper.as_str(), "FROM" | "JOIN" | "INTO" | "UPDATE")
+            || is_ddl_table
+            || is_routine_or_desc
+        {
             let kw = upper;
-            let mut j = i + 1;
-            // Skip LATERAL / ONLY
-            if j < tokens.len()
-                && tokens[j].kind == TokenKind::Word
-                && matches!(tokens[j].text.to_ascii_uppercase().as_str(), "LATERAL" | "ONLY")
-            {
-                j += 1;
+            let mut next_idx = i + 1;
+            if let Some((tref, after_ref)) = parse_qualified_table_at(tokens, i + 1, &kw) {
+                refs.push(tref);
+                next_idx = after_ref;
             }
-            if j < tokens.len() && is_ident(&tokens[j]) {
-                let first = &tokens[j];
-                if j + 2 < tokens.len() && tokens[j + 1].text == "." && is_ident(&tokens[j + 2]) {
-                    // schema.table (or catalog.schema.table)
-                    let mut k = j + 2;
-                    let mut schema = first.value.clone();
-                    while k + 2 < tokens.len()
-                        && tokens[k + 1].text == "."
-                        && is_ident(&tokens[k + 2])
+
+            // Also scan comma-separated table list in `FROM a t1, b AS t2` at the same paren depth
+            if kw == "FROM" {
+                let mut scan = next_idx;
+                let mut depth = 0usize;
+                while scan < tokens.len() {
+                    let tok = &tokens[scan];
+                    if tok.kind == TokenKind::Symbol {
+                        if tok.text == "(" {
+                            depth += 1;
+                            scan += 1;
+                            continue;
+                        }
+                        if tok.text == ")" {
+                            if depth == 0 {
+                                break;
+                            }
+                            depth -= 1;
+                            scan += 1;
+                            continue;
+                        }
+                        if tok.text == ";" && depth == 0 {
+                            break;
+                        }
+                        if tok.text == ","
+                            && depth == 0
+                            && let Some((comma_ref, _)) =
+                                parse_qualified_table_at(tokens, scan + 1, "FROM")
+                        {
+                            refs.push(comma_ref);
+                        }
+                    } else if depth == 0
+                        && tok.kind == TokenKind::Word
+                        && is_from_clause_boundary(&tok.text)
                     {
-                        schema = tokens[k].value.clone();
-                        k += 2;
+                        break;
                     }
-                    refs.push(TableRef {
-                        source_keyword: kw,
-                        schema_name: Some(schema),
-                        table_part: tokens[k].clone(),
-                        start: first.start,
-                    });
-                    i = k + 1;
-                    continue;
-                } else {
-                    // Guard against SQL keywords directly after FROM/JOIN
-                    if !is_non_table_keyword(&first.text) {
-                        refs.push(TableRef {
-                            source_keyword: kw,
-                            schema_name: None,
-                            table_part: first.clone(),
-                            start: first.start,
-                        });
-                    }
-                    i = j + 1;
-                    continue;
+                    scan += 1;
                 }
             }
+            i = next_idx;
+            continue;
         }
         i += 1;
     }
@@ -385,7 +590,7 @@ fn token_before_keyword(tokens: &[Token], ref_start: usize, keyword: &str) -> St
 
 fn is_insert_target(tokens: &[Token], ref_start: usize) -> bool {
     let prev = token_before_keyword(tokens, ref_start, "INTO");
-    prev == "INSERT" || prev == "MERGE"
+    prev == "INSERT" || prev == "MERGE" || prev == "REPLACE"
 }
 
 fn is_update_target(tokens: &[Token], ref_start: usize) -> bool {
@@ -451,5 +656,69 @@ mod tests {
         let k = known(&["orders"]);
         assert!(find_unknown_objects("SELECT 1 FROM DUAL", &k).is_empty());
         assert!(find_unknown_objects("SELECT id INTO v_id FROM orders FOR UPDATE NOWAIT", &k).is_empty());
+    }
+
+    #[test]
+    fn object_ref_at_offset_resolves_tables_views_qualified_names_and_skips_non_objects() {
+        for (sql, target) in [
+            ("SELECT * FROM ififiqsjk_report_plan", "ififiqsjk_report_plan"),
+            ("select * from account_view", "account_view"),
+            ("update users set active = 1", "users"),
+            ("insert into audit_log(message) values ('ok')", "audit_log"),
+            ("delete from old_sessions where expired = 1", "old_sessions"),
+            ("select * from orders o, customers c where o.cid = c.id", "customers"),
+        ] {
+            let off = sql.find(target).unwrap() + 1;
+            let resolved = find_sql_object_ref_at_offset(sql, off).expect(sql);
+            assert_eq!(resolved.name, target);
+            assert_eq!(&sql[resolved.start..resolved.end], target);
+        }
+
+        let qualified = r#"select * from "Trade"."Order" o join [dbo].[User] u on u.id = o.user_id"#;
+        let order =
+            find_sql_object_ref_at_offset(qualified, qualified.find("Order").unwrap() + 1).unwrap();
+        assert_eq!(order.schema_name.as_deref(), Some("Trade"));
+        assert_eq!(order.name, "Order");
+        let user =
+            find_sql_object_ref_at_offset(qualified, qualified.find("User").unwrap() + 1).unwrap();
+        assert_eq!(user.schema_name.as_deref(), Some("dbo"));
+        assert_eq!(user.name, "User");
+        // Schema prefix and alias must not resolve as object links
+        assert!(find_sql_object_ref_at_offset(qualified, qualified.find("Trade").unwrap() + 1).is_none());
+        assert!(find_sql_object_ref_at_offset(qualified, qualified.find("o.user_id").unwrap()).is_none());
+
+        // Statement-scoped CTEs, comments, strings, fields, aliases, and subqueries
+        let complex = [
+            "with recent as (select * from audit_log)",
+            "select r.id, recent_text",
+            "from recent r join (select * from users) u on u.id = r.user_id -- from ignored_table",
+            "where r.note = 'from string_table';",
+            "select * from recent",
+        ]
+        .join("\n");
+        assert_eq!(
+            find_sql_object_ref_at_offset(&complex, complex.find("audit_log").unwrap() + 2)
+                .unwrap()
+                .name,
+            "audit_log"
+        );
+        assert_eq!(
+            find_sql_object_ref_at_offset(&complex, complex.find("users").unwrap() + 2)
+                .unwrap()
+                .name,
+            "users"
+        );
+        assert!(find_sql_object_ref_at_offset(&complex, complex.find("recent r").unwrap() + 1).is_none());
+        assert!(find_sql_object_ref_at_offset(&complex, complex.find("r.id").unwrap()).is_none());
+        assert!(find_sql_object_ref_at_offset(&complex, complex.find("recent_text").unwrap() + 2).is_none());
+        assert!(find_sql_object_ref_at_offset(&complex, complex.find("ignored_table").unwrap() + 2).is_none());
+        assert!(find_sql_object_ref_at_offset(&complex, complex.find("string_table").unwrap() + 2).is_none());
+        // In the second statement `recent` is no longer shadowed by the first statement's CTE
+        assert_eq!(
+            find_sql_object_ref_at_offset(&complex, complex.rfind("recent").unwrap() + 2)
+                .unwrap()
+                .name,
+            "recent"
+        );
     }
 }

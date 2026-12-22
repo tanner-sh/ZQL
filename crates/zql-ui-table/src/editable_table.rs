@@ -1968,6 +1968,7 @@ impl EditableTableView {
                 .sortable(true)
                 .row_selectable(true)
                 .cell_selectable(true)
+                .row_header(false)
         });
 
         let sub_table =

@@ -1,8 +1,9 @@
 use crate::drawer::MGMT_NAV_WIDTH;
 use crate::runtime::{request_confirmation, run_on_tokio, update_weak};
 use crate::style::{
-    MGMT_CONTENT_MAX_W, action_bar, centered_content, field_label, flat_row, form_cell, form_row,
-    form_section, labeled_field, labeled_field_with_action, neutral_pill, panel_toolbar, soft_pill,
+    MGMT_CONTENT_MAX_W, action_bar, centered_content, control_well_bg, field_label, flat_row,
+    form_cell, form_row, form_section, labeled_field, labeled_field_with_action, neutral_pill,
+    panel_toolbar, settings_card, soft_pill,
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
@@ -40,7 +41,7 @@ use zql_ops::{
 use zql_store::{ConfigArchiveImportSummary, EncryptedConfigArchive};
 use zql_ui_shell::{
     AppState, CONTROL_MD, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_LG,
-    ICON_SM, PanelEmpty, PanelLoading, ROW_LIST_TWO_LINE, SHELL_INSET, SPACE_2XL, SPACE_2XS,
+    ICON_SM, PanelEmpty, PanelLoading, ROW_LIST_TWO_LINE, SHELL_INSET, SPACE_2XS,
     SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, connection_avatar,
     db_type_badge, db_type_monogram, env_badge, inline_feedback_banner, matched_text,
     readonly_badge, segmented_text_item, segmented_trough,
@@ -1666,6 +1667,7 @@ impl ConnectionsPanelView {
 
         div()
             .id(("conn-item-row", cid as usize))
+            .relative()
             .w_full()
             .min_w_0()
             .min_h(px(ROW_LIST_TWO_LINE))
@@ -1686,6 +1688,18 @@ impl ConnectionsPanelView {
             .flex_col()
             .justify_center()
             .gap(px(SPACE_XS))
+            .when(is_selected, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(2.0))
+                        .top(px(8.0))
+                        .bottom(px(8.0))
+                        .w(px(2.5))
+                        .rounded(px(2.0))
+                        .bg(ThemeTokens::color(tokens.primary)),
+                )
+            })
             .child(
                 div()
                     .w_full()
@@ -2239,12 +2253,12 @@ impl ConnectionsPanelView {
             .h(px(CONTROL_MD))
             .px(px(SPACE_MD))
             .rounded(ThemeTokens::radius_md())
-            .bg(ThemeTokens::color(tokens.surface_subtle))
+            .bg(control_well_bg(tokens))
             .border_1()
             .border_color(ThemeTokens::color(if self.readonly {
                 tokens.warning
             } else {
-                tokens.border_subtle
+                tokens.border_strong
             }))
             .flex()
             .items_center()
@@ -2341,23 +2355,23 @@ impl ConnectionsPanelView {
             }),
         );
 
-        let ssh_section = div()
+        let mut ssh_header = div()
             .w_full()
             .min_w_0()
             .flex()
-            .flex_col()
-            .gap(px(SPACE_LG))
+            .items_center()
+            .justify_between()
+            .gap(px(SPACE_MD));
+        if self.ssh_expanded {
+            ssh_header = ssh_header
+                .pb(px(SPACE_SM))
+                .border_b_1()
+                .border_color(ThemeTokens::color(tokens.border));
+        }
+
+        let ssh_section = settings_card(tokens)
             .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .pb(px(SPACE_SM))
-                    .border_b_1()
-                    .border_color(ThemeTokens::color(tokens.border_subtle))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(SPACE_MD))
+                ssh_header
                     .child(
                         div()
                             .id("cf-ssh-fold-header")
@@ -2612,7 +2626,7 @@ impl ConnectionsPanelView {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(SPACE_2XL))
+                            .gap(px(SPACE_LG))
                             .pb(px(SPACE_LG))
                             .when_some(form_mode_header, |d, hdr| d.child(hdr))
                             .child(basic_section)
@@ -2713,9 +2727,9 @@ impl ConnectionsPanelView {
             .h(px(CONTROL_MD))
             .px(px(SPACE_MD))
             .rounded(ThemeTokens::radius_md())
-            .bg(ThemeTokens::color(tokens.surface_subtle))
+            .bg(control_well_bg(tokens))
             .border_1()
-            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .border_color(ThemeTokens::color(tokens.border_strong))
             .flex()
             .items_center()
             .child(
@@ -3249,8 +3263,9 @@ impl ConnectionsPanelView {
                 div()
                     .px(px(SPACE_MD))
                     .py(px(SPACE_MD))
+                    .bg(ThemeTokens::color(tokens.surface_subtle))
                     .border_b_1()
-                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .border_color(ThemeTokens::color(tokens.border))
                     .flex()
                     .flex_col()
                     .gap(px(SPACE_SM))

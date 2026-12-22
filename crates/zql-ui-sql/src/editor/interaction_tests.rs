@@ -287,3 +287,124 @@ fn function_acceptance_leaves_caret_between_parentheses(cx: &mut TestAppContext)
     editor.input(cx, "1");
     editor.assert_state(cx, "SELECT SUM(1)", 12, None);
 }
+
+#[gpui_kit::test]
+fn cmd_hover_and_cmd_click_jump_to_table_definition_and_goto_icon_is_removed(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+    use zql_ui_shell::DocumentTabId;
+
+    let editor = EditorWindow::open(cx);
+    let sql = "SELECT * FROM ififiqsjk_report_plan";
+    editor.dispatch(cx, |window, cx| {
+        assert!(
+            window.try_find("sql-ed-goto-def").is_none(),
+            "top-right goto-definition icon must be removed"
+        );
+        editor
+            .view
+            .update(cx, |view, cx| view.set_sql(sql, window, cx));
+    });
+
+    let cmd_mod = if cfg!(target_os = "macos") {
+        Modifiers {
+            platform: true,
+            ..Default::default()
+        }
+    } else {
+        Modifiers {
+            control: true,
+            ..Default::default()
+        }
+    };
+
+    let (table_pt, keyword_pt, trailing_space_pt) = cx
+        .update_window(editor.window.into(), |_, _, cx| {
+            let st = editor.view.read(cx).editor_state.read(cx);
+            let tbl_start = sql.find("ififiqsjk_report_plan").unwrap();
+            let tbl_bounds = st.range_to_bounds(&(tbl_start..sql.len())).unwrap();
+            let kw_bounds = st.range_to_bounds(&(0..6)).unwrap();
+            let trailing = gpui_kit::point(tbl_bounds.right() + px(48.0), tbl_bounds.center().y);
+            (tbl_bounds.center(), kw_bounds.center(), trailing)
+        })
+        .unwrap();
+
+    // 1. Cmd + hover over keyword or trailing empty space must not arm definition link
+    editor.dispatch(cx, |window, cx| {
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseMove(MouseMoveEvent {
+                position: keyword_pt,
+                pressed_button: None,
+                modifiers: cmd_mod,
+            }),
+            cx,
+        );
+    });
+    cx.update(|cx| assert!(editor.view.read(cx).hovered_def_ref.is_none()));
+
+    editor.dispatch(cx, |window, cx| {
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseMove(MouseMoveEvent {
+                position: trailing_space_pt,
+                pressed_button: None,
+                modifiers: cmd_mod,
+            }),
+            cx,
+        );
+    });
+    cx.update(|cx| assert!(editor.view.read(cx).hovered_def_ref.is_none()));
+
+    // 2. Cmd + hover over table name highlights the exact identifier (even when not in first 200 sidebar items)
+    editor.dispatch(cx, |window, cx| {
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseMove(MouseMoveEvent {
+                position: table_pt,
+                pressed_button: None,
+                modifiers: cmd_mod,
+            }),
+            cx,
+        );
+    });
+    cx.update(|cx| {
+        let hovered = editor
+            .view
+            .read(cx)
+            .hovered_def_ref
+            .clone()
+            .expect("table reference should highlight under Cmd+hover");
+        assert_eq!(hovered.name, "ififiqsjk_report_plan");
+    });
+
+    // 3. Cmd + click jumps directly to ObjectDetail tab and clears hover link
+    editor.dispatch(cx, |window, cx| {
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: table_pt,
+                modifiers: cmd_mod,
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: table_pt,
+                modifiers: cmd_mod,
+                click_count: 1,
+            }),
+            cx,
+        );
+    });
+    cx.update(|cx| {
+        let view = editor.view.read(cx);
+        assert!(view.hovered_def_ref.is_none());
+        let app = view.app_state.read(cx);
+        assert!(matches!(
+            app.active_tab_id,
+            Some(DocumentTabId::ObjectDetail { ref name, .. }) if name == "ififiqsjk_report_plan"
+        ));
+    });
+}

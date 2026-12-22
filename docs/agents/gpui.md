@@ -33,7 +33,7 @@
 
 1. **一个视图一个主操作**：`.primary()` 只出现一次，放在页头右侧或表单吸底操作栏右侧。
 2. **页头单行化**：管理页与工作区页头只保留一行 `PAGE_HEADER_HEIGHT`（左：`FONT_XL` 标题，可带 `FONT_SM` 次要说明于 tooltip 或同行；右：操作按钮），禁止「标题 + 副标题 + 提示语 + 卡片标题」多层叠加，也不在管理页展示与本页无关的当前连接徽标。
-3. **不在面板内再套带边框的卡片**：分组优先靠留白（`SPACE_XL`/`SPACE_2XL`）与 `group_header` 发丝线；主从分栏两窗格之间只用 `1px` 发丝线。`subtle_card` 仅用于确需强调的独立对象（如一次性密钥展示、风险提示）。
+3. **同小类设置共享分组底色，禁止多层嵌套套娃**：管理与设置面板按语义子分类使用单层 `settings_card` / `section_card` / `form_section`（`surface_subtle` 浅色柔和底色 / 深色分组底色 + `1px` `border` + `radius_lg`），卡片内部控件使用对比清晰的输入槽（`control_well_bg`），**禁止在分组卡片内再套带边框的子卡片**；主从分栏两窗格之间只用 `1px` 发丝线。
 4. **表单统一栅格**：label 在上（`FONT_SM` `text_secondary`），控件 `CONTROL_MD`；同一表单统一两列栅格（端口等短字段可占窄列），按「基本 → 连接 → 认证 → 安全 → 组织 → 高级（可折叠）」等语义分区；保存/提交放在**吸底操作栏**（左次要动作，右「取消 + 主操作」），测试/校验结果以内联横幅显示在操作栏上方。
 5. **选择控件匹配选项数**：2–4 个互斥选项用分段控件（`CONTROL_SM`/`CONTROL_MD` 等高，选中态清晰可辨）；5 个以上用 `Select`（可带图标/monogram）；禁止把大量选项平铺成文字按钮。
 6. **安全语义显式表达**：环境、只读、生产确认等字段必须有明确 label 与说明文字，开关语义与状态一致（如「只读连接」开关，打开 = 只读），禁止「方框图标 + 允许写入」这类易反读的表达。
@@ -74,7 +74,7 @@ GPUI 底层 Taffy Flexbox 默认 `min-width: auto` 且 `overflow: visible`，缺
 - 固定高度顶栏、工具栏、底部分页条与状态栏必须加 **`.flex_shrink_0()`**，防止内容增多时被压扁。
 - 长连接名、长 Schema 名或表名容器必须加宽度上限（如 `.max_w(px(...))`）与 `.truncate()`。
 - 避免内层子视图重复声明与外层容器相同的固定 `.w(...)` 或重复 `.border_r_1()`。
-- 单行 `Input::h` 与 `DataTable` 行头避坑：`gpui-kit` 中 `Input::h` 仅对多行输入生效，单行紧凑输入框与 `CONTROL_SM = 24px` 按钮同行对齐时，使用 `.small()` 或置于 `h(px(CONTROL_SM))` 凹槽容器内配 `.py_0().appearance(false)`；`DataTable` 的 `TableState` 开启 `cell_selectable(true)` 时需显式 `.row_header(false)`，否则 `#` 行号列左侧会多出一列窄空白列。
+- 单行 `Input::h` 与 `DataTable` 行头/单元格遮罩避坑：`gpui-kit` 中 `Input::h` 仅对多行输入生效，单行紧凑输入框与 `CONTROL_SM = 24px` 按钮同行对齐时，使用 `.small()` 或置于 `h(px(CONTROL_SM))` 凹槽容器内配 `.py_0().appearance(false)`；`DataTable` 的 `TableState` 开启 `cell_selectable(true)` 时需显式 `.row_header(false)`，否则 `#` 行号列左侧会多出一列窄空白列；`DataTable` 选中单元格是在 `render_td` **之后**叠涂 `.absolute().inset_0().bg(theme.tokens.table_active)`，故 `Theme::update` 中 `table_active`（及 `list_active`）必须使用半透明着色（`ThemeTokens::table_active_tint`，`alpha <= 0.25`），禁止赋值为不透明色块遮蔽单元格文本。
 
 ---
 

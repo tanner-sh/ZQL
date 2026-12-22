@@ -2,12 +2,12 @@ use crate::runtime::{ensure_production_confirmation, run_on_tokio, update_weak};
 use crate::style::{
     MGMT_CONTENT_MAX_W, action_bar, callout_box, centered_content, flat_row, form_cell, form_row,
     form_section, group_header, labeled_field, list_row, neutral_pill, panel_toolbar,
-    section_stack, soft_pill,
+    section_card, soft_pill,
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window,
+    MouseButton, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Icon, Sizable as _,
@@ -16,7 +16,6 @@ use gpui_kit::{
         input::{Editor, EditorState, Input, InputState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
-        tab::{Tab, TabBar},
     },
     div, px,
 };
@@ -31,8 +30,8 @@ use zql_ops::{
 };
 use zql_store::{MigrationArtifactRecord, MigrationItemRecord, MigrationJobRecord};
 use zql_ui_shell::{
-    AppState, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_LG, ICON_XS, SPACE_2XL, SPACE_2XS,
-    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens, connection_avatar, env_badge,
+    AppState, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_LG, ICON_XS, ROW_MENU, SPACE_2XL,
+    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens, connection_avatar, env_badge,
     inline_feedback_banner, readonly_badge, segmented_text_item, segmented_trough,
 };
 
@@ -1190,7 +1189,7 @@ impl MigrationPanelView {
                     .into_iter()
                     .chain(a.program_object_warnings)
                     .collect();
-                section_stack()
+                section_card(tokens)
                     .child(group_header(
                         format!("评估结果：共 {} 张表按拓扑序迁移", a.tables.len()),
                         (!a.execution_order.is_empty())
@@ -1383,39 +1382,44 @@ impl MigrationPanelView {
             .child(
                 centered_content()
                     .child(
-                        panel_toolbar()
-                            .pb(px(SPACE_MD))
-                            .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                        section_card(tokens)
                             .child(
-                                div()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(format!("共 {} 个迁移执行记录", jobs.len())),
+                                panel_toolbar()
+                                    .pb(px(SPACE_SM))
+                                    .border_b_1()
+                                    .border_color(ThemeTokens::color(tokens.border))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_MD))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child(format!("迁移任务执行记录 ({})", jobs.len())),
+                                    )
+                                    .child(
+                                        Button::new("mig-refresh-jobs")
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::RefreshCw)
+                                            .label("刷新")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.reload_records(cx)
+                                            })),
+                                    ),
                             )
-                            .child(
-                                Button::new("mig-refresh-jobs")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::RefreshCw)
-                                    .label("刷新")
-                                    .on_click(cx.listener(|this, _, _, cx| this.reload_records(cx))),
-                            ),
-                    )
-                    .child(if jobs.is_empty() {
-                        mig_empty_block(
-                            IconName::Layers,
-                            "暂无异构迁移任务",
-                            "通过「迁移向导与评估」启动在线直迁或导出/导入迁移包后，可在此监控进度与校验报告",
-                            tokens,
-                        )
-                        .into_any_element()
-                    } else {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(SPACE_2XS))
-                            .children(jobs.into_iter().map(|j| {
+                            .child(if jobs.is_empty() {
+                                mig_empty_block(
+                                    IconName::Layers,
+                                    "暂无异构迁移任务",
+                                    "通过「迁移向导与评估」启动在线直迁或导出/导入迁移包后，可在此监控进度与校验报告",
+                                    tokens,
+                                )
+                                .into_any_element()
+                            } else {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(SPACE_2XS))
+                                    .children(jobs.into_iter().map(|j| {
                                 let jid = j.id;
                                 let is_sel = self.selected_job_id == Some(jid);
                                 let has_failed = j.failed_items > 0;
@@ -1540,10 +1544,11 @@ impl MigrationPanelView {
                                     )
                             }))
                             .into_any_element()
-                    })
+                            }),
+                    )
                     .when(!items.is_empty(), |d| {
                         d.child(
-                            section_stack()
+                            section_card(tokens)
                                 .child(group_header(
                                     format!("表迁移明细 ({})", items.len()),
                                     None,
@@ -1576,7 +1581,7 @@ impl MigrationPanelView {
                         let md_copy = md_text.clone().unwrap_or_default();
                         let md_save = md_copy.clone();
                         d.child(
-                            section_stack()
+                            section_card(tokens)
                                 .child(group_header(
                                     "迁移校验报告 (Markdown)",
                                     None,
@@ -1682,39 +1687,47 @@ impl MigrationPanelView {
             .child(
                 centered_content()
                     .child(
-                        panel_toolbar()
-                            .pb(px(SPACE_MD))
-                            .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                        section_card(tokens)
                             .child(
-                                div()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(format!("共 {} 个本地 .zqlpkg 迁移包资产", arts.len())),
+                                panel_toolbar()
+                                    .pb(px(SPACE_SM))
+                                    .border_b_1()
+                                    .border_color(ThemeTokens::color(tokens.border))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_MD))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child(format!(
+                                                "本地 .zqlpkg 迁移包资产 ({})",
+                                                arts.len()
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("mig-refresh-arts")
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::RefreshCw)
+                                            .label("刷新")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.reload_records(cx)
+                                            })),
+                                    ),
                             )
-                            .child(
-                                Button::new("mig-refresh-arts")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::RefreshCw)
-                                    .label("刷新")
-                                    .on_click(cx.listener(|this, _, _, cx| this.reload_records(cx))),
-                            ),
-                    )
-                    .child(if arts.is_empty() {
-                        mig_empty_block(
-                            IconName::Folder,
-                            "暂无 .zqlpkg 迁移包资产",
-                            "在向导中选择「导出迁移包 (.zqlpkg)」即可打包源库结构与数据供离线导入",
-                            tokens,
-                        )
-                        .into_any_element()
-                    } else {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(SPACE_2XS))
-                            .children(arts.into_iter().map(|a| {
+                            .child(if arts.is_empty() {
+                                mig_empty_block(
+                                    IconName::Folder,
+                                    "暂无 .zqlpkg 迁移包资产",
+                                    "在向导中选择「导出迁移包 (.zqlpkg)」即可打包源库结构与数据供离线导入",
+                                    tokens,
+                                )
+                                .into_any_element()
+                            } else {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(SPACE_2XS))
+                                    .children(arts.into_iter().map(|a| {
                                 let aid = a.id;
                                 list_row(("mig-art-row", aid as usize), false, tokens)
                                     .child(
@@ -1764,7 +1777,8 @@ impl MigrationPanelView {
                                     )
                             }))
                             .into_any_element()
-                    }),
+                            }),
+                    ),
             )
     }
 }
@@ -1772,25 +1786,63 @@ impl MigrationPanelView {
 impl Render for MigrationPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
-        let tab_idx = match self.sub_tab {
-            MigrationSubTab::Wizard => 0,
-            MigrationSubTab::Jobs => 1,
-            MigrationSubTab::Artifacts => 2,
-        };
-        let sub_bar = TabBar::new("mig-sub-tabs")
-            .underline()
-            .selected_index(tab_idx)
-            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                this.sub_tab = match *ix {
-                    1 => MigrationSubTab::Jobs,
-                    2 => MigrationSubTab::Artifacts,
-                    _ => MigrationSubTab::Wizard,
-                };
-                cx.notify();
-            }))
-            .child(Tab::new().label("迁移向导与评估"))
-            .child(Tab::new().label(format!("任务监控与校验 ({})", self.jobs.len())))
-            .child(Tab::new().label(format!("迁移包资产 .zqlpkg ({})", self.artifacts.len())));
+        let sub_bar = segmented_trough(&tokens).children(
+            [
+                (MigrationSubTab::Wizard, "迁移向导与评估".to_string()),
+                (
+                    MigrationSubTab::Jobs,
+                    format!("任务监控与校验 ({})", self.jobs.len()),
+                ),
+                (
+                    MigrationSubTab::Artifacts,
+                    format!("迁移包资产 .zqlpkg ({})", self.artifacts.len()),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(ix, (tab, lbl))| {
+                let is_active = self.sub_tab == tab;
+                let mut item = div()
+                    .id(("mig-sub-tab", ix))
+                    .h(px(ROW_MENU - 2.0))
+                    .px(px(SPACE_LG))
+                    .rounded(ThemeTokens::radius_sm())
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(FONT_MD))
+                    .font_weight(if is_active {
+                        gpui_kit::FontWeight::MEDIUM
+                    } else {
+                        gpui_kit::FontWeight::NORMAL
+                    })
+                    .text_color(ThemeTokens::color(if is_active {
+                        tokens.text
+                    } else {
+                        tokens.text_secondary
+                    }))
+                    .hover(|s| {
+                        if is_active {
+                            s
+                        } else {
+                            s.text_color(ThemeTokens::color(tokens.text))
+                        }
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.sub_tab = tab;
+                            cx.notify();
+                        }),
+                    );
+                if is_active {
+                    item = item
+                        .bg(ThemeTokens::color(tokens.surface_raised))
+                        .shadow(tokens.thumb_shadow());
+                }
+                item.child(lbl)
+            }),
+        );
 
         let content = match self.sub_tab {
             MigrationSubTab::Wizard => self.render_wizard_tab(&tokens, cx).into_any_element(),

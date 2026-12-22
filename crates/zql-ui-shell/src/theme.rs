@@ -452,6 +452,12 @@ impl ThemeTokens {
             inset: false,
         }]
     }
+
+    /// Translucent active cell/row tint used by `DataTable` (`alpha <= 0.20` so the selection
+    /// overlay painted above `render_td` never hides cell text).
+    pub fn table_active_tint(&self) -> Hsla {
+        Self::color_alpha(self.primary, if self.mode.is_dark() { 0.16 } else { 0.10 })
+    }
 }
 
 /// Synchronize `gpui-kit`'s global `Theme` with ZQL's Precision Monochrome Light/Dark palette.
@@ -493,8 +499,13 @@ pub fn sync_gpui_theme(mode: ThemeMode, cx: &mut App) {
         theme.radius = ThemeTokens::radius_md();
         theme.radius_lg = ThemeTokens::radius_lg();
 
-        // Core surfaces & borders
-        theme.colors.background = surface;
+        // Core surfaces & borders (`Input`/`Select` use `background`, so pure `surface_raised`
+        // in Light mode gives crisp contrast inside `surface_subtle` grouped settings cards).
+        theme.colors.background = if mode.is_dark() {
+            surface
+        } else {
+            surface_raised
+        };
         theme.colors.foreground = text;
         theme.colors.border = border;
         theme.colors.input = ThemeTokens::color(tokens.border_strong);
@@ -571,10 +582,14 @@ pub fn sync_gpui_theme(mode: ThemeMode, cx: &mut App) {
         theme.colors.popover = surface_raised;
         theme.colors.popover_foreground = text;
 
-        // Lists & DataTables (precision neutral rows, hairline borders)
+        // Lists & DataTables (precision neutral rows, hairline borders).
+        // `DataTable` paints `table_active` as an overlay above `render_td` on selected cells,
+        // so `table_active` and `list_active` must stay translucent (alpha <= 0.20) to keep
+        // cell text legible while highlighting selected cells and rows.
+        let active_selection_tint = tokens.table_active_tint();
         theme.colors.list = surface_raised;
         theme.colors.list_hover = surface_hover;
-        theme.colors.list_active = surface_active;
+        theme.colors.list_active = active_selection_tint;
         theme.colors.list_active_border = ThemeTokens::color(tokens.primary);
         theme.colors.list_even = surface;
         theme.colors.list_head = surface_subtle;
@@ -586,7 +601,7 @@ pub fn sync_gpui_theme(mode: ThemeMode, cx: &mut App) {
         theme.colors.table_foot = surface_subtle;
         theme.colors.table_foot_foreground = text_secondary;
         theme.colors.table_hover = surface_hover;
-        theme.colors.table_active = surface_active;
+        theme.colors.table_active = active_selection_tint;
         theme.colors.table_active_border = ThemeTokens::color(tokens.primary);
         theme.colors.table_row_border = border_subtle;
 

@@ -1259,6 +1259,7 @@ impl SqlWorkspaceView {
         let Some(res) = self.results.read(cx).active_result().cloned() else {
             return;
         };
+        let selected_rows = self.results.read(cx).selected_row_values(cx);
         let sql = if self.last_executed_sql.is_empty() {
             self.editor.read(cx).sql_text(cx)
         } else {
@@ -1267,7 +1268,17 @@ impl SqlWorkspaceView {
         let conn_id = self.connection_id;
         let schema = self.execution_schema.clone();
         self.export_modal.update(cx, |m, cx| {
-            m.open_for(conn_id, schema, sql, res, window, cx);
+            m.open_for(
+                crate::export_modal::SqlExportContext {
+                    connection_id: conn_id,
+                    schema_name: schema,
+                    sql,
+                    result: res,
+                    selected_rows,
+                },
+                window,
+                cx,
+            );
         });
     }
 }

@@ -6,7 +6,7 @@ use crate::runtime::{
 use crate::style::{
     action_bar, callout_box, centered_content, field_label, flat_row, form_cell, form_row,
     form_section, group_header, labeled_field, list_row, neutral_pill, panel_toolbar,
-    section_stack, soft_pill, subtle_card,
+    section_card, settings_card, soft_pill, subtle_card,
 };
 use chrono::{Duration, NaiveDate, Utc};
 use gpui_kit::{
@@ -386,163 +386,173 @@ impl Render for AuditLogPanelView {
             .flex()
             .flex_col()
             .gap(px(SPACE_MD))
-            // Row 1: Panel toolbar (chain verification + status on left, actions + single primary on right)
+            // Grouped sub-category card: SHA-256 hash chain verification, filter controls & webhook test
             .child(
-                panel_toolbar()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_SM))
-                            .min_w_0()
-                            .flex_wrap()
-                            .child(neutral_pill(format!("共 {entry_count} 条记录"), &tokens))
-                            .child(
-                                Button::new("audit-verify-chain")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::CircleCheck)
-                                    .label("SHA-256 哈希链校验")
-                                    .loading(self.busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.verify_chain(window, cx);
-                                    })),
-                            )
-                            .when_some(self.verification.as_ref(), |d, v| {
-                                let (lbl, color) = match v.status {
-                                    AuditChainStatus::Valid => ("哈希链完整", tokens.success),
-                                    AuditChainStatus::Partial => ("含未入链历史", tokens.warning),
-                                    AuditChainStatus::Invalid => ("检测到篡改或断链", tokens.danger),
-                                };
-                                d.child(soft_pill(lbl, color, &tokens))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_SM))
-                            .flex_shrink_0()
-                            .child(
-                                Button::new("audit-webhook-toggle")
-                                    .small()
-                                    .when(self.webhook_open, |b| b.secondary())
-                                    .when(!self.webhook_open, |b| b.ghost())
-                                    .label("告警 Webhook 测试")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.webhook_open = !this.webhook_open;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("audit-export-csv")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::Download)
-                                    .label("导出 CSV")
-                                    .tooltip("按当前筛选条件导出 CSV（单次上限 10,000 行）")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.export_csv(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("audit-search")
-                                    .primary()
-                                    .small()
-                                    .icon(IconName::Search)
-                                    .label("查询日志")
-                                    .on_click(cx.listener(|this, _, _, cx| this.query(cx))),
-                            ),
-                    ),
-            )
-            // Row 2: Uniform-height (.small() = CONTROL_SM) filter strip, wraps cleanly in narrow panes
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
+                settings_card(&tokens)
+                    .py(px(SPACE_MD))
+                    .gap(px(SPACE_MD))
                     .flex_shrink_0()
-                    .pb(px(SPACE_MD))
-                    .border_b_1()
-                    .border_color(ThemeTokens::color(tokens.border_subtle))
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(SPACE_SM))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(180.0))
-                            .child(Input::new(&self.keyword_input).small().cleanable(true)),
+                        panel_toolbar()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_SM))
+                                    .min_w_0()
+                                    .flex_wrap()
+                                    .child(neutral_pill(format!("共 {entry_count} 条记录"), &tokens))
+                                    .child(
+                                        Button::new("audit-verify-chain")
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::CircleCheck)
+                                            .label("SHA-256 哈希链校验")
+                                            .loading(self.busy)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.verify_chain(window, cx);
+                                            })),
+                                    )
+                                    .when_some(self.verification.as_ref(), |d, v| {
+                                        let (lbl, color) = match v.status {
+                                            AuditChainStatus::Valid => {
+                                                ("哈希链完整", tokens.success)
+                                            }
+                                            AuditChainStatus::Partial => {
+                                                ("含未入链历史", tokens.warning)
+                                            }
+                                            AuditChainStatus::Invalid => {
+                                                ("检测到篡改或断链", tokens.danger)
+                                            }
+                                        };
+                                        d.child(soft_pill(lbl, color, &tokens))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_SM))
+                                    .flex_shrink_0()
+                                    .child(
+                                        Button::new("audit-webhook-toggle")
+                                            .small()
+                                            .when(self.webhook_open, |b| b.secondary())
+                                            .when(!self.webhook_open, |b| b.ghost())
+                                            .label("告警 Webhook 测试")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.webhook_open = !this.webhook_open;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("audit-export-csv")
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::Download)
+                                            .label("导出 CSV")
+                                            .tooltip("按当前筛选条件导出 CSV（单次上限 10,000 行）")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.export_csv(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("audit-search")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::Search)
+                                            .label("查询日志")
+                                            .on_click(cx.listener(|this, _, _, cx| this.query(cx))),
+                                    ),
+                            ),
                     )
                     .child(
                         div()
-                            .w(px(108.0))
+                            .w_full()
+                            .min_w_0()
                             .flex_shrink_0()
-                            .child(Input::new(&self.actor_input).small().cleanable(true)),
+                            .pt(px(SPACE_SM))
+                            .border_t_1()
+                            .border_color(ThemeTokens::color(tokens.border))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(SPACE_SM))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(180.0))
+                                    .child(Input::new(&self.keyword_input).small().cleanable(true)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(108.0))
+                                    .flex_shrink_0()
+                                    .child(Input::new(&self.actor_input).small().cleanable(true)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(124.0))
+                                    .flex_shrink_0()
+                                    .child(Input::new(&self.action_input).small().cleanable(true)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(84.0))
+                                    .flex_shrink_0()
+                                    .child(Input::new(&self.conn_id_input).small().cleanable(true)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(152.0))
+                                    .flex_shrink_0()
+                                    .child(
+                                        Input::new(&self.from_date_input).small().cleanable(true),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(152.0))
+                                    .flex_shrink_0()
+                                    .child(Input::new(&self.to_date_input).small().cleanable(true)),
+                            ),
                     )
-                    .child(
-                        div()
-                            .w(px(124.0))
-                            .flex_shrink_0()
-                            .child(Input::new(&self.action_input).small().cleanable(true)),
-                    )
-                    .child(
-                        div()
-                            .w(px(84.0))
-                            .flex_shrink_0()
-                            .child(Input::new(&self.conn_id_input).small().cleanable(true)),
-                    )
-                    .child(
-                        div()
-                            .w(px(152.0))
-                            .flex_shrink_0()
-                            .child(Input::new(&self.from_date_input).small().cleanable(true)),
-                    )
-                    .child(
-                        div()
-                            .w(px(152.0))
-                            .flex_shrink_0()
-                            .child(Input::new(&self.to_date_input).small().cleanable(true)),
-                    ),
-            )
-            // Optional collapsible Webhook test form row (uniform CONTROL_MD 32px)
-            .when(self.webhook_open, |d| {
-                d.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex_shrink_0()
-                        .pb(px(SPACE_MD))
-                        .border_b_1()
-                        .border_color(ThemeTokens::color(tokens.border_subtle))
-                        .flex()
-                        .items_end()
-                        .gap(px(SPACE_MD))
-                        .child(labeled_field(
-                            "告警 Webhook URL",
-                            Input::new(&self.webhook_url_input).into_any_element(),
-                            None,
-                            &tokens,
-                        ))
-                        .child(
-                            div().w(px(220.0)).flex_shrink_0().child(labeled_field(
-                                "HMAC Secret（可选）",
-                                Input::new(&self.webhook_secret_input).into_any_element(),
-                                None,
-                                &tokens,
-                            )),
+                    .when(self.webhook_open, |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex_shrink_0()
+                                .pt(px(SPACE_MD))
+                                .border_t_1()
+                                .border_color(ThemeTokens::color(tokens.border))
+                                .flex()
+                                .items_end()
+                                .gap(px(SPACE_MD))
+                                .child(labeled_field(
+                                    "告警 Webhook URL",
+                                    Input::new(&self.webhook_url_input).into_any_element(),
+                                    None,
+                                    &tokens,
+                                ))
+                                .child(div().w(px(220.0)).flex_shrink_0().child(labeled_field(
+                                    "HMAC Secret（可选）",
+                                    Input::new(&self.webhook_secret_input).into_any_element(),
+                                    None,
+                                    &tokens,
+                                )))
+                                .child(
+                                    Button::new("audit-webhook-ping")
+                                        .secondary()
+                                        .label("发送测试 Ping")
+                                        .loading(self.busy)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.test_webhook_ping(window, cx);
+                                        })),
+                                ),
                         )
-                        .child(
-                            Button::new("audit-webhook-ping")
-                                .secondary()
-                                .label("发送测试 Ping")
-                                .loading(self.busy)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.test_webhook_ping(window, cx);
-                                })),
-                        ),
-                )
-            })
+                    }),
+            )
             .when_some(self.verification.clone(), |d, v| {
                 let (label, color) = match v.status {
                     AuditChainStatus::Valid => ("VALID · 防篡改链完整", tokens.success),
@@ -680,10 +690,11 @@ impl Render for AuditLogPanelView {
                         .into_any_element()
                     } else {
                         div()
-                            .flex()
-                            .flex_col()
                             .pb(px(SPACE_2XL))
-                            .children(self.entries.iter().map(|e| {
+                            .child(
+                                section_card(&tokens)
+                                    .gap(px(0.0))
+                                    .children(self.entries.iter().map(|e| {
                                 let e_sel = e.clone();
                                 let is_selected = selected_id == Some(e.id);
                                 let action_color = audit_action_color(&e.action, &tokens);
@@ -812,7 +823,8 @@ impl Render for AuditLogPanelView {
                                                     ),
                                             ),
                                     )
-                            }))
+                            })),
+                            )
                             .into_any_element()
                     }),
             )
@@ -1006,7 +1018,7 @@ impl Render for UserManagementPanelView {
                         )
                         .into_any_element()
                     } else {
-                        section_stack()
+                        section_card(&tokens)
                             .child(group_header(
                                 format!("用户列表 ({})", self.users.len()),
                                 None,
@@ -1602,7 +1614,7 @@ impl Render for AccessTokenModal {
                                         d.child(inline_feedback_banner(ok, msg, &tokens))
                                     })
                                     .child(
-                                        section_stack()
+                                        section_card(&tokens)
                                             .child(group_header(
                                                 format!("已签发令牌 ({})", self.tokens_list.len()),
                                                 None,

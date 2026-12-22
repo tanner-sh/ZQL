@@ -665,6 +665,11 @@ mod tests {
             assert_ne!(t.border_strong, t.border_subtle);
             assert_ne!(t.row_insert_bg, t.row_delete_bg);
             assert_ne!(t.diff_add_bg, t.diff_del_bg);
+            let active_tint = t.table_active_tint();
+            assert!(
+                active_tint.a > 0.0 && active_tint.a <= 0.20,
+                "DataTable table_active tint must stay translucent so selected cells never blank out"
+            );
         }
         assert_eq!(FOOTER_BAR_HEIGHT, 32.0);
 

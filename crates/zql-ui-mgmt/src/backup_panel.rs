@@ -3,9 +3,9 @@ use crate::runtime::{
     run_on_tokio, update_weak,
 };
 use crate::style::{
-    MGMT_CONTENT_MAX_W, callout_box, centered_content, flat_row, form_row, form_section,
-    group_header, labeled_field, labeled_field_with_action, neutral_pill, panel_toolbar,
-    section_stack, soft_pill,
+    MGMT_CONTENT_MAX_W, callout_box, centered_content, control_well_bg, flat_row, form_row,
+    form_section, group_header, labeled_field, labeled_field_with_action, neutral_pill,
+    panel_toolbar, section_card, soft_pill,
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
@@ -1316,9 +1316,9 @@ impl BackupPanelView {
                 .h(px(CONTROL_MD))
                 .px(px(SPACE_MD))
                 .rounded(ThemeTokens::radius_md())
-                .bg(ThemeTokens::color(tokens.surface_subtle))
+                .bg(control_well_bg(tokens))
                 .border_1()
-                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .border_color(ThemeTokens::color(tokens.border_strong))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -1566,7 +1566,7 @@ impl BackupPanelView {
                         ),
                     )
                     .child(
-                        section_stack()
+                        section_card(tokens)
                             .child(group_header(
                                 format!("备份任务列表 ({})", tasks.len()),
                                 None,
@@ -1826,7 +1826,7 @@ impl BackupPanelView {
                             ))
                             .into_any_element()
                     } else {
-                        section_stack()
+                        section_card(tokens)
                             .child(group_header(
                                 format!("备份历史记录 ({})", history.len()),
                                 None,
@@ -2356,7 +2356,7 @@ impl BackupPanelView {
                         )
                     })
                     .child(
-                        section_stack()
+                        section_card(tokens)
                             .child(group_header(
                                 format!("恢复任务历史 ({})", jobs.len()),
                                 None,
@@ -2824,7 +2824,7 @@ impl BackupPanelView {
                         ),
                     )
                     .child(
-                        section_stack()
+                        section_card(tokens)
                             .child(group_header(
                                 format!("已配置文件服务 ({})", profiles.len()),
                                 None,
@@ -3055,7 +3055,7 @@ impl Render for BackupPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
 
-        // Full-width Winc neutral capsule sub-tab strip matching `drawer.rs` merged sub-tabs
+        // Full-width segmented sub-tab strip matching `drawer.rs` merged sub-tabs & `mcp_panel.rs`
         let sub_tabs_strip = div()
             .w_full()
             .min_w_0()
@@ -3070,23 +3070,14 @@ impl Render for BackupPanelView {
             .justify_between()
             .gap(px(SPACE_MD))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(SPACE_XS))
-                    .flex_wrap()
-                    .children(BackupSubTab::ALL.into_iter().enumerate().map(|(i, tab)| {
+                segmented_trough(&tokens).children(BackupSubTab::ALL.into_iter().enumerate().map(
+                    |(i, tab)| {
                         let is_active = self.sub_tab == tab;
-                        div()
+                        let mut item = div()
                             .id(("bk-sub-pill", i))
-                            .h(px(ROW_MENU))
+                            .h(px(ROW_MENU - 2.0))
                             .px(px(SPACE_LG))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(if is_active {
-                                ThemeTokens::color(tokens.surface_active)
-                            } else {
-                                ThemeTokens::transparent()
-                            })
+                            .rounded(ThemeTokens::radius_sm())
                             .flex()
                             .items_center()
                             .cursor_pointer()
@@ -3105,8 +3096,7 @@ impl Render for BackupPanelView {
                                 if is_active {
                                     s
                                 } else {
-                                    s.bg(ThemeTokens::color(tokens.surface_hover))
-                                        .text_color(ThemeTokens::color(tokens.text))
+                                    s.text_color(ThemeTokens::color(tokens.text))
                                 }
                             })
                             .on_mouse_down(
@@ -3116,9 +3106,15 @@ impl Render for BackupPanelView {
                                     this.status_msg = None;
                                     cx.notify();
                                 }),
-                            )
-                            .child(tab.label())
-                    })),
+                            );
+                        if is_active {
+                            item = item
+                                .bg(ThemeTokens::color(tokens.surface_raised))
+                                .shadow(tokens.thumb_shadow());
+                        }
+                        item.child(tab.label())
+                    },
+                )),
             )
             .child(
                 Button::new("bk-refresh-all")

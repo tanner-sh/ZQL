@@ -24,7 +24,7 @@ pub fn centered_content() -> Div {
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(SPACE_XL))
+        .gap(px(SPACE_LG))
         .pb(px(SPACE_2XL))
 }
 
@@ -72,9 +72,9 @@ pub fn group_header(
         .w_full()
         .min_w_0()
         .flex_shrink_0()
-        .pb(px(SPACE_MD))
+        .pb(px(SPACE_SM))
         .border_b_1()
-        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .border_color(ThemeTokens::color(tokens.border))
         .flex()
         .items_center()
         .justify_between()
@@ -86,32 +86,55 @@ pub fn group_header(
     row
 }
 
-/// Necessary card frame: `radius_lg` (8px), `border_subtle` 1px hairline, no shadow.
+/// Necessary card frame: `radius_lg` (8px), `border` 1px hairline, `surface_subtle` fill.
 pub fn subtle_card(tokens: &ThemeTokens) -> Div {
+    settings_card(tokens)
+}
+
+/// Unified sub-category grouped container: items belonging to the same settings group share a
+/// soft `surface_subtle` background, `radius_lg` (8px) corners, and a 1px `border` hairline.
+pub fn settings_card(tokens: &ThemeTokens) -> Div {
     div()
         .w_full()
         .min_w_0()
-        .p(px(SPACE_XL))
+        .px(px(SPACE_XL))
+        .py(px(SPACE_LG))
         .rounded(ThemeTokens::radius_lg())
-        .bg(ThemeTokens::color(tokens.surface))
+        .bg(ThemeTokens::color(tokens.surface_subtle))
         .border_1()
-        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .border_color(ThemeTokens::color(tokens.border))
         .flex()
         .flex_col()
         .gap(px(SPACE_LG))
 }
 
-/// Clean section block without card box — just vertical stack with spacing.
-pub fn section_stack() -> Div {
+/// Control well fill matching `Input`/`Select` inside `settings_card` / `form_section`
+/// (`surface_raised` pure white in Light mode, `surface` recessed dark well in Dark mode).
+pub fn control_well_bg(tokens: &ThemeTokens) -> gpui_kit::Hsla {
+    ThemeTokens::color(if tokens.mode.is_dark() {
+        tokens.surface
+    } else {
+        tokens.surface_raised
+    })
+}
+
+/// Grouped list/data section block sharing the sub-category `surface_subtle` surface.
+pub fn section_card(tokens: &ThemeTokens) -> Div {
     div()
         .w_full()
         .min_w_0()
+        .px(px(SPACE_XL))
+        .py(px(SPACE_LG))
+        .rounded(ThemeTokens::radius_lg())
+        .bg(ThemeTokens::color(tokens.surface_subtle))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border))
         .flex()
         .flex_col()
         .gap(px(SPACE_MD))
 }
 
-/// Hairline-separated list row container (`min_h = ROW_LIST`, neutral hover, 6px rounded).
+/// Hairline-separated list row container (`min_h = ROW_LIST`, crisp hover inside grouped cards, 6px rounded).
 pub fn list_row(
     id: impl Into<ElementId>,
     selected: bool,
@@ -119,15 +142,17 @@ pub fn list_row(
 ) -> Stateful<Div> {
     let hover_bg = if selected {
         ThemeTokens::color(tokens.surface_active)
-    } else {
+    } else if tokens.mode.is_dark() {
         ThemeTokens::color(tokens.surface_hover)
+    } else {
+        ThemeTokens::color(tokens.surface_raised)
     };
     div()
         .id(id)
         .w_full()
         .min_w_0()
         .min_h(px(ROW_LIST))
-        .px(px(SPACE_LG))
+        .px(px(SPACE_MD))
         .py(px(SPACE_MD))
         .rounded(ThemeTokens::radius_md())
         .bg(if selected {
@@ -136,7 +161,7 @@ pub fn list_row(
             ThemeTokens::transparent()
         })
         .border_b_1()
-        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .border_color(ThemeTokens::color(tokens.border))
         .hover(move |s| s.bg(hover_bg))
         .flex()
         .items_center()
@@ -146,6 +171,11 @@ pub fn list_row(
 
 /// Non-interactive list item row with hairline bottom separator (`min_h = ROW_LIST`).
 pub fn flat_row(tokens: &ThemeTokens) -> Div {
+    let hover_bg = if tokens.mode.is_dark() {
+        ThemeTokens::color(tokens.surface_hover)
+    } else {
+        ThemeTokens::color(tokens.surface_raised)
+    };
     div()
         .w_full()
         .min_w_0()
@@ -154,8 +184,8 @@ pub fn flat_row(tokens: &ThemeTokens) -> Div {
         .py(px(SPACE_MD))
         .rounded(ThemeTokens::radius_md())
         .border_b_1()
-        .border_color(ThemeTokens::color(tokens.border_subtle))
-        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_hover)))
+        .border_color(ThemeTokens::color(tokens.border))
+        .hover(move |s| s.bg(hover_bg))
         .flex()
         .items_center()
         .justify_between()
@@ -280,9 +310,9 @@ pub fn panel_toolbar() -> Div {
         .gap(px(SPACE_MD))
 }
 
-/// Semantic form section: `FONT_LG` semibold title (+ optional `FONT_SM` muted description)
-/// with subtle hairline bottom rule, then the caller's fields stacked with `SPACE_LG`.
-/// Sections are separated by whitespace and hairlines, never nested boxed cards.
+/// Semantic form sub-category card: items of the same sub-category share one rounded
+/// `surface_subtle` grouped surface with a `FONT_LG` semibold header (+ optional `FONT_SM`
+/// description) and a subtle hairline rule above the grouped controls.
 pub fn form_section(
     title: impl Into<SharedString>,
     description: Option<SharedString>,
@@ -293,7 +323,7 @@ pub fn form_section(
         .min_w_0()
         .pb(px(SPACE_SM))
         .border_b_1()
-        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .border_color(ThemeTokens::color(tokens.border))
         .flex()
         .flex_col()
         .gap(px(SPACE_2XS))
@@ -312,13 +342,7 @@ pub fn form_section(
                 .child(desc),
         );
     }
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(SPACE_LG))
-        .child(head)
+    settings_card(tokens).child(head)
 }
 
 /// Two-column form grid row; every child should be a `form_cell()` (or a fixed-width cell).

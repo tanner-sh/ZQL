@@ -13,21 +13,24 @@ use crate::{
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Render, Styled as _, Subscription, Window,
+    MouseButton, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window,
     assets::IconName,
     component::{
         Icon,
         button::{Button, ButtonVariants as _},
         scroll::ScrollableElement as _,
+        tooltip::Tooltip,
     },
     div, px,
 };
 use zql_core::ManagementSection;
 use zql_ops::AppServices;
 use zql_ui_shell::{
-    AppState, FONT_MD, FONT_SM, FONT_XL, ICON_LG, ICON_SM, PAGE_HEADER_HEIGHT, PanelEmpty, ROW_MENU,
-    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, connection_avatar,
-    env_badge, readonly_badge,
+    AppState, CONTROL_SM, FONT_MD, FONT_SM, FONT_XL, FONT_XS, ICON_LG, ICON_SM, ICON_XS,
+    PAGE_HEADER_HEIGHT, PanelEmpty, ROW_MENU, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
+    SPACE_XS, ThemeMode, ThemeTokens, connection_avatar, env_badge, readonly_badge,
+    segmented_trough,
 };
 
 /// Width of the management workspace left navigation rail (`docs/agents/gpui.md` §1).
@@ -439,11 +442,12 @@ impl ManagementDrawerView {
 
 impl Render for ManagementDrawerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (raw_section, tokens, active_conn_id, active_conn) = {
+        let (raw_section, tokens, theme_mode, active_conn_id, active_conn) = {
             let st = self.app_state.read(cx);
             (
                 st.management_section,
                 st.tokens(),
+                st.theme_mode,
                 st.active_connection_id,
                 st.active_connection().cloned(),
             )
@@ -460,122 +464,237 @@ impl Render for ManagementDrawerView {
             .map(|e| e.sections);
 
         let has_active_conn = active_conn.is_some();
+        let is_dark = theme_mode == ThemeMode::Dark;
 
-        // Winc 184px left navigation rail (same panel tone, hairline divider, 6px neutral active pill)
+        // Winc 184px left navigation rail (`surface_subtle` rail tone, elevated active pill with
+        // primary accent indicator, and pinned bottom Appearance theme switcher)
+        let active_pill_bg = ThemeTokens::color(if is_dark {
+            tokens.surface_active
+        } else {
+            tokens.surface_raised
+        });
+        let nav_scroll = div()
+            .id("mgmt-nav-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .px(px(SPACE_SM))
+            .py(px(SPACE_MD))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_MD))
+                    .children(MANAGEMENT_NAV_GROUPS.iter().enumerate().map(|(g_ix, group)| {
+                        let mut grp = div().flex().flex_col().gap(px(SPACE_2XS));
+                        if g_ix > 0 {
+                            grp = grp
+                                .pt(px(SPACE_SM))
+                                .border_t_1()
+                                .border_color(ThemeTokens::color(tokens.border));
+                        }
+                        grp.child(
+                            div()
+                                .px(px(SPACE_MD))
+                                .py(px(SPACE_XS))
+                                .text_size(px(FONT_XS))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child(group.label),
+                        )
+                        .children(group.entries.iter().map(|entry| {
+                            let is_active = entry.sections.contains(&section);
+                            let all_need_conn = entry
+                                .sections
+                                .iter()
+                                .all(|s| section_requires_active_connection(*s));
+                            let disabled = all_need_conn && !has_active_conn;
+                            let target_sec = if !has_active_conn {
+                                entry
+                                    .sections
+                                    .iter()
+                                    .copied()
+                                    .find(|s| !section_requires_active_connection(*s))
+                                    .unwrap_or(entry.sections[0])
+                            } else {
+                                entry.sections[0]
+                            };
+                            let mut row = div()
+                                .id(entry.id)
+                                .relative()
+                                .h(px(ROW_MENU))
+                                .px(px(SPACE_MD))
+                                .rounded(ThemeTokens::radius_md())
+                                .bg(if is_active {
+                                    active_pill_bg
+                                } else {
+                                    ThemeTokens::transparent()
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_MD));
+                            if is_active {
+                                row = row.shadow(tokens.thumb_shadow()).child(
+                                    div()
+                                        .absolute()
+                                        .left(px(2.0))
+                                        .top(px(7.0))
+                                        .bottom(px(7.0))
+                                        .w(px(2.5))
+                                        .rounded(px(2.0))
+                                        .bg(ThemeTokens::color(tokens.primary)),
+                                );
+                            }
+                            if disabled {
+                                row = row
+                                    .opacity(0.45)
+                                    .cursor_default()
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("请先在「连接管理」中选择活动数据库连接")
+                                            .build(window, cx)
+                                    });
+                            } else {
+                                row = row
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        if is_active {
+                                            s
+                                        } else {
+                                            s.bg(ThemeTokens::color(tokens.surface_hover))
+                                        }
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.select_section(target_sec, cx);
+                                        }),
+                                    );
+                            }
+                            row.child(
+                                Icon::new(entry.icon)
+                                    .size(px(ICON_SM))
+                                    .flex_shrink_0()
+                                    .text_color(ThemeTokens::color(if is_active {
+                                        tokens.primary
+                                    } else {
+                                        tokens.text_secondary
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .truncate()
+                                    .text_size(px(FONT_MD))
+                                    .font_weight(if is_active {
+                                        gpui_kit::FontWeight::MEDIUM
+                                    } else {
+                                        gpui_kit::FontWeight::NORMAL
+                                    })
+                                    .text_color(ThemeTokens::color(if is_active {
+                                        tokens.text
+                                    } else {
+                                        tokens.text_secondary
+                                    }))
+                                    .child(entry.label),
+                            )
+                        }))
+                    })),
+            );
+
+        let theme_footer = div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(SPACE_SM))
+            .py(px(SPACE_SM))
+            .border_t_1()
+            .border_color(ThemeTokens::color(tokens.border))
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_XS))
+            .child(
+                div()
+                    .px(px(SPACE_XS))
+                    .text_size(px(FONT_XS))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(ThemeTokens::color(tokens.text_muted))
+                    .child("外观主题"),
+            )
+            .child(
+                segmented_trough(&tokens)
+                    .w_full()
+                    .h(px(CONTROL_SM + 4.0))
+                    .children(
+                        [
+                            (ThemeMode::Light, IconName::Sun, "浅色"),
+                            (ThemeMode::Dark, IconName::Moon, "深色"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(ix, (mode, icon, lbl))| {
+                            let selected = theme_mode == mode;
+                            let mut pill = div()
+                                .id(("mgmt-theme-seg", ix))
+                                .flex_1()
+                                .h(px(CONTROL_SM))
+                                .rounded(ThemeTokens::radius_sm())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(SPACE_XS))
+                                .cursor_pointer()
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(if selected {
+                                    tokens.text
+                                } else {
+                                    tokens.text_secondary
+                                }))
+                                .child(
+                                    Icon::new(icon)
+                                        .size(px(ICON_XS))
+                                        .text_color(ThemeTokens::color(if selected {
+                                            tokens.primary
+                                        } else {
+                                            tokens.text_muted
+                                        })),
+                                )
+                                .child(lbl)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if this.app_state.read(cx).theme_mode != mode {
+                                            this.app_state.update(cx, |s, cx| s.toggle_theme(cx));
+                                        }
+                                    }),
+                                );
+                            if selected {
+                                pill = pill
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .bg(ThemeTokens::color(tokens.surface_raised))
+                                    .shadow(tokens.thumb_shadow());
+                            }
+                            pill
+                        }),
+                    ),
+            );
+
         let left_rail = div()
             .id("mgmt-nav-rail")
             .w(px(MGMT_NAV_WIDTH))
             .h_full()
             .flex_shrink_0()
-            .bg(ThemeTokens::color(tokens.panel))
+            .bg(ThemeTokens::color(tokens.surface_subtle))
             .border_r_1()
             .border_color(ThemeTokens::color(tokens.border))
             .min_h_0()
-            .overflow_y_scrollbar()
-            .px(px(SPACE_SM))
-            .py(px(SPACE_LG))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(SPACE_LG))
-                    .children(MANAGEMENT_NAV_GROUPS.iter().map(|group| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(SPACE_2XS))
-                            .child(
-                                div()
-                                    .px(px(SPACE_MD))
-                                    .py(px(SPACE_XS))
-                                    .text_size(px(FONT_SM))
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(ThemeTokens::color(tokens.text_muted))
-                                    .child(group.label),
-                            )
-                            .children(group.entries.iter().map(|entry| {
-                                let is_active = entry.sections.contains(&section);
-                                let all_need_conn = entry
-                                    .sections
-                                    .iter()
-                                    .all(|s| section_requires_active_connection(*s));
-                                let disabled = all_need_conn && !has_active_conn;
-                                let target_sec = if !has_active_conn {
-                                    entry
-                                        .sections
-                                        .iter()
-                                        .copied()
-                                        .find(|s| !section_requires_active_connection(*s))
-                                        .unwrap_or(entry.sections[0])
-                                } else {
-                                    entry.sections[0]
-                                };
-                                let mut row = div()
-                                    .id(entry.id)
-                                    .h(px(ROW_MENU))
-                                    .px(px(SPACE_MD))
-                                    .rounded(ThemeTokens::radius_md())
-                                    .bg(if is_active {
-                                        ThemeTokens::color(tokens.surface_active)
-                                    } else {
-                                        ThemeTokens::transparent()
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_MD));
-                                if disabled {
-                                    row = row.opacity(0.45).cursor_default();
-                                } else {
-                                    row = row
-                                        .cursor_pointer()
-                                        .hover(|s| {
-                                            if is_active {
-                                                s
-                                            } else {
-                                                s.bg(ThemeTokens::color(tokens.surface_hover))
-                                            }
-                                        })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.select_section(target_sec, cx);
-                                            }),
-                                        );
-                                }
-                                row.child(
-                                    Icon::new(entry.icon)
-                                        .size(px(ICON_SM))
-                                        .flex_shrink_0()
-                                        .text_color(ThemeTokens::color(if is_active {
-                                            tokens.text
-                                        } else {
-                                            tokens.text_secondary
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .overflow_hidden()
-                                        .truncate()
-                                        .text_size(px(FONT_MD))
-                                        .font_weight(if is_active {
-                                            gpui_kit::FontWeight::MEDIUM
-                                        } else {
-                                            gpui_kit::FontWeight::NORMAL
-                                        })
-                                        .text_color(ThemeTokens::color(if is_active {
-                                            tokens.text
-                                        } else {
-                                            tokens.text_secondary
-                                        }))
-                                        .child(entry.label),
-                                )
-                            }))
-                    })),
-            );
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(nav_scroll)
+            .child(theme_footer);
 
-        // Neutral capsule sub-tabs (below the single-row page header) when an entry merges sections
+        // Unified segmented trough sub-tabs (below the single-row page header) when an entry merges sections
         let sub_tabs_bar = merged_sub_tabs.map(|secs| {
             div()
                 .w_full()
@@ -588,56 +707,56 @@ impl Render for ManagementDrawerView {
                 .border_color(ThemeTokens::color(tokens.border))
                 .flex()
                 .items_center()
-                .gap(px(SPACE_XS))
-                .children(secs.iter().enumerate().map(|(i, &sec)| {
-                    let is_active = sec == section;
-                    let disabled =
-                        section_requires_active_connection(sec) && !has_active_conn;
-                    let mut item = div()
-                        .id(("mgmt-seg", i))
-                        .h(px(ROW_MENU))
-                        .px(px(SPACE_LG))
-                        .rounded(ThemeTokens::radius_md())
-                        .bg(if is_active {
-                            ThemeTokens::color(tokens.surface_active)
-                        } else {
-                            ThemeTokens::transparent()
-                        })
-                        .flex()
-                        .items_center()
-                        .text_size(px(FONT_MD))
-                        .font_weight(if is_active {
-                            gpui_kit::FontWeight::MEDIUM
-                        } else {
-                            gpui_kit::FontWeight::NORMAL
-                        })
-                        .text_color(ThemeTokens::color(if is_active {
-                            tokens.text
-                        } else {
-                            tokens.text_secondary
-                        }));
-                    if disabled {
-                        item = item.opacity(0.45).cursor_default();
-                    } else {
-                        item = item
-                            .cursor_pointer()
-                            .hover(|s| {
-                                if is_active {
-                                    s
-                                } else {
-                                    s.bg(ThemeTokens::color(tokens.surface_hover))
-                                        .text_color(ThemeTokens::color(tokens.text))
-                                }
+                .child(
+                    segmented_trough(&tokens).children(secs.iter().enumerate().map(|(i, &sec)| {
+                        let is_active = sec == section;
+                        let disabled =
+                            section_requires_active_connection(sec) && !has_active_conn;
+                        let mut item = div()
+                            .id(("mgmt-seg", i))
+                            .h(px(ROW_MENU - 2.0))
+                            .px(px(SPACE_LG))
+                            .rounded(ThemeTokens::radius_sm())
+                            .flex()
+                            .items_center()
+                            .text_size(px(FONT_MD))
+                            .font_weight(if is_active {
+                                gpui_kit::FontWeight::MEDIUM
+                            } else {
+                                gpui_kit::FontWeight::NORMAL
                             })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.select_section(sec, cx);
-                                }),
-                            );
-                    }
-                    item.child(section_label(sec))
-                }))
+                            .text_color(ThemeTokens::color(if is_active {
+                                tokens.text
+                            } else {
+                                tokens.text_secondary
+                            }));
+                        if is_active {
+                            item = item
+                                .bg(ThemeTokens::color(tokens.surface_raised))
+                                .shadow(tokens.thumb_shadow());
+                        }
+                        if disabled {
+                            item = item.opacity(0.45).cursor_default();
+                        } else {
+                            item = item
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    if is_active {
+                                        s
+                                    } else {
+                                        s.text_color(ThemeTokens::color(tokens.text))
+                                    }
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.select_section(sec, cx);
+                                    }),
+                                );
+                        }
+                        item.child(section_label(sec))
+                    })),
+                )
         });
 
         let needs_conn = section_requires_active_connection(section) && !has_active_conn;

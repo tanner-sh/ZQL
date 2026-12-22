@@ -5,9 +5,10 @@ use crate::{
     workspace::ResultsPaneMode,
 };
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Edges, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    App, AppContext as _, ClipboardItem, Context, Edges, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Render, SharedString, Stateful, Styled as _,
+    Subscription, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
@@ -29,9 +30,9 @@ use zql_engine::{
 };
 use zql_ui_shell::{
     AppState, BREADCRUMB_HEIGHT, CONTROL_SM, ConfirmationPrompt, ErrorBanner, FONT_GRID, FONT_LG,
-    FONT_MD, FONT_SM, ICON_MD, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, PaneResizer, PanelEmpty,
-    PanelLoading, ROW_GRID, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
-    STATUS_BAR_HEIGHT, TOOLBAR_HEIGHT, ThemeTokens, hairline_v, null_pill, pill_badge,
+    FONT_MD, FONT_SM, ICON_MD, ICON_SM, ICON_XS, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, PaneResizer,
+    PanelEmpty, PanelLoading, ROW_GRID, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
+    SPACE_XS, STATUS_BAR_HEIGHT, TOOLBAR_HEIGHT, ThemeTokens, hairline_v, null_pill, pill_badge,
     shortcuts::CloseModal, type_chip, workspace_footer_bar,
 };
 use std::collections::{HashMap, HashSet};
@@ -45,6 +46,8 @@ pub type EditCellCallback = Rc<dyn Fn(usize, usize, &mut Window, &mut App)>;
 pub type ViewCellCallback = Rc<dyn Fn(usize, usize, &mut Window, &mut App)>;
 pub type PushdownChangeCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type PaneModeCallback = Rc<dyn Fn(ResultsPaneMode, &mut Window, &mut App)>;
+pub type ToggleRowCallback = Rc<dyn Fn(usize, bool, &mut Window, &mut App)>;
+pub type ToggleAllRowsCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
 pub const RESULT_FILTER_OPERATORS: &[(FilterOperator, &str, bool)] = &[
     (FilterOperator::Contains, "包含", true),
@@ -198,9 +201,14 @@ pub struct SqlResultTableDelegate {
     pub sort_col: Option<(usize, SortDirection)>,
     /// Last interacted cell in table coordinates `(visible_row_ix, table_col_ix)` where `table_col_ix >= 1` is a data column.
     pub active_cell: Option<(usize, usize)>,
+    /// Multi-row selection keyed by raw row index (`0..all_rows.len()`), plus anchor raw row index for Shift-click range selection.
+    pub selected_raw_rows: HashSet<usize>,
+    pub selection_anchor: Option<usize>,
     pub on_request_edit_cell: Option<EditCellCallback>,
     pub on_request_view_cell: Option<ViewCellCallback>,
     pub on_pushdown_change: Option<PushdownChangeCallback>,
+    pub on_toggle_row: Option<ToggleRowCallback>,
+    pub on_toggle_all_rows: Option<ToggleAllRowsCallback>,
     pub tokens: ThemeTokens,
 }
 
@@ -240,9 +248,13 @@ impl SqlResultTableDelegate {
             column_filter_logic: FilterLogic::And,
             sort_col: None,
             active_cell: None,
+            selected_raw_rows: HashSet::new(),
+            selection_anchor: None,
             on_request_edit_cell: None,
             on_request_view_cell: None,
             on_pushdown_change: None,
+            on_toggle_row: None,
+            on_toggle_all_rows: None,
             tokens,
         }
     }
@@ -264,6 +276,8 @@ impl SqlResultTableDelegate {
         self.pageable = result.pageable;
         self.editable = result.editable && result.edit_table.is_some();
         self.pending_edits.clear();
+        self.selected_raw_rows.clear();
+        self.selection_anchor = None;
         self.tokens = tokens;
         if !preserve_query {
             self.filter_text.clear();
@@ -391,6 +405,91 @@ impl SqlResultTableDelegate {
             });
         }
         self.visible_indices = indices;
+        self.prune_hidden_selected_rows();
+    }
+
+    pub fn prune_hidden_selected_rows(&mut self) {
+        if self.selected_raw_rows.is_empty() && self.selection_anchor.is_none() {
+            return;
+        }
+        let visible_set: HashSet<usize> = self.visible_indices.iter().copied().collect();
+        self.selected_raw_rows.retain(|r| visible_set.contains(r));
+        if self
+            .selection_anchor
+            .is_some_and(|anchor| !visible_set.contains(&anchor))
+        {
+            self.selection_anchor = self.ordered_selected_raw_rows().first().copied();
+        }
+    }
+
+    pub fn is_visible_row_selected(&self, visible_row_ix: usize) -> bool {
+        self.visible_indices
+            .get(visible_row_ix)
+            .is_some_and(|raw| self.selected_raw_rows.contains(raw))
+    }
+
+    /// Return selected raw row indices ordered according to the currently displayed `visible_indices`.
+    pub fn ordered_selected_raw_rows(&self) -> Vec<usize> {
+        if self.selected_raw_rows.is_empty() {
+            return Vec::new();
+        }
+        self.visible_indices
+            .iter()
+            .copied()
+            .filter(|raw| self.selected_raw_rows.contains(raw))
+            .collect()
+    }
+
+    /// Toggle a row (or extend range from `selection_anchor` when `range_extend` is true).
+    pub fn toggle_select_visible_row(&mut self, visible_row_ix: usize, range_extend: bool) {
+        let Some(&clicked_raw) = self.visible_indices.get(visible_row_ix) else {
+            return;
+        };
+        if range_extend
+            && let Some(anchor_raw) = self.selection_anchor
+            && let Some(anchor_vis) = self.visible_indices.iter().position(|&r| r == anchor_raw)
+        {
+            let lo = anchor_vis.min(visible_row_ix);
+            let hi = anchor_vis.max(visible_row_ix);
+            for &raw in &self.visible_indices[lo..=hi] {
+                self.selected_raw_rows.insert(raw);
+            }
+            return;
+        }
+        if !self.selected_raw_rows.remove(&clicked_raw) {
+            self.selected_raw_rows.insert(clicked_raw);
+            self.selection_anchor = Some(clicked_raw);
+        } else if self.selection_anchor == Some(clicked_raw) {
+            self.selection_anchor = self.ordered_selected_raw_rows().first().copied();
+        }
+    }
+
+    pub fn select_single_visible_row(&mut self, visible_row_ix: usize) {
+        let Some(&raw) = self.visible_indices.get(visible_row_ix) else {
+            return;
+        };
+        self.selected_raw_rows.clear();
+        self.selected_raw_rows.insert(raw);
+        self.selection_anchor = Some(raw);
+    }
+
+    pub fn select_all_visible(&mut self) {
+        self.selected_raw_rows = self.visible_indices.iter().copied().collect();
+        self.selection_anchor = self.visible_indices.first().copied();
+    }
+
+    pub fn clear_row_selection(&mut self) {
+        self.selected_raw_rows.clear();
+        self.selection_anchor = None;
+    }
+
+    pub fn toggle_select_all_visible(&mut self) {
+        let total = self.visible_indices.len();
+        if total > 0 && self.selected_raw_rows.len() == total {
+            self.clear_row_selection();
+        } else {
+            self.select_all_visible();
+        }
     }
 
     pub fn effective_cell(&self, raw_row: usize, col_ix: usize) -> CellValue {
@@ -447,20 +546,14 @@ impl TableDelegate for SqlResultTableDelegate {
     fn column(&self, col_ix: usize, _cx: &App) -> Column {
         if col_ix == 0 {
             return Column::new("__row_num__", "#")
-                .width(px(52.0))
-                .min_width(px(44.0))
-                .max_width(px(90.0))
-                .paddings(Edges {
-                    top: px(0.0),
-                    bottom: px(0.0),
-                    left: px(SPACE_SM),
-                    right: px(SPACE_MD),
-                })
+                .width(px(68.0))
+                .min_width(px(60.0))
+                .max_width(px(96.0))
+                .p_0()
                 .fixed_left()
                 .resizable(false)
                 .movable(false)
-                .selectable(false)
-                .text_right();
+                .selectable(false);
         }
         let col = &self.columns[col_ix - 1];
         let mut c = Column::new(col.key.clone(), col.label.clone())
@@ -512,6 +605,20 @@ impl TableDelegate for SqlResultTableDelegate {
         cx.notify();
     }
 
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _window: &mut Window,
+        _cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<gpui_kit::Div> {
+        let mut tr = div().id(("sql-res-row", row_ix));
+        if self.is_visible_row_selected(row_ix) {
+            let alpha = if self.tokens.mode.is_dark() { 0.16 } else { 0.09 };
+            tr = tr.bg(ThemeTokens::color_alpha(self.tokens.primary, alpha));
+        }
+        tr
+    }
+
     fn render_th(
         &mut self,
         col_ix: usize,
@@ -519,16 +626,66 @@ impl TableDelegate for SqlResultTableDelegate {
         _cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         if col_ix == 0 {
+            let total = self.visible_indices.len();
+            let sel_count = self.selected_raw_rows.len();
+            let all_sel = total > 0 && sel_count == total;
+            let partial_sel = sel_count > 0 && !all_sel;
+            let active_box = all_sel || partial_sel;
+            let tokens = self.tokens.clone();
+            let on_toggle_all = self.on_toggle_all_rows.clone();
             return div()
+                .id("res-select-all-th")
                 .w_full()
                 .h_full()
+                .px(px(SPACE_MD))
                 .flex()
                 .items_center()
-                .justify_end()
-                .text_size(px(FONT_SM))
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(ThemeTokens::color(self.tokens.text_disabled))
-                .child("#")
+                .justify_between()
+                .gap(px(SPACE_XS))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(ref cb) = on_toggle_all {
+                        cb(window, cx);
+                    }
+                })
+                .child(
+                    div()
+                        .w(px(ICON_SM))
+                        .h(px(ICON_SM))
+                        .flex_shrink_0()
+                        .rounded(ThemeTokens::radius_xs())
+                        .border_1()
+                        .border_color(ThemeTokens::color(if active_box {
+                            tokens.primary
+                        } else {
+                            tokens.border_strong
+                        }))
+                        .bg(if active_box {
+                            ThemeTokens::color(tokens.primary)
+                        } else {
+                            ThemeTokens::color(tokens.surface)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .children(active_box.then(|| {
+                            Icon::new(if all_sel {
+                                IconName::Check
+                            } else {
+                                IconName::Minus
+                            })
+                            .size(px(ICON_XS))
+                            .text_color(ThemeTokens::color(tokens.primary_foreground()))
+                        })),
+                )
+                .child(
+                    div()
+                        .text_size(px(FONT_SM))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_disabled))
+                        .child("#"),
+                )
                 .into_any_element();
         }
         let label = self
@@ -566,16 +723,76 @@ impl TableDelegate for SqlResultTableDelegate {
         };
         let mono_font = cx.theme().mono_font_family.clone();
         if col_ix == 0 {
-            return div()
+            let selected = self.selected_raw_rows.contains(&raw_row);
+            let tokens = self.tokens.clone();
+            let on_toggle_row = self.on_toggle_row.clone();
+            let mut lead = div()
+                .id(("res-sel-cell", row_ix))
+                .relative()
                 .w_full()
                 .h_full()
+                .px(px(SPACE_MD))
                 .flex()
                 .items_center()
-                .justify_end()
-                .font_family(mono_font)
-                .text_size(px(FONT_SM))
-                .text_color(ThemeTokens::color(self.tokens.text_disabled))
-                .child(format!("{}", raw_row + 1))
+                .justify_between()
+                .gap(px(SPACE_XS))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(ref cb) = on_toggle_row {
+                        cb(row_ix, ev.modifiers.shift, window, cx);
+                    }
+                });
+            if selected {
+                lead = lead.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(2.0))
+                        .bg(ThemeTokens::color(tokens.primary)),
+                );
+            }
+            return lead
+                .child(
+                    div()
+                        .w(px(ICON_SM))
+                        .h(px(ICON_SM))
+                        .flex_shrink_0()
+                        .rounded(ThemeTokens::radius_xs())
+                        .border_1()
+                        .border_color(ThemeTokens::color(if selected {
+                            tokens.primary
+                        } else {
+                            tokens.border_strong
+                        }))
+                        .bg(if selected {
+                            ThemeTokens::color(tokens.primary)
+                        } else {
+                            ThemeTokens::color(tokens.surface)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .children(selected.then(|| {
+                            Icon::new(IconName::Check)
+                                .size(px(ICON_XS))
+                                .text_color(ThemeTokens::color(tokens.primary_foreground()))
+                        })),
+                )
+                .child(
+                    div()
+                        .text_right()
+                        .font_family(mono_font)
+                        .text_size(px(FONT_SM))
+                        .text_color(ThemeTokens::color(if selected {
+                            tokens.primary
+                        } else {
+                            tokens.text_disabled
+                        }))
+                        .child(format!("{}", raw_row + 1)),
+                )
                 .into_any_element();
         }
         let data_col = col_ix - 1;
@@ -697,6 +914,8 @@ impl TableDelegate for SqlResultTableDelegate {
             .collect::<Vec<_>>()
             .join("\n");
 
+        let selected_raw = self.ordered_selected_raw_rows();
+        let selected_count = selected_raw.len();
         let on_view = self.on_request_view_cell.clone();
         let mut menu = menu
             .item(
@@ -728,14 +947,63 @@ impl TableDelegate for SqlResultTableDelegate {
                     .on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(insert_sql.clone()));
                     }),
-            )
-            .item(
-                PopupMenuItem::new(format!("复制列「{col_label}」全部值"))
-                    .icon(IconName::Copy)
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(col_values.clone()));
-                    }),
             );
+
+        if selected_count > 0 {
+            let sel_rows_vals: Vec<Vec<CellValue>> = selected_raw
+                .iter()
+                .map(|&r| {
+                    (0..self.columns.len())
+                        .map(|ci| self.effective_cell(r, ci))
+                        .collect()
+                })
+                .collect();
+            let sel_tsv = sel_rows_vals
+                .iter()
+                .map(|vals| {
+                    vals.iter()
+                        .map(|c| {
+                            if c.is_null() {
+                                "NULL".to_string()
+                            } else {
+                                c.as_display_string()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\t")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let sel_sql = format_sql_inserts(
+                self.edit_table.as_deref().unwrap_or("query_result"),
+                &self.columns,
+                &sel_rows_vals,
+            );
+            menu = menu
+                .separator()
+                .item(
+                    PopupMenuItem::new(format!("复制已选 {selected_count} 行 (TSV)"))
+                        .icon(IconName::Copy)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(sel_tsv.clone()));
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(format!("复制已选 {selected_count} 行为 INSERT"))
+                        .icon(IconName::FileCode)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(sel_sql.clone()));
+                        }),
+                );
+        }
+
+        menu = menu.item(
+            PopupMenuItem::new(format!("复制列「{col_label}」全部值"))
+                .icon(IconName::Copy)
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(col_values.clone()));
+                }),
+        );
 
         if self.can_edit_cell(raw_row, data_col) {
             let table_ent = cx.entity().clone();
@@ -763,6 +1031,29 @@ impl TableDelegate for SqlResultTableDelegate {
                         });
                     }),
             );
+
+            if selected_count > 1 && self.selected_raw_rows.contains(&raw_row) {
+                let t_batch_null = table_ent.clone();
+                let batch_rows = selected_raw.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(format!(
+                        "将已选 {selected_count} 行「{col_label}」设为 NULL"
+                    ))
+                    .icon(IconName::CircleSlash)
+                    .on_click(move |_, _, cx| {
+                        t_batch_null.update(cx, |st, cx| {
+                            for &r in &batch_rows {
+                                if st.delegate().can_edit_cell(r, data_col) {
+                                    st.delegate_mut()
+                                        .pending_edits
+                                        .insert((r, data_col), CellValue::Null);
+                                }
+                            }
+                            st.refresh(cx);
+                        });
+                    }),
+                );
+            }
 
             let t_empty = table_ent.clone();
             menu = menu.item(
@@ -894,6 +1185,24 @@ impl ResultGridView {
                     let _ = grid.update(cx, |this, cx| this.trigger_pushdown(window, cx));
                 });
             }));
+            let w_toggle_row = this_weak.clone();
+            delegate.on_toggle_row = Some(Rc::new(move |row_ix, shift, window, cx| {
+                let grid = w_toggle_row.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = grid.update(cx, |this, cx| {
+                        this.toggle_select_row(row_ix, shift, window, cx);
+                    });
+                });
+            }));
+            let w_toggle_all = this_weak.clone();
+            delegate.on_toggle_all_rows = Some(Rc::new(move |window, cx| {
+                let grid = w_toggle_all.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = grid.update(cx, |this, cx| {
+                        this.toggle_select_all_rows(window, cx);
+                    });
+                });
+            }));
             TableState::new(delegate, window, cx)
                 .col_resizable(true)
                 .sortable(true)
@@ -951,9 +1260,29 @@ impl ResultGridView {
         let table_sub =
             cx.subscribe_in(&table_state, window, |this, st, ev: &TableEvent, window, cx| {
                 match *ev {
+                    TableEvent::SelectRow(row_ix) => {
+                        st.update(cx, |st, _| {
+                            let del = st.delegate_mut();
+                            del.select_single_visible_row(row_ix);
+                            if !del.columns.is_empty()
+                                && del.active_cell.is_none_or(|(r, _)| r != row_ix)
+                            {
+                                del.active_cell = Some((row_ix, 1));
+                            }
+                        });
+                        cx.notify();
+                    }
                     TableEvent::SelectCell(row_ix, col_ix) => {
                         st.update(cx, |st, _| {
                             st.delegate_mut().active_cell = Some((row_ix, col_ix));
+                        });
+                        cx.notify();
+                    }
+                    TableEvent::ClearSelection => {
+                        st.update(cx, |st, _| {
+                            let del = st.delegate_mut();
+                            del.clear_row_selection();
+                            del.active_cell = None;
                         });
                         cx.notify();
                     }
@@ -1062,6 +1391,124 @@ impl ResultGridView {
 
     pub fn active_result(&self) -> Option<&SqlResult> {
         self.results.get(self.active_result_idx)
+    }
+
+    /// Return effective cell values of all currently selected rows in visible display order.
+    pub fn selected_row_values(&self, cx: &App) -> Vec<Vec<CellValue>> {
+        let del = self.table_state.read(cx).delegate();
+        let selected = del.ordered_selected_raw_rows();
+        selected
+            .into_iter()
+            .map(|raw_row| {
+                (0..del.columns.len())
+                    .map(|ci| del.effective_cell(raw_row, ci))
+                    .collect()
+            })
+            .collect()
+    }
+
+    pub fn toggle_select_row(
+        &mut self,
+        visible_row_ix: usize,
+        range_extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let table_focus = self.table_state.read(cx).focus_handle(cx);
+        window.focus(&table_focus, cx);
+        self.table_state.update(cx, |st, cx| {
+            st.clear_selection(cx);
+            let del = st.delegate_mut();
+            del.toggle_select_visible_row(visible_row_ix, range_extend);
+            if !del.columns.is_empty() && del.is_visible_row_selected(visible_row_ix) {
+                let cur_col = del.active_cell.map(|(_, c)| c.max(1)).unwrap_or(1);
+                del.active_cell = Some((visible_row_ix, cur_col));
+            }
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub fn toggle_select_all_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let table_focus = self.table_state.read(cx).focus_handle(cx);
+        window.focus(&table_focus, cx);
+        self.table_state.update(cx, |st, cx| {
+            st.clear_selection(cx);
+            st.delegate_mut().toggle_select_all_visible();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub fn clear_selected_rows(&mut self, cx: &mut Context<Self>) {
+        self.table_state.update(cx, |st, cx| {
+            st.clear_selection(cx);
+            st.delegate_mut().clear_row_selection();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub fn copy_selected_rows_tsv(&mut self, cx: &mut Context<Self>) {
+        let rows = self.selected_row_values(cx);
+        if rows.is_empty() {
+            return;
+        }
+        let count = rows.len();
+        let tsv = rows
+            .into_iter()
+            .map(|vals| {
+                vals.into_iter()
+                    .map(|c| {
+                        if c.is_null() {
+                            "NULL".to_string()
+                        } else {
+                            c.as_display_string()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\t")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        cx.write_to_clipboard(ClipboardItem::new_string(tsv));
+        self.app_state.update(cx, |s, cx| {
+            s.set_status(
+                WorkspaceStatus {
+                    kind: StatusKind::Info,
+                    text: format!("已复制已选 {count} 行 (TSV)"),
+                    detail: None,
+                },
+                cx,
+            );
+        });
+    }
+
+    pub fn copy_selected_rows_sql(&mut self, cx: &mut Context<Self>) {
+        let rows = self.selected_row_values(cx);
+        if rows.is_empty() {
+            return;
+        }
+        let count = rows.len();
+        let sql = {
+            let del = self.table_state.read(cx).delegate();
+            format_sql_inserts(
+                del.edit_table.as_deref().unwrap_or("query_result"),
+                &del.columns,
+                &rows,
+            )
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(sql));
+        self.app_state.update(cx, |s, cx| {
+            s.set_status(
+                WorkspaceStatus {
+                    kind: StatusKind::Info,
+                    text: format!("已复制已选 {count} 行 INSERT 语句"),
+                    detail: None,
+                },
+                cx,
+            );
+        });
     }
 
     /// True once any query result, script log, EXPLAIN output, error, or active loading exists.
@@ -1681,6 +2128,8 @@ impl Render for ResultGridView {
             pending_edit_count,
             selected_editable_cell,
             selected_any_cell,
+            selected_row_count,
+            first_selected_raw_row,
             col_filters,
             col_filter_logic,
             col_labels,
@@ -1695,11 +2144,14 @@ impl Render for ResultGridView {
                 (data_col < del.columns.len()).then_some((raw_row, data_col))
             });
             let sel_edit = sel_any.filter(|&(rr, dc)| del.can_edit_cell(rr, dc));
+            let ordered_sel = del.ordered_selected_raw_rows();
             (
                 del.can_pushdown(),
                 del.pending_edits.len(),
                 sel_edit,
                 sel_any,
+                ordered_sel.len(),
+                ordered_sel.first().copied(),
                 del.column_filters.clone(),
                 del.column_filter_logic,
                 del.columns
@@ -2012,6 +2464,55 @@ impl Render for ResultGridView {
                 );
             }
 
+            if selected_row_count > 0 {
+                let grid_ent = cx.entity().clone();
+                right_tools = right_tools.child(
+                    Button::new("res-copy-selected-rows")
+                        .ghost()
+                        .small()
+                        .h(px(CONTROL_SM))
+                        .px(px(SPACE_SM))
+                        .bg(ThemeTokens::color(tokens.primary_soft))
+                        .text_color(ThemeTokens::color(tokens.primary))
+                        .icon(IconName::Copy)
+                        .label(format!("已选 {selected_row_count} 行"))
+                        .dropdown_caret(true)
+                        .tooltip("复制或清空当前已选结果行 (⌘C 复制 / Esc 清空)")
+                        .dropdown_menu(move |menu: PopupMenu, _, _| {
+                            let g1 = grid_ent.clone();
+                            let g2 = grid_ent.clone();
+                            let g3 = grid_ent.clone();
+                            menu.min_w(px(200.0))
+                                .item(
+                                    PopupMenuItem::new(format!(
+                                        "复制已选 {selected_row_count} 行 (TSV)"
+                                    ))
+                                    .icon(IconName::Copy)
+                                    .on_click(move |_, _, cx| {
+                                        g1.update(cx, |this, cx| this.copy_selected_rows_tsv(cx));
+                                    }),
+                                )
+                                .item(
+                                    PopupMenuItem::new(format!(
+                                        "复制已选 {selected_row_count} 行为 INSERT"
+                                    ))
+                                    .icon(IconName::FileCode)
+                                    .on_click(move |_, _, cx| {
+                                        g2.update(cx, |this, cx| this.copy_selected_rows_sql(cx));
+                                    }),
+                                )
+                                .separator()
+                                .item(
+                                    PopupMenuItem::new("清空行选择")
+                                        .icon(ComponentIconName::Close)
+                                        .on_click(move |_, _, cx| {
+                                            g3.update(cx, |this, cx| this.clear_selected_rows(cx));
+                                        }),
+                                )
+                        }),
+                );
+            }
+
             if let Some((raw_row, data_col)) = selected_any_cell {
                 right_tools = right_tools.child(
                     tool_button("res-view-cell-btn", IconName::Braces, None)
@@ -2136,6 +2637,13 @@ impl Render for ResultGridView {
                     "本地筛选/排序",
                     tokens.warning,
                     tokens.surface_inset,
+                ));
+            }
+            if selected_row_count > 0 {
+                left_meta = left_meta.child(pill_badge(
+                    format!("已选 {selected_row_count} 行"),
+                    tokens.primary,
+                    tokens.primary_soft,
                 ));
             }
             // Live selected cell / column quick numeric stats in footer
@@ -2421,10 +2929,16 @@ impl Render for ResultGridView {
                                 );
 
                             if self.inspector_open {
-                                let inspect_target = selected_any_cell.or_else(|| {
-                                    (!res.rows.is_empty() && !res.columns.is_empty())
-                                        .then_some((0, 0))
-                                });
+                                let inspect_target = selected_any_cell
+                                    .or_else(|| {
+                                        first_selected_raw_row.and_then(|rr| {
+                                            (!res.columns.is_empty()).then_some((rr, 0))
+                                        })
+                                    })
+                                    .or_else(|| {
+                                        (!res.rows.is_empty() && !res.columns.is_empty())
+                                            .then_some((0, 0))
+                                    });
                                 let inspector_body = if let Some((raw_row, data_col)) = inspect_target
                                 {
                                     let del = self.table_state.read(cx).delegate();
@@ -3461,6 +3975,83 @@ impl Render for ResultGridView {
             .bg(ThemeTokens::color(tokens.surface))
             .flex()
             .flex_col()
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let text_entry_focused = this.filter_input.read(cx).focus_handle(cx).is_focused(window)
+                    || this.cell_edit_input.read(cx).focus_handle(cx).is_focused(window)
+                    || this
+                        .draft_filter_val_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                    || this.cell_viewer.is_some()
+                    || this.conflict_modal.is_some();
+                if text_entry_focused || this.sub_tab != ResultSubTab::Grid {
+                    return;
+                }
+                let key = ev.keystroke.key.as_str();
+                let modifier = ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control;
+                if modifier && key.eq_ignore_ascii_case("a") && !ev.keystroke.modifiers.shift {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    this.table_state.update(cx, |st, cx| {
+                        st.delegate_mut().select_all_visible();
+                        cx.notify();
+                    });
+                    cx.notify();
+                } else if modifier && key.eq_ignore_ascii_case("c") && !ev.keystroke.modifiers.shift {
+                    let has_rows = !this
+                        .table_state
+                        .read(cx)
+                        .delegate()
+                        .selected_raw_rows
+                        .is_empty();
+                    if has_rows {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        this.copy_selected_rows_tsv(cx);
+                    } else if let Some((vis_r, tbl_c)) =
+                        this.table_state.read(cx).delegate().active_cell
+                        && tbl_c >= 1
+                    {
+                        let cell_txt = {
+                            let del = this.table_state.read(cx).delegate();
+                            del.visible_indices.get(vis_r).map(|&rr| {
+                                let v = del.effective_cell(rr, tbl_c - 1);
+                                if v.is_null() {
+                                    "NULL".to_string()
+                                } else {
+                                    v.as_display_string()
+                                }
+                            })
+                        };
+                        if let Some(txt) = cell_txt {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                            this.app_state.update(cx, |s, cx| {
+                                s.set_status(
+                                    WorkspaceStatus {
+                                        kind: StatusKind::Info,
+                                        text: "已复制当前选中单元格".into(),
+                                        detail: None,
+                                    },
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                } else if key == "escape"
+                    && !this
+                        .table_state
+                        .read(cx)
+                        .delegate()
+                        .selected_raw_rows
+                        .is_empty()
+                {
+                    cx.stop_propagation();
+                    this.clear_selected_rows(cx);
+                }
+            }))
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
                 if this.resizing_inspector {
                     let x: f32 = ev.position.x.into();
@@ -3571,5 +4162,62 @@ mod multi_result_tests {
         assert_eq!(results[1].elapsed_ms, 42);
         assert!(!results[1].pageable);
         assert_eq!(results[2].affected_rows, 3);
+    }
+
+    #[test]
+    fn row_selection_supports_toggle_shift_range_select_all_and_filter_pruning() {
+        let res = SqlResult {
+            columns: vec![ResultColumn {
+                key: "code".into(),
+                label: "code".into(),
+                type_name: Some("VARCHAR".into()),
+                nullable: false,
+                source_table: None,
+                source_column: None,
+                editable: false,
+            }],
+            rows: vec![
+                vec![CellValue::String("QS01-XLSX".into())],
+                vec![CellValue::String("QS01-PDF".into())],
+                vec![CellValue::String("QS02-CSV".into())],
+                vec![CellValue::String("QS03-XML".into())],
+            ],
+            row_locators: Vec::new(),
+            affected_rows: 0,
+            elapsed_ms: 12,
+            has_more: false,
+            offset: 0,
+            page_size: 200,
+            pageable: false,
+            editable: false,
+            edit_schema: None,
+            edit_table: None,
+            warnings: Vec::new(),
+            compilation_errors: Vec::new(),
+        };
+        let mut del = SqlResultTableDelegate::empty(ThemeTokens::light());
+        del.load(&res, ThemeTokens::light());
+
+        // Single toggle + Shift range extension
+        del.toggle_select_visible_row(0, false);
+        assert_eq!(del.ordered_selected_raw_rows(), vec![0]);
+        del.toggle_select_visible_row(2, true);
+        assert_eq!(del.ordered_selected_raw_rows(), vec![0, 1, 2]);
+
+        // Unselect middle row keeps remaining in display order
+        del.toggle_select_visible_row(1, false);
+        assert_eq!(del.ordered_selected_raw_rows(), vec![0, 2]);
+
+        // Filtering prunes rows that are no longer visible
+        del.filter_text = "QS01".into();
+        del.rebuild_visible();
+        assert_eq!(del.visible_indices, vec![0, 1]);
+        assert_eq!(del.ordered_selected_raw_rows(), vec![0]);
+
+        // Toggle select all operates only on currently visible rows
+        del.toggle_select_all_visible();
+        assert_eq!(del.ordered_selected_raw_rows(), vec![0, 1]);
+        del.toggle_select_all_visible();
+        assert!(del.ordered_selected_raw_rows().is_empty());
     }
 }

@@ -2,9 +2,9 @@ use crate::runtime::{
     ensure_production_confirmation, request_confirmation, run_on_tokio, update_weak,
 };
 use crate::style::{
-    MGMT_CONTENT_MAX_W, callout_row, centered_content, flat_row, form_cell, form_row,
-    form_section, full_width_content, group_header, inline_field, neutral_pill, panel_toolbar,
-    section_stack, soft_pill,
+    MGMT_CONTENT_MAX_W, callout_row, centered_content, control_well_bg, flat_row, form_cell,
+    form_row, form_section, full_width_content, group_header, inline_field, neutral_pill,
+    panel_toolbar, section_card, settings_card, soft_pill,
 };
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
@@ -186,7 +186,7 @@ impl SessionsPanelView {
                     .bg(if is_root {
                         ThemeTokens::color_alpha(tokens.danger, 0.08)
                     } else {
-                        ThemeTokens::color(tokens.surface_subtle)
+                        control_well_bg(tokens)
                     })
                     .border_b_1()
                     .border_color(if is_root {
@@ -352,7 +352,7 @@ impl Render for SessionsPanelView {
                             })
                             // Blocking chain section
                             .child(
-                                section_stack()
+                                section_card(&tokens)
                                     .child(group_header(
                                         format!(
                                             "锁阻塞链（根节点 {} · 被阻塞会话 {}）",
@@ -388,7 +388,7 @@ impl Render for SessionsPanelView {
                             )
                             // Active sessions table
                             .child(
-                                section_stack()
+                                section_card(&tokens)
                                     .child(group_header(
                                         format!("活动会话列表 ({})", ordered.len()),
                                         None,
@@ -926,68 +926,67 @@ impl Render for PoolPanelView {
             .mx_auto()
             .flex_shrink_0()
             .child(
-                panel_toolbar()
-                    .pb(px(SPACE_SM))
-                    .border_b_1()
-                    .border_color(ThemeTokens::color(tokens.border_subtle))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_MD))
-                            .min_w_0()
-                            .flex_1()
-                            .overflow_hidden()
-                            .child(soft_pill(
-                                format!("活跃连接池 {active_pools} / {max_pools}"),
-                                tokens.primary,
-                                &tokens,
-                            ))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .truncate()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.text_muted))
-                                    .child("新上限对后续新建或重建的连接池生效"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_SM))
-                            .flex_shrink_0()
-                            .child(inline_field(
-                                "全局单池上限",
-                                div()
-                                    .w(px(72.0))
-                                    .child(Input::new(&self.max_pool_input).small())
-                                    .into_any_element(),
-                                &tokens,
-                            ))
-                            .child(
-                                Button::new("pool-save-max")
-                                    .primary()
-                                    .small()
-                                    .label("保存")
-                                    .loading(self.busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.save_pool_settings(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("pool-refresh")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::RefreshCw)
-                                    .label("刷新")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.reload(window, cx);
-                                    })),
-                            ),
-                    ),
+                settings_card(&tokens).py(px(SPACE_MD)).child(
+                    panel_toolbar()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_MD))
+                                .min_w_0()
+                                .flex_1()
+                                .overflow_hidden()
+                                .child(soft_pill(
+                                    format!("活跃连接池 {active_pools} / {max_pools}"),
+                                    tokens.primary,
+                                    &tokens,
+                                ))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .truncate()
+                                        .text_size(px(FONT_SM))
+                                        .text_color(ThemeTokens::color(tokens.text_muted))
+                                        .child("新上限对后续新建或重建的连接池生效"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_SM))
+                                .flex_shrink_0()
+                                .child(inline_field(
+                                    "全局单池上限",
+                                    div()
+                                        .w(px(72.0))
+                                        .child(Input::new(&self.max_pool_input).small())
+                                        .into_any_element(),
+                                    &tokens,
+                                ))
+                                .child(
+                                    Button::new("pool-save-max")
+                                        .primary()
+                                        .small()
+                                        .label("保存")
+                                        .loading(self.busy)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.save_pool_settings(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("pool-refresh")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::RefreshCw)
+                                        .label("刷新")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.reload(window, cx);
+                                        })),
+                                ),
+                        ),
+                ),
             );
 
         div()
@@ -1022,10 +1021,13 @@ impl Render for PoolPanelView {
                                     ))
                                     .into_any_element()
                             } else {
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(SPACE_2XS))
+                                section_card(&tokens)
+                                    .child(group_header(
+                                        format!("已建立连接池 ({})", entries.len()),
+                                        None,
+                                        None,
+                                        &tokens,
+                                    ))
                                     .children(entries.into_iter().map(|p| {
                                         let cid = p.connection_id;
                                         flat_row(&tokens)
