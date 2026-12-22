@@ -4,7 +4,6 @@
 //! - `wait:<ms>`：额外等待；
 //! - `table:<name>`：以当前连接与浏览 Schema 打开表数据标签页；
 //! - `object:<name>`：打开对象详情（表结构）标签页；
-//! - `er`：打开当前 Schema 的 ER 图；
 //! - `sql:<text>`：新开 SQL 标签页并填入脚本（不会自动执行）；
 //! - `cmd:<id>`：执行命令面板命令（如 `sql.execute`、`sql.history`，执行路径与 UI 完全一致，仍经由 `ExecutionGuard`）；
 //! - `mgmt:<section>`：打开管理分区；
@@ -16,17 +15,17 @@
 use crate::menus::parse_management_section;
 use gpui_kit::{Context, Entity};
 use std::time::Duration;
-use zql_ui_shell::{AppState, DocumentTab, DocumentTabId, WorkbenchEvent};
+use zql_ui_shell::{AppState, DocumentTab, DocumentTabId, SettingsSection, WorkbenchEvent};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VisualStep {
     Wait(u64),
     Table(String),
     Object(String),
-    Er,
     Sql(String),
     Command(String),
     Management(String),
+    Settings(String),
     Palette,
     ObjectSearch,
     ToggleSidebar,
@@ -45,10 +44,10 @@ pub fn parse_visual_script(raw: &str) -> Vec<VisualStep> {
                 "wait" => arg.parse().ok().map(VisualStep::Wait),
                 "table" if !arg.is_empty() => Some(VisualStep::Table(arg)),
                 "object" if !arg.is_empty() => Some(VisualStep::Object(arg)),
-                "er" => Some(VisualStep::Er),
                 "sql" => Some(VisualStep::Sql(arg)),
                 "cmd" if !arg.is_empty() => Some(VisualStep::Command(arg)),
                 "mgmt" if !arg.is_empty() => Some(VisualStep::Management(arg)),
+                "settings" => Some(VisualStep::Settings(arg)),
                 "palette" => Some(VisualStep::Palette),
                 "objsearch" => Some(VisualStep::ObjectSearch),
                 "sidebar" => Some(VisualStep::ToggleSidebar),
@@ -120,19 +119,6 @@ fn apply_step(s: &mut AppState, step: &VisualStep, cx: &mut Context<AppState>) {
                 s.open_or_activate_tab(tab, cx);
             }
         }
-        VisualStep::Er => {
-            if let Some(cid) = cid {
-                let tab = DocumentTab {
-                    id: DocumentTabId::ErDiagram { connection_id: cid, schema: schema.clone() },
-                    title: "ER 图".into(),
-                    connection_id: cid,
-                    execution_schema: schema,
-                    dirty: false,
-                    initial_sql: None,
-                };
-                s.open_or_activate_tab(tab, cx);
-            }
-        }
         VisualStep::Sql(sql) => {
             if let Some(cid) = cid {
                 cx.emit(WorkbenchEvent::OpenSqlWithScript {
@@ -149,6 +135,17 @@ fn apply_step(s: &mut AppState, step: &VisualStep, cx: &mut Context<AppState>) {
                 s.open_management(section, cx);
             }
         }
+        VisualStep::Settings(raw) => {
+            let sec = match raw.trim().to_ascii_lowercase().as_str() {
+                "appearance" => Some(SettingsSection::Appearance),
+                "mcp" => Some(SettingsSection::Mcp),
+                "shortcuts" => Some(SettingsSection::Shortcuts),
+                "about" => Some(SettingsSection::About),
+                "general" | "" => Some(SettingsSection::General),
+                _ => None,
+            };
+            s.open_settings(sec, cx);
+        }
         VisualStep::Palette => s.open_command_palette(cx),
         VisualStep::ObjectSearch => s.open_object_search(cx),
         VisualStep::ToggleSidebar => s.toggle_explorer(cx),
@@ -162,7 +159,7 @@ mod tests {
 
     #[test]
     fn parses_visual_script_steps_and_skips_unknown() {
-        let steps = parse_visual_script("table:orders; wait:300 ;cmd:sql.execute;bogus;sql:SELECT 1;er");
+        let steps = parse_visual_script("table:orders; wait:300 ;cmd:sql.execute;bogus;sql:SELECT 1");
         assert_eq!(
             steps,
             vec![
@@ -170,7 +167,6 @@ mod tests {
                 VisualStep::Wait(300),
                 VisualStep::Command("sql.execute".into()),
                 VisualStep::Sql("SELECT 1".into()),
-                VisualStep::Er,
             ]
         );
     }

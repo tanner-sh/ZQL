@@ -121,6 +121,8 @@ pub struct ResourceExplorerView {
     search_input: Entity<InputState>,
     expanded_kinds: HashSet<ExplorerObjectKind>,
     favorites_expanded: bool,
+    favorites_only: bool,
+    show_comments: bool,
     expanded_tables: HashSet<TableColumnCacheKey>,
     drag_armed: Rc<Cell<bool>>,
     _subscriptions: Vec<Subscription>,
@@ -175,6 +177,8 @@ impl ResourceExplorerView {
             search_input,
             expanded_kinds,
             favorites_expanded: true,
+            favorites_only: false,
+            show_comments: true,
             expanded_tables: HashSet::new(),
             drag_armed: Rc::new(Cell::new(false)),
             _subscriptions: vec![input_sub, app_obs],
@@ -357,16 +361,25 @@ impl ResourceExplorerView {
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
-        let (active_conn_id, explorer_schema) = {
+        let (active_conn_id, explorer_schema, obj_search_sc) = {
             let s = self.app_state.read(cx);
-            (s.active_connection_id, s.explorer_schema.clone())
+            (
+                s.active_connection_id,
+                s.explorer_schema.clone(),
+                s.effective_shortcut_display("view.object_search"),
+            )
         };
         let has_conn = active_conn_id.is_some();
         let sc_refresh = explorer_schema.clone();
         let state_for_more = self.app_state.clone();
-        let sc_more = explorer_schema.clone();
         let view_weak = cx.entity().downgrade();
-        let all_collapsed = self.expanded_kinds.is_empty();
+        let favorites_only = self.favorites_only;
+        let show_comments = self.show_comments;
+        let obj_search_label = if obj_search_sc.is_empty() {
+            "快速跳转对象…".to_string()
+        } else {
+            format!("快速跳转对象… ({obj_search_sc})")
+        };
 
         let actions = div()
             .flex()
@@ -401,172 +414,70 @@ impl ResourceExplorerView {
                             .h(px(CONTROL_SM))
                             .w(px(CONTROL_SM))
                             .icon(IconName::Ellipsis)
-                            .tooltip("更多资源操作")
+                            .tooltip("对象树选项")
                             .dropdown_menu(move |menu: PopupMenu, _, _| {
-                                let st_new_tbl = state_for_more.clone();
-                                let st1 = state_for_more.clone();
-                                let st2 = state_for_more.clone();
-                                let st3 = state_for_more.clone();
-                                let st_cmp = state_for_more.clone();
-                                let st_exp = state_for_more.clone();
-                                let st_bkp = state_for_more.clone();
-                                let st_diag = state_for_more.clone();
-                                let st_mgmt = state_for_more.clone();
-                                let sc_new_tbl = sc_more.clone();
-                                let sc1 = sc_more.clone();
-                                let sc3 = sc_more.clone();
-                                let vw = view_weak.clone();
-                                menu.min_w(px(210.0))
+                                let vw_exp = view_weak.clone();
+                                let vw_col = view_weak.clone();
+                                let vw_fav = view_weak.clone();
+                                let vw_cmt = view_weak.clone();
+                                let st_jump = state_for_more.clone();
+                                menu.min_w(px(196.0))
                                     .item(
-                                        PopupMenuItem::new("新建表…")
-                                            .icon(IconName::FolderPlus)
+                                        PopupMenuItem::new("展开全部分组")
+                                            .icon(IconName::ChevronsUpDown)
                                             .disabled(!has_conn)
                                             .on_click(move |_, _, cx| {
-                                                if let Some(cid) = active_conn_id {
-                                                    let sc = sc_new_tbl.clone();
-                                                    st_new_tbl.update(cx, |_, cx| {
-                                                        cx.emit(WorkbenchEvent::OpenCreateTable {
-                                                            connection_id: cid,
-                                                            schema: sc,
-                                                        });
-                                                    });
-                                                }
-                                            }),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new(if all_collapsed {
-                                            "展开全部分组"
-                                        } else {
-                                            "折叠全部分组"
-                                        })
-                                        .icon(if all_collapsed {
-                                            IconName::ChevronsUpDown
-                                        } else {
-                                            IconName::ChevronsDownUp
-                                        })
-                                        .disabled(!has_conn)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = vw.update(cx, |this, cx| {
-                                                if this.expanded_kinds.is_empty() {
+                                                let _ = vw_exp.update(cx, |this, cx| {
                                                     this.expand_all_groups(cx);
-                                                } else {
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("折叠全部节点")
+                                            .icon(IconName::ChevronsDownUp)
+                                            .disabled(!has_conn)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = vw_col.update(cx, |this, cx| {
                                                     this.collapse_all_groups(cx);
-                                                }
-                                            });
-                                        }),
-                                    )
-                                    .separator()
-                                    .item(
-                                        PopupMenuItem::new("跳转到对象… (⌘P)")
-                                            .icon(IconName::Search)
-                                            .disabled(!has_conn)
-                                            .on_click(move |_, _, cx| {
-                                                st2.update(cx, |s, cx| s.open_object_search(cx));
-                                            }),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new("ER 关系图")
-                                            .icon(IconName::Sparkles)
-                                            .disabled(!has_conn)
-                                            .on_click(move |_, _, cx| {
-                                                if let Some(cid) = active_conn_id {
-                                                    let tab = DocumentTab {
-                                                        id: DocumentTabId::ErDiagram {
-                                                            connection_id: cid,
-                                                            schema: sc1.clone(),
-                                                        },
-                                                        title: format!(
-                                                            "ER 图 ({})",
-                                                            sc1.as_deref().unwrap_or("默认")
-                                                        ),
-                                                        connection_id: cid,
-                                                        execution_schema: sc1.clone(),
-                                                        dirty: false,
-                                                        initial_sql: None,
-                                                    };
-                                                    st1.update(cx, |s, cx| {
-                                                        s.open_or_activate_tab(tab, cx);
-                                                    });
-                                                }
-                                            }),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new("全库数据检索")
-                                            .icon(IconName::Search)
-                                            .disabled(!has_conn)
-                                            .on_click(move |_, _, cx| {
-                                                if let Some(cid) = active_conn_id {
-                                                    let sc = sc3.clone();
-                                                    st3.update(cx, |_, cx| {
-                                                        cx.emit(WorkbenchEvent::OpenDataSearch {
-                                                            connection_id: cid,
-                                                            schema: sc,
-                                                            table: None,
-                                                        });
-                                                    });
-                                                }
-                                            }),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new("对比与漂移")
-                                            .icon(IconName::Layers)
-                                            .on_click(move |_, _, cx| {
-                                                st_cmp.update(cx, |s, cx| {
-                                                    s.open_management(
-                                                        ManagementSection::SchemaDiff,
-                                                        cx,
-                                                    );
-                                                });
-                                            }),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new("导出与迁移")
-                                            .icon(IconName::Download)
-                                            .on_click(move |_, _, cx| {
-                                                st_exp.update(cx, |s, cx| {
-                                                    s.open_management(
-                                                        ManagementSection::SchemaExport,
-                                                        cx,
-                                                    );
-                                                });
-                                            }),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new("备份与恢复")
-                                            .icon(IconName::HardDrive)
-                                            .disabled(!has_conn)
-                                            .on_click(move |_, _, cx| {
-                                                st_bkp.update(cx, |s, cx| {
-                                                    s.open_management(
-                                                        ManagementSection::Backups,
-                                                        cx,
-                                                    );
-                                                });
-                                            }),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new("运行诊断")
-                                            .icon(IconName::Server)
-                                            .disabled(!has_conn)
-                                            .on_click(move |_, _, cx| {
-                                                st_diag.update(cx, |s, cx| {
-                                                    s.open_management(
-                                                        ManagementSection::Sessions,
-                                                        cx,
-                                                    );
                                                 });
                                             }),
                                     )
                                     .separator()
                                     .item(
-                                        PopupMenuItem::new("管理数据库连接…")
-                                            .icon(IconName::Database)
+                                        PopupMenuItem::new("仅显示收藏对象")
+                                            .icon(IconName::Star)
+                                            .checked(favorites_only)
+                                            .disabled(!has_conn)
                                             .on_click(move |_, _, cx| {
-                                                st_mgmt.update(cx, |s, cx| {
-                                                    s.open_management(
-                                                        ManagementSection::Connections,
-                                                        cx,
-                                                    );
+                                                let _ = vw_fav.update(cx, |this, cx| {
+                                                    this.favorites_only = !this.favorites_only;
+                                                    if this.favorites_only {
+                                                        this.favorites_expanded = true;
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("显示对象注释")
+                                            .icon(IconName::FileText)
+                                            .checked(show_comments)
+                                            .disabled(!has_conn)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = vw_cmt.update(cx, |this, cx| {
+                                                    this.show_comments = !this.show_comments;
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                    .separator()
+                                    .item(
+                                        PopupMenuItem::new(obj_search_label.clone())
+                                            .icon(IconName::Search)
+                                            .disabled(!has_conn)
+                                            .on_click(move |_, _, cx| {
+                                                st_jump.update(cx, |s, cx| {
+                                                    s.open_object_search(cx);
                                                 });
                                             }),
                                     )
@@ -958,6 +869,32 @@ impl ResourceExplorerView {
                 tree = tree.child(fav_rows);
             }
         }
+        if self.favorites_only {
+            if fav_items.is_empty() {
+                return div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(PanelEmpty::render(
+                        IconName::Star,
+                        if searching {
+                            "未找到匹配的收藏对象"
+                        } else {
+                            "当前连接暂无收藏对象"
+                        },
+                        Some("在对象行悬停或右键点击星标即可加入收藏".into()),
+                        tokens,
+                    ))
+                    .into_any_element();
+            }
+            return div()
+                .id("explorer-tree-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .child(tree)
+                .into_any_element();
+        }
+
         let load_more_host_kind = if !cat.tables.is_empty() {
             ExplorerObjectKind::Tables
         } else {
@@ -1047,7 +984,45 @@ impl ResourceExplorerView {
                         .child(format!("{}", matched.len())),
                 );
 
-            tree = tree.child(group_header);
+            if kind == ExplorerObjectKind::Tables {
+                let st_tbl_grp = self.app_state.clone();
+                let sc_tbl_grp = explorer_schema.clone();
+                tree = tree.child(group_header.context_menu(move |menu: PopupMenu, _, _| {
+                    let st_new = st_tbl_grp.clone();
+                    let st_ref = st_tbl_grp.clone();
+                    let sc_new = sc_tbl_grp.clone();
+                    let sc_ref = sc_tbl_grp.clone();
+                    menu.min_w(px(168.0))
+                        .item(
+                            PopupMenuItem::new("新建表…")
+                                .icon(IconName::FolderPlus)
+                                .on_click(move |_, _, cx| {
+                                    let sc = sc_new.clone();
+                                    st_new.update(cx, |_, cx| {
+                                        cx.emit(WorkbenchEvent::OpenCreateTable {
+                                            connection_id,
+                                            schema: sc,
+                                        });
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("刷新表列表")
+                                .icon(IconName::RefreshCw)
+                                .on_click(move |_, _, cx| {
+                                    let sc = sc_ref.clone();
+                                    st_ref.update(cx, |_, cx| {
+                                        cx.emit(WorkbenchEvent::MetadataInvalidated {
+                                            connection_id,
+                                            schema: sc,
+                                        });
+                                    });
+                                }),
+                        )
+                }));
+            } else {
+                tree = tree.child(group_header);
+            }
 
             if expanded {
                 if matched.is_empty() && !hosts_load_more {
@@ -1341,18 +1316,23 @@ impl ResourceExplorerView {
                 FONT_MD,
                 is_active,
             ))
-            .children(item.comment.as_ref().map(|c| c.trim()).filter(|c| !c.is_empty()).map(|c| {
-                // `flex_1()` (flex-basis: 0%) guarantees the object name takes priority
-                // up to full row width; the comment cleanly fills only remaining space.
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .truncate()
-                    .text_size(px(FONT_SM))
-                    .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child(c.to_string())
-            }));
+            .children(
+                self.show_comments
+                    .then(|| item.comment.as_ref().map(|c| c.trim()).filter(|c| !c.is_empty()))
+                    .flatten()
+                    .map(|c| {
+                        // `flex_1()` (flex-basis: 0%) guarantees the object name takes priority
+                        // up to full row width; the comment cleanly fills only remaining space.
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .truncate()
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child(c.to_string())
+                    }),
+            );
 
         let mut row = div()
             .id(("explorer-obj-row", ix))
@@ -1511,9 +1491,9 @@ impl ResourceExplorerView {
             let it_struct = item_menu.clone();
             let it_source = item_menu.clone();
             let it_ddl = item_menu.clone();
-            let it_life = item_menu.clone();
+            let it_rename = item_menu.clone();
+            let it_drop = item_menu.clone();
             let it_copy = item_menu.clone();
-            let it_er = item_menu.clone();
             let it_search = item_menu.clone();
             let it_fav = item_menu.clone();
 
@@ -1521,8 +1501,8 @@ impl ResourceExplorerView {
             let st_struct = app_state_menu.clone();
             let st_source = app_state_menu.clone();
             let st_ddl = app_state_menu.clone();
-            let st_life = app_state_menu.clone();
-            let st_er = app_state_menu.clone();
+            let st_rename = app_state_menu.clone();
+            let st_drop = app_state_menu.clone();
             let st_search = app_state_menu.clone();
             let st_fav = app_state_menu.clone();
 
@@ -1609,14 +1589,14 @@ impl ResourceExplorerView {
             );
             if caps.can_manage_table {
                 menu = menu.item(
-                    PopupMenuItem::new("表管理")
-                        .icon(IconName::Settings)
+                    PopupMenuItem::new("重命名表…")
+                        .icon(IconName::Pencil)
                         .on_click(move |_, _, cx| {
-                            st_life.update(cx, |_, cx| {
-                                cx.emit(WorkbenchEvent::OpenTableLifecycle {
-                                    connection_id: it_life.connection_id,
-                                    schema: it_life.schema.clone(),
-                                    table: it_life.name.clone(),
+                            st_rename.update(cx, |_, cx| {
+                                cx.emit(WorkbenchEvent::OpenRenameTable {
+                                    connection_id: it_rename.connection_id,
+                                    schema: it_rename.schema.clone(),
+                                    table: it_rename.name.clone(),
                                 });
                             });
                         }),
@@ -1629,29 +1609,6 @@ impl ResourceExplorerView {
                         cx.write_to_clipboard(ClipboardItem::new_string(it_copy.name.clone()));
                     }),
             );
-            if caps.can_open_er_diagram {
-                menu = menu.item(
-                    PopupMenuItem::new("ER 关系图")
-                        .icon(IconName::Sparkles)
-                        .on_click(move |_, _, cx| {
-                            let tab = DocumentTab {
-                                id: DocumentTabId::ErDiagram {
-                                    connection_id: it_er.connection_id,
-                                    schema: it_er.schema.clone(),
-                                },
-                                title: format!(
-                                    "ER 图 ({})",
-                                    it_er.schema.as_deref().unwrap_or("默认")
-                                ),
-                                connection_id: it_er.connection_id,
-                                execution_schema: it_er.schema.clone(),
-                                dirty: false,
-                                initial_sql: None,
-                            };
-                            st_er.update(cx, |s, cx| s.open_or_activate_tab(tab, cx));
-                        }),
-                );
-            }
             if caps.can_search_data {
                 menu = menu.item(
                     PopupMenuItem::new("数据检索")
@@ -1667,7 +1624,7 @@ impl ResourceExplorerView {
                         }),
                 );
             }
-            menu.separator().item(
+            menu = menu.separator().item(
                 PopupMenuItem::new(if is_fav { "取消收藏" } else { "加入收藏" })
                     .icon(IconName::Star)
                     .on_click(move |_, _, cx| {
@@ -1679,7 +1636,23 @@ impl ResourceExplorerView {
                         };
                         st_fav.update(cx, |s, cx| s.toggle_favorite_object(obj, cx));
                     }),
-            )
+            );
+            if caps.can_manage_table {
+                menu = menu.separator().item(
+                    PopupMenuItem::new("删除表…")
+                        .icon(IconName::Trash)
+                        .on_click(move |_, _, cx| {
+                            st_drop.update(cx, |_, cx| {
+                                cx.emit(WorkbenchEvent::OpenDropTable {
+                                    connection_id: it_drop.connection_id,
+                                    schema: it_drop.schema.clone(),
+                                    table: it_drop.name.clone(),
+                                });
+                            });
+                        }),
+                );
+            }
+            menu
         });
 
         let Some(col_entry) = col_entry_opt else {
@@ -1851,7 +1824,6 @@ pub struct ExplorerContextMenuCapabilities {
     pub can_open_table_design: bool,
     pub can_open_source: bool,
     pub can_manage_table: bool,
-    pub can_open_er_diagram: bool,
     pub can_search_data: bool,
 }
 
@@ -1864,7 +1836,6 @@ pub fn explorer_context_menu_capabilities(
             can_open_table_design: true,
             can_open_source: false,
             can_manage_table: true,
-            can_open_er_diagram: true,
             can_search_data: true,
         },
         Some(SchemaObjectKind::View | SchemaObjectKind::MaterializedView) => {
@@ -1873,7 +1844,6 @@ pub fn explorer_context_menu_capabilities(
                 can_open_table_design: false,
                 can_open_source: true,
                 can_manage_table: false,
-                can_open_er_diagram: false,
                 can_search_data: true,
             }
         }
@@ -1887,7 +1857,6 @@ pub fn explorer_context_menu_capabilities(
             can_open_table_design: false,
             can_open_source: true,
             can_manage_table: false,
-            can_open_er_diagram: false,
             can_search_data: false,
         },
     }

@@ -1,4 +1,10 @@
-use crate::theme::{ThemeMode, ThemeTokens, sync_gpui_theme};
+use crate::shortcuts::{
+    effective_shortcut_raw, format_keystroke_for_display, normalize_binding_str,
+    register_keybindings_with_overrides, shortcut_descriptor,
+};
+use crate::theme::{
+    FONT_MONO, ThemeMode, ThemeTokens, sync_gpui_theme_with_typography,
+};
 use chrono::Utc;
 use gpui_kit::{Context, EventEmitter};
 use zql_core::{
@@ -7,7 +13,7 @@ use zql_core::{
 use zql_store::{
     MAX_RECENT_COMMANDS, MAX_RECENT_OBJECTS, ObjectRef, PreferencesStore, SqlSessionTab,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
@@ -121,6 +127,47 @@ pub fn resolve_effective_default_schema(
         .or_else(|| schemas.first().cloned())
 }
 
+/// System Settings top-level categories (`DocumentTabId::Management`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum SettingsSection {
+    #[default]
+    General,
+    Appearance,
+    Mcp,
+    Shortcuts,
+    About,
+}
+
+impl SettingsSection {
+    pub const ALL: [Self; 5] = [
+        Self::General,
+        Self::Appearance,
+        Self::Mcp,
+        Self::Shortcuts,
+        Self::About,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::General => "通用",
+            Self::Appearance => "外观",
+            Self::Mcp => "MCP Server",
+            Self::Shortcuts => "快捷键",
+            Self::About => "关于",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::General => "语言偏好、默认导出目录与本地工作目录",
+            Self::Appearance => "浅色与深色主题、侧栏布局与编辑器等宽字体",
+            Self::Mcp => "配置嵌入式 Streamable HTTP MCP 服务、Agent 密钥与连接授权",
+            Self::Shortcuts => "查看并自定义全部工作台与编辑器快捷键（修改即时生效）",
+            Self::About => "版本信息、软件更新与开源项目链接",
+        }
+    }
+}
+
 /// Independent first-class workbench tool tabs (decoupled from System Settings).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WorkspaceToolKind {
@@ -130,6 +177,7 @@ pub enum WorkspaceToolKind {
     Compare,
     ExportTransfer,
     DataSearch,
+    Audit,
 }
 
 impl WorkspaceToolKind {
@@ -141,6 +189,7 @@ impl WorkspaceToolKind {
             Self::Compare => "对比与漂移",
             Self::ExportTransfer => "导出与迁移",
             Self::DataSearch => "数据检索",
+            Self::Audit => "审计日志",
         }
     }
 
@@ -152,6 +201,7 @@ impl WorkspaceToolKind {
             Self::Compare => ManagementSection::SchemaDiff,
             Self::ExportTransfer => ManagementSection::SchemaExport,
             Self::DataSearch => ManagementSection::DataSearch,
+            Self::Audit => ManagementSection::Audit,
         }
     }
 
@@ -159,7 +209,11 @@ impl WorkspaceToolKind {
         match self {
             Self::Connections => &[ManagementSection::Connections],
             Self::Backups => &[ManagementSection::Backups],
-            Self::Diagnostics => &[ManagementSection::Sessions, ManagementSection::ServerInfo],
+            Self::Diagnostics => &[
+                ManagementSection::Sessions,
+                ManagementSection::ServerInfo,
+                ManagementSection::Pool,
+            ],
             Self::Compare => &[
                 ManagementSection::SchemaDiff,
                 ManagementSection::SchemaSnapshots,
@@ -172,6 +226,7 @@ impl WorkspaceToolKind {
                 ManagementSection::DatabaseMigration,
             ],
             Self::DataSearch => &[ManagementSection::DataSearch],
+            Self::Audit => &[ManagementSection::Audit],
         }
     }
 
@@ -179,7 +234,9 @@ impl WorkspaceToolKind {
         match section {
             ManagementSection::Connections => Some(Self::Connections),
             ManagementSection::Backups => Some(Self::Backups),
-            ManagementSection::Sessions | ManagementSection::ServerInfo => Some(Self::Diagnostics),
+            ManagementSection::Sessions
+            | ManagementSection::ServerInfo
+            | ManagementSection::Pool => Some(Self::Diagnostics),
             ManagementSection::SchemaDiff
             | ManagementSection::SchemaSnapshots
             | ManagementSection::DataDiff => Some(Self::Compare),
@@ -188,18 +245,15 @@ impl WorkspaceToolKind {
             | ManagementSection::DataTransfer
             | ManagementSection::DatabaseMigration => Some(Self::ExportTransfer),
             ManagementSection::DataSearch => Some(Self::DataSearch),
-            ManagementSection::Pool
-            | ManagementSection::Mcp
-            | ManagementSection::Audit
-            | ManagementSection::Users
-            | ManagementSection::Access => None,
+            ManagementSection::Audit => Some(Self::Audit),
+            ManagementSection::Mcp | ManagementSection::Users | ManagementSection::Access => None,
         }
     }
 }
 
 /// Returns true when a section belongs to System Settings rather than a standalone workbench tool.
 pub fn is_settings_section(section: ManagementSection) -> bool {
-    WorkspaceToolKind::from_section(section).is_none()
+    matches!(section, ManagementSection::Mcp)
 }
 
 /// Unique identifier for a flat multi-connection workbench document tab.
@@ -224,13 +278,9 @@ pub enum DocumentTabId {
         kind: SchemaObjectKind,
         name: String,
     },
-    ErDiagram {
-        connection_id: i64,
-        schema: Option<String>,
-    },
     /// First-class standalone workbench tool / connections tab (parallel with SQL tabs).
     Tool(WorkspaceToolKind),
-    /// Native in-workbench System Settings tab (appearance, pool, MCP, audit).
+    /// Native in-workbench System Settings tab (general, appearance, MCP, shortcuts, about).
     Management,
 }
 
@@ -683,6 +733,20 @@ pub enum WorkbenchEvent {
         schema: Option<String>,
         table: String,
     },
+    OpenRenameTable {
+        connection_id: i64,
+        schema: Option<String>,
+        table: String,
+    },
+    OpenDropTable {
+        connection_id: i64,
+        schema: Option<String>,
+        table: String,
+    },
+    OpenDataDir,
+    OpenLogsDir,
+    InstallZqlCli,
+    CheckUpdates,
     CancelBackgroundTask(String),
     LoadExplorerTableColumns {
         connection_id: i64,
@@ -745,6 +809,12 @@ pub struct AppState {
 
     pub management_open: bool,
     pub management_section: ManagementSection,
+    pub settings_section: SettingsSection,
+    pub language: String,
+    pub editor_font_family: Option<String>,
+    pub editor_font_size: f32,
+    pub auto_check_updates: bool,
+    pub custom_shortcuts: BTreeMap<String, String>,
     /// Per-tool active sub-section when a `DocumentTabId::Tool` hosts multiple merged sub-tabs.
     pub tool_sections: HashMap<WorkspaceToolKind, ManagementSection>,
     /// Sidebar state to restore when leaving full-width settings/tool tabs (`Some` while active).
@@ -860,6 +930,12 @@ impl AppState {
                 .map(PathBuf::from),
             management_open: false,
             management_section: ManagementSection::Mcp,
+            settings_section: SettingsSection::General,
+            language: prefs.language,
+            editor_font_family: prefs.editor_font_family,
+            editor_font_size: prefs.editor_font_size.clamp(12.0, 20.0),
+            auto_check_updates: prefs.auto_check_updates,
+            custom_shortcuts: prefs.custom_shortcuts,
             tool_sections: HashMap::new(),
             management_sidebar_restore: None,
             command_palette_open: false,
@@ -1185,12 +1261,141 @@ impl AppState {
         cx.notify();
     }
 
+    pub fn reset_explorer_width(&mut self, cx: &mut Context<Self>) {
+        self.set_explorer_width(252.0, cx);
+    }
+
+    pub fn set_preferred_explorer_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        if let Some(ref mut restore) = self.management_sidebar_restore {
+            *restore = collapsed;
+        } else {
+            self.explorer_collapsed = collapsed;
+            cx.emit(WorkbenchEvent::ToggleExplorer);
+        }
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    pub fn apply_gpui_theme(&self, cx: &mut gpui_kit::App) {
+        sync_gpui_theme_with_typography(
+            self.theme_mode,
+            self.editor_font_family.as_deref(),
+            self.editor_font_size,
+            cx,
+        );
+    }
+
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.theme_mode = self.theme_mode.toggle();
-        sync_gpui_theme(self.theme_mode, cx);
+        self.apply_gpui_theme(cx);
         self.persist_preferences();
         cx.emit(WorkbenchEvent::ToggleTheme);
         cx.notify();
+    }
+
+    pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        if self.theme_mode != mode {
+            self.theme_mode = mode;
+            self.apply_gpui_theme(cx);
+            self.persist_preferences();
+            cx.emit(WorkbenchEvent::ToggleTheme);
+            cx.notify();
+        }
+    }
+
+    pub fn set_language(&mut self, lang: impl Into<String>, cx: &mut Context<Self>) {
+        let next = lang.into();
+        let normalized = match next.as_str() {
+            "zh-CN" | "en" | "system" => next,
+            _ => "system".to_string(),
+        };
+        if self.language != normalized {
+            self.language = normalized;
+            self.persist_preferences();
+            cx.notify();
+        }
+    }
+
+    pub fn set_editor_font_family(&mut self, family: Option<String>, cx: &mut Context<Self>) {
+        let cleaned = family
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if self.editor_font_family != cleaned {
+            self.editor_font_family = cleaned;
+            self.apply_gpui_theme(cx);
+            self.persist_preferences();
+            cx.notify();
+        }
+    }
+
+    pub fn set_editor_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        let clamped = if size.is_finite() {
+            size.clamp(12.0, 20.0)
+        } else {
+            FONT_MONO
+        };
+        if (self.editor_font_size - clamped).abs() > f32::EPSILON {
+            self.editor_font_size = clamped;
+            self.apply_gpui_theme(cx);
+            self.persist_preferences();
+            cx.notify();
+        }
+    }
+
+    pub fn set_auto_check_updates(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.auto_check_updates != enabled {
+            self.auto_check_updates = enabled;
+            self.persist_preferences();
+            cx.notify();
+        }
+    }
+
+    pub fn set_export_dir(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.last_export_dir = dir;
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    pub fn effective_shortcut_raw(&self, id: &str) -> String {
+        effective_shortcut_raw(id, &self.custom_shortcuts)
+    }
+
+    pub fn effective_shortcut_display(&self, id: &str) -> String {
+        format_keystroke_for_display(&self.effective_shortcut_raw(id))
+    }
+
+    pub fn set_custom_shortcut(&mut self, id: &str, raw_binding: String, cx: &mut Context<Self>) {
+        let norm = normalize_binding_str(&raw_binding);
+        if norm.is_empty() {
+            return;
+        }
+        if let Some(desc) = shortcut_descriptor(id)
+            && desc.default_binding() == norm
+        {
+            self.custom_shortcuts.remove(id);
+        } else {
+            self.custom_shortcuts.insert(id.to_string(), norm);
+        }
+        register_keybindings_with_overrides(&self.custom_shortcuts, cx);
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    pub fn reset_custom_shortcut(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.custom_shortcuts.remove(id).is_some() {
+            register_keybindings_with_overrides(&self.custom_shortcuts, cx);
+            self.persist_preferences();
+            cx.notify();
+        }
+    }
+
+    pub fn reset_all_custom_shortcuts(&mut self, cx: &mut Context<Self>) {
+        if !self.custom_shortcuts.is_empty() {
+            self.custom_shortcuts.clear();
+            register_keybindings_with_overrides(&self.custom_shortcuts, cx);
+            self.persist_preferences();
+            cx.notify();
+        }
     }
 
     pub fn open_or_activate_tab(&mut self, tab: DocumentTab, cx: &mut Context<Self>) {
@@ -1915,18 +2120,15 @@ impl AppState {
         cx.notify();
     }
 
-    /// Open System Settings (`DocumentTabId::Management`), restricted to system-level settings
-    /// (Pool / MCP / Audit + Appearance & Export preferences).
-    pub fn open_settings(&mut self, section: Option<ManagementSection>, cx: &mut Context<Self>) {
-        let normalized = match section.unwrap_or(self.management_section) {
-            ManagementSection::Pool => ManagementSection::Pool,
-            ManagementSection::Audit | ManagementSection::Users | ManagementSection::Access => {
-                ManagementSection::Audit
-            }
-            _ => ManagementSection::Mcp,
-        };
+    /// Open System Settings (`DocumentTabId::Management`) on the requested `SettingsSection`
+    /// (defaults to the last active settings section, initially `SettingsSection::General`).
+    pub fn open_settings(&mut self, section: Option<SettingsSection>, cx: &mut Context<Self>) {
+        let target = section.unwrap_or(self.settings_section);
         self.management_open = true;
-        self.management_section = normalized;
+        self.settings_section = target;
+        if target == SettingsSection::Mcp {
+            self.management_section = ManagementSection::Mcp;
+        }
         self.header_dock = HeaderDockState::default();
         let tab = DocumentTab {
             id: DocumentTabId::Management,
@@ -1937,7 +2139,7 @@ impl AppState {
             initial_sql: None,
         };
         self.open_or_activate_tab(tab, cx);
-        cx.emit(WorkbenchEvent::OpenManagement(normalized));
+        cx.emit(WorkbenchEvent::OpenManagement(ManagementSection::Mcp));
         cx.notify();
     }
 
@@ -1947,7 +2149,11 @@ impl AppState {
         if let Some(tool_kind) = WorkspaceToolKind::from_section(section) {
             self.open_tool(tool_kind, Some(section), cx);
         } else {
-            self.open_settings(Some(section), cx);
+            let target = match section {
+                ManagementSection::Mcp => SettingsSection::Mcp,
+                _ => SettingsSection::General,
+            };
+            self.open_settings(Some(target), cx);
         }
     }
 
@@ -2035,6 +2241,11 @@ impl AppState {
             .last_export_dir
             .as_ref()
             .map(|p| p.display().to_string());
+        prefs.language = self.language.clone();
+        prefs.editor_font_family = self.editor_font_family.clone();
+        prefs.editor_font_size = self.editor_font_size;
+        prefs.auto_check_updates = self.auto_check_updates;
+        prefs.custom_shortcuts = self.custom_shortcuts.clone();
         prefs.sql_session_tabs = self
             .tabs
             .iter()

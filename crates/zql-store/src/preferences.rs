@@ -1,6 +1,7 @@
 use crate::home::AppHome;
 use zql_core::{ErrorCode, ZqlError, ZqlResult};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const MAX_RECENT_OBJECTS: usize = 16;
@@ -60,6 +61,21 @@ pub struct UserPreferences {
     pub recent_commands: Vec<String>,
     #[serde(default)]
     pub last_export_dir: Option<String>,
+    /// UI language preference (`"system"` | `"zh-CN"` | `"en"`). Reserved for upcoming i18n.
+    #[serde(default = "default_language")]
+    pub language: String,
+    /// Optional custom SQL/code monospace font family (`None` = system default monospace).
+    #[serde(default)]
+    pub editor_font_family: Option<String>,
+    /// SQL/code editor monospace font size in px (`12.0..=20.0`, default `14.0`).
+    #[serde(default = "default_editor_font_size")]
+    pub editor_font_size: f32,
+    /// Reserved auto-update check preference.
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+    /// User-overridden keyboard shortcuts keyed by stable descriptor id (e.g. `"sql.execute"` -> `"cmd-enter"`).
+    #[serde(default)]
+    pub custom_shortcuts: BTreeMap<String, String>,
 }
 
 fn default_version() -> u32 {
@@ -73,6 +89,15 @@ fn default_explorer_width() -> f32 {
 }
 fn default_sql_split_ratio() -> f32 {
     0.45
+}
+fn default_language() -> String {
+    "system".to_string()
+}
+fn default_editor_font_size() -> f32 {
+    14.0
+}
+fn default_auto_check_updates() -> bool {
+    true
 }
 
 impl Default for UserPreferences {
@@ -92,6 +117,11 @@ impl Default for UserPreferences {
             recent_objects: Vec::new(),
             recent_commands: Vec::new(),
             last_export_dir: None,
+            language: default_language(),
+            editor_font_family: None,
+            editor_font_size: default_editor_font_size(),
+            auto_check_updates: default_auto_check_updates(),
+            custom_shortcuts: BTreeMap::new(),
         }
     }
 }
@@ -102,6 +132,21 @@ impl UserPreferences {
         self.version = 3;
         self.explorer_width = self.explorer_width.clamp(180.0, 640.0);
         self.sql_split_ratio = self.sql_split_ratio.clamp(0.15, 0.85);
+        self.editor_font_size = if self.editor_font_size.is_finite() {
+            self.editor_font_size.clamp(12.0, 20.0)
+        } else {
+            default_editor_font_size()
+        };
+        if !matches!(self.language.as_str(), "system" | "zh-CN" | "en") {
+            self.language = default_language();
+        }
+        if let Some(ref f) = self.editor_font_family
+            && f.trim().is_empty()
+        {
+            self.editor_font_family = None;
+        }
+        self.custom_shortcuts
+            .retain(|k, v| !k.trim().is_empty() && !v.trim().is_empty());
         self.recent_objects.truncate(MAX_RECENT_OBJECTS);
         self.recent_commands.truncate(MAX_RECENT_COMMANDS);
         self.recently_closed_tabs.truncate(MAX_RECENTLY_CLOSED_TABS);

@@ -1,11 +1,10 @@
 //! GPUI table data workspace & editable grid, query builder drawer, object detail & visual
 //! table designer, table lifecycle drawer, programmable schema object manager & routine
-//! invocation modal, and custom GPUI Canvas ER diagram.
+//! invocation modal.
 
 #![allow(clippy::result_large_err)]
 
 pub mod editable_table;
-pub mod er_diagram;
 pub mod lifecycle;
 pub mod object_detail;
 pub mod query_builder;
@@ -23,10 +22,6 @@ pub use editable_table::{
     format_row_insert_sql, format_row_text, is_oracle_empty_string_dialect,
     parse_and_validate_inline_edit, parse_inline_edit_value, parse_small_csv_for_staging,
     parse_small_json_for_staging, render_conflict_resolution_modal, validate_cell_value,
-};
-pub use er_diagram::{
-    ErDiagramView, ErEdgeStyle, ErViewport, MAX_ZOOM, MIN_ZOOM, connected_table_set,
-    export_er_svg,
 };
 pub use lifecycle::{
     TableLifecycleEvent, TableLifecycleMode, TableLifecyclePanel, TableLifecycleView,

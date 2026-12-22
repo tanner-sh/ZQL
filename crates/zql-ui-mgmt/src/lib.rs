@@ -12,6 +12,7 @@ pub mod mcp_panel;
 pub mod migration_panel;
 pub mod ops_panels;
 pub mod runtime;
+pub mod settings_panels;
 mod style;
 
 pub use backup_panel::{BackupPanelView, BackupSubTab};
@@ -35,6 +36,10 @@ pub use migration_panel::{
     MigrationPanelView, MigrationWizardMode, parse_column_type_overrides,
 };
 pub use ops_panels::{PoolPanelView, ServerInfoPanelView, SessionsPanelView};
+pub use settings_panels::{
+    AboutSettingsPanelView, AppearanceSettingsPanelView, GeneralSettingsPanelView,
+    ShortcutsSettingsPanelView,
+};
 
 pub use gpui_kit;
 pub use zql_core;

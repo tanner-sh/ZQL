@@ -2958,50 +2958,9 @@ impl Render for ResultGridView {
                     )
                 }));
 
-            if let Some(res) = active_res
-                && self.sub_tab == ResultSubTab::Grid
-            {
-                let speed_hex = if res.elapsed_ms >= 1000 {
-                    tokens.warning
-                } else {
-                    tokens.success
-                };
-                let elapsed_prefix = if self.active_result_is_shared_elapsed() {
-                    "总耗时 "
-                } else {
-                    ""
-                };
-                let summary = if res.columns.is_empty() {
-                    format!(
-                        "影响 {} 行 · {elapsed_prefix}{} ms",
-                        res.affected_rows, res.elapsed_ms
-                    )
-                } else {
-                    format!("{elapsed_prefix}{} ms", res.elapsed_ms)
-                };
-                left_tabs = left_tabs
-                    .child(hairline_v(14.0, &tokens))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .pl(px(SPACE_XS))
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_XS))
-                            .child(status_dot(speed_hex))
-                            .child(
-                                div()
-                                    .font_family("monospace")
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(if res.elapsed_ms >= 1000 {
-                                        tokens.warning
-                                    } else {
-                                        tokens.text_secondary
-                                    }))
-                                    .child(summary),
-                            ),
-                    );
-            }
+            // Execution elapsed time is shown exclusively in the bottom pagination/summary bar
+            // (and in the centered summary card for non-tabular DML/DDL results) to avoid duplicate
+            // elapsed readouts above and below the grid.
         }
 
         // Right toolbar: filter input, inline edit/commit, export, + 3 pane-mode icons (hidden when empty)

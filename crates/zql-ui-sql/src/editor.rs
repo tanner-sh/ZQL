@@ -1457,7 +1457,12 @@ impl SqlEditorView {
                 replacement,
             } => {
                 self.dismiss_completions(cx);
+                if full.get(start..end) == Some(replacement.as_str()) {
+                    self.editor_state.update(cx, |st, cx| st.focus(window, cx));
+                    return;
+                }
                 let next_end = start + replacement.len();
+                self.accepting_completion = true;
                 self.editor_state.update(cx, |st, cx| {
                     st.set_selected_range(start..end, cx);
                     st.replace(replacement, window, cx);
@@ -1469,7 +1474,21 @@ impl SqlEditorView {
                 cx.notify();
             }
             FormatSqlTarget::Whole(formatted) => {
-                self.set_sql(formatted, window, cx);
+                self.dismiss_completions(cx);
+                if formatted == full {
+                    self.editor_state.update(cx, |st, cx| st.focus(window, cx));
+                    return;
+                }
+                // Use `replace_all` instead of `set_value` so formatting is recorded as a single
+                // atomic undo step and users can immediately `Cmd+Z` / `Ctrl+Z` after clicking Format.
+                self.accepting_completion = true;
+                self.editor_state.update(cx, |st, cx| {
+                    st.replace_all(formatted, window, cx);
+                    st.focus(window, cx);
+                });
+                self.recompute_intelligence(false, cx);
+                self.sync_cursor_to_status_bar(cx);
+                cx.notify();
             }
         }
     }

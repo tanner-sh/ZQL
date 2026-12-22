@@ -724,8 +724,22 @@ pub fn apply_highlight_theme_tokens(
     }
 }
 
+use std::sync::OnceLock;
+
+static DEFAULT_MONO_FONT_FAMILY: OnceLock<String> = OnceLock::new();
+
 /// Synchronize `gpui-kit`'s global `Theme` with ZQL's Chromatic-Slate Light/Dark palette.
 pub fn sync_gpui_theme(mode: ThemeMode, cx: &mut App) {
+    sync_gpui_theme_with_typography(mode, None, FONT_MONO, cx);
+}
+
+/// Synchronize `gpui-kit`'s global `Theme` with ZQL's palette plus custom monospace font family and size.
+pub fn sync_gpui_theme_with_typography(
+    mode: ThemeMode,
+    mono_font_family: Option<&str>,
+    mono_font_size: f32,
+    cx: &mut App,
+) {
     let (gpui_mode, window_appearance) = match mode {
         ThemeMode::Light => (GpuiThemeMode::Light, WindowAppearance::Light),
         ThemeMode::Dark => (GpuiThemeMode::Dark, WindowAppearance::Dark),
@@ -734,6 +748,15 @@ pub fn sync_gpui_theme(mode: ThemeMode, cx: &mut App) {
     Theme::change(gpui_mode, None, cx);
 
     let tokens = ThemeTokens::for_mode(mode);
+    let clamped_mono_size = if mono_font_size.is_finite() {
+        mono_font_size.clamp(12.0, 20.0)
+    } else {
+        FONT_MONO
+    };
+    let custom_mono_family = mono_font_family
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| gpui_kit::SharedString::from(s.to_string()));
     let primary_bg = ThemeTokens::color(tokens.primary_button_bg());
     let primary_hover = ThemeTokens::color(tokens.primary_button_hover());
     let primary_active = ThemeTokens::color(tokens.primary_button_active());
@@ -755,10 +778,16 @@ pub fn sync_gpui_theme(mode: ThemeMode, cx: &mut App) {
     let text_secondary = ThemeTokens::color(tokens.text_secondary);
 
     Theme::update(cx, |theme| {
+        let default_mono = DEFAULT_MONO_FONT_FAMILY
+            .get_or_init(|| theme.mono_font_family.to_string())
+            .clone();
         // `font_size` doubles as the window rem base (see `REM_BASE`); body text size is set
         // explicitly on the workbench root via `FONT_MD`.
         theme.font_size = px(REM_BASE);
-        theme.mono_font_size = px(FONT_MONO);
+        theme.mono_font_size = px(clamped_mono_size);
+        theme.mono_font_family = custom_mono_family
+            .clone()
+            .unwrap_or_else(|| gpui_kit::SharedString::from(default_mono));
         theme.radius = ThemeTokens::radius_md();
         theme.radius_lg = ThemeTokens::radius_lg();
 

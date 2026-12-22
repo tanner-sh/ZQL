@@ -440,3 +440,74 @@ fn editor_ignores_unrelated_updates_and_rechecks_replaced_catalog(cx: &mut TestA
     }
     assert!(changes.get() >= 2);
 }
+
+#[gpui_kit::test]
+fn format_whole_sql_after_blur_restores_focus_and_supports_cmd_z_undo_and_redo(
+    cx: &mut TestAppContext,
+) {
+    let editor = EditorWindow::open(cx);
+    let raw = "select id,name from example_a where id=1";
+    editor.input(cx, raw);
+    // Simulate clicking the top-right dock Format button (which blurs the editor first).
+    editor.dispatch(cx, |window, cx| window.blur(cx));
+    editor.dispatch(cx, |window, cx| {
+        editor.view.update(cx, |view, cx| {
+            view.format_sql(zql_core::DbType::MySql, window, cx);
+        });
+    });
+
+    let formatted = cx.update(|cx| editor.view.read(cx).sql_text(cx));
+    assert_ne!(formatted, raw, "格式化应改变紧凑的单行 SQL");
+    assert!(
+        formatted.contains("SELECT") && formatted.contains('\n'),
+        "格式化结果应包含规范关键字与换行: {formatted:?}"
+    );
+
+    let undo_key = if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    };
+    let redo_key = if cfg!(target_os = "macos") {
+        "cmd-shift-z"
+    } else {
+        "ctrl-shift-z"
+    };
+
+    // Immediately pressing Cmd+Z / Ctrl+Z without clicking back into the editor must undo the format.
+    editor.press(cx, undo_key);
+    let after_undo = cx.update(|cx| editor.view.read(cx).sql_text(cx));
+    assert_eq!(after_undo, raw, "格式化后直接按撤回应恢复原始 SQL");
+
+    editor.press(cx, redo_key);
+    let after_redo = cx.update(|cx| editor.view.read(cx).sql_text(cx));
+    assert_eq!(after_redo, formatted, "重做应恢复格式化后的 SQL");
+}
+
+#[gpui_kit::test]
+fn format_selected_sql_supports_cmd_z_undo(cx: &mut TestAppContext) {
+    let editor = EditorWindow::open(cx);
+    let raw = "SELECT 1;\nselect a,b from example_a where a=2;";
+    editor.input(cx, raw);
+    let second_start = raw.find("select").unwrap();
+    editor.dispatch(cx, |window, cx| {
+        editor.view.update(cx, |view, cx| {
+            view.editor_state
+                .update(cx, |st, cx| st.set_selected_range(second_start..raw.len(), cx));
+            view.format_sql(zql_core::DbType::MySql, window, cx);
+        });
+    });
+
+    let formatted = cx.update(|cx| editor.view.read(cx).sql_text(cx));
+    assert!(formatted.starts_with("SELECT 1;\n"));
+    assert_ne!(formatted, raw);
+
+    let undo_key = if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    };
+    editor.press(cx, undo_key);
+    let after_undo = cx.update(|cx| editor.view.read(cx).sql_text(cx));
+    assert_eq!(after_undo, raw, "局部选区格式化后按撤回应恢复原文本");
+}

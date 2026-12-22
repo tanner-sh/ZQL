@@ -83,6 +83,14 @@ fn icon_for_dock_action(id: &str) -> Option<IconName> {
         Some(IconName::HardDrive)
     } else if low.contains("back") || low.contains("return") {
         Some(IconName::ArrowLeft)
+    } else if low == "so.template" {
+        Some(IconName::FileCode)
+    } else if low == "so.enable" {
+        Some(IconName::CircleCheck)
+    } else if low == "so.disable" {
+        Some(IconName::CircleX)
+    } else if low == "obj.rename" {
+        Some(IconName::Pencil)
     } else if low.ends_with(".clear") {
         Some(IconName::Trash)
     } else if low.ends_with(".on_error") {
@@ -136,14 +144,6 @@ pub(crate) fn dock_action_group(action: &HeaderDockAction) -> u8 {
         return 3;
     }
 
-    // ER diagram: navigation -> canvas tools
-    if id == "er.back_sql" {
-        return 1;
-    }
-    if id.starts_with("er.") {
-        return 2;
-    }
-
     // Object detail, programmable objects & generic workspaces:
     // secondary (1) -> state/mode (2) -> destructive danger (3) -> primary / cancel (4)
     if action.primary || id.ends_with(".cancel") || id.ends_with(".stop") {
@@ -174,15 +174,15 @@ impl Render for HeaderDockView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport_w: f32 = window.viewport_size().width.into();
         let is_wide = viewport_w >= WIDE_DOCK_BREAKPOINT;
-        let show_secondary_labels = viewport_w >= 1440.0;
-        let show_secondary_keycaps = viewport_w >= 1640.0;
-        let (tokens, header_dock, active_delim, default_delim_label) = {
+        let (tokens, header_dock, active_delim, default_delim_label, sql_run_sc, sql_fmt_sc) = {
             let state = self.app_state.read(cx);
             (
                 state.tokens(),
                 state.header_dock.clone(),
                 normalize_delim_key(&state.active_sql_delimiter),
                 default_sql_delimiter_label(state.execution_connection().map(|c| c.db_type)),
+                state.effective_shortcut_display("sql.execute"),
+                state.effective_shortcut_display("sql.format"),
             )
         };
 
@@ -257,12 +257,15 @@ impl Render for HeaderDockView {
                 let action_id = action.id.clone();
 
                 let icon = icon_for_dock_action(&action_id);
-                let show_label =
-                    action.primary || action.danger || show_secondary_labels || icon.is_none();
-                let show_keycap =
-                    action.shortcut.as_ref().is_some_and(|_| {
-                        action.primary || show_secondary_keycaps
-                    });
+                let resolved_shortcut = match action_id.as_str() {
+                    "sql.run" if !sql_run_sc.is_empty() => Some(sql_run_sc.clone()),
+                    "sql.format" if !sql_fmt_sc.is_empty() => Some(sql_fmt_sc.clone()),
+                    _ => action.shortcut.clone(),
+                };
+                // Plan 3A: secondary tools stay crisp icon-only buttons with tooltips across all
+                // wide viewports; primary & danger actions keep icon + short label for safety.
+                let show_label = action.primary || action.danger || icon.is_none();
+                let show_keycap = action.primary && resolved_shortcut.is_some();
 
                 let mut btn = Button::new(SharedString::from(format!("dock-act-{action_id}")))
                     .small()
@@ -283,6 +286,9 @@ impl Render for HeaderDockView {
                     btn = btn.danger();
                 } else {
                     btn = btn.ghost();
+                    if !show_label {
+                        btn = btn.compact().w(px(CONTROL_SM)).h(px(CONTROL_SM));
+                    }
                     if action_id == "sql.tx.commit" {
                         btn = btn.text_color(ThemeTokens::color(tokens.success));
                     } else if action_id == "sql.tx.rollback" {
@@ -294,7 +300,7 @@ impl Render for HeaderDockView {
                 }
 
                 if show_label && show_keycap {
-                    let keycap = action.shortcut.clone().unwrap_or_default();
+                    let keycap = resolved_shortcut.clone().unwrap_or_default();
                     let label_fg = if action.primary {
                         ThemeTokens::color(tokens.primary_foreground())
                     } else if action.danger {
@@ -342,11 +348,11 @@ impl Render for HeaderDockView {
                     );
                 } else if show_label {
                     btn = btn.label(action.label.clone());
-                    if let Some(sc) = &action.shortcut {
+                    if let Some(sc) = &resolved_shortcut {
                         btn = btn.tooltip(format!("{} ({sc})", action.label));
                     }
                 } else {
-                    let tip = match &action.shortcut {
+                    let tip = match &resolved_shortcut {
                         Some(sc) => format!("{} ({sc})", action.label),
                         None => action.label.clone(),
                     };

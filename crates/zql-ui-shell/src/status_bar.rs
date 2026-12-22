@@ -9,7 +9,7 @@ use crate::{
         AppState, DocumentTabId, NotificationKind, NotificationTab, WorkbenchEvent,
     },
     theme::{
-        BADGE_HEIGHT, CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_MD, ICON_SM, SHELL_INSET,
+        BADGE_HEIGHT, CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_SM, SHELL_INSET,
         SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, STATUS_BAR_HEIGHT, ThemeTokens,
     },
 };
@@ -528,87 +528,42 @@ impl Render for WorkspaceStatusBarView {
                     .bg(ThemeTokens::color(dot_c))
             }));
 
-        let st_settings = self.app_state.clone();
-        let settings_btn = Button::new("status-settings-menu")
-            .ghost()
-            .small()
-            .compact()
-            .h(px(CONTROL_SM))
-            .w(px(CONTROL_SM))
-            .tooltip("系统设置 (⌘,)")
-            .child(
-                Icon::new(IconName::Settings)
-                    .size(px(ICON_MD))
-                    .text_color(ThemeTokens::color(tokens.text_secondary)),
-            )
-            .dropdown_menu(move |menu: PopupMenu, _, _| {
-                let s_theme = st_settings.clone();
-                let s_settings = st_settings.clone();
-                let s_pool = st_settings.clone();
-                let s_mcp = st_settings.clone();
-                let s_audit = st_settings.clone();
-                let s_cmd = st_settings.clone();
-                menu.min_w(px(208.0))
-                    .item(
-                        PopupMenuItem::new(if is_dark {
-                            "切换为浅色主题"
-                        } else {
-                            "切换为深色主题"
-                        })
-                        .icon(if is_dark { IconName::Sun } else { IconName::Moon })
-                        .on_click(move |_, _, cx| {
-                            s_theme.update(cx, |s, cx| s.toggle_theme(cx));
-                        }),
-                    )
-                    .separator()
-                    .label("系统设置 (⌘,)")
-                    .item(
-                        PopupMenuItem::new("打开系统设置")
-                            .icon(IconName::SlidersHorizontal)
-                            .on_click(move |_, _, cx| {
-                                s_settings.update(cx, |s, cx| {
-                                    s.open_settings(None, cx);
-                                });
-                            }),
-                    )
-                    .item(
-                        PopupMenuItem::new("MCP Server")
-                            .icon(IconName::ShieldCheck)
-                            .on_click(move |_, _, cx| {
-                                s_mcp.update(cx, |s, cx| {
-                                    s.open_settings(Some(ManagementSection::Mcp), cx);
-                                });
-                            }),
-                    )
-                    .item(
-                        PopupMenuItem::new("连接池配置")
-                            .icon(IconName::Server)
-                            .on_click(move |_, _, cx| {
-                                s_pool.update(cx, |s, cx| {
-                                    s.open_settings(Some(ManagementSection::Pool), cx);
-                                });
-                            }),
-                    )
-                    .item(
-                        PopupMenuItem::new("安全审计日志")
-                            .icon(IconName::FileText)
-                            .on_click(move |_, _, cx| {
-                                s_audit.update(cx, |s, cx| {
-                                    s.open_settings(Some(ManagementSection::Audit), cx);
-                                });
-                            }),
-                    )
-                    .separator()
-                    .item(
-                        PopupMenuItem::new("命令面板 (⌘K)")
-                            .icon(IconName::Search)
-                            .on_click(move |_, _, cx| {
-                                s_cmd.update(cx, |s, cx| s.open_command_palette(cx));
-                            }),
-                    )
-            });
+        let theme_btn = icon_button(
+            "status-theme-toggle",
+            if is_dark { IconName::Sun } else { IconName::Moon },
+            &tokens,
+        )
+        .tooltip(move |window, cx| {
+            Tooltip::new(if is_dark {
+                "切换为浅色模式"
+            } else {
+                "切换为深色模式"
+            })
+            .build(window, cx)
+        })
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.app_state.update(cx, |s, cx| s.toggle_theme(cx));
+        }));
 
-        right = right.child(bell_btn).child(settings_btn);
+        let settings_tip = {
+            let sc = self.app_state.read(cx).effective_shortcut_display("view.settings");
+            if sc.is_empty() {
+                "系统设置".to_string()
+            } else {
+                format!("系统设置 ({sc})")
+            }
+        };
+        let settings_btn = icon_button("status-settings", IconName::Settings, &tokens)
+            .tooltip(move |window, cx| Tooltip::new(settings_tip.clone()).build(window, cx))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.app_state
+                    .update(cx, |s, cx| s.open_settings(None, cx));
+            }));
+
+        right = right
+            .child(bell_btn)
+            .child(theme_btn)
+            .child(settings_btn);
 
         div()
             .w_full()
@@ -1262,18 +1217,6 @@ impl Render for BackgroundTasksPopoverView {
                                         url_copy.clone(),
                                     ));
                                 }),
-                        )
-                        .child(
-                            Button::new("bg-popover-open-mcp")
-                                .ghost()
-                                .small()
-                                .label("设置")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.app_state.update(cx, |s, cx| {
-                                        s.bg_tasks_open = false;
-                                        s.open_settings(Some(ManagementSection::Mcp), cx);
-                                    });
-                                })),
                         ),
                 )
         });

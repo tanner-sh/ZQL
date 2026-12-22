@@ -7,13 +7,13 @@ use gpui_kit::{
 };
 use zql_store::PreferencesStore;
 use zql_ui_shell::{
-    AppState, TRAFFIC_LIGHT_X, TRAFFIC_LIGHT_Y, ThemeMode, register_keybindings,
+    AppState, TRAFFIC_LIGHT_X, TRAFFIC_LIGHT_Y, ThemeMode, register_keybindings_with_overrides,
     shortcuts::{
         ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
         ActivateTab7, ActivateTab8, ActivateTab9, CloseActiveTab, CloseModal, NewSqlTab,
         OpenCommandPalette, OpenManagementCenter, OpenObjectSearch, ToggleExplorer, ToggleTheme,
     },
-    sync_gpui_theme,
+    sync_gpui_theme_with_typography,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -72,7 +72,6 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
-            register_keybindings(cx);
             register_menus(cx);
 
             let prefs_store = PreferencesStore::new(prefs_path.clone());
@@ -80,8 +79,13 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
             if let Some(mode) = theme_override {
                 initial_state.theme_mode = mode;
             }
-            let initial_theme = initial_state.theme_mode;
-            sync_gpui_theme(initial_theme, cx);
+            register_keybindings_with_overrides(&initial_state.custom_shortcuts, cx);
+            sync_gpui_theme_with_typography(
+                initial_state.theme_mode,
+                initial_state.editor_font_family.as_deref(),
+                initial_state.editor_font_size,
+                cx,
+            );
 
             let app_state = cx.new(|_| initial_state);
             let root_slot: Rc<RefCell<Option<WeakEntity<WorkbenchRootView>>>> =
@@ -138,7 +142,7 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
                     if let Some(weak) = slot.borrow().as_ref() {
                         let _ = weak.update(cx, |root, cx| {
                             root.app_state.update(cx, |s, cx| {
-                                s.open_management(zql_core::ManagementSection::Connections, cx);
+                                s.open_settings(None, cx);
                             });
                         });
                     }

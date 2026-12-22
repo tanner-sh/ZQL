@@ -38,13 +38,17 @@ pub use primitives::{
     segmented_icon_item, segmented_text_item, segmented_trough, staging_badge, status_beacon,
     status_dot, tinted_badge, type_chip, window_drag_area, workspace_footer_bar,
 };
-pub use shortcuts::register_keybindings;
+pub use shortcuts::{
+    ALL_SHORTCUT_DESCRIPTORS, ShortcutDescriptor, effective_shortcut_raw, find_shortcut_conflict,
+    format_keystroke_for_display, keystroke_to_binding_str, normalize_binding_str,
+    register_keybindings, register_keybindings_with_overrides, shortcut_descriptor,
+};
 pub use state::{
     ActiveOperations, ActiveTxStatus, AppState, BackgroundTaskSummary, CatalogObjectItem,
     CellViewerRequest, ConfirmationPrompt, ConfirmationResult, DocumentTab, DocumentTabId,
     EditorCursorStatus, ErrorLogEntry, ExplorerColumnItem, HeaderDockAction, HeaderDockState,
     NotificationEntry, NotificationKind, NotificationTab, PendingConfirmation, SchemaCatalog,
-    TableColumnCacheKey, TableColumnsEntry, WorkbenchEvent, WorkspaceToolKind,
+    SettingsSection, TableColumnCacheKey, TableColumnsEntry, WorkbenchEvent, WorkspaceToolKind,
     default_sql_delimiter_label, is_settings_section, is_system_schema, management_tab_title,
     resolve_configured_default_schema, resolve_effective_default_schema,
 };
@@ -59,6 +63,7 @@ pub use theme::{
     SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, STATUS_BAR_HEIGHT,
     TAB_PILL_HEIGHT, TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, TRAFFIC_LIGHT_SAFE_WIDTH, TRAFFIC_LIGHT_X, TRAFFIC_LIGHT_Y,
     ThemeMode, ThemeTokens, WIDE_DOCK_BREAKPOINT, apply_highlight_theme_tokens, sync_gpui_theme,
+    sync_gpui_theme_with_typography,
 };
 
 #[cfg(test)]
@@ -940,21 +945,43 @@ mod tests {
     }
 
     #[test]
-    fn workspace_tool_and_settings_partition_keeps_connections_out_of_settings() {
+    fn workspace_tool_and_settings_partition_keeps_connections_pool_and_audit_out_of_settings() {
         use zql_core::ManagementSection;
         assert_eq!(
             WorkspaceToolKind::from_section(ManagementSection::Connections),
             Some(WorkspaceToolKind::Connections)
         );
+        assert_eq!(
+            WorkspaceToolKind::from_section(ManagementSection::Pool),
+            Some(WorkspaceToolKind::Diagnostics)
+        );
+        assert_eq!(
+            WorkspaceToolKind::from_section(ManagementSection::Audit),
+            Some(WorkspaceToolKind::Audit)
+        );
         assert!(!is_settings_section(ManagementSection::Connections));
         assert!(!is_settings_section(ManagementSection::DataSearch));
         assert!(!is_settings_section(ManagementSection::SchemaDiff));
         assert!(!is_settings_section(ManagementSection::Backups));
+        assert!(!is_settings_section(ManagementSection::Pool));
+        assert!(!is_settings_section(ManagementSection::Audit));
         assert!(is_settings_section(ManagementSection::Mcp));
-        assert!(is_settings_section(ManagementSection::Pool));
-        assert!(is_settings_section(ManagementSection::Audit));
+        assert_eq!(SettingsSection::ALL.len(), 5);
         assert!(!DocumentTabId::Tool(WorkspaceToolKind::Connections).is_connection_scoped());
+        assert!(!DocumentTabId::Tool(WorkspaceToolKind::Audit).is_connection_scoped());
         assert!(!DocumentTabId::Management.is_connection_scoped());
+    }
+
+    #[test]
+    fn shortcut_override_conflict_detection_and_normalization_work() {
+        let mut overrides = std::collections::BTreeMap::new();
+        assert_eq!(normalize_binding_str("Shift-Cmd-F"), "shift-cmd-f");
+        assert!(find_shortcut_conflict("sql.format", "cmd-enter", &overrides).is_some());
+        // TableUndo lives in `EditableTable` context, so it does not conflict with global context
+        assert!(find_shortcut_conflict("table.undo", "cmd-enter", &overrides).is_none());
+        overrides.insert("sql.format".into(), "cmd-alt-l".into());
+        assert_eq!(effective_shortcut_raw("sql.format", &overrides), "alt-cmd-l");
+        assert!(find_shortcut_conflict("sql.execute", "alt-cmd-l", &overrides).is_some());
     }
 
     #[test]

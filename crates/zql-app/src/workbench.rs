@@ -1,7 +1,8 @@
 use crate::menus::{
     AboutZql, CheckUpdates, InstallZqlCli, NewCommandWindow, OpenAuditMgmt, OpenBackupsMgmt,
-    OpenConnectionsMgmt, OpenDataDir, OpenLogsDir, OpenMcpMgmt, OpenMigrationMgmt,
-    OpenSchemaDiffMgmt, QuitApp, install_zql_cli, open_directory_in_os, parse_management_section,
+    OpenConnectionsMgmt, OpenDataDir, OpenDataSearchMgmt, OpenDiagnosticsMgmt, OpenLogsDir,
+    OpenMcpMgmt, OpenMigrationMgmt, OpenSchemaDiffMgmt, QuitApp, install_zql_cli,
+    open_directory_in_os, parse_management_section,
 };
 use crate::runtime::DesktopShutdownHandle;
 use gpui_kit::{
@@ -24,8 +25,8 @@ use zql_ui_shell::{
     DocumentTabId, DocumentTabStripView, ExplorerColumnItem, FONT_LG, FONT_MD, FONT_SM,
     HeaderDockState, HeaderDockView, ICON_MD, NotificationTab, ObjectSearchModal, ROW_LIST,
     ResourceExplorerView, SHELL_INSET, SPACE_2XL, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
-    SchemaCatalog, TAB_STRIP_HEIGHT, ThemeTokens, TypedConfirmationModal, WorkbenchEvent,
-    WorkspaceStatusBarView, connection_avatar, connection_env_badge, db_type_badge,
+    SchemaCatalog, SettingsSection, TAB_STRIP_HEIGHT, ThemeTokens, TypedConfirmationModal,
+    WorkbenchEvent, WorkspaceStatusBarView, connection_avatar, connection_env_badge, db_type_badge,
     is_staging_tags, is_system_schema, kbd_chip, readonly_badge,
     resolve_effective_default_schema, zql_brand_icon,
     shortcuts::{
@@ -37,8 +38,8 @@ use zql_ui_shell::{
 };
 use zql_ui_sql::{CommandConsoleView, SqlFileSubmitRequest, SqlWorkspaceView};
 use zql_ui_table::{
-    ErDiagramView, ObjectDetailWorkspaceView, SchemaObjectManagerView, TableLifecycleEvent,
-    TableLifecycleMode, TableLifecyclePanel, TableWorkspaceView,
+    ObjectDetailWorkspaceView, SchemaObjectManagerView, TableLifecycleEvent, TableLifecycleMode,
+    TableLifecyclePanel, TableWorkspaceView,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -51,7 +52,6 @@ enum TabView {
     TableData(Entity<TableWorkspaceView>),
     ObjectDetail(Entity<ObjectDetailWorkspaceView>),
     SchemaObject(Entity<SchemaObjectManagerView>),
-    ErDiagram(Entity<ErDiagramView>),
     Tool(Entity<WorkspaceToolView>),
     Management(Entity<ManagementDrawerView>),
 }
@@ -91,7 +91,6 @@ impl TabView {
             Self::TableData(v) => v.clone().into_any_element(),
             Self::ObjectDetail(v) => v.clone().into_any_element(),
             Self::SchemaObject(v) => v.clone().into_any_element(),
-            Self::ErDiagram(v) => v.clone().into_any_element(),
             Self::Tool(v) => v.clone().into_any_element(),
             Self::Management(v) => v.clone().into_any_element(),
         }
@@ -106,7 +105,6 @@ pub struct WorkbenchRootView {
     services: Arc<AppServices>,
     tokio_rt: Arc<Runtime>,
     shutdown_handle: DesktopShutdownHandle,
-    server_base_url: String,
     focus_handle: FocusHandle,
 
     header_dock: Entity<HeaderDockView>,
@@ -179,7 +177,6 @@ impl WorkbenchRootView {
             services: services.clone(),
             tokio_rt,
             shutdown_handle,
-            server_base_url: server_base_url.clone(),
             focus_handle,
             header_dock,
             explorer,
@@ -773,15 +770,6 @@ impl WorkbenchRootView {
                 });
                 TabView::SchemaObject(view)
             }
-            DocumentTabId::ErDiagram {
-                connection_id,
-                schema,
-            } => {
-                let cid = *connection_id;
-                let sc = schema.clone();
-                let view = cx.new(|cx| ErDiagramView::new(engine, app_state, cid, sc, window, cx));
-                TabView::ErDiagram(view)
-            }
             DocumentTabId::Tool(kind) => {
                 let k = *kind;
                 let services = self.services.clone();
@@ -1368,6 +1356,11 @@ impl WorkbenchRootView {
                 connection_id,
                 schema,
                 table,
+            }
+            | WorkbenchEvent::OpenRenameTable {
+                connection_id,
+                schema,
+                table,
             } => {
                 self.open_lifecycle_panel(
                     *connection_id,
@@ -1377,6 +1370,55 @@ impl WorkbenchRootView {
                     window,
                     cx,
                 );
+            }
+            WorkbenchEvent::OpenDropTable {
+                connection_id,
+                schema,
+                table,
+            } => {
+                self.open_lifecycle_panel(
+                    *connection_id,
+                    schema.clone(),
+                    table.clone(),
+                    TableLifecycleMode::Drop,
+                    window,
+                    cx,
+                );
+            }
+            WorkbenchEvent::OpenDataDir => {
+                let dir = self.services.store.home().root().to_path_buf();
+                if let Err(err) = open_directory_in_os(&dir) {
+                    self.app_state
+                        .update(cx, |s, cx| s.push_error("打开数据目录", None, err, cx));
+                }
+            }
+            WorkbenchEvent::OpenLogsDir => {
+                let dir = self.services.store.home().logs_dir();
+                if let Err(err) = open_directory_in_os(&dir) {
+                    self.app_state
+                        .update(cx, |s, cx| s.push_error("打开日志目录", None, err, cx));
+                }
+            }
+            WorkbenchEvent::InstallZqlCli => match install_zql_cli() {
+                Ok(msg) => {
+                    self.app_state.update(cx, |s, cx| {
+                        s.set_status(
+                            WorkspaceStatus {
+                                kind: StatusKind::Success,
+                                text: msg,
+                                detail: None,
+                            },
+                            cx,
+                        );
+                    });
+                }
+                Err(err) => {
+                    self.app_state
+                        .update(cx, |s, cx| s.push_error("安装 zql CLI", None, err, cx));
+                }
+            },
+            WorkbenchEvent::CheckUpdates => {
+                crate::updates::request(window, cx, true);
             }
             WorkbenchEvent::OpenDataSearch {
                 connection_id,
@@ -1654,7 +1696,7 @@ impl WorkbenchRootView {
                     "welcome-open-conn",
                     IconName::Plus,
                     "新建数据库连接",
-                    Some("⌘,"),
+                    None,
                     true,
                     Box::new(|this, _, cx| {
                         this.app_state.update(cx, |s, cx| {
@@ -1898,7 +1940,6 @@ impl Clone for TabView {
             Self::TableData(v) => Self::TableData(v.clone()),
             Self::ObjectDetail(v) => Self::ObjectDetail(v.clone()),
             Self::SchemaObject(v) => Self::SchemaObject(v.clone()),
-            Self::ErDiagram(v) => Self::ErDiagram(v.clone()),
             Self::Tool(v) => Self::Tool(v.clone()),
             Self::Management(v) => Self::Management(v.clone()),
         }
@@ -2238,20 +2279,8 @@ impl Render for WorkbenchRootView {
             }))
             // Native OS Menu actions
             .on_action(cx.listener(|this, _: &AboutZql, _, cx| {
-                let msg = format!(
-                    "ZQL v{} (Pure-Rust GPUI · MCP/CLI: {})",
-                    env!("CARGO_PKG_VERSION"),
-                    this.server_base_url
-                );
                 this.app_state.update(cx, |s, cx| {
-                    s.set_status(
-                        WorkspaceStatus {
-                            kind: StatusKind::Info,
-                            text: msg,
-                            detail: None,
-                        },
-                        cx,
-                    );
+                    s.open_settings(Some(SettingsSection::About), cx);
                 });
             }))
             .on_action(cx.listener(|_, _: &CheckUpdates, window, cx| {
@@ -2298,9 +2327,17 @@ impl Render for WorkbenchRootView {
                 this.app_state
                     .update(cx, |s, cx| s.open_management(ManagementSection::Connections, cx));
             }))
+            .on_action(cx.listener(|this, _: &OpenDataSearchMgmt, _, cx| {
+                this.app_state
+                    .update(cx, |s, cx| s.open_management(ManagementSection::DataSearch, cx));
+            }))
             .on_action(cx.listener(|this, _: &OpenBackupsMgmt, _, cx| {
                 this.app_state
                     .update(cx, |s, cx| s.open_management(ManagementSection::Backups, cx));
+            }))
+            .on_action(cx.listener(|this, _: &OpenDiagnosticsMgmt, _, cx| {
+                this.app_state
+                    .update(cx, |s, cx| s.open_management(ManagementSection::Sessions, cx));
             }))
             .on_action(cx.listener(|this, _: &OpenSchemaDiffMgmt, _, cx| {
                 this.app_state
@@ -2308,7 +2345,7 @@ impl Render for WorkbenchRootView {
             }))
             .on_action(cx.listener(|this, _: &OpenMigrationMgmt, _, cx| {
                 this.app_state.update(cx, |s, cx| {
-                    s.open_management(ManagementSection::DatabaseMigration, cx)
+                    s.open_management(ManagementSection::SchemaExport, cx)
                 });
             }))
             .on_action(cx.listener(|this, _: &OpenMcpMgmt, _, cx| {

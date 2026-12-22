@@ -1,6 +1,6 @@
 use crate::{
     primitives::{PanelEmpty, kbd_chip, matched_text, object_type_badge, tinted_badge},
-    shortcuts::CloseModal,
+    shortcuts::{ALL_SHORTCUT_DESCRIPTORS, CloseModal},
     state::{AppState, CatalogObjectItem, DocumentTab, DocumentTabId, WorkbenchEvent},
     theme::{
         CONTROL_SM, FONT_MD, FONT_SM, FOOTER_BAR_HEIGHT, ICON_MD, ICON_SM, ROW_LIST, SPACE_2XS,
@@ -656,13 +656,22 @@ impl CommandPaletteModal {
         });
     }
 
-    fn render_shortcuts_guide(&self, tokens: &ThemeTokens) -> gpui_kit::AnyElement {
+    fn render_shortcuts_guide(
+        &self,
+        tokens: &ThemeTokens,
+        cx: &Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let state = self.app_state.read(cx);
         let categories = ["SQL 编辑器", "表数据编辑", "工作台导航"];
         let mut body = div().flex().flex_col().gap(px(SPACE_LG)).p(px(SPACE_LG));
         for cat in categories {
-            let entries: Vec<&ShortcutGuideEntry> = SHORTCUT_GUIDE_ENTRIES
+            let entries: Vec<(&'static str, String)> = ALL_SHORTCUT_DESCRIPTORS
                 .iter()
-                .filter(|e| e.category == cat)
+                .filter(|d| d.category == cat)
+                .filter_map(|d| {
+                    let display = state.effective_shortcut_display(d.id);
+                    (!display.is_empty()).then_some((d.label, display))
+                })
                 .collect();
             if entries.is_empty() {
                 continue;
@@ -681,7 +690,7 @@ impl CommandPaletteModal {
                             .text_color(ThemeTokens::color(tokens.text_muted))
                             .child(cat),
                     )
-                    .children(entries.into_iter().enumerate().map(|(ix, entry)| {
+                    .children(entries.into_iter().enumerate().map(|(ix, (label, keys))| {
                         let is_last = ix + 1 == total;
                         div()
                             .h(px(ROW_LIST))
@@ -701,9 +710,9 @@ impl CommandPaletteModal {
                                     .truncate()
                                     .text_size(px(FONT_MD))
                                     .text_color(ThemeTokens::color(tokens.text))
-                                    .child(entry.label),
+                                    .child(label),
                             )
-                            .child(kbd_chip(entry.keys, tokens))
+                            .child(kbd_chip(keys, tokens))
                     })),
             );
         }
@@ -743,7 +752,7 @@ impl Render for CommandPaletteModal {
 
         let query_str = self.query_input.read(cx).value().to_string();
         let content_view = if self.show_shortcuts_guide {
-            self.render_shortcuts_guide(&tokens)
+            self.render_shortcuts_guide(&tokens, cx)
         } else {
             let scored = self.filtered(cx);
             let groups = group_commands(&scored);

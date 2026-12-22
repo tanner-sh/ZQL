@@ -1,7 +1,8 @@
 use gpui_kit::{App, KeyBinding, Menu, MenuItem};
 use zql_core::ManagementSection;
 use zql_ui_shell::shortcuts::{
-    CloseActiveTab, NewSqlTab, OpenCommandPalette, OpenObjectSearch, ToggleExplorer, ToggleTheme,
+    CloseActiveTab, NewSqlTab, OpenCommandPalette, OpenManagementCenter, OpenObjectSearch,
+    ToggleExplorer, ToggleTheme,
 };
 use std::path::{Path, PathBuf};
 
@@ -16,7 +17,9 @@ gpui_kit::actions!(
         QuitApp,
         NewCommandWindow,
         OpenConnectionsMgmt,
+        OpenDataSearchMgmt,
         OpenBackupsMgmt,
+        OpenDiagnosticsMgmt,
         OpenSchemaDiffMgmt,
         OpenMigrationMgmt,
         OpenMcpMgmt,
@@ -35,6 +38,8 @@ pub fn register_menus(cx: &mut App) {
         Menu::new("ZQL").items(vec![
             MenuItem::action("关于 ZQL", AboutZql),
             MenuItem::action("检查更新…", CheckUpdates),
+            MenuItem::separator(),
+            MenuItem::action("系统设置…", OpenManagementCenter),
             MenuItem::separator(),
             MenuItem::action("打开数据目录", OpenDataDir),
             MenuItem::action("打开日志目录", OpenLogsDir),
@@ -57,12 +62,16 @@ pub fn register_menus(cx: &mut App) {
         ]),
         Menu::new("工具").items(vec![
             MenuItem::action("连接管理", OpenConnectionsMgmt),
+            MenuItem::action("新建命令窗口", NewCommandWindow),
+            MenuItem::separator(),
+            MenuItem::action("全库数据检索", OpenDataSearchMgmt),
+            MenuItem::action("对比与漂移", OpenSchemaDiffMgmt),
+            MenuItem::action("导出与迁移", OpenMigrationMgmt),
             MenuItem::action("备份与恢复", OpenBackupsMgmt),
-            MenuItem::action("结构对比", OpenSchemaDiffMgmt),
-            MenuItem::action("数据迁移", OpenMigrationMgmt),
+            MenuItem::action("运行诊断（会话 / 连接池）", OpenDiagnosticsMgmt),
+            MenuItem::action("审计日志", OpenAuditMgmt),
             MenuItem::separator(),
             MenuItem::action("MCP Server", OpenMcpMgmt),
-            MenuItem::action("审计日志", OpenAuditMgmt),
         ]),
     ]);
 }
