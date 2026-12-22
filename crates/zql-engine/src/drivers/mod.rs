@@ -6,6 +6,7 @@ pub mod mysql;
 pub mod postgres;
 pub mod registry;
 pub mod sqlite;
+pub(crate) mod summary;
 pub mod unsupported;
 
 use async_trait::async_trait;

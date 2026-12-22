@@ -307,20 +307,16 @@ pub fn api_router() -> Router<ServerState> {
 // System & Auth Handlers
 // ---------------------------------------------------------------------------
 
-async fn get_system_info(State(state): State<ServerState>) -> Json<Value> {
-    let drivers = state.services.engine.driver_overview();
-    Json(json!({
+async fn get_system_info(State(state): State<ServerState>) -> ApiResult<Json<Value>> {
+    let drivers = state.services.engine.driver_runtime_summary().await?;
+    Ok(Json(json!({
         "product": "ZQL",
         "version": SERVER_VERSION,
         "apiVersion": API_VERSION,
         "mode": state.mode.as_str(),
         "authMode": state.auth_mode.as_str(),
-        "driverRuntime": {
-            "jdbcAgentReady": drivers.jdbc_agent_ready,
-            "installedJdbcJars": drivers.installed_jdbc_jars.len(),
-            "installedExternalAgents": drivers.installed_external_agents.len(),
-        },
-    }))
+        "driverRuntime": drivers,
+    })))
 }
 
 async fn get_system_drivers(
@@ -328,7 +324,10 @@ async fn get_system_drivers(
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     let _ctx = resolve_auth_context(&state, &headers, true)?;
-    let overview = state.services.engine.driver_overview();
+    let engine = state.services.engine.clone();
+    let overview = tokio::task::spawn_blocking(move || engine.driver_overview())
+        .await
+        .map_err(|err| ZqlError::internal(format!("驱动概览探测任务失败：{err}")))?;
     Ok(Json(serde_json::to_value(overview).map_err(|e| {
         ZqlError::internal(format!("序列化驱动概览失败：{e}"))
     })?))

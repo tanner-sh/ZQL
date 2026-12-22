@@ -552,6 +552,7 @@ pub(super) async fn ensure_jre_with_progress(
         .map_err(|err| ZqlError::internal(format!("创建 Java 运行时目录失败：{err}")))?;
     fs::rename(&extracted, &version_dir)
         .map_err(|err| ZqlError::internal(format!("安装 Java 运行时失败：{err}")))?;
+    super::summary::component_installed();
     let relative = java
         .strip_prefix(&extracted)
         .unwrap_or_else(|_| Path::new("bin/java"));
@@ -688,6 +689,7 @@ pub fn install_file_atomically(
             destination.display()
         )));
     }
+    super::summary::component_installed();
     Ok(destination.to_path_buf())
 }
 

@@ -22,6 +22,7 @@ pub use design::{
 };
 pub use drivers::{
     agent::AgentSession,
+    summary::DriverRuntimeSummary,
     open_session, parse_endpoint,
     registry::{
         DriverRoute, inspect_driver_overview, probe_external_agent, probe_jdbc_agent,
@@ -109,6 +110,7 @@ pub struct EngineHub {
     pub schema_objects: Arc<SchemaObjectService>,
     pub routines: Arc<RoutineInvocationService>,
     pub sessions: Arc<DatabaseSessionService>,
+    driver_summary: drivers::summary::DriverSummaryCache,
 }
 
 impl EngineHub {
@@ -179,6 +181,7 @@ impl EngineHub {
             schema_objects,
             routines,
             sessions,
+            driver_summary: Default::default(),
         }
     }
 
@@ -256,6 +259,11 @@ impl EngineHub {
     /// Inspect runtime readiness of all 11 database drivers under the tiered driver strategy.
     pub fn driver_overview(&self) -> DriverRuntimeOverview {
         inspect_driver_overview(Some(&self.store.home().drivers_dir()))
+    }
+
+    /// 系统信息仅需代理就绪状态与组件计数。
+    pub async fn driver_runtime_summary(&self) -> ZqlResult<DriverRuntimeSummary> {
+        self.driver_summary.get(self.store.home().drivers_dir()).await
     }
 
     /// 按默认路由准备组件。纯原生驱动与已安装的独立代理无需联网。

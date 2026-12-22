@@ -261,7 +261,7 @@ pub fn collect_jdbc_jars(drivers_root: &Path) -> Vec<PathBuf> {
     jars
 }
 
-fn list_installed_external_agents(drivers_root: &Path) -> Vec<String> {
+pub(super) fn list_installed_external_agents(drivers_root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let agents_dir = drivers_root.join("agents");
     if let Ok(entries) = std::fs::read_dir(&agents_dir) {

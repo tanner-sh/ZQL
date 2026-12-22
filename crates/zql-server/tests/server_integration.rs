@@ -4936,6 +4936,38 @@ async fn system_drivers_overview_and_connection_driver_mode_roundtrip() {
         .json()
         .await
         .unwrap();
+    let jars = drivers["installedJdbcJars"].as_array().unwrap().len();
+    assert_eq!(
+        info["driverRuntime"],
+        json!({
+            "jdbcAgentReady": drivers["jdbcAgentReady"].as_bool().unwrap(),
+            "installedJdbcJars": jars,
+            "installedExternalAgents": drivers["installedExternalAgents"].as_array().unwrap().len(),
+        })
+    );
+
+    client
+        .post(format!("{base}/api/system/drivers/import"))
+        .json(&json!({
+            "dbType": "h2",
+            "fileName": "h2-test.jar",
+            "contentBase64": "UEsDBGgy"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let updated: Value = client
+        .get(format!("{base}/api/system/info"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated["driverRuntime"]["installedJdbcJars"], jars + 1);
+
     let entries = drivers["entries"].as_array().unwrap();
     assert_eq!(entries.len(), DbType::ALL.len());
     assert!(entries.iter().any(|e| e["dbType"] == "postgresql" && e["tier"] == "native" && e["status"] == "ready"));
