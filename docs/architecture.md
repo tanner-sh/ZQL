@@ -203,5 +203,6 @@
 - 每个数据目录由进程持有 `runtime/app.guard` 的系统独占锁。退出保留锁文件，移除 `runtime/app.lock` 中的实例信息。判断实例存活以锁的持有状态为准。
 - **单一状态总线**：`zql-ui-shell` 维护共享 `Entity<AppState>`（含当前连接、标签页列表、`HeaderDockState`、抽屉状态、后台任务摘要、主题模式）并通过 `WorkbenchEvent` 在视图间广播事件。
 - **7 类文档标签**：`Sql`、`CommandWindow`、`TableData`、`ObjectDetail`、`SchemaObject`、`ErDiagram`、`Management`（原生管理工作区标签，不绑定单一数据库连接），其中 `Sql` 标签各自维护独立的 `execution_schema`。
+- SQL 补全通过 `zql-dialects::SqlSplitter::completion_context` 读取光标所在语句和相对字节偏移，屏蔽注释与字符串，允许引用光标后的表别名。`SqlEditorView` 按查询标签的执行 Schema 选择元数据。当侧栏目录被分页或过滤时，编辑器从引擎获取完整目录。切换 Schema 或元数据失效后，先前发出的目录和字段请求不能覆盖新结果。
 - **桌面组合（`zql-app`）**：`WorkbenchRootView` 在 `app_bg` 底座上以 `SHELL_INSET = 6px` 间距承托两张圆角浮层面板——左侧资源侧栏（首行 `40px` 内嵌 macOS 红绿灯 + 三段分段控件，次行 `36px` 连接切换器，可 `⌘B` 收起，进入管理标签页时自动临时收起）与右侧主面板（`40px` 轻胶囊标签栏，宽屏 `>=1200px` 时右侧承接 `HeaderDockView` 工作区主操作），底部为 `28px` 透明状态栏，命令面板/确认弹窗为浮层；不存在通栏标题栏与左侧图标轨。视觉刻度以 `crates/zql-ui-shell/src/theme.rs` 为唯一事实源，gpui-kit rem 基准固定为 `REM_BASE = 16`。启动前先注册 `rustls::crypto::ring::default_provider()`，每 `ZQL_HOME` 持有独立单实例锁并运行 30 秒周期的 Cron 定时导出检查。
 - 详细的 GPUI API 用法、布局避坑与视觉变量见 [GPUI 开发与视觉验收规范](agents/gpui.md)。

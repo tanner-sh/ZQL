@@ -1,0 +1,289 @@
+//! 使用实际编辑器和工作台按键绑定，覆盖 GPUI 的焦点、动作派发和异步输入事件。
+
+use super::{SqlEditorView, tests::sample_catalog};
+use gpui_kit::{
+    App, AppContext as _, Entity, TestAppContext, Window, WindowHandle, base::Root, px, size,
+    test::TestWindowExt as _,
+};
+use std::sync::Arc;
+use zql_dialects::DialectRegistry;
+use zql_engine::EngineHub;
+use zql_store::Store;
+use zql_ui_shell::AppState;
+
+struct EditorWindow {
+    window: WindowHandle<Root>,
+    view: Entity<SqlEditorView>,
+}
+
+impl EditorWindow {
+    fn open(cx: &mut TestAppContext) -> Self {
+        cx.update(gpui_kit::init);
+        cx.update(zql_ui_shell::register_keybindings);
+        let mut view = None;
+        let window = cx.open_window(size(px(880.), px(480.)), |window, cx| {
+            let engine = Arc::new(EngineHub::new(
+                Arc::new(Store::open_in_memory("editor-test").unwrap()),
+                Arc::new(DialectRegistry::default()),
+            ));
+            let state = cx.new(|_| {
+                let mut state = AppState::new(None);
+                state
+                    .catalogs
+                    .insert(1, sample_catalog("main", &["example_a", "example_b"]));
+                state
+            });
+            let editor = cx.new(|cx| SqlEditorView::new(1, None, engine, state, None, window, cx));
+            view = Some(editor.clone());
+            Root::new(editor, window, cx)
+        });
+        let editor = Self {
+            window,
+            view: view.unwrap(),
+        };
+        editor.dispatch(cx, |window, _| window.activate_window());
+        editor.dispatch(cx, |window, cx| {
+            window.click(("input", editor.view.read(cx).editor_state.entity_id()), cx);
+        });
+        editor
+    }
+
+    fn dispatch(&self, cx: &mut TestAppContext, action: impl FnOnce(&mut Window, &mut App)) {
+        cx.update_window(self.window.into(), |_, window, cx| action(window, cx))
+            .unwrap();
+        // 等待输入变更通知和下一帧，避免只断言确认补全时短暂关闭的状态。
+        cx.run_until_parked();
+        cx.update_window(self.window.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn input(&self, cx: &mut TestAppContext, text: &str) {
+        self.dispatch(cx, |window, cx| window.input(text, cx));
+    }
+
+    fn press(&self, cx: &mut TestAppContext, key: &str) {
+        self.dispatch(cx, |window, cx| window.press(key, cx));
+    }
+
+    fn assert_state(
+        &self,
+        cx: &mut TestAppContext,
+        sql: &str,
+        cursor: usize,
+        selected: Option<&str>,
+    ) {
+        cx.update(|cx| {
+            let view = self.view.read(cx);
+            assert_eq!(view.sql_text(cx), sql);
+            assert_eq!(view.editor_state.read(cx).cursor(), cursor);
+            assert_eq!(
+                view.show_completions,
+                selected.is_some(),
+                "补全显示状态异常，文本 {sql:?}，光标位置 {cursor}"
+            );
+            if let Some(label) = selected {
+                assert_eq!(view.completions[view.selected_completion_idx].label, label);
+            }
+        });
+        cx.update_window(self.window.into(), |_, window, _| {
+            assert_eq!(
+                window.try_find("sql-completion-popover").is_some(),
+                selected.is_some()
+            );
+        })
+        .unwrap();
+    }
+
+    fn assert_popup_clear_of_current_line(&self, cx: &mut TestAppContext) {
+        cx.update_window(self.window.into(), |_, window, cx| {
+            let popup = window.find("sql-completion-popover").bounds();
+            let state = self.view.read(cx).editor_state.read(cx);
+            let (caret, line_height) = state.cursor_layout().expect("当前帧应绘制光标");
+            let top = caret.origin.y + state.scroll_offset().y;
+            let bottom = top + line_height;
+            assert!(
+                popup.bottom() <= top || popup.origin.y >= bottom,
+                "补全菜单 {popup:?} 遮挡当前行 {top:?}..{bottom:?}"
+            );
+            let viewport = window.viewport_size();
+            assert!(popup.origin.x >= px(0.) && popup.right() <= viewport.width);
+            assert!(popup.origin.y >= px(0.) && popup.bottom() <= viewport.height);
+            let first = window.find("sql-comp-0").bounds();
+            assert!(first.size.height > px(0.) && first.bottom() <= popup.bottom());
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn arrows_select_tables_without_moving_caret_and_tab_accepts_once(cx: &mut TestAppContext) {
+    let editor = EditorWindow::open(cx);
+    let prefix = "SELECT * FROM exa";
+    editor.input(cx, prefix);
+    editor.assert_state(cx, prefix, prefix.len(), Some("example_a"));
+    editor.press(cx, "down");
+    editor.assert_state(cx, prefix, prefix.len(), Some("example_b"));
+    editor.press(cx, "up");
+    editor.assert_state(cx, prefix, prefix.len(), Some("example_a"));
+    editor.press(cx, "down");
+    editor.press(cx, "tab");
+    let completed = "SELECT * FROM example_b";
+    editor.assert_state(cx, completed, completed.len(), None);
+}
+
+#[gpui_kit::test]
+fn enter_replaces_prefix_once_then_returns_to_newline(cx: &mut TestAppContext) {
+    let editor = EditorWindow::open(cx);
+    editor.input(cx, "sel");
+    editor.assert_state(cx, "sel", 3, Some("SELECT"));
+    editor.press(cx, "enter");
+    editor.assert_state(cx, "SELECT", 6, None);
+    editor.press(cx, "enter");
+    editor.assert_state(cx, "SELECT\n", 7, None);
+}
+
+#[gpui_kit::test]
+fn escape_returns_tab_to_editor_indentation(cx: &mut TestAppContext) {
+    let editor = EditorWindow::open(cx);
+    editor.input(cx, "sel");
+    editor.assert_state(cx, "sel", 3, Some("SELECT"));
+    editor.press(cx, "escape");
+    editor.assert_state(cx, "sel", 3, None);
+    editor.press(cx, "tab");
+    let sql = cx.update(|cx| editor.view.read(cx).sql_text(cx));
+    let indent = sql.strip_prefix("sel").unwrap();
+    assert!(!indent.is_empty() && indent.chars().all(|c| matches!(c, ' ' | '\t')));
+    editor.assert_state(cx, &sql, sql.len(), None);
+}
+
+#[gpui_kit::test]
+fn moving_caret_dismisses_completion(cx: &mut TestAppContext) {
+    let editor = EditorWindow::open(cx);
+    editor.input(cx, "sel");
+    editor.assert_state(cx, "sel", 3, Some("SELECT"));
+    editor.press(cx, "left");
+    editor.assert_state(cx, "sel", 2, None);
+    editor.press(cx, "ctrl-space");
+    editor.assert_state(cx, "sel", 2, Some("SELECT"));
+    editor.press(cx, "tab");
+    editor.assert_state(cx, "SELECT", 6, None);
+}
+
+#[gpui_kit::test]
+fn ctrl_space_reopens_after_escape_and_blur_dismisses(cx: &mut TestAppContext) {
+    let editor = EditorWindow::open(cx);
+    editor.input(cx, "sel");
+    editor.assert_state(cx, "sel", 3, Some("SELECT"));
+    editor.press(cx, "escape");
+    editor.assert_state(cx, "sel", 3, None);
+    editor.press(cx, "ctrl-space");
+    editor.assert_state(cx, "sel", 3, Some("SELECT"));
+    editor.dispatch(cx, |window, cx| window.blur(cx));
+    editor.assert_state(cx, "sel", 3, None);
+}
+
+#[gpui_kit::test]
+fn popup_avoids_first_middle_and_scrolled_lines(cx: &mut TestAppContext) {
+    let editor = EditorWindow::open(cx);
+    for lines in [0, 10, 20] {
+        for _ in 0..lines {
+            editor.press(cx, "enter");
+        }
+        editor.press(cx, "ctrl-space");
+        editor.assert_popup_clear_of_current_line(cx);
+        editor.press(cx, "escape");
+    }
+}
+
+#[gpui_kit::test]
+fn clicking_a_different_row_accepts_it_and_keeps_editor_focus(cx: &mut TestAppContext) {
+    let editor = EditorWindow::open(cx);
+    editor.input(cx, "SELECT * FROM exa");
+    editor.press(cx, "down");
+    editor.assert_state(cx, "SELECT * FROM exa", 17, Some("example_b"));
+    editor.dispatch(cx, |window, cx| window.click("sql-comp-0", cx));
+    editor.assert_state(cx, "SELECT * FROM example_a", 23, None);
+    editor.input(cx, " ");
+    editor.assert_state(cx, "SELECT * FROM example_a ", 24, None);
+}
+
+#[gpui_kit::test]
+fn wrapping_selection_scrolls_the_selected_row_into_view(cx: &mut TestAppContext) {
+    let editor = EditorWindow::open(cx);
+    editor.press(cx, "ctrl-space");
+    let count = cx.update(|cx| editor.view.read(cx).completions.len());
+    assert!(count > 1);
+    for (key, index) in [("up", count - 1), ("down", 0)] {
+        editor.press(cx, key);
+        cx.update_window(editor.window.into(), |_, window, cx| {
+            let view = editor.view.read(cx);
+            assert_eq!(view.selected_completion_idx, index);
+            let scroll = &view.completion_scroll_handle;
+            assert!(scroll.max_offset().y > px(0.));
+            let row = window.find(format!("sql-comp-{index}")).bounds();
+            let list = scroll.bounds();
+            assert!(
+                row.top() >= list.top() && row.bottom() <= list.bottom(),
+                "选中项 {row:?} 未完整显示在候选列表 {list:?} 内"
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn object_warning_waits_for_completion_to_close(cx: &mut TestAppContext) {
+    let editor = EditorWindow::open(cx);
+    editor.input(cx, "SELECT * FROM exa");
+    editor.assert_state(cx, "SELECT * FROM exa", 17, Some("example_a"));
+    cx.update(|cx| assert!(editor.view.read(cx).diagnostics.is_empty()));
+    editor.press(cx, "escape");
+    cx.update(|cx| assert_eq!(editor.view.read(cx).diagnostics[0].name, "exa"));
+}
+
+#[gpui_kit::test]
+fn late_metadata_opens_only_at_the_requested_caret(cx: &mut TestAppContext) {
+    for dismiss in [false, true] {
+        let editor = EditorWindow::open(cx);
+        let sql = "SELECT * FROM example_a a WHERE a.";
+        editor.input(cx, sql);
+        editor.assert_state(cx, sql, sql.len(), None);
+        if dismiss {
+            editor.press(cx, "escape");
+        }
+        editor.dispatch(cx, |_, cx| {
+            editor.view.update(cx, |view, cx| {
+                view.known_columns_map.insert(
+                    "example_a".into(),
+                    (
+                        "example_a".into(),
+                        vec![super::JoinColumn {
+                            name: "display_name".into(),
+                            col_type: Some("TEXT".into()),
+                        }],
+                    ),
+                );
+                view.recompute_intelligence(false, cx);
+                cx.notify();
+            });
+        });
+        editor.assert_state(cx, sql, sql.len(), (!dismiss).then_some("display_name"));
+        if !dismiss {
+            editor.press(cx, "tab");
+            let completed = format!("{sql}display_name");
+            editor.assert_state(cx, &completed, completed.len(), None);
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn function_acceptance_leaves_caret_between_parentheses(cx: &mut TestAppContext) {
+    let editor = EditorWindow::open(cx);
+    editor.input(cx, "SELECT su");
+    editor.assert_state(cx, "SELECT su", 9, Some("SUM()"));
+    editor.press(cx, "tab");
+    editor.assert_state(cx, "SELECT SUM()", 11, None);
+    editor.input(cx, "1");
+    editor.assert_state(cx, "SELECT SUM(1)", 12, None);
+}

@@ -1,4 +1,6 @@
 use crate::style::tool_button;
+#[cfg(test)]
+mod interaction_tests;
 mod popup;
 use gpui_kit::{
     AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
@@ -33,7 +35,7 @@ use zql_ui_shell::{
     AppState, BREADCRUMB_HEIGHT, CONTROL_SM, CatalogObjectItem, DocumentTab, DocumentTabId,
     EditorCursorStatus, FONT_SM, FONT_XS, ICON_SM, ICON_XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
     SchemaCatalog, ThemeTokens, WorkbenchEvent,
-    shortcuts::{GoToDefinition, TriggerCompletion},
+    shortcuts::{ExecuteScript, ExecuteSql, GoToDefinition, TriggerCompletion},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -322,14 +324,111 @@ pub fn compute_sql_completions_rich(
     db_type: DbType,
     prefix: &str,
 ) -> Vec<CompletionItem> {
-    let needle = prefix.trim().to_ascii_lowercase();
-    let object_context = needle.is_empty()
-        && ["FROM", "JOIN", "UPDATE", "INTO"].iter().any(|keyword| {
-            sql_before_cursor
-                .trim_end()
-                .to_ascii_uppercase()
-                .ends_with(keyword)
+    statement_completions(
+        sql_before_cursor,
+        sql_before_cursor,
+        catalog,
+        table_columns,
+        table_primary_keys,
+        knowledge,
+        db_type,
+        prefix,
+    )
+}
+
+fn object_position(before: &str) -> bool {
+    matches!(
+        trailing_identifier(before.trim_end())
+            .to_ascii_uppercase()
+            .as_str(),
+        "FROM" | "JOIN" | "UPDATE" | "INTO"
+    )
+}
+
+const COMPLETION_LIMIT: usize = 64;
+
+/// 按精确、前缀、包含三档收集。大目录只为最终可能显示的对象分配候选文本。
+fn suggest_objects(
+    cat: &SchemaCatalog,
+    needle: &str,
+    relations_only: bool,
+    push: &mut impl FnMut(CompletionItem),
+) {
+    let mut groups = [Vec::new(), Vec::new(), Vec::new()];
+    for item in cat.all_items() {
+        if relations_only
+            && !matches!(
+                item.kind,
+                None | Some(SchemaObjectKind::View | SchemaObjectKind::MaterializedView)
+            )
+        {
+            continue;
+        }
+        let group = if needle.is_empty() {
+            1
+        } else {
+            let name = item.name.to_ascii_lowercase();
+            match name.find(needle) {
+                Some(0) if name.len() == needle.len() => 0,
+                Some(0) => 1,
+                Some(_) => 2,
+                None => continue,
+            }
+        };
+        if groups[group].len() < COMPLETION_LIMIT {
+            groups[group].push(item);
+        } else if needle.is_empty() {
+            break;
+        }
+    }
+    for item in groups.into_iter().flatten().take(COMPLETION_LIMIT) {
+        push(CompletionItem {
+            label: item.name.clone(),
+            insert_text: item.name.clone(),
+            kind: if item.kind.is_some() { "OBJ" } else { "TABLE" },
+            detail: item
+                .comment
+                .clone()
+                .or_else(|| item.kind.map(|_| item.object_type.clone())),
         });
+    }
+}
+
+fn rank_completions(out: &mut Vec<CompletionItem>, needle: &str) {
+    // 对所有匹配先排序再限量，确保页尾的前缀匹配优先于中间包含的项。
+    out.sort_by_cached_key(|item| {
+        let label = item.label.to_ascii_lowercase();
+        (
+            item.kind != "JOIN",
+            label != needle,
+            !label.starts_with(needle),
+            match item.kind {
+                "COL" => 0,
+                "KW" => 1,
+                "FN" => 2,
+                _ => 3,
+            },
+        )
+    });
+    out.truncate(COMPLETION_LIMIT);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn statement_completions(
+    statement: &str,
+    sql_before_cursor: &str,
+    catalog: Option<&SchemaCatalog>,
+    table_columns: &[(String, Vec<JoinColumn>)],
+    table_primary_keys: &HashMap<String, Vec<String>>,
+    knowledge: Option<&RelationKnowledge>,
+    db_type: DbType,
+    prefix: &str,
+) -> Vec<CompletionItem> {
+    let needle = prefix.trim().to_ascii_lowercase();
+    let before = sql_before_cursor
+        .strip_suffix(prefix)
+        .unwrap_or(sql_before_cursor);
+    let object_context = object_position(before);
     let mut out = Vec::new();
     let mut seen_labels: HashSet<String> = HashSet::new();
 
@@ -343,7 +442,7 @@ pub fn compute_sql_completions_rich(
     // 1. Check dot-qualified completion: `qualifier.<prefix>`
     let qualifier_before_dot = qualifier_before_cursor_dot(sql_before_cursor, prefix);
     if let Some(qual) = qualifier_before_dot {
-        let aliases = extract_table_aliases(sql_before_cursor);
+        let aliases = extract_table_aliases(statement);
         let resolved_table = aliases
             .get(&qual.to_ascii_lowercase())
             .cloned()
@@ -364,20 +463,17 @@ pub fn compute_sql_completions_rich(
         }
         // Also check schema.<object>
         if let Some(cat) = catalog
-            && cat.schemas.iter().any(|sc| sc.eq_ignore_ascii_case(&qual))
+            && cat.matches_schema(Some(&qual))
+            && !aliases.contains_key(&qual.to_ascii_lowercase())
         {
-            for item in cat.all_items() {
-                if needle.is_empty() || item.name.to_ascii_lowercase().contains(&needle) {
-                    push_unique(CompletionItem {
-                        label: item.name.clone(),
-                        insert_text: item.name.clone(),
-                        kind: if item.kind.is_some() { "OBJ" } else { "TABLE" },
-                        detail: item.comment.clone(),
-                    });
-                }
-            }
+            suggest_objects(
+                cat,
+                &needle,
+                object_position(before.trim_end_matches('.').trim_end_matches(is_ident_char)),
+                &mut push_unique,
+            );
         }
-        out.truncate(18);
+        rank_completions(&mut out, &needle);
         return out;
     }
 
@@ -458,19 +554,7 @@ pub fn compute_sql_completions_rich(
 
     // 4. Schema catalog objects & schemas
     if let Some(cat) = catalog {
-        for item in cat.all_items() {
-            if needle.is_empty() || item.name.to_ascii_lowercase().contains(&needle) {
-                push_unique(CompletionItem {
-                    label: item.name.clone(),
-                    insert_text: item.name.clone(),
-                    kind: if item.kind.is_some() { "OBJ" } else { "TABLE" },
-                    detail: item
-                        .comment
-                        .clone()
-                        .or_else(|| Some(item.object_type.clone())),
-                });
-            }
-        }
+        suggest_objects(cat, &needle, object_context, &mut push_unique);
         for sc in &cat.schemas {
             if needle.is_empty() || sc.to_ascii_lowercase().contains(&needle) {
                 push_unique(CompletionItem {
@@ -483,9 +567,16 @@ pub fn compute_sql_completions_rich(
         }
     }
 
-    // 5. SQL Keywords
+    // 语句起始提供关键字，子句之后优先列名与表达式，避免 SELECT 后再建议 SELECT。
+    let clause = trailing_identifier(before.trim_end()).to_ascii_uppercase();
+    let expression = needle.is_empty() && completion_context_trigger(sql_before_cursor);
     if !object_context {
-        for &kw in SQL_KEYWORDS {
+        let keywords: &[&str] = match (expression, clause.as_str()) {
+            (true, "SELECT") => &["DISTINCT", "*"],
+            (true, _) => &[],
+            _ => SQL_KEYWORDS,
+        };
+        for &kw in keywords {
             if needle.is_empty() || kw.to_ascii_lowercase().starts_with(&needle) {
                 push_unique(CompletionItem {
                     label: kw.to_string(),
@@ -503,7 +594,7 @@ pub fn compute_sql_completions_rich(
             .iter()
             .chain(COMMON_SQL_FUNCTIONS.iter())
         {
-            if !needle.is_empty() && func.to_ascii_lowercase().contains(&needle) {
+            if expression || (!needle.is_empty() && func.to_ascii_lowercase().contains(&needle)) {
                 push_unique(CompletionItem {
                     label: func.to_string(),
                     insert_text: func.to_string(),
@@ -514,17 +605,7 @@ pub fn compute_sql_completions_rich(
         }
     }
 
-    // Sort prefix matches ahead of substring matches while keeping JOIN suggestions pinned first
-    out.sort_by(|a, b| {
-        let a_join = u8::from(a.kind != "JOIN");
-        let b_join = u8::from(b.kind != "JOIN");
-        let a_pre =
-            u8::from(!needle.is_empty() && !a.label.to_ascii_lowercase().starts_with(&needle));
-        let b_pre =
-            u8::from(!needle.is_empty() && !b.label.to_ascii_lowercase().starts_with(&needle));
-        a_join.cmp(&b_join).then_with(|| a_pre.cmp(&b_pre))
-    });
-    out.truncate(18);
+    rank_completions(&mut out, &needle);
     out
 }
 
@@ -632,7 +713,7 @@ fn bare_ident(raw: &str) -> &str {
 }
 
 fn is_ident_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '$')
+    c.is_alphanumeric() || matches!(c, '_' | '$')
 }
 
 /// Extract trailing identifier token before the cursor.
@@ -646,22 +727,26 @@ pub fn trailing_identifier(sql: &str) -> String {
         .collect()
 }
 
-/// Open completion for clause boundaries even when the user has not typed a prefix yet.
-/// This makes `FROM `, `JOIN `, and `SELECT ` useful entry points instead of requiring Ctrl-Space.
+/// 仅在完整子句后输入空格时自动弹出，换行和缩进不抢占下一次按键。
 fn completion_context_trigger(sql_before_cursor: &str) -> bool {
-    if !sql_before_cursor
-        .chars()
-        .last()
-        .is_some_and(char::is_whitespace)
-    {
-        return false;
-    }
-    let upper = sql_before_cursor.trim_end().to_ascii_uppercase();
-    [
-        "SELECT", "FROM", "JOIN", "UPDATE", "INTO", "WHERE", "ON", "SET", "AND", "OR",
-    ]
-    .iter()
-    .any(|keyword| upper.ends_with(keyword))
+    sql_before_cursor.ends_with(' ')
+        && matches!(
+            trailing_identifier(sql_before_cursor.trim_end())
+                .to_ascii_uppercase()
+                .as_str(),
+            "SELECT"
+                | "FROM"
+                | "JOIN"
+                | "UPDATE"
+                | "INTO"
+                | "WHERE"
+                | "ON"
+                | "SET"
+                | "AND"
+                | "OR"
+                | "BY"
+                | "HAVING"
+        )
 }
 
 /// Extract the full identifier token spanning `cursor_byte` (scanning both left and right),
@@ -779,7 +864,7 @@ fn tokenize_simple(sql: &str) -> Vec<String> {
             }
             continue;
         }
-        if c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.' | '`' | '"' | '[' | ']') {
+        if c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | '`' | '"' | '[' | ']') {
             cur.push(c);
         } else if !cur.is_empty() {
             tokens.push(std::mem::take(&mut cur));
@@ -833,31 +918,42 @@ pub fn extract_referenced_tables(sql: &str) -> Vec<String> {
     out
 }
 
-/// Apply a completion item at `cursor` byte offset, replacing any trailing identifier prefix
-/// (except for `JOIN` condition insertions) so the prefix is never duplicated.
+/// 纯文本预览和实际编辑共用同一段替换范围，防止在标识符中间补全时重复后缀。
+fn completion_edit<'a>(
+    text: &str,
+    cursor: usize,
+    item: &'a CompletionItem,
+) -> (std::ops::Range<usize>, &'a str, usize) {
+    let cursor = text.floor_char_boundary(cursor.min(text.len()));
+    let mut range = cursor..cursor;
+    let mut insert = item.insert_text.as_str();
+    if item.kind != "JOIN" {
+        range.start = text[..cursor].trim_end_matches(is_ident_char).len();
+        range.end = text.len() - text[cursor..].trim_start_matches(is_ident_char).len();
+    }
+    let mut caret = range.start + insert.len();
+    if item.kind == "FN" {
+        if let Some((name, _)) = insert.split_once('(')
+            && text[range.end..].starts_with('(')
+        {
+            insert = name;
+            caret = range.start + name.len() + 1;
+        } else if insert.ends_with("()") {
+            caret -= 1;
+        }
+    }
+    (range, insert, caret)
+}
+
 pub fn apply_completion_to_text(
     text: &str,
     cursor: usize,
     item: &CompletionItem,
 ) -> (String, usize) {
-    let mut safe_cursor = cursor.min(text.len());
-    while safe_cursor > 0 && !text.is_char_boundary(safe_cursor) {
-        safe_cursor -= 1;
-    }
-    let before = &text[..safe_cursor];
-    let after = &text[safe_cursor..];
-    let replace_start = if item.kind == "JOIN" {
-        safe_cursor
-    } else {
-        let prefix = trailing_identifier(before);
-        safe_cursor.saturating_sub(prefix.len())
-    };
-    let mut next = String::with_capacity(text.len() + item.insert_text.len());
-    next.push_str(&text[..replace_start]);
-    next.push_str(&item.insert_text);
-    let new_cursor = next.len();
-    next.push_str(after);
-    (next, new_cursor)
+    let (range, insert, caret) = completion_edit(text, cursor, item);
+    let mut next = text.to_owned();
+    next.replace_range(range, insert);
+    (next, caret)
 }
 
 /// Pick the catalog whose loaded objects match this SQL tab's `execution_schema`.
@@ -868,26 +964,67 @@ pub fn resolve_editor_catalog<'a>(
     explorer_catalog: Option<&'a SchemaCatalog>,
     tab_catalog: Option<&'a SchemaCatalog>,
 ) -> Option<&'a SchemaCatalog> {
-    // A sidebar catalog can be intentionally paged (for example 200 / 550 objects).
-    // Prefer the tab-local full catalog when it matches the execution Schema so completion
-    // does not silently omit objects beyond the explorer's first page.
-    if let Some(cat) = tab_catalog
-        && cat.matches_schema(execution_schema)
-        && !cat.has_more
-    {
-        return Some(cat);
+    let schema =
+        execution_schema.or_else(|| explorer_catalog.and_then(|c| c.active_schema.as_deref()));
+    let explorer = explorer_catalog.filter(|c| c.matches_schema(schema));
+    let local = tab_catalog.filter(|c| c.matches_schema(schema));
+    explorer
+        .filter(|c| complete_catalog(c))
+        .or_else(|| local.filter(|c| complete_catalog(c)))
+        .or(explorer)
+        .or(local)
+}
+
+fn complete_catalog(cat: &SchemaCatalog) -> bool {
+    !cat.has_more && !cat.loading && cat.error.is_none() && cat.loaded_keyword.trim().is_empty()
+}
+
+fn full_catalog(
+    conn_id: i64,
+    exec_sc: String,
+    known_schemas: Vec<String>,
+    raw_objects: Vec<zql_engine::RawObjectSummary>,
+) -> SchemaCatalog {
+    let mut cat = SchemaCatalog {
+        active_schema: Some(exec_sc.clone()),
+        schemas: known_schemas,
+        loading: false,
+        error: None,
+        ..Default::default()
+    };
+    for obj in raw_objects {
+        let schema = obj.schema_name.or_else(|| Some(exec_sc.clone()));
+        let upper = obj.object_type.to_ascii_uppercase();
+        let kind = match upper.as_str() {
+            "VIEW" => Some(SchemaObjectKind::View),
+            "MATERIALIZED VIEW" | "MATERIALIZED_VIEW" => Some(SchemaObjectKind::MaterializedView),
+            "SEQUENCE" => Some(SchemaObjectKind::Sequence),
+            "TRIGGER" => Some(SchemaObjectKind::Trigger),
+            "PROCEDURE" => Some(SchemaObjectKind::Procedure),
+            "FUNCTION" => Some(SchemaObjectKind::Function),
+            _ => None,
+        };
+        let item = CatalogObjectItem {
+            connection_id: conn_id,
+            schema,
+            name: obj.name,
+            object_type: obj.object_type,
+            kind,
+            comment: obj.remarks,
+        };
+        let group = match item.kind {
+            None => &mut cat.tables,
+            Some(SchemaObjectKind::View) => &mut cat.views,
+            Some(SchemaObjectKind::MaterializedView) => &mut cat.materialized_views,
+            Some(SchemaObjectKind::Sequence) => &mut cat.sequences,
+            Some(SchemaObjectKind::Trigger) => &mut cat.triggers,
+            Some(SchemaObjectKind::Procedure) => &mut cat.procedures,
+            Some(SchemaObjectKind::Function) => &mut cat.functions,
+        };
+        group.push(item);
     }
-    if let Some(cat) = explorer_catalog
-        && cat.matches_schema(execution_schema)
-    {
-        return Some(cat);
-    }
-    if let Some(cat) = tab_catalog
-        && cat.matches_schema(execution_schema)
-    {
-        return Some(cat);
-    }
-    None
+    cat.total_count = cat.loaded_count();
+    cat
 }
 
 /// GPUI SQL Editor wrapping `gpui-kit`'s Tree-sitter SQL `Editor` with interactive autocomplete popup,
@@ -903,7 +1040,9 @@ pub struct SqlEditorView {
     pub show_completions: bool,
     pub selected_completion_idx: usize,
     completion_scroll_handle: ScrollHandle,
-    completion_dismissed_sql_len: Option<usize>,
+    completion_anchor: Option<usize>,
+    accepting_completion: bool,
+    deferred_diagnostic: Option<UnknownObjectMark>,
     pub diagnostics: Vec<UnknownObjectMark>,
     diagnostic_cycle_idx: usize,
     pub completions: Vec<CompletionItem>,
@@ -916,15 +1055,36 @@ pub struct SqlEditorView {
     loaded_column_tables: HashSet<String>,
     pending_column_tables: HashSet<String>,
     tab_schema_catalog: Option<SchemaCatalog>,
-    tab_schema_catalog_key: Option<String>,
+    metadata_schema: Option<String>,
+    metadata_generation: u64,
+    catalog_fetch_failed: bool,
     tab_schema_catalog_loading: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 impl SqlEditorView {
+    fn completion_anchor_valid(&self, cx: &gpui_kit::App) -> bool {
+        let st = self.editor_state.read(cx);
+        self.completion_anchor == Some(st.cursor())
+            && !st.is_composing()
+            && st.selected_range().is_empty()
+            && st.selections().len() == 1
+    }
+
     fn completion_keyboard_active(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.completion_open(window, cx)
+            && popup::positioned_popup(
+                self.editor_state.read(cx),
+                window.viewport_size(),
+                self.completions.len(),
+            )
+            .is_some()
+    }
+
+    fn completion_open(&self, window: &Window, cx: &gpui_kit::App) -> bool {
         self.show_completions
             && !self.completions.is_empty()
+            && self.completion_anchor_valid(cx)
             && self
                 .editor_state
                 .read(cx)
@@ -953,15 +1113,29 @@ impl SqlEditorView {
             }
             st
         });
-        let input_sub =
-            cx.subscribe_in(&editor_state, window, |this, _, ev: &InputEvent, _, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    this.completion_dismissed_sql_len = None;
-                    this.recompute_intelligence(true, cx);
-                    this.sync_cursor_to_status_bar(cx);
-                    cx.notify();
+        let input_sub = cx.subscribe_in(
+            &editor_state,
+            window,
+            |this, editor, ev: &InputEvent, window, cx| {
+                match ev {
+                    InputEvent::Change => {
+                        // replace 也会异步发送 Change，确认候选时不能再次触发自动补全。
+                        let automatic = !std::mem::take(&mut this.accepting_completion)
+                            && editor.read(cx).focus_handle(cx).is_focused(window);
+                        this.recompute_intelligence(automatic, cx);
+                        this.sync_cursor_to_status_bar(cx);
+                        cx.notify();
+                    }
+                    InputEvent::Blur => this.dismiss_completions(cx),
+                    _ => {}
                 }
-            });
+            },
+        );
+        let caret_obs = cx.observe(&editor_state, |this, _, cx| {
+            if this.completion_anchor.is_some() && !this.completion_anchor_valid(cx) {
+                this.dismiss_completions(cx);
+            }
+        });
         let app_obs = cx.observe(&app_state, |this, _, cx| {
             this.recompute_intelligence(false, cx);
             cx.notify();
@@ -976,6 +1150,21 @@ impl SqlEditorView {
                 {
                     this.reload_table_relations(cx);
                 }
+                if let WorkbenchEvent::MetadataInvalidated {
+                    connection_id,
+                    schema,
+                } = ev
+                    && *connection_id == cid_for_sub
+                    && schema.as_ref().is_none_or(|s| {
+                        this.metadata_schema
+                            .as_ref()
+                            .is_none_or(|current| current.eq_ignore_ascii_case(s))
+                    })
+                {
+                    this.invalidate_metadata();
+                    this.recompute_intelligence(false, cx);
+                    cx.notify();
+                }
             },
         );
         let mut view = Self {
@@ -988,7 +1177,9 @@ impl SqlEditorView {
             show_completions: false,
             selected_completion_idx: 0,
             completion_scroll_handle: ScrollHandle::new(),
-            completion_dismissed_sql_len: None,
+            completion_anchor: None,
+            accepting_completion: false,
+            deferred_diagnostic: None,
             diagnostics: Vec::new(),
             diagnostic_cycle_idx: 0,
             completions: Vec::new(),
@@ -1001,9 +1192,11 @@ impl SqlEditorView {
             loaded_column_tables: HashSet::new(),
             pending_column_tables: HashSet::new(),
             tab_schema_catalog: None,
-            tab_schema_catalog_key: None,
+            metadata_schema: None,
+            metadata_generation: 0,
+            catalog_fetch_failed: false,
             tab_schema_catalog_loading: false,
-            _subscriptions: vec![input_sub, app_obs, app_ev_sub],
+            _subscriptions: vec![input_sub, caret_obs, app_obs, app_ev_sub],
         };
         view.reload_table_relations(cx);
         view.recompute_intelligence(false, cx);
@@ -1034,21 +1227,24 @@ impl SqlEditorView {
     pub fn set_execution_schema(&mut self, schema: Option<String>, cx: &mut Context<Self>) {
         if self.execution_schema != schema {
             self.execution_schema = schema;
-            self.known_columns.clear();
-            self.known_columns_map.clear();
-            self.known_primary_keys.clear();
-            self.known_fk_pairs.clear();
-            self.loaded_column_tables.clear();
-            self.pending_column_tables.clear();
-            self.tab_schema_catalog = None;
-            self.tab_schema_catalog_key = None;
-            self.tab_schema_catalog_loading = false;
-            self.diagnostics.clear();
-            self.relation_knowledge =
-                build_relation_knowledge(self.relations_view_cache.as_ref(), &[]);
+            self.dismiss_completions(cx);
         }
         self.recompute_intelligence(false, cx);
         cx.notify();
+    }
+
+    fn invalidate_metadata(&mut self) {
+        self.metadata_generation += 1;
+        self.known_columns.clear();
+        self.known_columns_map.clear();
+        self.known_primary_keys.clear();
+        self.known_fk_pairs.clear();
+        self.loaded_column_tables.clear();
+        self.pending_column_tables.clear();
+        self.tab_schema_catalog = None;
+        self.catalog_fetch_failed = false;
+        self.tab_schema_catalog_loading = false;
+        self.relation_knowledge = build_relation_knowledge(self.relations_view_cache.as_ref(), &[]);
     }
 
     pub fn sql_text(&self, cx: &gpui_kit::App) -> String {
@@ -1083,7 +1279,7 @@ impl SqlEditorView {
 
     pub fn set_sql(&mut self, sql: impl Into<String>, window: &mut Window, cx: &mut Context<Self>) {
         let s = sql.into();
-        self.show_completions = false;
+        self.dismiss_completions(cx);
         self.editor_state
             .update(cx, |st, cx| st.set_value(s, window, cx));
         self.recompute_intelligence(false, cx);
@@ -1105,57 +1301,53 @@ impl SqlEditorView {
 
     /// Manually trigger autocomplete popup (`Ctrl+Space` or toolbar button).
     pub fn trigger_completion_popup(&mut self, cx: &mut Context<Self>) {
-        self.completion_dismissed_sql_len = None;
+        self.catalog_fetch_failed = false;
+        self.completion_anchor = Some(self.editor_state.read(cx).cursor());
+        self.selected_completion_idx = 0;
         self.recompute_intelligence(false, cx);
-        if !self.completions.is_empty() {
-            self.show_completions = true;
-            self.selected_completion_idx = 0;
-        }
         cx.notify();
     }
 
     pub fn dismiss_completions(&mut self, cx: &mut Context<Self>) {
-        if self.show_completions {
+        if self.completion_anchor.take().is_some() || self.show_completions {
             self.show_completions = false;
-            self.completion_dismissed_sql_len = Some(self.editor_state.read(cx).value().len());
+            self.completions.clear();
+            self.selected_completion_idx = 0;
+            if let Some(mark) = self.deferred_diagnostic.take() {
+                self.diagnostics.push(mark);
+                self.diagnostics.sort_by_key(|m| m.start);
+                self.sync_editor_diagnostics(&self.sql_text(cx), cx);
+            }
             cx.notify();
         }
     }
 
-    /// Accept a completion item, replacing any already-typed identifier prefix before the cursor
-    /// so prefixes like `SEL` + `SELECT` never duplicate into `SELSELECT`.
+    fn accept_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.completion_keyboard_active(window, cx)
+            && let Some(item) = self.completions.get(self.selected_completion_idx).cloned()
+        {
+            cx.stop_propagation();
+            self.accept_completion(&item, window, cx);
+        }
+    }
+
     pub fn accept_completion(
         &mut self,
         item: &CompletionItem,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let insert_text = item.insert_text.clone();
-        let is_join = item.kind == "JOIN";
-        self.show_completions = false;
-        self.selected_completion_idx = 0;
+        self.deferred_diagnostic = None;
+        self.dismiss_completions(cx);
+        self.accepting_completion = true;
         self.editor_state.update(cx, |st, cx| {
             let text = st.value().to_string();
-            let mut cursor = st.cursor().min(text.len());
-            while cursor > 0 && !text.is_char_boundary(cursor) {
-                cursor -= 1;
-            }
-            if is_join {
-                st.insert(insert_text, window, cx);
-            } else {
-                let prefix = trailing_identifier(&text[..cursor]);
-                if !prefix.is_empty() {
-                    let start = cursor.saturating_sub(prefix.len());
-                    st.set_selected_range(start..cursor, cx);
-                    st.replace(insert_text, window, cx);
-                } else {
-                    st.insert(insert_text, window, cx);
-                }
-            }
+            let (range, insert, caret) = completion_edit(&text, st.cursor(), item);
+            st.set_selected_range(range, cx);
+            st.replace(insert.to_owned(), window, cx);
+            st.set_selected_range(caret..caret, cx);
             st.focus(window, cx);
         });
-        self.completion_dismissed_sql_len = Some(self.editor_state.read(cx).value().len());
-        self.recompute_intelligence(false, cx);
         cx.notify();
     }
 
@@ -1187,14 +1379,13 @@ impl SqlEditorView {
     }
 
     fn sync_editor_diagnostics(&self, sql: &str, cx: &mut Context<Self>) {
-        let marks = self.diagnostics.clone();
-        let sql_owned = sql.to_string();
+        let marks = &self.diagnostics;
         self.editor_state.update(cx, |st, cx| {
             if let Some(diag_set) = st.diagnostics_mut() {
                 diag_set.clear();
-                for mark in &marks {
-                    let start_pos = byte_offset_to_lsp_position(&sql_owned, mark.start);
-                    let end_pos = byte_offset_to_lsp_position(&sql_owned, mark.end);
+                for mark in marks {
+                    let start_pos = byte_offset_to_lsp_position(sql, mark.start);
+                    let end_pos = byte_offset_to_lsp_position(sql, mark.end);
                     let diag = Diagnostic::new(
                         start_pos..end_pos,
                         format!("当前 Schema 中未找到对象「{}」", mark.name),
@@ -1219,11 +1410,6 @@ impl SqlEditorView {
                 ordered.push((orig.clone(), cols.clone()));
             }
         }
-        for (low, (orig, cols)) in &self.known_columns_map {
-            if seen.insert(low.clone()) {
-                ordered.push((orig.clone(), cols.clone()));
-            }
-        }
         self.known_columns = ordered;
     }
 
@@ -1233,108 +1419,134 @@ impl SqlEditorView {
             (st.value().to_string(), st.cursor())
         };
         let db_type = self.db_type(cx);
-        let referenced = extract_referenced_tables(&sql);
+        let schema = self.execution_schema.clone().or_else(|| {
+            self.app_state
+                .read(cx)
+                .catalogs
+                .get(&self.connection_id)
+                .and_then(|cat| cat.active_schema.clone())
+        });
+        if schema != self.metadata_schema {
+            self.invalidate_metadata();
+            self.metadata_schema = schema;
+        }
+        let generation = self.metadata_generation;
+        let context =
+            SqlSplitter::completion_context(&sql, cursor, db_type, self.delimiter.as_deref());
+        let in_code = context.is_some();
+        let (statement, offset) = context.unwrap_or_default();
+        let prefix_src = &statement[..offset];
+        let prefix = trailing_identifier(prefix_src);
+        let mut referenced = extract_referenced_tables(&statement);
+        let qualifier = qualifier_before_cursor_dot(prefix_src, &prefix);
+        if let Some(qual) = &qualifier
+            && !extract_table_aliases(&statement).contains_key(&qual.to_ascii_lowercase())
+            && let Some(cat) = resolve_editor_catalog(
+                self.metadata_schema.as_deref(),
+                self.app_state.read(cx).catalogs.get(&self.connection_id),
+                self.tab_schema_catalog.as_ref(),
+            )
+            && cat
+                .tables
+                .iter()
+                .chain(&cat.views)
+                .chain(&cat.materialized_views)
+                .any(|t| t.name.eq_ignore_ascii_case(qual))
+        {
+            referenced.push(qual.clone());
+        }
         self.rebuild_known_columns_order(&referenced);
-
         let mut tables_to_fetch: Vec<String> = Vec::new();
         let mut schema_to_fetch: Option<(String, Vec<String>)> = None;
-        let should_auto_open;
-
+        let old_marks = std::mem::take(&mut self.diagnostics);
         {
             let state = self.app_state.read(cx);
             let explorer_cat = state.catalogs.get(&self.connection_id);
             let effective_cat = resolve_editor_catalog(
-                self.execution_schema.as_deref(),
+                self.metadata_schema.as_deref(),
                 explorer_cat,
                 self.tab_schema_catalog.as_ref(),
             );
 
-            // Unknown-table diagnostics strictly using complete objects for THIS tab's execution_schema
-            let needs_full_catalog = explorer_cat.is_some_and(|cat| cat.has_more)
-                && self
-                    .tab_schema_catalog
-                    .as_ref()
-                    .is_none_or(|cat| cat.has_more);
-
-            if let Some(cat) = effective_cat
-                && !cat.loading
-                && (!cat.tables.is_empty() || !cat.views.is_empty())
+            // 侧栏分页或搜索过滤时，使用当前查询标签的完整目录，不据残缺信息报错。
+            if let Some(cat) = effective_cat.filter(|c| complete_catalog(c)) {
+                if !sql.trim().is_empty() && cat.loaded_count() > 0 {
+                    let known = KnownSchemaObjects {
+                        has_more: false,
+                        loaded_keyword: String::new(),
+                        schema_name: self.metadata_schema.clone().unwrap_or_default(),
+                        names: cat
+                            .all_items()
+                            .into_iter()
+                            .map(|i| i.name.clone())
+                            .collect(),
+                    };
+                    self.diagnostics = find_unknown_objects(&sql, &known);
+                }
+            } else if let Some(sc) = self
+                .metadata_schema
+                .as_ref()
+                .filter(|sc| !sc.trim().is_empty())
+                && !self.tab_schema_catalog_loading
+                && !self.catalog_fetch_failed
             {
-                let names: Vec<String> = cat
-                    .all_items()
-                    .into_iter()
-                    .map(|i| i.name.clone())
-                    .collect();
-                let known = KnownSchemaObjects {
-                    has_more: cat.has_more,
-                    loaded_keyword: cat.loaded_keyword.clone(),
-                    schema_name: self
-                        .execution_schema
-                        .clone()
-                        .or_else(|| cat.active_schema.clone())
-                        .unwrap_or_default(),
-                    names,
-                };
-                self.diagnostics = find_unknown_objects(&sql, &known);
+                schema_to_fetch = Some((
+                    sc.clone(),
+                    explorer_cat.map(|c| c.schemas.clone()).unwrap_or_default(),
+                ));
+            }
+
+            if !in_code {
+                self.completion_anchor = None;
+            } else if from_user_edit {
+                let trigger = (!prefix.is_empty() && !prefix.starts_with(char::is_numeric))
+                    || qualifier.is_some()
+                    || (sql[..cursor].ends_with(' ') && completion_context_trigger(prefix_src));
+                self.completion_anchor = trigger.then_some(cursor);
+            }
+            let mut candidates = if self.completion_anchor_valid(cx) {
+                statement_completions(
+                    &statement,
+                    prefix_src,
+                    effective_cat,
+                    &self.known_columns,
+                    &self.known_primary_keys,
+                    Some(&self.relation_knowledge),
+                    db_type,
+                    &prefix,
+                )
             } else {
-                self.diagnostics.clear();
-                if let Some(exec_sc) = self
-                    .execution_schema
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    && !self.tab_schema_catalog_loading
-                    && self
-                        .tab_schema_catalog_key
-                        .as_deref()
-                        .is_none_or(|k| !k.eq_ignore_ascii_case(exec_sc))
-                {
-                    let known_schemas = explorer_cat.map(|c| c.schemas.clone()).unwrap_or_default();
-                    schema_to_fetch = Some((exec_sc.to_string(), known_schemas));
+                self.completion_anchor = None;
+                Vec::new()
+            };
+            if from_user_edit
+                && candidates
+                    .first()
+                    .is_some_and(|item| item.label.eq_ignore_ascii_case(&prefix))
+            {
+                candidates.clear();
+                self.completion_anchor = None;
+            }
+            if from_user_edit || candidates != self.completions {
+                self.selected_completion_idx = if from_user_edit {
+                    0
+                } else {
+                    self.completions
+                        .get(self.selected_completion_idx)
+                        .and_then(|selected| {
+                            candidates
+                                .iter()
+                                .position(|c| c.kind == selected.kind && c.label == selected.label)
+                        })
+                        .unwrap_or(0)
+                };
+                self.completions = candidates;
+                self.show_completions = !self.completions.is_empty();
+                if self.show_completions {
+                    self.completion_scroll_handle
+                        .scroll_to_item(self.selected_completion_idx);
                 }
             }
-
-            if let Some(exec_sc) = self
-                .execution_schema
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && needs_full_catalog
-                && !self.tab_schema_catalog_loading
-                && self
-                    .tab_schema_catalog_key
-                    .as_deref()
-                    .is_none_or(|k| !k.eq_ignore_ascii_case(exec_sc))
-            {
-                let known_schemas = explorer_cat.map(|c| c.schemas.clone()).unwrap_or_default();
-                schema_to_fetch = Some((exec_sc.to_string(), known_schemas));
-            }
-
-            let mut safe_cursor = cursor.min(sql.len());
-            while safe_cursor > 0 && !sql.is_char_boundary(safe_cursor) {
-                safe_cursor -= 1;
-            }
-            let prefix_src = &sql[..safe_cursor];
-            let prefix = trailing_identifier(prefix_src);
-            self.completions = compute_sql_completions_rich(
-                prefix_src,
-                effective_cat,
-                &self.known_columns,
-                &self.known_primary_keys,
-                Some(&self.relation_knowledge),
-                db_type,
-                &prefix,
-            );
-
-            let ends_with_dot = prefix_src.ends_with('.');
-            let ends_with_on = prefix_src.trim_end().to_ascii_uppercase().ends_with(" ON");
-            should_auto_open = from_user_edit
-                && self.completion_dismissed_sql_len != Some(sql.len())
-                && !self.completions.is_empty()
-                && (!prefix.is_empty()
-                    || ends_with_dot
-                    || ends_with_on
-                    || completion_context_trigger(prefix_src));
 
             // Queue metadata column/PK/FK fetch for referenced tables
             for tbl in &referenced {
@@ -1344,13 +1556,18 @@ impl SqlEditorView {
                 {
                     continue;
                 }
-                let known_in_cat = effective_cat.is_none_or(|c| {
-                    (c.tables.is_empty() && c.views.is_empty())
-                        || c.has_more
-                        || c.all_items()
-                            .iter()
-                            .any(|item| item.name.eq_ignore_ascii_case(tbl))
-                });
+                // 避免把用户尚未输入完的表名前缀当作真实表逐字查询。
+                let typing_table = !prefix.is_empty()
+                    && tbl.eq_ignore_ascii_case(&prefix)
+                    && object_position(&prefix_src[..prefix_src.len() - prefix.len()]);
+                let known_in_cat = effective_cat.is_some_and(|cat| {
+                    cat.tables
+                        .iter()
+                        .chain(&cat.views)
+                        .chain(&cat.materialized_views)
+                        .any(|item| item.name.eq_ignore_ascii_case(tbl))
+                }) || (!typing_table
+                    && effective_cat.is_none_or(|cat| !complete_catalog(cat)));
                 if known_in_cat {
                     tables_to_fetch.push(tbl.clone());
                     if tables_to_fetch.len() >= 6 {
@@ -1360,71 +1577,46 @@ impl SqlEditorView {
             }
         }
 
-        if from_user_edit {
-            self.show_completions = should_auto_open;
-            if self.selected_completion_idx >= self.completions.len() {
-                self.selected_completion_idx = 0;
-            }
-        } else if self.completions.is_empty() {
-            self.show_completions = false;
+        // 光标下的表名尚在补全时暂缓告警，其他错误仍然可见。
+        self.deferred_diagnostic = if self.show_completions
+            && self
+                .completions
+                .iter()
+                .any(|item| matches!(item.kind, "TABLE" | "OBJ"))
+        {
+            self.diagnostics
+                .iter()
+                .position(|m| m.start < cursor && cursor <= m.end)
+                .map(|i| self.diagnostics.remove(i))
+        } else {
+            None
+        };
+        if old_marks != self.diagnostics || (from_user_edit && !old_marks.is_empty()) {
+            self.sync_editor_diagnostics(&sql, cx);
         }
-
-        self.sync_editor_diagnostics(&sql, cx);
 
         if let Some((exec_sc, known_schemas)) = schema_to_fetch
             && let Ok(rt_handle) = tokio::runtime::Handle::try_current()
         {
             self.tab_schema_catalog_loading = true;
-            self.tab_schema_catalog_key = Some(exec_sc.clone());
             let conn_id = self.connection_id;
             let eng = self.engine.clone();
-            let expected_schema = self.execution_schema.clone();
             cx.spawn(async move |this, cx| {
-                let sc_req = exec_sc.clone();
                 let outcome = rt_handle
                     .spawn(async move {
                         eng.metadata
-                            .list_all_objects(conn_id, Some(sc_req.as_str()))
+                            .list_all_objects(conn_id, Some(exec_sc.as_str()))
                             .await
+                            .map(|objects| full_catalog(conn_id, exec_sc, known_schemas, objects))
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
-                    this.tab_schema_catalog_loading = false;
-                    if this.execution_schema != expected_schema {
+                    if this.metadata_generation != generation {
                         return;
                     }
-                    if let Ok(Ok(raw_objects)) = outcome {
-                        let mut cat = SchemaCatalog {
-                            active_schema: Some(exec_sc.clone()),
-                            schemas: known_schemas,
-                            loading: false,
-                            error: None,
-                            ..Default::default()
-                        };
-                        for obj in raw_objects {
-                            let schema = obj.schema_name.or_else(|| Some(exec_sc.clone()));
-                            let upper = obj.object_type.to_ascii_uppercase();
-                            let kind = match upper.as_str() {
-                                "VIEW" => Some(SchemaObjectKind::View),
-                                "MATERIALIZED VIEW" | "MATERIALIZED_VIEW" => {
-                                    Some(SchemaObjectKind::MaterializedView)
-                                }
-                                "SEQUENCE" => Some(SchemaObjectKind::Sequence),
-                                "TRIGGER" => Some(SchemaObjectKind::Trigger),
-                                "PROCEDURE" => Some(SchemaObjectKind::Procedure),
-                                "FUNCTION" => Some(SchemaObjectKind::Function),
-                                _ => None,
-                            };
-                            let item = CatalogObjectItem {
-                                connection_id: conn_id,
-                                schema,
-                                name: obj.name,
-                                object_type: obj.object_type,
-                                kind,
-                                comment: obj.remarks,
-                            };
-                            cat.push_item_dedup(item);
-                        }
+                    this.tab_schema_catalog_loading = false;
+                    this.catalog_fetch_failed = !matches!(outcome, Ok(Ok(_)));
+                    if let Ok(Ok(cat)) = outcome {
                         this.tab_schema_catalog = Some(cat);
                         this.recompute_intelligence(false, cx);
                         cx.notify();
@@ -1438,14 +1630,13 @@ impl SqlEditorView {
             && let Ok(rt_handle) = tokio::runtime::Handle::try_current()
         {
             let conn_id = self.connection_id;
-            let schema = self.execution_schema.clone();
+            let schema = self.metadata_schema.clone();
             let engine = self.engine.clone();
             for tbl in tables_to_fetch {
                 let low = tbl.to_ascii_lowercase();
                 self.pending_column_tables.insert(low.clone());
                 let eng = engine.clone();
                 let sc = schema.clone();
-                let expected_schema = schema.clone();
                 let handle = rt_handle.clone();
                 cx.spawn(async move |this, cx| {
                     let tbl_req = tbl.clone();
@@ -1457,10 +1648,10 @@ impl SqlEditorView {
                         })
                         .await;
                     let _ = this.update(cx, |this, cx| {
-                        this.pending_column_tables.remove(&low);
-                        if this.execution_schema != expected_schema {
+                        if this.metadata_generation != generation {
                             return;
                         }
+                        this.pending_column_tables.remove(&low);
                         if let Ok(Ok(detail)) = outcome {
                             let cols: Vec<JoinColumn> = detail
                                 .columns
@@ -1627,7 +1818,7 @@ impl SqlEditorView {
 }
 
 impl Render for SqlEditorView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (tokens, conn_name, db_label, schemas, active_tab_id) = {
             let s = self.app_state.read(cx);
             let conn = s.connection_by_id(self.connection_id);
@@ -1848,11 +2039,7 @@ impl Render for SqlEditorView {
         let selected_ix = self
             .selected_completion_idx
             .min(self.completions.len().saturating_sub(1));
-        if self.show_completions && !self.completions.is_empty() {
-            self.completion_scroll_handle.scroll_to_item(selected_ix);
-        }
-
-        let completion_popover = if self.show_completions && !self.completions.is_empty() {
+        let completion_popover = if self.completion_open(window, cx) {
             let editor = self.editor_state.downgrade();
             let completions = self.completions.clone();
             let scroll = self.completion_scroll_handle.clone();
@@ -1889,14 +2076,18 @@ impl Render for SqlEditorView {
             .on_action(cx.listener(|this, _: &TriggerCompletion, _, cx| {
                 this.trigger_completion_popup(cx);
             }))
-            // EditorState binds arrows, Tab, Enter and Escape to actions before raw key events
-            // reach the view. Intercept those actions during capture so a completion popup can
-            // consume them without moving the SQL cursor, inserting a tab, or creating a newline.
+            .capture_action(cx.listener(|this, _: &ExecuteSql, _, cx| this.dismiss_completions(cx)))
+            .capture_action(
+                cx.listener(|this, _: &ExecuteScript, _, cx| this.dismiss_completions(cx)),
+            )
+            // 在编辑器执行移动、缩进、换行等动作之前处理补全按键。
             .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
                 if this.completion_keyboard_active(window, cx) {
                     cx.stop_propagation();
                     this.selected_completion_idx =
                         (this.selected_completion_idx + 1) % this.completions.len();
+                    this.completion_scroll_handle
+                        .scroll_to_item(this.selected_completion_idx);
                     cx.notify();
                 }
             }))
@@ -1908,33 +2099,24 @@ impl Render for SqlEditorView {
                     } else {
                         this.selected_completion_idx - 1
                     };
+                    this.completion_scroll_handle
+                        .scroll_to_item(this.selected_completion_idx);
                     cx.notify();
                 }
             }))
             .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
-                if this.completion_keyboard_active(window, cx) {
-                    cx.stop_propagation();
-                    let idx = this.selected_completion_idx.min(this.completions.len() - 1);
-                    if let Some(item) = this.completions.get(idx).cloned() {
-                        this.accept_completion(&item, window, cx);
-                    }
-                }
+                this.accept_selected(window, cx);
             }))
             .capture_action(cx.listener(|this, action: &Enter, window, cx| {
-                if this.completion_keyboard_active(window, cx) && !action.secondary && !action.shift
-                {
-                    cx.stop_propagation();
-                    let idx = this.selected_completion_idx.min(this.completions.len() - 1);
-                    if let Some(item) = this.completions.get(idx).cloned() {
-                        this.accept_completion(&item, window, cx);
-                    }
+                if !action.secondary && !action.shift {
+                    this.accept_selected(window, cx);
                 }
             }))
             .capture_action(cx.listener(|this, _: &Escape, window, cx| {
                 if this.completion_keyboard_active(window, cx) {
                     cx.stop_propagation();
-                    this.dismiss_completions(cx);
                 }
+                this.dismiss_completions(cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -1969,7 +2151,7 @@ mod tests {
     use super::*;
     use zql_store::TableRelationRecord;
 
-    fn sample_catalog(active_schema: &str, tables: &[&str]) -> SchemaCatalog {
+    pub(super) fn sample_catalog(active_schema: &str, tables: &[&str]) -> SchemaCatalog {
         SchemaCatalog {
             active_schema: Some(active_schema.to_string()),
             schemas: vec!["analytics".into(), "public".into()],
@@ -2021,6 +2203,72 @@ mod tests {
         let matched = resolve_editor_catalog(Some("analytics"), Some(&explorer_analytics), None)
             .expect("should reuse matching explorer catalog");
         assert_eq!(matched.active_schema.as_deref(), Some("analytics"));
+    }
+
+    #[test]
+    fn paged_and_filtered_catalogs_use_complete_tab_until_explorer_refreshes() {
+        let tab = sample_catalog("main", &["unlisted"]);
+        let mut explorer = sample_catalog("main", &["latest"]);
+        explorer.has_more = true;
+        let resolve = |explorer: &SchemaCatalog| {
+            resolve_editor_catalog(None, Some(explorer), Some(&tab))
+                .unwrap()
+                .tables[0]
+                .name
+                .clone()
+        };
+        assert_eq!(resolve(&explorer), "unlisted");
+        explorer.has_more = false;
+        explorer.loaded_keyword = "lat".into();
+        assert_eq!(resolve(&explorer), "unlisted");
+        explorer.loaded_keyword.clear();
+        assert_eq!(resolve(&explorer), "latest");
+    }
+
+    #[test]
+    fn ranking_considers_the_entire_catalog_and_the_active_schema() {
+        let mut names: Vec<_> = (0..240).map(|i| format!("pre_demo_{i}")).collect();
+        names.push("demo_final".to_string());
+        let cat = sample_catalog(
+            "main",
+            &names.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        for input in ["SELECT * FROM dem", "SELECT * FROM main.dem"] {
+            let items = compute_sql_completions(input, Some(&cat), &[], "dem");
+            assert_eq!(items[0].label, "demo_final");
+            assert!(items.iter().all(|i| i.kind == "TABLE"));
+        }
+        assert!(
+            compute_sql_completions("SELECT * FROM analytics.dem", Some(&cat), &[], "dem")
+                .is_empty()
+        );
+        assert!(!completion_context_trigger("SELECT color "));
+        assert!(!completion_context_trigger("SELECT section "));
+        assert!(completion_context_trigger("ORDER BY "));
+    }
+
+    #[test]
+    fn replacing_identifiers_and_functions_preserves_surrounding_sql() {
+        let mut item = CompletionItem {
+            label: "SUM()".into(),
+            insert_text: "SUM()".into(),
+            kind: "FN",
+            detail: None,
+        };
+        assert_eq!(
+            apply_completion_to_text("SELECT su", 9, &item),
+            ("SELECT SUM()".into(), 11)
+        );
+        assert_eq!(
+            apply_completion_to_text("SELECT su(amount)", 9, &item),
+            ("SELECT SUM(amount)".into(), 11)
+        );
+        item.kind = "COL";
+        item.insert_text = "用户名称".into();
+        let (next, caret) =
+            apply_completion_to_text("SELECT t.用户名 FROM demo t", "SELECT t.用".len(), &item);
+        assert_eq!(next, "SELECT t.用户名称 FROM demo t");
+        assert_eq!(caret, "SELECT t.用户名称".len());
     }
 
     #[test]
@@ -2147,17 +2395,22 @@ mod tests {
         );
         assert!(ora_fns.iter().any(|c| c.kind == "FN" && c.label == "NVL()"));
 
-        // Dot-qualified alias completion
-        let dot_cols = compute_sql_completions_rich(
+        // 光标在 SELECT 列表中的别名后，定义位于后面的 FROM 子句。
+        let dot_cols = statement_completions(
             "SELECT o. FROM bd_org o",
+            "SELECT o.",
             Some(&cat),
             &cols,
             &pks,
-            None,
+            Some(&knowledge),
             DbType::PostgreSql,
             "",
         );
-        // cursor after "o." -> prefix is "" and sql_before_cursor is "SELECT o."
+        assert!(
+            dot_cols
+                .iter()
+                .any(|c| c.kind == "COL" && c.label == "pk_org")
+        );
         let dot_cols_exact = compute_sql_completions_rich(
             "SELECT * FROM bd_org o WHERE o.",
             Some(&cat),
@@ -2172,7 +2425,6 @@ mod tests {
                 .iter()
                 .any(|c| c.kind == "COL" && c.label == "pk_org")
         );
-        let _ = dot_cols;
     }
 
     #[test]
