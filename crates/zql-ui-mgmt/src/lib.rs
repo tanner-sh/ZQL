@@ -42,7 +42,7 @@ pub use mcp_panel::{McpClientGuideKind, McpPanelView, build_mcp_client_guide_jso
 pub use migration_panel::{
     MigrationPanelView, MigrationWizardMode, parse_column_type_overrides,
 };
-pub use ops_panels::{PoolPanelView, ServerInfoPanelView, SessionsPanelView};
+pub use ops_panels::{ServerInfoPanelView, SessionsPanelView};
 pub use settings_panels::{
     AboutSettingsPanelView, AppearanceSettingsPanelView, GeneralSettingsPanelView,
     ShortcutsSettingsPanelView,

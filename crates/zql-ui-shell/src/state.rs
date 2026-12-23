@@ -216,7 +216,6 @@ impl WorkspaceToolKind {
             Self::Diagnostics => &[
                 ManagementSection::Sessions,
                 ManagementSection::ServerInfo,
-                ManagementSection::Pool,
             ],
             Self::Compare => &[
                 ManagementSection::SchemaDiff,
@@ -238,9 +237,7 @@ impl WorkspaceToolKind {
         match section {
             ManagementSection::Connections => Some(Self::Connections),
             ManagementSection::Backups => Some(Self::Backups),
-            ManagementSection::Sessions
-            | ManagementSection::ServerInfo
-            | ManagementSection::Pool => Some(Self::Diagnostics),
+            ManagementSection::Sessions | ManagementSection::ServerInfo => Some(Self::Diagnostics),
             ManagementSection::SchemaDiff
             | ManagementSection::SchemaSnapshots
             | ManagementSection::DataDiff => Some(Self::Compare),
@@ -250,7 +247,10 @@ impl WorkspaceToolKind {
             | ManagementSection::DatabaseMigration => Some(Self::ExportTransfer),
             ManagementSection::DataSearch => Some(Self::DataSearch),
             ManagementSection::Audit => Some(Self::Audit),
-            ManagementSection::Mcp | ManagementSection::Users | ManagementSection::Access => None,
+            ManagementSection::Pool
+            | ManagementSection::Mcp
+            | ManagementSection::Users
+            | ManagementSection::Access => None,
         }
     }
 }

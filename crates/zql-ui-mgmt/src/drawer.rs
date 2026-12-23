@@ -9,7 +9,7 @@ use crate::{
     governance_panels::AuditLogPanelView,
     mcp_panel::McpPanelView,
     migration_panel::MigrationPanelView,
-    ops_panels::{PoolPanelView, ServerInfoPanelView, SessionsPanelView},
+    ops_panels::{ServerInfoPanelView, SessionsPanelView},
     settings_panels::{
         AboutSettingsPanelView, AppearanceSettingsPanelView, GeneralSettingsPanelView,
         ShortcutsSettingsPanelView,
@@ -498,7 +498,6 @@ pub struct WorkspaceToolView {
     backup_panel: Option<Entity<BackupPanelView>>,
     sessions_panel: Option<Entity<SessionsPanelView>>,
     server_info_panel: Option<Entity<ServerInfoPanelView>>,
-    pool_panel: Option<Entity<PoolPanelView>>,
     schema_diff_panel: Option<Entity<SchemaDiffPanelView>>,
     schema_snapshots_panel: Option<Entity<SchemaSnapshotsPanelView>>,
     data_diff_panel: Option<Entity<DataDiffPanelView>>,
@@ -535,7 +534,6 @@ impl WorkspaceToolView {
             backup_panel: None,
             sessions_panel: None,
             server_info_panel: None,
-            pool_panel: None,
             schema_diff_panel: None,
             schema_snapshots_panel: None,
             data_diff_panel: None,
@@ -595,13 +593,6 @@ impl WorkspaceToolView {
                 .server_info_panel
                 .get_or_insert_with(|| {
                     cx.new(|cx| ServerInfoPanelView::new(services, app_state, window, cx))
-                })
-                .clone()
-                .into_any_element(),
-            ManagementSection::Pool => self
-                .pool_panel
-                .get_or_insert_with(|| {
-                    cx.new(|cx| PoolPanelView::new(services, app_state, window, cx))
                 })
                 .clone()
                 .into_any_element(),
@@ -908,7 +899,7 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn settings_and_standalone_tools_partition_all_15_desktop_sections() {
+    fn settings_and_standalone_tools_partition_all_14_desktop_sections() {
         assert_eq!(SettingsSection::ALL.len(), 6);
         assert!(SettingsSection::ALL.contains(&SettingsSection::ConfigArchive));
         assert_eq!(MANAGEMENT_NAV_GROUPS.len(), 1);
@@ -948,7 +939,8 @@ mod tests {
                 assert!(!section_label(sec).is_empty());
             }
         }
-        assert_eq!(combined.len(), 15);
+        assert_eq!(combined.len(), 14);
+        assert!(!combined.contains(&ManagementSection::Pool));
         assert!(!combined.contains(&ManagementSection::Users));
         assert!(!combined.contains(&ManagementSection::Access));
     }

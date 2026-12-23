@@ -705,7 +705,6 @@ mod tests {
             "mgmt.backups",
             "mgmt.sessions",
             "mgmt.server_info",
-            "mgmt.pool",
             "mgmt.schema_diff",
             "mgmt.schema_snapshots",
             "mgmt.data_diff",
@@ -719,6 +718,7 @@ mod tests {
         ] {
             assert!(ids.contains(required), "missing command {required}");
         }
+        assert!(!ids.contains("mgmt.pool"));
         assert!(!ids.contains("mgmt.users"));
         assert!(!ids.contains("mgmt.access"));
         assert!(!SHORTCUT_GUIDE_ENTRIES.is_empty());
@@ -988,15 +988,23 @@ mod tests {
     }
 
     #[test]
-    fn workspace_tool_and_settings_partition_keeps_connections_pool_and_audit_out_of_settings() {
+    fn workspace_tool_and_settings_partition_keeps_connections_diagnostics_and_audit_out_of_settings() {
         use zql_core::ManagementSection;
         assert_eq!(
             WorkspaceToolKind::from_section(ManagementSection::Connections),
             Some(WorkspaceToolKind::Connections)
         );
         assert_eq!(
-            WorkspaceToolKind::from_section(ManagementSection::Pool),
+            WorkspaceToolKind::from_section(ManagementSection::Sessions),
             Some(WorkspaceToolKind::Diagnostics)
+        );
+        assert_eq!(
+            WorkspaceToolKind::from_section(ManagementSection::ServerInfo),
+            Some(WorkspaceToolKind::Diagnostics)
+        );
+        assert_eq!(
+            WorkspaceToolKind::from_section(ManagementSection::Pool),
+            None
         );
         assert_eq!(
             WorkspaceToolKind::from_section(ManagementSection::Audit),
@@ -1006,6 +1014,7 @@ mod tests {
         assert!(!is_settings_section(ManagementSection::DataSearch));
         assert!(!is_settings_section(ManagementSection::SchemaDiff));
         assert!(!is_settings_section(ManagementSection::Backups));
+        assert!(!is_settings_section(ManagementSection::Sessions));
         assert!(!is_settings_section(ManagementSection::Pool));
         assert!(!is_settings_section(ManagementSection::Audit));
         assert!(is_settings_section(ManagementSection::Mcp));

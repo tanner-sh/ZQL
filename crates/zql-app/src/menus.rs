@@ -135,7 +135,7 @@ pub fn sync_menus(cx: &mut App) {
             MenuItem::action("对比与漂移", OpenSchemaDiffMgmt),
             MenuItem::action("导出与迁移", OpenMigrationMgmt),
             MenuItem::action("备份与恢复", OpenBackupsMgmt),
-            MenuItem::action("运行诊断（会话 / 连接池）", OpenDiagnosticsMgmt),
+            MenuItem::action("运行诊断", OpenDiagnosticsMgmt),
             MenuItem::action("审计日志", OpenAuditMgmt),
             MenuItem::separator(),
             MenuItem::action("MCP Server", OpenMcpMgmt),
@@ -218,7 +218,6 @@ pub fn parse_management_section(raw: &str) -> Option<ManagementSection> {
         "backups" | "backup" => Some(ManagementSection::Backups),
         "sessions" => Some(ManagementSection::Sessions),
         "server-info" | "server_info" | "serverinfo" => Some(ManagementSection::ServerInfo),
-        "pool" => Some(ManagementSection::Pool),
         "schema-diff" | "schema_diff" | "schemadiff" => Some(ManagementSection::SchemaDiff),
         "schema-snapshots" | "schema_snapshots" | "snapshots" => {
             Some(ManagementSection::SchemaSnapshots)

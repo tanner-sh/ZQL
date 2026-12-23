@@ -316,14 +316,6 @@ pub fn default_workbench_commands(has_connection: bool) -> Vec<PaletteCommand> {
             disabled_reason: need_conn.clone(),
         },
         PaletteCommand {
-            id: "mgmt.pool".into(),
-            title: "连接池监控与配置".into(),
-            section: "管理中心".into(),
-            keywords: Some("pool idle active connections 连接池".into()),
-            hint: None,
-            disabled_reason: None,
-        },
-        PaletteCommand {
             id: "mgmt.schema_diff".into(),
             title: "结构对比 (Schema Diff)".into(),
             section: "管理中心".into(),
@@ -441,7 +433,7 @@ fn icon_for_palette_command(id: &str) -> IconName {
         IconName::HardDrive
     } else if id.starts_with("mgmt.mcp") || id.starts_with("mgmt.audit") {
         IconName::ShieldCheck
-    } else if id.starts_with("mgmt.sessions") || id.starts_with("mgmt.pool") {
+    } else if id.starts_with("mgmt.sessions") {
         IconName::Activity
     } else if id.starts_with("mgmt.") {
         IconName::SlidersHorizontal
@@ -596,10 +588,6 @@ impl CommandPaletteModal {
                 }
                 "mgmt.server_info" => {
                     s.open_management(ManagementSection::ServerInfo, cx);
-                    cx.emit(WorkbenchEvent::RestoreFocus);
-                }
-                "mgmt.pool" => {
-                    s.open_management(ManagementSection::Pool, cx);
                     cx.emit(WorkbenchEvent::RestoreFocus);
                 }
                 "mgmt.schema_diff" => {

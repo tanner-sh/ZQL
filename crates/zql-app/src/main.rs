@@ -105,6 +105,7 @@ mod tests {
             menus::parse_management_section("mcp"),
             Some(ManagementSection::Mcp)
         );
+        assert_eq!(menus::parse_management_section("pool"), None);
         assert_eq!(menus::parse_management_section("unknown"), None);
     }
 

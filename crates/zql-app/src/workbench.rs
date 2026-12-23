@@ -1561,9 +1561,6 @@ impl WorkbenchRootView {
                 "mgmt.server_info" => self
                     .app_state
                     .update(cx, |s, cx| s.open_management(ManagementSection::ServerInfo, cx)),
-                "mgmt.pool" => self
-                    .app_state
-                    .update(cx, |s, cx| s.open_management(ManagementSection::Pool, cx)),
                 "mgmt.schema_diff" => self
                     .app_state
                     .update(cx, |s, cx| s.open_management(ManagementSection::SchemaDiff, cx)),
